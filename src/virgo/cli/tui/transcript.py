@@ -53,6 +53,18 @@ def _json(value) -> str:
     return json.dumps(value, ensure_ascii=False, indent=2, default=str)
 
 
+def _header_preview(value: str, width: int) -> Text:
+    """Only normalize as much streamed output as can appear on one line."""
+    limit = 2 * width
+    while True:
+        preview = Text(" ".join(value[:limit].split()) or "…", no_wrap=True)
+        if limit >= len(value) or preview.cell_len > width:
+            preview.truncate(width, overflow="ellipsis")
+            return preview
+        # Whitespace and zero-width sequences can consume arbitrarily many codepoints.
+        limit *= 2
+
+
 def _same_content(a, b) -> bool:
     if type(a) is not type(b) or a != b:
         return False
@@ -113,9 +125,7 @@ class EventView(Foldable):
         self.expanded = False
         self.activity_phase = ""
         self.activity_frame = "·"
-        self._preview_text: str | None = None
-        self._preview = ""
-        self._preview_width = -1
+        self._preview_key: tuple[str, int] | None = None
         self._visible_preview = Text()
         self.header = FoldHeader("", markup=False)
         self.output = (
@@ -178,16 +188,10 @@ class EventView(Foldable):
             title.append(tr(self, "ui.event." + key) if key else self.kind.title())
         if self.tool_name or not (self.expanded and self.kind in (*TOOL_KINDS, "thinking")):
             title.append(" · ")
-            preview = self.preview_text()
-            if self._preview_text != preview:
-                self._preview_text = preview
-                self._preview = " ".join(preview.split()) or "…"
-                self._preview_width = -1
-            width = self.header.size.width or 80
-            if self._preview_width != width:
-                self._preview_width = width
-                self._visible_preview = Text(self._preview, no_wrap=True)
-                self._visible_preview.truncate(width, overflow="ellipsis")
+            key = self.preview_text(), self.header.size.width or 80
+            if key != self._preview_key:
+                self._preview_key = key
+                self._visible_preview = _header_preview(*key)
             title.append(self._visible_preview)
         return title
 
@@ -203,7 +207,7 @@ class EventView(Foldable):
             self.output.display = True
             return
         if self.kind == "thinking":
-            self.display = bool(self.text.strip()) or bool(self.activity_phase)
+            self.display = bool(self.activity_phase) or bool(self.text and not self.text.isspace())
         self.render_header()
         if self.expanded:
             update_static(self.output, self.text or tr(self, "ui.no_output"))
@@ -605,10 +609,9 @@ class AssistantView(Vertical):
         event.render_state()
         self._render_thinking()
 
-    def clear_event_activity(self, agent: str | None = None) -> None:
+    def clear_event_activity(self) -> None:
         for event in tuple(self.active_events):
-            if agent is None or event.agent == agent:
-                self.set_event_activity(event, "")
+            self.set_event_activity(event, "")
 
     def set_activity(self, label: Text | None, *, waiting: str | None = None) -> None:
         self.activity = label.copy() if label is not None else None
@@ -650,13 +653,13 @@ class Transcript(VerticalScroll, inherit_bindings=False):
         self.target_agent = target_agent
         self.show_tools = self.show_thinking = False
         self.activity_card: AssistantView | None = None
-        self._current_calls: dict[tuple[str, str], ToolView] = {}
+        self._current_calls: dict[str, ToolView] = {}
         self._tool_calls_by_id: dict[str, ToolView] = {}
         self._subagent_tools: dict[str, list[ToolView]] = {}
         self._finished_call_status: dict[str, str] = {}
-        self._blocks: dict[str, dict[int, EventView]] = {}
-        self._message_open: set[str] = set()
-        self._streaming: dict[str, EventView] = {}
+        self._blocks: dict[int, EventView] = {}
+        self._message_open = False
+        self._streaming: EventView | None = None
         self._run: AssistantView | None = None
         self._running = False
         # Top-level widgets built by history replay, mounted together at the end.
@@ -799,13 +802,16 @@ class Transcript(VerticalScroll, inherit_bindings=False):
     def finish_activity(self) -> None:
         if self.activity_card is not None:
             self.activity_card.clear_event_activity()
-        self._streaming.clear()
+        self._streaming = None
         self.show_activity(None)
         self.activity_card = self._run = None
         self._blocks.clear()
         self._current_calls.clear()
-        self._message_open.clear()
+        self._message_open = False
         self._running = False
+
+    def _event(self, kind: str, text: str) -> EventView:
+        return EventView(kind, text, agent=self.target_agent, primary_agent=self.target_agent)
 
     async def _append(self, row: EventView) -> EventView:
         row.translator = translator_for(self)
@@ -813,12 +819,11 @@ class Transcript(VerticalScroll, inherit_bindings=False):
         await card.append_event(row)
         return row
 
-    async def _tool(self, agent: str, call_id: str, name: str, args: dict | None = None) -> ToolView:
-        key = (agent, call_id)
-        card = self._current_calls.get(key)
+    async def _tool(self, call_id: str, name: str, args: dict | None = None) -> ToolView:
+        card = self._current_calls.get(call_id)
         if card is None:
-            card = ToolView(agent, call_id, name, args, primary_agent=self.target_agent)
-            self._current_calls[key] = card
+            card = ToolView(self.target_agent, call_id, name, args, primary_agent=self.target_agent)
+            self._current_calls[call_id] = card
             if call_id:
                 self._tool_calls_by_id[call_id] = card
             await self._append(card)
@@ -864,8 +869,8 @@ class Transcript(VerticalScroll, inherit_bindings=False):
             if was_active:
                 self._set_event_activity(card, "")
 
-    async def _result(self, agent: str, message: ToolResultMessage) -> ToolView:
-        row = await self._tool(agent, message.tool_call_id, message.tool_name)
+    async def _result(self, message: ToolResultMessage) -> ToolView:
+        row = await self._tool(message.tool_call_id, message.tool_name)
         text = message.text()
         for block in message.content:
             if isinstance(block, ImageContent):
@@ -883,32 +888,26 @@ class Transcript(VerticalScroll, inherit_bindings=False):
             self._set_event_activity(row, "")
         return row
 
-    async def _start_message(self, agent: str) -> AssistantView:
+    async def _start_message(self) -> AssistantView:
         card = await self._assistant()
-        card.clear_event_activity(agent)
-        self._streaming.pop(agent, None)
-        if agent == self.target_agent:
-            await card.clear_answer()
+        card.clear_event_activity()
+        self._streaming = None
+        await card.clear_answer()
         # IDs belong to one model message. Providers may reuse them later in
         # the same run; only lifecycle duplicates of this occurrence coalesce.
-        for key in list(self._current_calls):
-            if key[0] == agent:
-                del self._current_calls[key]
-        self._blocks[agent] = {}
-        self._message_open.add(agent)
+        self._current_calls.clear()
+        self._blocks.clear()
+        self._message_open = True
         return card
 
-    async def _snapshot(self, agent: str, message: AssistantMessage, *, final=False) -> None:
-        card = await self._assistant()
-        if agent not in self._message_open:
-            await self._start_message(agent)
-        blocks = self._blocks[agent]
+    async def _snapshot(self, message: AssistantMessage, *, final=False) -> None:
+        card = await self._assistant() if self._message_open else await self._start_message()
         text_parts: dict[EventView, list[str]] = {}
         # Bridge coalescing can skip token updates; scan all newly added blocks.
         for index, block in enumerate(message.content):
-            row = blocks.get(index)
+            row = self._blocks.get(index)
             if isinstance(block, ToolCall):
-                row = await self._tool(agent, block.id, block.name, block.arguments)
+                row = await self._tool(block.id, block.name, block.arguments)
             elif isinstance(block, (TextContent, ThinkingContent)):
                 if isinstance(block, ThinkingContent):
                     kind = "thinking"
@@ -919,33 +918,26 @@ class Transcript(VerticalScroll, inherit_bindings=False):
                     kind = "sources" if block.text.startswith("\n\nSources:\n") else "text"
                     value = block.text
                 if row is None and kind == "text" and index:
-                    previous = blocks.get(index - 1)
+                    previous = self._blocks.get(index - 1)
                     if previous is not None and previous.kind == "text" and previous is card.events[-1]:
                         # An empty start may yet become a separate Sources block.
                         if not value:
                             continue
                         row = previous
                 if row is None:
-                    row = await self._append(
-                        EventView(kind, value, agent=agent, primary_agent=self.target_agent)
-                    )
+                    row = await self._append(self._event(kind, value))
                 if row.kind == "text":
                     text_parts.setdefault(row, []).append(value)
                 else:
                     row.set_text(value)
             elif isinstance(block, RawContent):
-                row = await self._native(agent, block, row, index)
+                row = await self._native(block, row, index)
             elif isinstance(block, ImageContent) and row is None:
                 row = await self._append(
-                    EventView(
-                        "image",
-                        tr(self, "ui.event.image", type=block.mime_type),
-                        agent=agent,
-                        primary_agent=self.target_agent,
-                    )
+                    self._event("image", tr(self, "ui.event.image", type=block.mime_type))
                 )
             if row is not None:
-                blocks[index] = row
+                self._blocks[index] = row
         for row, parts in text_parts.items():
             value = "".join(parts)
             if final or not row.text:
@@ -955,17 +947,15 @@ class Transcript(VerticalScroll, inherit_bindings=False):
                 row.set_text(value)
         card.message = message
         if final:
-            card.clear_event_activity(agent)
-            self._streaming.pop(agent, None)
+            card.clear_event_activity()
+            self._streaming = None
             terminal_error = message.stop_reason in ("error", "refusal", "aborted", "length")
-            if agent == self.target_agent and (
-                terminal_error or (not message.tool_calls() and message.stop_reason != "pause_turn")
-            ):
+            if terminal_error or (not message.tool_calls() and message.stop_reason != "pause_turn"):
                 last_tool = max(
-                    (i for i, row in blocks.items() if row.kind == "tool_call"), default=-1
+                    (i for i, row in self._blocks.items() if row.kind == "tool_call"), default=-1
                 )
-                text_rows = [(i, row) for i, row in sorted(blocks.items())
-                             if row.kind == "text" and blocks.get(i - 1) is not row]
+                text_rows = [(i, row) for i, row in sorted(self._blocks.items())
+                             if row.kind == "text" and self._blocks.get(i - 1) is not row]
                 answer = [row for i, row in text_rows if i > last_tool]
                 # Native search can append its final answer to a text block
                 # opened before the search. Block order alone must not hide
@@ -973,15 +963,15 @@ class Transcript(VerticalScroll, inherit_bindings=False):
                 if not any(row.text.strip() for row in answer):
                     answer = [row for _, row in text_rows]
                 await card.set_answer(message, answer)
-            self._message_open.discard(agent)
+            self._message_open = False
 
-    async def _native(self, agent: str, block: RawContent, row: EventView | None, index: int):
+    async def _native(self, block: RawContent, row: EventView | None, index: int):
         data, kind = block.data, block.data.get("type", "")
         if kind in ("server_tool_use", "web_search_call"):
             info = native_event(data)
             name, call_id = info["name"], data.get("id") or f"native-{index}"
             args = data.get("input", {}) if kind == "server_tool_use" else data.get("action", {})
-            row = await self._tool(agent, call_id, name, args)
+            row = await self._tool(call_id, name, args)
             if kind == "web_search_call" and data.get("status") in ("completed", "failed", "incomplete"):
                 row.set_result(_json(args), is_error=data.get("status") != "completed")
                 self._set_event_activity(row, "")
@@ -990,7 +980,7 @@ class Transcript(VerticalScroll, inherit_bindings=False):
                 self._set_event_activity(row, tr(self, "ui.event.running"))
                 row.render_state()
         elif kind.endswith("_tool_result"):
-            row = await self._tool(agent, data.get("tool_use_id", ""), kind.removesuffix("_tool_result"))
+            row = await self._tool(data.get("tool_use_id", ""), kind.removesuffix("_tool_result"))
             info = native_event(data)
             content = info["result"] if info else data.get("content", {})
             row.set_result(
@@ -998,39 +988,43 @@ class Transcript(VerticalScroll, inherit_bindings=False):
             )
             self._set_event_activity(row, "")
         elif row is None:
-            row = await self._append(EventView("context", _json(data), agent=agent, primary_agent=self.target_agent))
+            row = await self._append(self._event("context", _json(data)))
         return row
 
     def _set_event_activity(self, row: EventView, phase: str) -> None:
         if self.activity_card is not None and self._staged is None:
             self.activity_card.set_event_activity(row, phase)
 
-    async def _stream_update(self, agent: str, stream: StreamEvent) -> None:
+    async def _stream_update(self, stream: StreamEvent) -> None:
+        if stream.type == "retry":
+            await self._append(self._event("retry", tr(self, "ui.event.retry")))
+            await self._start_message()
+            return
         # Native tools can overlap text and each other; their snapshots own
         # their lifetimes. Only model content blocks replace one another.
         native_tool = stream.type.startswith("native_tool_")
-        row = self._streaming.get(agent) if native_tool else self._blocks.get(agent, {}).get(stream.index)
+        row = self._streaming if native_tool else self._blocks.get(stream.index)
         previous_length = len(row.text) if row is not None else 0
-        await self._snapshot(agent, stream.partial)
+        await self._snapshot(stream.partial)
         if self._staged is not None:
             return
         if not native_tool:
-            self._stream_activity(agent, stream)
-        row = self._streaming.get(agent)
+            self._stream_activity(stream)
+        row = self._streaming
         # The bridge can coalesce a growing snapshot into a final empty delta.
-        if agent == self.target_agent and row is not None and row.kind == "text" and (
+        if row is not None and row.kind == "text" and (
             (stream.type == "text_delta" and stream.delta) or len(row.text) > previous_length
         ):
             self.activity_card.record_text_progress()
 
-    def _stream_activity(self, agent: str, stream: StreamEvent) -> None:
-        row = self._blocks.get(agent, {}).get(stream.index)
-        previous = self._streaming.get(agent)
+    def _stream_activity(self, stream: StreamEvent) -> None:
+        row = self._blocks.get(stream.index)
+        previous = self._streaming
         if previous is not None and (
             previous is not row or stream.type.endswith("_end") or stream.type in ("done", "error")
         ):
             self._set_event_activity(previous, "")
-            self._streaming.pop(agent, None)
+            self._streaming = None
         if row is not None and stream.type.endswith(("_start", "_delta")):
             phase = {
                 "thinking": tr(self, "ui.event.thinking"),
@@ -1038,7 +1032,7 @@ class Transcript(VerticalScroll, inherit_bindings=False):
                 "tool_call": tr(self, "ui.event.preparing"),
             }.get(row.kind)
             if phase:
-                self._streaming[agent] = row
+                self._streaming = row
                 self._set_event_activity(row, phase)
 
     async def consume(self, ev: AgentEvent) -> None:
@@ -1051,30 +1045,23 @@ class Transcript(VerticalScroll, inherit_bindings=False):
         elif ev.type == "turn_start":
             await self._assistant()
         elif ev.type == "message_start" and isinstance(message, AssistantMessage):
-            await self._start_message(ev.agent)
-            await self._snapshot(ev.agent, message)
+            await self._start_message()
+            await self._snapshot(message)
         elif ev.type == "message_update" and ev.stream_event is not None:
-            if ev.stream_event.type == "retry":
-                await self._append(
-                    EventView("retry", tr(self, "ui.event.retry"), agent=ev.agent, primary_agent=self.target_agent)
-                )
-                await self._start_message(ev.agent)
-            else:
-                await self._stream_update(ev.agent, ev.stream_event)
+            await self._stream_update(ev.stream_event)
         elif ev.type == "message_end":
             if isinstance(message, UserMessage):
-                await self._user_message(ev.agent, message)
+                await self._user_message(message)
             elif isinstance(message, AssistantMessage):
-                await self._snapshot(ev.agent, message, final=True)
+                await self._snapshot(message, final=True)
             elif isinstance(message, ToolResultMessage):
-                await self._result(ev.agent, message)
+                await self._result(message)
         elif ev.type == "tool_execution_start" and ev.tool_call_id:
-            row = await self._tool(ev.agent, ev.tool_call_id, ev.tool_name or "tool", ev.args)
+            row = await self._tool(ev.tool_call_id, ev.tool_name or "tool", ev.args)
             row.status = "running"
             self._set_event_activity(row, tr(self, "ui.event.running"))
         elif ev.type == "tool_execution_end" and ev.tool_call_id:
             await self._result(
-                ev.agent,
                 ToolResultMessage(
                     ev.tool_call_id,
                     ev.tool_name or "tool",
@@ -1084,7 +1071,7 @@ class Transcript(VerticalScroll, inherit_bindings=False):
                 ),
             )
 
-    async def _user_message(self, agent: str, message: UserMessage) -> None:
+    async def _user_message(self, message: UserMessage) -> None:
         kind = message.kind
         text = message.text()
         if kind == "notification" and (match := NOTIFICATION_ENVELOPE.fullmatch(text)):
@@ -1095,8 +1082,8 @@ class Transcript(VerticalScroll, inherit_bindings=False):
             for image in message.content:
                 if isinstance(image, ImageContent):
                     text += tr(self, "ui.event.image_line", type=image.mime_type)
-        if agent != self.target_agent or kind or (self._running and self._run and self._run.has_prompt):
-            await self._append(EventView(kind or "user", text, agent=agent, primary_agent=self.target_agent))
+        if kind or (self._running and self._run and self._run.has_prompt):
+            await self._append(self._event(kind or "user", text))
             return
         pending = self._run
         if pending is not None and (pending.has_prompt or pending.events):
@@ -1152,7 +1139,7 @@ class Transcript(VerticalScroll, inherit_bindings=False):
         return replay._staged
 
     async def _replay(self, entries: list[dict], has_run_boundaries: bool) -> None:
-        partials: dict[str, AssistantMessage] = {}
+        partial = AssistantMessage()
         target = self.target_agent
         for entry in entries:
             if entry.get("type") == "message":
@@ -1173,13 +1160,13 @@ class Transcript(VerticalScroll, inherit_bindings=False):
                     self.finish_activity()
                 await self.consume(AgentEvent("message_end", agent=target, message=message))
                 if isinstance(message, AssistantMessage):
-                    partials.pop(target, None)
+                    partial = AssistantMessage()
             elif _is_run_start(entry):
-                partials.clear()
+                partial = AssistantMessage()
                 await self.consume(AgentEvent("agent_start", agent=target))
                 await self.consume(AgentEvent("turn_start", agent=target))
             elif entry.get("type") == "custom" and entry.get("kind") == "transcript_run_end":
-                partials.clear()
+                partial = AssistantMessage()
                 self.finish_activity()
             elif entry.get("type") == "custom" and entry.get("kind") == "transcript_stream":
                 data = entry.get("data", {})
@@ -1188,29 +1175,16 @@ class Transcript(VerticalScroll, inherit_bindings=False):
                     if agent != target:
                         continue
                     if kind == "retry":
-                        partials.pop(agent, None)
-                        await self.consume(
-                            AgentEvent(
-                                "message_update",
-                                agent=agent,
-                                stream_event=StreamEvent(kind, AssistantMessage()),
-                            )
-                        )
+                        partial = AssistantMessage()
+                        await self._stream_update(StreamEvent(kind, partial))
                         continue
                     index = data["index"]
                     if not isinstance(index, int) or not 0 <= index < 10000:
                         raise ValueError(tr(self, "ui.event.saved_block_error"))
                     block = block_from_dict(data["block"])
-                    partial = partials.setdefault(agent, AssistantMessage())
                     partial.content.extend([None] * max(0, index + 1 - len(partial.content)))
                     partial.content[index] = block
-                    await self.consume(
-                        AgentEvent(
-                            "message_update",
-                            agent=agent,
-                            stream_event=StreamEvent(kind, partial, index=index),
-                        )
-                    )
+                    await self._stream_update(StreamEvent(kind, partial, index=index))
                 except (KeyError, TypeError, ValueError):
                     await self.add_notice(tr(self, "ui.event.saved_stream_error"), "warn")
             elif entry.get("type") == "custom" and entry.get("kind") == "transcript_tool_result":
@@ -1221,7 +1195,7 @@ class Transcript(VerticalScroll, inherit_bindings=False):
                         continue
                     message = message_from_dict(data["message"])
                     if isinstance(message, ToolResultMessage):
-                        await self._result(agent, message)
+                        await self._result(message)
                 except (KeyError, TypeError, ValueError):
                     await self.add_notice(tr(self, "ui.event.saved_tool_error"), "warn")
             elif entry.get("type") == "compaction" and entry.get("mode", "summary") == "summary":
@@ -1229,7 +1203,7 @@ class Transcript(VerticalScroll, inherit_bindings=False):
 
     async def add_notice(self, text: str, style: str | None = None) -> None:
         if self._run is not None:
-            row = EventView("notice", text, agent=self.target_agent, primary_agent=self.target_agent)
+            row = self._event("notice", text)
             row.output.add_class("notice")
             row.set_class(style == "error", "error")
             await self._append(row)

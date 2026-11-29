@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-
-from rich.console import Console, ConsoleOptions, RenderResult
 from rich.text import Text
 from textual import on
 from textual.app import ComposeResult
@@ -16,26 +13,9 @@ from textual.widgets.option_list import Option
 
 from ...agent.types import AgentEvent
 from ..i18n import tr
+from .choices import PickerRow, relative_time
 from .selection import SelectionScreenMixin
-from .sessions import _cell, _columns, relative_time
 from .transcript import Transcript, update_static
-
-
-@dataclass(frozen=True)
-class SubagentRow:
-    title: str
-    status: str
-    updated: str
-
-    def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
-        title_width, status_width, updated_width = _columns(max(1, options.max_width))
-        line = _cell("  ○ " + self.title, title_width)
-        if status_width:
-            line.append("  ")
-            line.append_text(_cell(self.status, status_width))
-        line.append("  ")
-        line.append_text(_cell(self.updated, updated_width, right=True))
-        yield line
 
 
 class SubagentPicker(SelectionScreenMixin, ModalScreen[str | None]):
@@ -120,7 +100,7 @@ class SubagentPicker(SelectionScreenMixin, ModalScreen[str | None]):
             status = tr(self, f"ui.subagent.state.{item.get('status', 'done')}")
             updated = relative_time(item.get("updated_at", 0.0), owner=self)
             self._ids.append(agent_id)
-            options.add_option(Option(SubagentRow(title, status, updated), id=agent_id))
+            options.add_option(Option(PickerRow(title, status, updated), id=agent_id))
         if previous_id in self._ids:
             options.highlighted = self._ids.index(previous_id)
         else:

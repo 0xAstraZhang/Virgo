@@ -12,7 +12,8 @@ from textual.app import App
 from textual.widgets import OptionList, Static
 
 from virgo.cli.tui.app import VirgoApp, terminal_theme
-from virgo.cli.tui.sessions import SessionPicker, SessionRow, relative_time
+from virgo.cli.tui.choices import PickerRow, relative_time
+from virgo.cli.tui.sessions import SessionPicker
 
 
 class PickerApp(App):
@@ -211,7 +212,7 @@ def test_paging_resize_and_chinese_title_stay_within_browser():
 @pytest.mark.parametrize("width", [24, 36, 80])
 def test_row_truncates_by_terminal_cells_without_wrapping(width):
     console = Console(width=width, color_system=None)
-    row = SessionRow("中文" * 100 + "\nnext", "Saved", "10d ago", selected=True)
+    row = PickerRow("中文" * 100 + "\nnext", "Saved", "10d ago", selected=True)
     lines = console.render_lines(row, console.options)
     assert len(lines) == 1
     assert sum(segment.cell_length for segment in lines[0]) == width

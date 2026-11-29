@@ -22,9 +22,18 @@ from virgo.ai.types import (
     message_to_dict,
 )
 from virgo.cli.tui import transcript as transcript_module
-from virgo.cli.tui.transcript import AssistantView, ToolView, Transcript
+from virgo.cli.tui.transcript import AssistantView, EventView, ToolView, Transcript
 
 from tests.support.tui import TranscriptApp, wait_for
+
+
+def test_thought_preview_preserves_unicode_cells_after_long_whitespace():
+    value = "\n " * 500 + ("👩‍💻 检查 e\u0301\n" * 100)
+    row = EventView("thinking", value)
+    expected = Text(" ".join(value.split()))
+    expected.truncate(80, overflow="ellipsis")
+    assert row.summary().plain == "▸ Thought · " + expected.plain
+    assert row.text == value
 
 
 async def refresh_transcript(view, pilot):

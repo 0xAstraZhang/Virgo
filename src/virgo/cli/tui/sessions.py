@@ -4,10 +4,8 @@ from __future__ import annotations
 
 import time
 from collections import defaultdict
-from dataclasses import dataclass
 from pathlib import Path
 
-from rich.console import Console, ConsoleOptions, RenderResult
 from rich.text import Text
 from textual import on
 from textual.app import ComposeResult
@@ -19,6 +17,7 @@ from textual.widgets import OptionList, Static
 from textual.widgets.option_list import Option
 
 from ..i18n import tr
+from .choices import PickerRow, relative_time
 from .selection import SelectionScreenMixin
 
 
@@ -27,64 +26,12 @@ def session_key(item: dict) -> Path | str:
     return Path(item["path"]) if item["path"] is not None else f"memory:{item['id']}"
 
 
-def relative_time(timestamp: float, *, now: float | None = None, owner=None) -> str:
-    seconds = max(0, int((time.time() if now is None else now) - timestamp))
-    if seconds < 60:
-        return tr(owner, "ui.sessions.now")
-    for duration, unit in ((86400, "d"), (3600, "h"), (60, "m")):
-        if seconds >= duration:
-            return tr(
-                owner,
-                "ui.sessions.time_ago",
-                count=seconds // duration,
-                unit=tr(owner, "ui.sessions.unit." + unit),
-            )
-    return tr(owner, "ui.sessions.now")
-
-
 def workspace_name(cwd: str | Path, owner=None) -> str:
     value = str(cwd)
     home = str(Path.home())
     if value == home or value.startswith((home + "/", home + "\\")):
         value = "~" + value[len(home) :]
     return " ".join(value.split()) or tr(owner, "ui.sessions.unknown_workspace")
-
-
-def _columns(width: int) -> tuple[int, int, int]:
-    """Keep useful title space on narrow terminals; dates remain visible."""
-    updated = min(10, max(1, width // 4))
-    status = 9 if width >= 48 else 0
-    return max(1, width - updated - status - (4 if status else 2)), status, updated
-
-
-def _cell(value: str, width: int, *, right: bool = False) -> Text:
-    cell = Text(
-        value.replace("\n", " ").replace("\r", " ").replace("\t", " "), no_wrap=True, overflow="ellipsis"
-    )
-    cell.truncate(width, overflow="ellipsis", pad=not right)
-    if right:
-        cell.pad_left(max(0, width - cell.cell_len))
-    return cell
-
-
-@dataclass(frozen=True)
-class SessionRow:
-    title: str
-    status: str
-    updated: str
-    selected: bool = False
-    heading: bool = False
-
-    def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
-        title_width, status_width, updated_width = _columns(max(1, options.max_width))
-        prefix = "  " if self.heading else ("› ○ " if self.selected else "  ○ ")
-        line = _cell(prefix + self.title, title_width)
-        if status_width:
-            line.append("  ")
-            line.append_text(_cell(self.status, status_width))
-        line.append("  ")
-        line.append_text(_cell(self.updated, updated_width, right=True))
-        yield line
 
 
 class SessionList(OptionList):
@@ -159,7 +106,7 @@ class SessionPicker(SelectionScreenMixin, ModalScreen[Path | str | None]):
     def compose(self) -> ComposeResult:
         with Vertical(id="session-browser"):
             yield Static(
-                SessionRow(
+                PickerRow(
                     tr(self, "ui.sessions.column_session"),
                     tr(self, "ui.sessions.column_status"),
                     tr(self, "ui.sessions.column_updated"),
@@ -175,9 +122,9 @@ class SessionPicker(SelectionScreenMixin, ModalScreen[Path | str | None]):
         self._rebuild(self.current_path)
         self.query_one("#session-list", OptionList).focus()
 
-    def _row(self, item: dict, *, selected: bool = False) -> SessionRow:
+    def _row(self, item: dict, *, selected: bool = False) -> PickerRow:
         current = self.current_path is not None and str(session_key(item)) == str(self.current_path)
-        return SessionRow(
+        return PickerRow(
             (item.get("title") if item.get("title") != "(empty)" else None)
             or tr(self, "ui.sessions.untitled"),
             self.current_status if current else item.get("status", tr(self, "ui.state.saved")),

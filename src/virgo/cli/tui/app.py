@@ -632,34 +632,24 @@ class VirgoApp(SelectionCopyMixin, App[int]):
                         and update.payload.agent == self._trace_screen.agent_id
                     ):
                         await self._trace_screen.consume_event(update.payload)
-                elif update.kind == "subagent_started":
-                    owner_id = update.payload.get("session_id")
+                elif update.kind in ("subagent_started", "subagent_finished"):
+                    info = update.payload
+                    owner_id = info.get("session_id")
                     if owner_id is not None and owner_id != self.session.store.id:
                         continue
-                    self.transcript.on_subagent_started(update.payload)
-                    agent_id = update.payload.get("agent_id")
-                    if (
-                        self._trace_screen is not None
-                        and self._trace_screen.is_mounted
-                        and agent_id == self._trace_screen.agent_id
-                    ):
-                        self._trace_screen.set_status("running", description=update.payload.get("description", ""))
-                    if self._subagent_picker is not None and self._subagent_picker.is_mounted:
-                        self._subagent_picker.refresh_items(self.session.subagent_store_for().list())
-                elif update.kind == "subagent_finished":
-                    owner_id = update.payload.get("session_id")
-                    if owner_id is not None and owner_id != self.session.store.id:
-                        continue
-                    agent_id = update.payload.get("agent_id")
-                    handle = self.session.subagent_store_for().get(agent_id) if isinstance(agent_id, str) else None
-                    status = handle.summary()["status"] if handle is not None else "done"
-                    self.transcript.on_subagent_finished(update.payload, status=status)
-                    if (
-                        self._trace_screen is not None
-                        and self._trace_screen.is_mounted
-                        and agent_id == self._trace_screen.agent_id
-                    ):
-                        self._trace_screen.set_status(status)
+                    agent_id = info.get("agent_id")
+                    description = None
+                    if update.kind == "subagent_started":
+                        self.transcript.on_subagent_started(info)
+                        status = "running"
+                        description = info.get("description")
+                    else:
+                        handle = self.session.subagent_store_for().get(agent_id) if isinstance(agent_id, str) else None
+                        status = handle.summary()["status"] if handle is not None else "done"
+                        self.transcript.on_subagent_finished(info, status=status)
+                    trace = self._trace_screen
+                    if trace is not None and trace.is_mounted and trace.agent_id == agent_id:
+                        trace.set_status(status, description=description)
                     if self._subagent_picker is not None and self._subagent_picker.is_mounted:
                         self._subagent_picker.refresh_items(self.session.subagent_store_for().list())
                 elif update.kind == "warning":
