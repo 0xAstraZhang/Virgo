@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import time
+
+import pytest
+
 from virgo.ai.types import AssistantMessage, TextContent, Usage, UserMessage
 from virgo.harness.store import SessionStore
 
@@ -64,3 +68,19 @@ def test_resumed_session_counts_its_whole_branch(project, tmp_path):
         store.append_message(UserMessage(f"q{n}"))
         store.append_message(AssistantMessage([TextContent("a")], usage=Usage(n, n, n, n)))
     assert SessionStore.load(store.path).total_usage() == dict(input=6, output=6, cache_read=6, cache_write=6)
+
+
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="requires POSIX timezone selection")
+def test_journal_timestamp_tracks_current_timezone(tmp_path, monkeypatch):
+    store = SessionStore(None, tmp_path)
+    second = 1_700_000_000
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(time, "time", lambda: second)
+            for zone in ("TEST0", "TEST1"):
+                patch.setenv("TZ", zone)
+                time.tzset()
+                entry = store.append("custom", kind="fixture", data={})
+                assert entry["timestamp"] == time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(second))
+    finally:
+        time.tzset()

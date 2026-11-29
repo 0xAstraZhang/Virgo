@@ -96,8 +96,12 @@ def _entry_for_disk(entry: dict) -> dict:
     return {**entry, "message": message}
 
 
+def _local_zone() -> tuple:
+    return os.getenv("TZ"), time.tzname, time.timezone, time.altzone
+
+
 @lru_cache(maxsize=1)
-def _local_timestamp(second: int, timezone: tuple[str, ...]) -> str:
+def _local_timestamp(second: int, timezone: tuple) -> str:
     # Local time conversion may consult the OS on every call. Records have second precision.
     return time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(second))
 
@@ -265,7 +269,7 @@ def _session_info(path: Path) -> dict | None:
             stat = os.fstat(handle.fileno())
             # Session bytes may change even when size and modification time are preserved.
             digest = hashlib.file_digest(handle, "sha256").digest()
-            version = (digest, stat.st_mtime_ns, getattr(stat, "st_birthtime", None), time.tzname, os.getenv("TZ"))
+            version = (digest, stat.st_mtime_ns, getattr(stat, "st_birthtime", None), _local_zone())
             row = _catalog_row(path.absolute())
             cached = row.cached
             if cached is None or cached[0] != version:
@@ -547,7 +551,7 @@ class SessionStore:
                     line = b"\n" + line
             else:
                 header = {"type": "session", "version": self.VERSION, "id": self.id,
-                          "cwd": str(self.cwd), "timestamp": _local_timestamp(int(time.time()), time.tzname)}
+                          "cwd": str(self.cwd), "timestamp": _local_timestamp(int(time.time()), _local_zone())}
                 line = json.dumps(header, ensure_ascii=False).encode("utf-8") + b"\n" + line
             handle.write(line)
 
@@ -571,7 +575,7 @@ class SessionStore:
             "type": type,
             "id": secrets.token_hex(4),
             "parent_id": parent,
-            "timestamp": _local_timestamp(int(now), time.tzname),
+            "timestamp": _local_timestamp(int(now), _local_zone()),
             **data,
         }
         while entry["id"] in self.by_id:
