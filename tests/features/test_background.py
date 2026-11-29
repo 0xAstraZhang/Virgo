@@ -37,6 +37,47 @@ def pending_work(session) -> bool:
     return any(session.bus.emit("pending_work", session))
 
 
+def test_long_child_notification_allows_query_and_followup(make_session):
+    release = threading.Event()
+    answer = "FIRST\n" + "界" * 21000 + "\nEND"
+    session = make_session()
+
+    def respond(ctx):
+        if "You are a Virgo sub-agent" in ctx.system:
+            assert release.wait(5)
+            return faux.reply(answer)
+        return faux.reply("done")
+
+    faux.handler("test", respond)
+    faux.push("test", faux.reply(tools=[("agent", {"description": "look", "prompt": "find", "background": True})]))
+    try:
+        session.prompt("delegate")
+    finally:
+        release.set()
+    session.wait_idle(timeout=5)
+    note = next(m.text() for m in session.main.messages if getattr(m, "kind", None) == "notification")
+    assert len(note.encode()) < 8 * 1024 and all(key in note for key in ("job1", "subagent-1", "job_output"))
+    faux.push("test", faux.reply(tools=[("job_output", {"id": "job1"})]), faux.reply("done"))
+    session.prompt("read the job")
+    result = tool_results(session)[-1]
+    assert "END" in result.text() and "read_output" in result.text()
+    faux.push("test", faux.reply(tools=[("read_output", {"output_id": result.details["output_id"], "limit": 100})]),
+              faux.reply("done"))
+    session.prompt("read the start")
+    assert "FIRST" in tool_results(session)[-1].text()
+
+
+def test_stop_completed_job_reports_terminal_state(make_session):
+    session = make_session()
+    job = session.services["jobs"].start_callable("fixture", lambda _: "done")
+    assert job.done.wait(5)
+    session.wait_idle(timeout=5)
+    faux.push("test", faux.reply(tools=[("job_kill", {"id": job.id})]), faux.reply("done"))
+    session.prompt("stop")
+    assert "completed" in tool_results(session)[-1].text()
+    assert not job.signal.is_set()
+
+
 def test_job_that_cannot_start_is_not_left_pending(make_session, project, monkeypatch):
     session = make_session()
     jobs = session.services["jobs"]

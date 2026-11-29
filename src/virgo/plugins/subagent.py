@@ -14,6 +14,14 @@ from ..diagnostics import safe_text
 from ..harness.extensions import ExtensionAPI
 from ..harness.subagents import SubagentBusyError, SubagentHandle, SubagentLookupError
 from ..harness.ui import effort_levels
+from ..tools.output import MAX_BYTES
+
+
+def _busy_result(error, t, agent_id):
+    text = t("features.agent.busy", id=agent_id)
+    if error.job_id:
+        text += f" [job_id: {error.job_id}]"
+    return ToolResult.error(text)
 
 
 class Subagents:
@@ -125,6 +133,12 @@ class Subagents:
 
         def failed(text: str) -> ToolResult:
             results = [message for message in new_messages if isinstance(message, ToolResultMessage)]
+            if details.get("cancelled"):
+                # A tool rejected before dispatch cannot have performed the operation.
+                results = [message for message in results if not (
+                    isinstance(message.details, dict) and
+                    (message.details.get("execution") or {}).get("started") is False
+                )]
             if results:
                 recent_messages = results[-8:]
                 recent = [
@@ -135,6 +149,11 @@ class Subagents:
                     }
                     for message in recent_messages
                 ]
+                for message, item in zip(recent_messages, recent, strict=True):
+                    if not message.is_error and message.tool_name in {"write", "edit"} and isinstance(message.details, dict):
+                        path = message.details.get("path")
+                        if isinstance(path, str):
+                            item["path"] = " ".join(safe_text(path).split())[-240:]
                 # Pass a bounded reason for only the last three failures, never the
                 # child's full tool transcript or the injected diagnostic capsule.
                 shown = 0
@@ -181,6 +200,7 @@ class Subagents:
                 }
                 text += api.t("features.agent.progress", count=len(results)) + "\n".join(
                     f"- {item['tool']} ({item['call_id']}): {item['outcome']}"
+                    + (f" — {item['path']}" if item.get("path") else "")
                     + (f" — {item['reason']}" if item.get("reason") else "")
                     for item in recent
                 )
@@ -190,17 +210,18 @@ class Subagents:
             if failure is not None or cleanup_error is not None:
                 return failed(api.t("features.agent.failed", error=details["error"]["message"]))
             cancelled = (signal is not None and signal.is_set()) or (rt is not None and rt.agent.signal.is_set())
-            if cancelled and (last is None or last.stop_reason not in ("error", "refusal")):
+            stop_reason = last.stop_reason if last is not None else None
+            if stop_reason == "aborted" or (cancelled and stop_reason not in ("error", "refusal")):
                 final_status = "aborted"
-                return ToolResult.error(
-                    f"{api.t('features.agent.aborted')}\n\n[agent_id: {name}]",
-                    details={**details, "status": "aborted", "cancelled": True},
-                )
+                details.update(status="aborted", cancelled=True)
+                return failed(api.t("features.agent.aborted"))
             if remaining <= 0 or (last is not None and last.stop_reason == "turn_limit"):
                 details["status"] = "turn_limit"
-                if remaining <= 0 or remaining == rt.agent.cfg.max_turns:
+                turns_left = max(0, total_limit - handle.assistant_turns())
+                details["remaining_turns"] = turns_left
+                if not turns_left:
                     return failed(api.t("features.agent.total_turn_limit", turns=total_limit))
-                return failed(api.t("features.agent.turn_limit", turns=rt.agent.cfg.max_turns))
+                return failed(api.t("features.agent.turn_limit", turns=rt.agent.cfg.max_turns, remaining=turns_left))
             if last is None:
                 details["error"] = api.report_error(
                     api.t("features.agent.no_answer"),
@@ -216,12 +237,6 @@ class Subagents:
                         error=safe_text(last.error_message or last.text() or last.stop_reason),
                     )
                 )
-            if last.stop_reason == "aborted":
-                final_status = "aborted"
-                return ToolResult.error(
-                    f"{api.t('features.agent.aborted')}\n\n[agent_id: {name}]",
-                    details={**details, "status": "aborted", "cancelled": True},
-                )
             if last.stop_reason != "stop":
                 details["status"] = "incomplete"
                 reason = safe_text(last.error_message or last.text() or last.stop_reason)[:500]
@@ -232,10 +247,12 @@ class Subagents:
                 return failed(api.t("features.agent.no_answer"))
             turns = sum(isinstance(m, AssistantMessage) for m in new_messages)
             final_status = "done"
-            return ToolResult.text(
-                f"{answer}\n\n[agent_id: {name}]",
-                details={**details, "turns": turns},
-            )
+            tag = f"[agent_id: {name}]"
+            details["turns"] = turns
+            if len(answer.encode("utf-8")) + 2 + len(tag) > MAX_BYTES:
+                # Budget the answer independently so a long first line still has a useful preview.
+                return ToolResult([TextContent(tag), TextContent(answer)], details=details)
+            return ToolResult.text(f"{answer}\n\n{tag}", details=details)
         finally:
             registry.release(handle, status=final_status)
 
@@ -270,8 +287,8 @@ class Subagents:
                 )
             except SubagentLookupError:
                 return ToolResult.error(api.t("features.agent.unknown_id", id=agent_id))
-            except SubagentBusyError:
-                return ToolResult.error(api.t("features.agent.busy", id=agent_id))
+            except SubagentBusyError as error:
+                return _busy_result(error, api.t, agent_id)
         return self._run_handle(
             handle,
             resumed,
@@ -330,10 +347,11 @@ def setup(api: ExtensionAPI) -> None:
                 )
             except SubagentLookupError:
                 return ToolResult.error(ctx.t("features.agent.unknown_id", id=agent_id))
-            except SubagentBusyError:
-                return ToolResult.error(ctx.t("features.agent.busy", id=agent_id))
+            except SubagentBusyError as error:
+                return _busy_result(error, ctx.t, agent_id)
 
-            job_ref: list[str | None] = [None]
+            def bind_job(job):
+                handle.job_id = job.id
 
             def run_background(signal):
                 return subs.run(
@@ -344,7 +362,7 @@ def setup(api: ExtensionAPI) -> None:
                     origin_parent,
                     execution_context=execution_context,
                     parent_tool_call_id=ctx.call_id,
-                    job_id=job_ref[0],
+                    job_id=handle.job_id,
                     handle=handle,
                     resumed=resumed,
                 )
@@ -357,12 +375,11 @@ def setup(api: ExtensionAPI) -> None:
                     agent=ctx.agent,
                     tool_call_id=ctx.call_id,
                     cwd=ctx.cwd,
+                    on_created=bind_job,
                 )
             except BaseException:
                 registry.release(handle, status="error")
                 raise
-            job_ref[0] = job.id
-            handle.job_id = job.id
             if ctx.signal.is_set():
                 # Abort may have arrived just before the job was registered.
                 # Latch it before this tool returns and the parent can start a new run.

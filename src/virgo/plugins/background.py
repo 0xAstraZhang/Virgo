@@ -166,6 +166,9 @@ def setup(api: ExtensionAPI) -> None:
         if isinstance(job, ToolResult):
             return job
         jobs.kill(job)
+        if job.status != "running":
+            return ToolResult.text(ctx.t("features.jobs.terminal", id=job.id,
+                                         state=ctx.t("features.jobs.state." + job.status)))
         return ToolResult.text(ctx.t("features.jobs.stopping", id=job.id))
 
     api.register_tool(

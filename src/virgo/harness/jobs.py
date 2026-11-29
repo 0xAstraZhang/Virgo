@@ -371,6 +371,7 @@ class JobManager:
         agent="main",
         tool_call_id=None,
         cwd=None,
+        on_created: Callable[[Job], None] | None = None,
     ) -> Job:
         owner = store if store is not None else self.current_store()
         release = self.session.reserve_child_work(owner)
@@ -416,6 +417,8 @@ class JobManager:
             self._finish(job, status)
 
         try:
+            if on_created is not None:
+                on_created(job)
             threading.Thread(target=run, daemon=True, name=f"virgo-{job.id}").start()
         except BaseException as error:
             release()
@@ -432,7 +435,10 @@ class JobManager:
         return job.result
 
     def kill(self, job: Job) -> None:
-        job.signal.set()
+        with self._lock:
+            if job.status != "running":
+                return
+            job.signal.set()
         if job.proc is not None:
             try:
                 kill_tree(job.proc)
@@ -443,8 +449,9 @@ class JobManager:
                 raise
 
     def _finish(self, job: Job, status: str) -> None:
-        job.status = status
-        job.ended = time.time()
+        with self._lock:
+            job.status = status
+            job.ended = time.time()
         try:
             try:
                 if job.log is not None:
@@ -460,8 +467,8 @@ class JobManager:
                 details = self._report(job, error, phase="background.output")
                 out = job.result or error_summary(details, t=self.session.t)
                 total, unit = len(out), "chars"
-            truncated = job.kind != "agent" and total > 1200
-            output = out[-1200:] if job.kind != "agent" else out
+            truncated = total > 1200
+            output = out[:1200] if job.kind == "agent" else out[-1200:]
             code = (
                 self.session.t("features.jobs.exit_code", code=job.exit_code)
                 if job.exit_code is not None
