@@ -29,8 +29,8 @@ class ConversationState:
 
     ``activity`` carries the animation clock and run summary; ``history`` is
     the user-level input history shared by every live pane. The request queues
-    hold what the bridge has not answered yet, while ``active_*`` records which
-    queued request currently owns the dock.
+    hold what the bridge has not answered yet. The active confirmation or input request
+    owns the dock.
     """
 
     activity: RunActivity
@@ -38,7 +38,6 @@ class ConversationState:
     confirmations: deque[Confirmation] = field(default_factory=deque)
     active_confirmation: int | None = None
     input_requests: deque[InputRequest] = field(default_factory=deque)
-    active_input: int | None = None
     input_request: InputRequest | None = None
     completion_names: list[str] = field(default_factory=list)
     completion_query: str | None = None
@@ -49,3 +48,8 @@ class ConversationState:
     browsing: bool = False
     deferred: deque[str] = field(default_factory=deque)
     steering: list[str] = field(default_factory=list)
+
+    @property
+    def has_requests(self) -> bool:
+        return (self.input_request is not None or self.active_confirmation is not None
+                or bool(self.input_requests or self.confirmations))

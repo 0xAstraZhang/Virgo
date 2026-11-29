@@ -385,10 +385,9 @@ async def test_waiting_for_first_token_animates_and_concurrent_command_does_not_
         release.set()
 
 
-async def test_queued_runs_and_automatic_wake_get_separate_summaries_but_local_commands_do_not(ui, make_session):
-    session = make_session(faux.reply("first"), faux.reply("second"), faux.reply("notification"), ui=ui)
-    app = VirgoApp(session, ui)
-    async with app.run_test(size=(80, 24)) as pilot:
+async def test_queued_runs_and_automatic_wake_get_separate_summaries_but_local_commands_do_not(run_app):
+    async with run_app(faux.reply("first"), faux.reply("second"), faux.reply("notification")) as (app, pilot):
+        session = app.session
         await pilot.pause()
         app._poll_timer.pause()
         app.controller.submit("first request")
@@ -506,9 +505,8 @@ async def test_activity_stays_in_message_on_narrow_screen_and_preserves_scroll_p
 
 
 @pytest.mark.parametrize("reasoning", [False, True], ids=["long-reply", "expanded-reasoning"])
-async def test_draft_marker_stays_static_when_event_header_scrolls_away(make_app, reasoning):
-    app = make_app()
-    async with app.run_test(size=(50, 16)) as pilot:
+async def test_draft_marker_stays_static_when_event_header_scrolls_away(run_app, reasoning):
+    async with run_app(size=(50, 16)) as (app, pilot):
         await pilot.pause()
         app.activity.begin(activity_module.time.monotonic(), "high")
         app.controller.busy = True

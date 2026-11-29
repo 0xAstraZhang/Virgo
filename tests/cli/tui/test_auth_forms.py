@@ -125,12 +125,11 @@ async def test_inline_escape_interrupt_and_next_login_preserve_draft(ui, make_se
         assert not session.main.messages and not app.history.path.exists()
 
 
-async def test_real_login_wizard_reuses_command_list_and_saves_key_without_history(ui, make_session, monkeypatch):
+async def test_real_login_wizard_reuses_command_list_and_saves_key_without_history(run_app, monkeypatch):
     monkeypatch.setattr("virgo.harness.auth_commands.fetch_model_catalog",
                         lambda model, signal, *, api_key: [CatalogModel("live-model"), CatalogModel("other-model")])
-    session = make_session(ui=ui)
-    app = VirgoApp(session, ui)
-    async with app.run_test(size=(80, 24)) as pilot:
+    async with run_app() as (app, pilot):
+        session = app.session
         app.post_message(events.Paste("/login"))
         await wait_for(pilot, lambda: app.completion_names == ["/login"])
         choices = app.query_one("#completions", OptionList)

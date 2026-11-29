@@ -11,9 +11,8 @@ from virgo.cli.tui.app import VirgoApp
 from tests.support.tui import wait_for
 
 
-async def test_slash_highlights_first_command_with_editor_focused(make_app):
-    app = make_app()
-    async with app.run_test(size=(80, 24)) as pilot:
+async def test_slash_highlights_first_command_with_editor_focused(run_app):
+    async with run_app() as (app, pilot):
         await pilot.press("/")
         await wait_for(pilot, lambda: bool(app.completion_names))
         choices = app.query_one("#completions", OptionList)
@@ -151,9 +150,8 @@ async def test_long_command_and_chinese_description_keep_separate_columns(ui, ma
         assert app.editor.text == f"/{command} "
 
 
-async def test_escape_only_hides_completions_until_the_input_changes(make_app):
-    app = make_app()
-    async with app.run_test(size=(80, 24)) as pilot:
+async def test_escape_only_hides_completions_until_the_input_changes(run_app):
+    async with run_app() as (app, pilot):
         await pilot.press("/")
         await wait_for(pilot, lambda: bool(app.completion_names))
         await pilot.press("escape")

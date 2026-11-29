@@ -27,10 +27,9 @@ from virgo.i18n.locales.zh_CN.ui import MESSAGES as ZH_UI
 from tests.support.tui import has_reply, wait_for
 
 
-async def test_initial_prompt_and_chinese_multiline_paste_submit_once(ui, make_session):
-    session = make_session(faux.reply("初始回答"), faux.reply("收到多行输入"), ui=ui)
-    app = VirgoApp(session, ui, initial="初始问题")
-    async with app.run_test(size=(80, 24)) as pilot:
+async def test_initial_prompt_and_chinese_multiline_paste_submit_once(run_app):
+    async with run_app(faux.reply("初始回答"), faux.reply("收到多行输入"), initial="初始问题") as (app, pilot):
+        session = app.session
         await wait_for(pilot, lambda: has_reply(app, "初始回答") and not app.controller.busy)
         assert app.transcript.display
         assert len(app.transcript.query(".user-message")) == 1
@@ -52,10 +51,9 @@ async def test_initial_prompt_and_chinese_multiline_paste_submit_once(ui, make_s
         assert app.editor.text == history[-1]
 
 
-async def test_completion_tab_accepts_escape_closes_and_command_stays_local(ui, make_session):
-    session = make_session(ui=ui)
-    app = VirgoApp(session, ui)
-    async with app.run_test(size=(80, 24)) as pilot:
+async def test_completion_tab_accepts_escape_closes_and_command_stays_local(run_app):
+    async with run_app() as (app, pilot):
+        session = app.session
         await pilot.press("/", "m", "o", "d", "e", "l")
         await wait_for(pilot, lambda: app.completion_names == ["/model"])
         await pilot.press("tab")
@@ -75,10 +73,9 @@ async def test_completion_tab_accepts_escape_closes_and_command_stays_local(ui, 
         assert not app.controller.closing
 
 
-async def test_alt_enter_and_backslash_continuation_submit_one_message(ui, make_session):
-    session = make_session(faux.reply("received"), ui=ui)
-    app = VirgoApp(session, ui)
-    async with app.run_test() as pilot:
+async def test_alt_enter_and_backslash_continuation_submit_one_message(run_app):
+    async with run_app(faux.reply("received")) as (app, pilot):
+        session = app.session
         await pilot.press("a", "alt+enter", "b", "backslash", "enter")
         assert app.editor.text == "a\nb\n" and app.editor.cursor_location == (2, 0)
         await pilot.press("c", "backslash", "backslash", "backslash", "enter")
@@ -91,9 +88,8 @@ async def test_alt_enter_and_backslash_continuation_submit_one_message(ui, make_
         assert [m.text() for m in session.main.messages if isinstance(m, UserMessage)] == [expected]
 
 
-async def test_backslash_continuation_requires_end_of_line_and_empty_selection(make_app):
-    app = make_app(faux.reply("first"), faux.reply("second"))
-    async with app.run_test() as pilot:
+async def test_backslash_continuation_requires_end_of_line_and_empty_selection(run_app):
+    async with run_app(faux.reply("first"), faux.reply("second")) as (app, pilot):
         editor = app.editor
         editor.load_text("a\\\nlater")
         editor.move_cursor((0, 2))
@@ -113,9 +109,8 @@ async def test_backslash_continuation_requires_end_of_line_and_empty_selection(m
 @pytest.mark.parametrize("language,placeholder", [
     ("en", "Ask anything · / commands · @ paths"), ("zh-CN", "输入消息 · / 命令 · @ 路径"),
 ])
-async def test_empty_editor_placeholder_preserves_cursor_text_and_history(make_app, language, placeholder):
-    app = make_app(settings={"language": language})
-    async with app.run_test(size=(80, 24)) as pilot:
+async def test_empty_editor_placeholder_preserves_cursor_text_and_history(run_app, language, placeholder):
+    async with run_app(settings={"language": language}) as (app, pilot):
         editor = app.editor
         line = editor.render_line(0)
         assert editor.styles.border_top == editor.styles.border_bottom
@@ -136,10 +131,8 @@ async def test_empty_editor_placeholder_preserves_cursor_text_and_history(make_a
         assert not app.session.main.messages
 
 
-async def test_exact_slash_command_submits_with_one_enter(ui, make_session):
-    session = make_session(ui=ui)
-    app = VirgoApp(session, ui)
-    async with app.run_test(size=(80, 24)) as pilot:
+async def test_exact_slash_command_submits_with_one_enter(run_app):
+    async with run_app() as (app, pilot):
         app.post_message(events.Paste("/help"))
         await wait_for(pilot, lambda: app.completion_names == ["/help"])
         await pilot.press("enter")
@@ -179,10 +172,8 @@ async def test_permissions_summary_fits_initial_viewport_and_show_opens_details(
         assert detail["provider"] == "sandbox" and "native_process" in detail["effective"]
 
 
-async def test_up_moves_within_wrapped_line_before_recalling_history(ui, make_session):
-    session = make_session(faux.reply("remembered"), ui=ui)
-    app = VirgoApp(session, ui)
-    async with app.run_test(size=(80, 24)) as pilot:
+async def test_up_moves_within_wrapped_line_before_recalling_history(run_app):
+    async with run_app(faux.reply("remembered")) as (app, pilot):
         app.post_message(events.Paste("first prompt"))
         await wait_for(pilot, lambda: app.editor.text == "first prompt")
         await pilot.press("enter")
@@ -198,10 +189,9 @@ async def test_up_moves_within_wrapped_line_before_recalling_history(ui, make_se
         assert app.editor.cursor_location[1] < before[1]
 
 
-async def test_ctrl_c_interrupts_then_clears_input_and_exits_on_double_press(ui, make_session):
-    session = make_session(faux.reply("should be interrupted", delay=1), ui=ui)
-    app = VirgoApp(session, ui, initial="slow request")
-    async with app.run_test(size=(80, 24)) as pilot:
+async def test_ctrl_c_interrupts_then_clears_input_and_exits_on_double_press(run_app):
+    async with run_app(faux.reply("should be interrupted", delay=1), initial="slow request") as (app, pilot):
+        session = app.session
         await wait_for(pilot, lambda: session.main.agent.running)
         await pilot.press("ctrl+c")
         await wait_for(pilot, lambda: not app.controller.busy)
@@ -268,10 +258,8 @@ async def test_tool_and_thinking_shortcuts_and_scroll_navigation(ui, make_sessio
         assert app.focused is app.editor
 
 
-async def test_layout_keeps_input_and_status_visible_after_resize(ui, make_session):
-    session = make_session(faux.reply("A short reply."), ui=ui)
-    app = VirgoApp(session, ui, initial="hello")
-    async with app.run_test(size=(80, 24)) as pilot:
+async def test_layout_keeps_input_and_status_visible_after_resize(run_app):
+    async with run_app(faux.reply("A short reply."), initial="hello") as (app, pilot):
         await wait_for(pilot, lambda: has_reply(app, "A short reply."))
         app.post_message(events.Paste("\n".join("很长的多行输入" for _ in range(30))))
         await wait_for(pilot, lambda: app.editor.document.line_count == 30)
@@ -630,10 +618,9 @@ async def test_topbar_renders_correct_cwd_immediately_on_shrink_and_grow(make_ap
 
 
 @pytest.mark.parametrize("home", [PurePosixPath("/home/alex"), PureWindowsPath("C:/Users/Alex")])
-async def test_topbar_abbreviates_only_the_home_directory(ui, make_session, monkeypatch, home):
-    session = make_session(ui=ui)
-    app = VirgoApp(session, ui)
-    async with app.run_test(size=(80, 24)) as pilot:
+async def test_topbar_abbreviates_only_the_home_directory(run_app, monkeypatch, home):
+    async with run_app() as (app, pilot):
+        session = app.session
         await pilot.pause()
         label = app.query_one("#cwd", Static)
         for cwd, expected in (
@@ -774,14 +761,13 @@ async def test_ctrl_c_can_leave_ui_while_shutdown_hook_is_blocked(ui, make_sessi
         assert await asyncio.to_thread(app.controller.wait_closed, 2)
 
 
-async def test_session_picker_restores_history_before_running_initial_prompt(ui, make_session):
+async def test_session_picker_restores_history_before_running_initial_prompt(run_app, make_session):
     saved = make_session(faux.reply("saved answer"), persist=True)
     saved.prompt("saved question")
     path = saved.store.path
 
-    session = make_session(faux.reply("continued answer"), ui=ui)
-    app = VirgoApp(session, ui, initial="continue here", pick_session=True)
-    async with app.run_test(size=(80, 24)) as pilot:
+    async with run_app(faux.reply("continued answer"), initial="continue here", pick_session=True) as (app, pilot):
+        session = app.session
         await wait_for(pilot, lambda: isinstance(app.screen, SessionPicker))
         assert not faux.CALLS["test"]
         await pilot.press("enter")
@@ -795,10 +781,8 @@ async def test_session_picker_restores_history_before_running_initial_prompt(ui,
         assert len(app.transcript.query(".user-message")) == 2
 
 
-async def test_empty_session_picker_can_cancel_without_model_call(ui, make_session):
-    session = make_session(ui=ui)
-    app = VirgoApp(session, ui, initial="must not run", pick_session=True)
-    async with app.run_test(size=(80, 24)) as pilot:
+async def test_empty_session_picker_can_cancel_without_model_call(run_app):
+    async with run_app(initial="must not run", pick_session=True) as (app, pilot):
         await wait_for(pilot, lambda: isinstance(app.screen, SessionPicker))
         assert not app.screen.sessions
         await pilot.press("escape")
@@ -807,9 +791,8 @@ async def test_empty_session_picker_can_cancel_without_model_call(ui, make_sessi
         assert not faux.CALLS["test"]
 
 
-async def test_transcript_has_no_scrollbar_gutter_but_still_scrolls(make_app):
-    app = make_app()
-    async with app.run_test(size=(80, 24)) as pilot:
+async def test_transcript_has_no_scrollbar_gutter_but_still_scrolls(run_app):
+    async with run_app() as (app, pilot):
         await pilot.pause()
         transcript = app.transcript
         await transcript.add_notice("\n".join(f"Line {i}" for i in range(100)))
@@ -835,9 +818,8 @@ async def test_transcript_has_no_scrollbar_gutter_but_still_scrolls(make_app):
 
 
 @pytest.mark.parametrize("wheel", [False, True], ids=["page", "mouse-wheel"])
-async def test_manual_scroll_reanchors_at_bottom_during_stream(make_app, wheel):
-    app = make_app()
-    async with app.run_test(size=(80, 24)) as pilot:
+async def test_manual_scroll_reanchors_at_bottom_during_stream(run_app, wheel):
+    async with run_app() as (app, pilot):
         await pilot.pause()
         view = app.transcript
         await view.add_notice("\n".join(f"Line {i}" for i in range(60)))
@@ -869,10 +851,9 @@ async def test_manual_scroll_reanchors_at_bottom_during_stream(make_app, wheel):
         assert view.scroll_y == view.max_scroll_y and view.follow_latest
 
 
-async def test_context_usage_stays_zero_until_submit_and_resets_on_new(ui, make_session):
-    session = make_session(faux.reply("done"), ui=ui)
-    app = VirgoApp(session, ui)
-    async with app.run_test(size=(80, 24)) as pilot:
+async def test_context_usage_stays_zero_until_submit_and_resets_on_new(run_app):
+    async with run_app(faux.reply("done")) as (app, pilot):
+        session = app.session
         await pilot.pause()
         metrics = app.query_one("#metrics", Static)
         assert "  0.0%/" in str(metrics.content)

@@ -115,10 +115,8 @@ def test_fast_initial_prompt_keeps_reset_history_separate(ui, make_session):
     assert [message.text() for message in ended] == ["hi", "hello"]
 
 
-def test_busy_input_steers_commands_defer_and_readonly_commands_continue(ui, make_session):
-    session = make_session(faux.reply("first", delay=0.12), faux.reply("steered"), ui=ui)
-    controller = RunController(session, ui)
-    controller.start("start")
+def test_busy_input_steers_commands_defer_and_readonly_commands_continue(start_controller):
+    session, controller = start_controller(faux.reply("first", delay=0.12), faux.reply("steered"), initial="start")
     wait_until(lambda: session.main.agent.running)
     controller.submit("also read this")
     controller.submit("/model faux/next")
@@ -134,7 +132,7 @@ def test_busy_input_steers_commands_defer_and_readonly_commands_continue(ui, mak
     assert len(faux.CALLS["test"]) == 2
 
 
-def test_cancel_pending_preserves_current_run_and_notifications(ui, make_session):
+def test_cancel_pending_preserves_current_run_and_notifications(start_controller):
     entered, release = threading.Event(), threading.Event()
 
     def response(_):
@@ -142,9 +140,7 @@ def test_cancel_pending_preserves_current_run_and_notifications(ui, make_session
         assert release.wait(4)
         return faux.reply("current result")
 
-    session = make_session(response, faux.reply("notification handled"), ui=ui)
-    controller = RunController(session, ui)
-    controller.start("current task")
+    session, controller = start_controller(response, faux.reply("notification handled"), initial="current task")
     try:
         assert entered.wait(2)
         controller.submit("cancel this queued steering")
@@ -162,7 +158,7 @@ def test_cancel_pending_preserves_current_run_and_notifications(ui, make_session
     assert session.model.spec == "faux/test"
 
 
-def test_cancel_pending_removes_unconsumed_input_after_worker_finishes(ui, make_session):
+def test_cancel_pending_removes_unconsumed_input_after_worker_finishes(start_controller):
     entered, release = threading.Event(), threading.Event()
 
     def response(_):
@@ -170,9 +166,7 @@ def test_cancel_pending_removes_unconsumed_input_after_worker_finishes(ui, make_
         assert release.wait(4)
         return faux.reply("interrupted result")
 
-    session = make_session(response, faux.reply("notification handled"), ui=ui)
-    controller = RunController(session, ui)
-    controller.start("current task")
+    session, controller = start_controller(response, faux.reply("notification handled"), initial="current task")
     try:
         assert entered.wait(2)
         controller.submit("cancel this queued instruction")
@@ -194,10 +188,8 @@ def test_cancel_pending_removes_unconsumed_input_after_worker_finishes(ui, make_
     assert any(message.kind == "notification" and "keep this notification" in message.text() for message in users)
 
 
-def test_input_after_worker_finished_before_poll_is_scheduled(ui, make_session):
-    session = make_session(faux.reply("first answer"), faux.reply("second answer"), ui=ui)
-    controller = RunController(session, ui)
-    controller.start("first")
+def test_input_after_worker_finished_before_poll_is_scheduled(start_controller):
+    session, controller = start_controller(faux.reply("first answer"), faux.reply("second answer"), initial="first")
     controller._worker.join(timeout=2)
     assert controller.busy and not session.busy and not session.main.agent.running
     controller.submit("second")
@@ -232,10 +224,8 @@ def test_input_before_run_starts_is_processed_as_a_later_prompt(ui, make_session
     assert not controller.pending and not session.main.agent.drain_queues()
 
 
-def test_input_during_new_session_command_preserves_fifo_after_reset(ui, make_session, monkeypatch):
-    session = make_session(faux.reply("old answer"), faux.reply("new answer"), ui=ui)
-    controller = RunController(session, ui)
-    controller.start("old question")
+def test_input_during_new_session_command_preserves_fifo_after_reset(start_controller, monkeypatch):
+    session, controller = start_controller(faux.reply("old answer"), faux.reply("new answer"), initial="old question")
     pump(controller)
     entered, release = threading.Event(), threading.Event()
     new_command = session.commands.get("new").fn
@@ -264,10 +254,8 @@ def test_input_during_new_session_command_preserves_fifo_after_reset(ui, make_se
     assert not controller.pending and not session.main.agent.drain_queues()
 
 
-def test_background_notification_wakes_idle_session(ui, make_session):
-    session = make_session(faux.reply("notification received"), ui=ui)
-    controller = RunController(session, ui)
-    controller.start()
+def test_background_notification_wakes_idle_session(start_controller):
+    session, controller = start_controller(faux.reply("notification received"))
     session.notify("a task finished", source="test")
     updates = pump(controller)
     assert session.main.agent.last_text == "notification received"
@@ -319,10 +307,8 @@ def test_interrupt_before_agent_starts_survives_signal_reset(ui, make_session):
     assert not faux.CALLS["test"]
 
 
-def test_shutdown_is_nonblocking_once_and_prevents_further_work(ui, make_session):
-    session = make_session(ui=ui)
-    controller = RunController(session, ui)
-    controller.start()
+def test_shutdown_is_nonblocking_once_and_prevents_further_work(start_controller, ui):
+    session, controller = start_controller()
     entered, release = threading.Event(), threading.Event()
     shutdowns = []
 
@@ -349,10 +335,8 @@ def test_shutdown_is_nonblocking_once_and_prevents_further_work(ui, make_session
     assert sum(u.kind == "closed" for u in updates) == 1
 
 
-def test_new_session_resets_transcript_and_worker_error_is_visible(ui, make_session):
-    session = make_session(faux.reply("first answer"), ui=ui)
-    controller = RunController(session, ui)
-    controller.start("first question")
+def test_new_session_resets_transcript_and_worker_error_is_visible(start_controller):
+    session, controller = start_controller(faux.reply("first answer"), initial="first question")
     pump(controller)
     controller.submit("/new")
     updates = pump(controller)

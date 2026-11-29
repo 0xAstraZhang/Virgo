@@ -64,9 +64,9 @@ class PreferencePicker(PromptPanel, can_focus=True):
         self._highlighted: int | None = None
         self._answered = False
         self._narrow_models = False
+        self._catalog: dict[str, list[ModelChoice]] = {}
         self.providers: tuple[str, ...] = ()
         self.provider: str | None = None
-        self.visible_models = ()
         self.display = False
 
     def compose(self) -> ComposeResult:
@@ -84,11 +84,12 @@ class PreferencePicker(PromptPanel, can_focus=True):
         self._effort_model = None
         self.display = True
         model_mode = request.kind == "model"
-        self.providers = tuple(
-            sorted({provider_name(m.spec.split("/", 1)[0]) for m in request.models}, key=str.casefold)
-        )
+        self._catalog.clear()
+        for model in request.models:
+            provider = provider_name(model.spec.partition("/")[0])
+            self._catalog.setdefault(provider, []).append(model)
+        self.providers = tuple(sorted(self._catalog, key=str.casefold))
         self.provider = None
-        self.visible_models = ()
         models = self.query_one("#preference-models", OptionList)
         self._narrow_models = self.app.size.width < 64
         if model_mode:
@@ -104,11 +105,12 @@ class PreferencePicker(PromptPanel, can_focus=True):
         self.render_more()
         self.focus_control()
 
+    @property
+    def visible_models(self):
+        return self._catalog.get(self.provider, ())
+
     def show_catalog(self, provider: str | None = None) -> None:
         self.provider = provider
-        self.visible_models = tuple(
-            model for model in self.request.models if provider_name(model.spec.split("/", 1)[0]) == provider
-        )
         models = self.query_one("#preference-models", OptionList)
         models.clear_options()
         self._highlighted = None
@@ -145,8 +147,8 @@ class PreferencePicker(PromptPanel, can_focus=True):
     def close(self) -> None:
         self.display = False
         self.request = None
+        self._catalog.clear()
         self.provider = None
-        self.visible_models = ()
 
     def resize_panel(self) -> None:
         compact = self.app.size.height < 20
@@ -256,7 +258,7 @@ class PreferencePicker(PromptPanel, can_focus=True):
     def model_row(self, index: int, *, selected: bool) -> Table | Text:
         if self.provider is None:
             name = self.providers[index]
-            count = sum(provider_name(model.spec.split("/", 1)[0]) == name for model in self.request.models)
+            count = len(self._catalog[name])
             label = Text(f"{'›' if selected else ' '} {index + 1}. {name}")
             count_key = "ui.preference.model_count_one" if count == 1 else "ui.preference.model_count"
             label.append(tr(self, count_key, count=count), style="dim")
@@ -282,10 +284,7 @@ class PreferencePicker(PromptPanel, can_focus=True):
             return
         models = self.query_one("#preference-models", OptionList)
         # Ignore queued highlight messages from a previous opening of the panel.
-        if (
-            event.option_index != models.highlighted
-            or event.option.id != models.get_option_at_index(event.option_index).id
-        ):
+        if event.option is not models.highlighted_option:
             return
         if self._highlighted is not None and self._highlighted < models.option_count:
             models.replace_option_prompt_at_index(

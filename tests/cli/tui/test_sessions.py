@@ -437,7 +437,7 @@ async def test_ctrl_x_deletes_other_workspace_without_switching(ui, make_session
         await pilot.press("escape")
 
 
-async def test_browser_opens_other_workspace_and_updates_directory(ui, make_session, tmp_path):
+async def test_browser_opens_other_workspace_and_updates_directory(run_app, make_session, tmp_path):
     other = tmp_path / "other-workspace"
     other.mkdir()
     saved = make_session(faux.reply("other answer"), persist=True, cwd=other)
@@ -445,9 +445,8 @@ async def test_browser_opens_other_workspace_and_updates_directory(ui, make_sess
     path = saved.store.path
     saved.shutdown()
 
-    session = make_session(ui=ui, persist=True)
-    app = VirgoApp(session, ui)
-    async with app.run_test(size=(80, 24)) as pilot:
+    async with run_app(persist=True) as (app, pilot):
+        session = app.session
         app.history.add("earlier question")
         app.editor.load_text("draft")
         await pilot.press("up", "ctrl+r")
@@ -583,16 +582,15 @@ async def test_background_approval_remains_pending_and_shutdown_releases_every_s
 
 
 @pytest.mark.parametrize("invalid", [False, True])
-async def test_open_saved_workspace_while_running_keeps_old_session_alive(ui, make_session, tmp_path, invalid):
+async def test_open_saved_workspace_while_running_keeps_old_session_alive(run_app, tmp_path, invalid):
     target = tmp_path / "other"
     target.mkdir()
     (target / "AGENTS.md").write_text("Other workspace instructions.")
     path = SessionStore.new(tmp_path / "home" / "sessions" / "other", target)
     path.append_message(UserMessage("saved question"))
 
-    session = make_session(faux.reply("old response", delay=10), ui=ui, persist=True)
-    app = VirgoApp(session, ui, initial="old question")
-    async with app.run_test(size=(80, 24)) as pilot:
+    async with run_app(faux.reply("old response", delay=10), persist=True, initial="old question") as (app, pilot):
+        session = app.session
         await wait_for(pilot, lambda: session.busy)
         old_controller = app.controller
         notices = []
@@ -658,10 +656,9 @@ async def test_multiple_live_conversations_isolate_approvals_and_interrupts(ui, 
     assert second._shutdown_started and third._shutdown_started
 
 
-async def test_new_conversation_preserves_no_session_mode(ui, make_session, tmp_path):
-    session = make_session(faux.reply("old", delay=10), faux.reply("new answer"), ui=ui)
-    app = VirgoApp(session, ui, initial="old question")
-    async with app.run_test(size=(80, 24)) as pilot:
+async def test_new_conversation_preserves_no_session_mode(run_app, tmp_path):
+    async with run_app(faux.reply("old", delay=10), faux.reply("new answer"), initial="old question") as (app, pilot):
+        session = app.session
         await wait_for(pilot, lambda: session.busy)
         await pilot.press("ctrl+r", "n")
         await wait_for(pilot, lambda: app.session is not session)

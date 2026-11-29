@@ -17,7 +17,7 @@ from textual.widgets import OptionList, Static
 from textual.widgets.option_list import Option
 
 from ..i18n import tr
-from .choices import PickerRow, relative_time
+from .choices import PickerList, PickerRow, relative_time
 from .selection import SelectionScreenMixin
 
 
@@ -34,7 +34,7 @@ def workspace_name(cwd: str | Path, owner=None) -> str:
     return " ".join(value.split()) or tr(owner, "ui.sessions.unknown_workspace")
 
 
-class SessionList(OptionList):
+class SessionList(PickerList):
     """Keep page navigation on sessions when a workspace header borders a page."""
 
     def action_page_up(self) -> None:
@@ -94,12 +94,16 @@ class SessionPicker(SelectionScreenMixin, ModalScreen[Path | str | None]):
         current_path: Path | str | None = None,
         grouped: bool = True,
         current_status: str = "Ready",
+        statuses: dict[str, str] | None = None,
     ):
         super().__init__()
         self.sessions = sessions
         self.current_path = current_path
         self.grouped = grouped
-        self.current_status = current_status
+        self._statuses = {str(session_key(row)): row["status"] for row in sessions if "status" in row}
+        self._statuses.update(statuses or {})
+        if current_path is not None:
+            self._statuses.setdefault(str(current_path), current_status)
         self._rows: dict[str, dict] = {}
         self._selected_id: str | None = None
 
@@ -123,18 +127,17 @@ class SessionPicker(SelectionScreenMixin, ModalScreen[Path | str | None]):
         self.query_one("#session-list", OptionList).focus()
 
     def _row(self, item: dict, *, selected: bool = False) -> PickerRow:
-        current = self.current_path is not None and str(session_key(item)) == str(self.current_path)
         return PickerRow(
             (item.get("title") if item.get("title") != "(empty)" else None)
             or tr(self, "ui.sessions.untitled"),
-            self.current_status if current else item.get("status", tr(self, "ui.state.saved")),
+            self._statuses.get(str(session_key(item)), self._saved_label),
             relative_time(item.get("mtime", time.time()), owner=self),
             selected=selected,
         )
 
     def _rebuild(self, selected_path: Path | str | None = None) -> None:
-        choices = self.query_one("#session-list", OptionList)
-        choices.clear_options()
+        choices = self.query_one(SessionList)
+        self._saved_label = tr(self, "ui.state.saved")
         self._selected_id = None
         self._rows = {}
         rows = sorted(self.sessions, key=lambda item: (-item.get("mtime", 0), str(session_key(item))))
@@ -160,8 +163,7 @@ class SessionPicker(SelectionScreenMixin, ModalScreen[Path | str | None]):
                 key = str(session_key(item))
                 self._rows[key] = item
                 options.append(Option(self._row(item), id=key))
-        choices.add_options(options)
-        choices.display = bool(rows)
+        choices.replace_rows(options, str(selected_path) if selected_path is not None else None)
         self.query_one("#session-empty").display = not rows
         self.query_one("#session-columns").display = bool(rows)
         self.query_one("#session-footer", Static).update(
@@ -180,10 +182,6 @@ class SessionPicker(SelectionScreenMixin, ModalScreen[Path | str | None]):
                 tr(self, "ui.sessions.trash"),
             )
         )
-        if selected_path is not None and str(selected_path) in self._rows:
-            choices.highlighted = choices.get_option_index(str(selected_path))
-        else:
-            choices.action_first()
         self._update_selection()
 
     def refresh_sessions(self, sessions: list[dict], current_path: Path | str | None) -> None:
@@ -210,16 +208,12 @@ class SessionPicker(SelectionScreenMixin, ModalScreen[Path | str | None]):
 
     @property
     def selected_path(self) -> Path | str | None:
-        choices = self.query_one("#session-list", OptionList)
-        if choices.highlighted is None:
-            return None
-        key = choices.get_option_at_index(choices.highlighted).id
+        key = self.query_one(SessionList).selected_id
         return session_key(self._rows[key]) if key in self._rows else None
 
     def _update_selection(self) -> None:
-        choices = self.query_one("#session-list", OptionList)
-        path = self.selected_path
-        selected_id = str(path) if path is not None else None
+        choices = self.query_one(SessionList)
+        selected_id = choices.selected_id
         if self._selected_id == selected_id:
             return
         if self._selected_id in self._rows:
@@ -228,24 +222,24 @@ class SessionPicker(SelectionScreenMixin, ModalScreen[Path | str | None]):
             choices.replace_option_prompt(selected_id, self._row(self._rows[selected_id], selected=True))
         self._selected_id = selected_id
 
-    def set_current_status(self, status: str) -> None:
-        if self.current_status == status:
-            return
-        self.current_status = status
-        key = str(self.current_path)
-        if key in self._rows:
-            self.query_one("#session-list", OptionList).replace_option_prompt(
-                key,
-                self._row(self._rows[key], selected=key == self._selected_id),
-            )
+    @property
+    def current_status(self) -> str:
+        return self._statuses.get(str(self.current_path), "Ready")
 
     def set_statuses(self, statuses: dict[str, str]) -> None:
-        choices = self.query_one("#session-list", OptionList)
-        for key, item in self._rows.items():
-            status = statuses.get(key, tr(self, "ui.state.saved"))
-            if item.get("status", tr(self, "ui.state.saved")) != status:
-                item["status"] = status
-                choices.replace_option_prompt(key, self._row(item, selected=key == self._selected_id))
+        """Only mounted live or recently closed panes can change a row's badge."""
+        previous = self._statuses
+        if self._saved_label != tr(self, "ui.state.saved"):
+            self._statuses = statuses.copy()
+            self._rebuild(self.selected_path)
+            return
+        if previous == statuses:
+            return
+        self._statuses = statuses.copy()
+        choices = self.query_one(SessionList)
+        for key in previous.keys() | statuses.keys():
+            if key in self._rows and previous.get(key) != statuses.get(key):
+                choices.replace_option_prompt(key, self._row(self._rows[key], selected=key == self._selected_id))
 
     @on(OptionList.OptionHighlighted, "#session-list")
     def highlighted(self, event: OptionList.OptionHighlighted) -> None:

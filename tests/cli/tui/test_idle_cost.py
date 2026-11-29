@@ -15,9 +15,8 @@ from virgo.ai.stream import StreamEvent
 from virgo.ai.types import AssistantMessage, TextContent
 from virgo.cli.tui import transcript as transcript_module
 from virgo.cli.tui.app import VirgoApp
-from virgo.cli.tui.transcript import Transcript
 
-from tests.support.tui import TranscriptApp
+from tests.support.tui import mounted_transcript
 
 
 async def test_idle_frames_neither_relayout_nor_walk_the_transcript(ui, broker_session, monkeypatch):
@@ -41,10 +40,8 @@ async def test_idle_frames_neither_relayout_nor_walk_the_transcript(ui, broker_s
         assert "Read-Only" in str(app.screen_stack[0].query_one("#status", Static).content)
 
 
-async def test_activity_label_refresh_does_not_relayout(ui, make_session, monkeypatch):
-    session = make_session(ui=ui)
-    app = VirgoApp(session, ui)
-    async with app.run_test(size=(80, 24)) as pilot:
+async def test_activity_label_refresh_does_not_relayout(run_app, monkeypatch):
+    async with run_app() as (app, pilot):
         await pilot.pause(0.1)
         card = await app.transcript._assistant()
         updates = []
@@ -68,9 +65,7 @@ async def test_text_stall_frames_skip_hidden_repaints_and_visible_relayouts(monk
     now = 100.0
     monkeypatch.setattr(transcript_module, "time", SimpleNamespace(monotonic=lambda: now))
 
-    app = TranscriptApp()
-    async with app.run_test() as pilot:
-        view = app.query_one(Transcript)
+    async with mounted_transcript() as (view, pilot):
 
         async def send_text(text):
             stream = StreamEvent("text_delta", AssistantMessage([TextContent(text)]), index=0, delta=text[-1])
@@ -94,7 +89,7 @@ async def test_text_stall_frames_skip_hidden_repaints_and_visible_relayouts(monk
         with (
             patch.object(header, "update", wraps=header.update) as repaint,
             patch.object(Markdown, "update", autospec=True, side_effect=Markdown.update) as markdown,
-            patch.object(app.screen, "_refresh_layout", wraps=app.screen._refresh_layout) as relayout,
+            patch.object(pilot.app.screen, "_refresh_layout", wraps=pilot.app.screen._refresh_layout) as relayout,
         ):
             for frame in ("✽", "✻", "✶"):
                 label = Text(f"{frame} Responding… (2s)")

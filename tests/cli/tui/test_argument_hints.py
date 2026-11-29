@@ -11,9 +11,8 @@ def rendered(app):
     return app.editor.render_line(0).text
 
 
-async def test_hint_keyboard_lifecycle(make_app):
-    app = make_app()
-    async with app.run_test(size=(80, 24)) as pilot:
+async def test_hint_keyboard_lifecycle(run_app):
+    async with run_app() as (app, pilot):
         await pilot.press(*'/model', 'tab')
         assert app.editor.text == '/model '
         assert '[provider/id]' in rendered(app)
@@ -60,9 +59,8 @@ async def test_hint_resolution_and_clipping(ui, make_session):
         assert '[provider/id]' in rendered(app)
 
 
-async def test_feature_hints(make_app):
-    app = make_app()
-    async with app.run_test() as pilot:
+async def test_feature_hints(run_app):
+    async with run_app() as (app, pilot):
         for name in ('login', 'logout', 'shell', 'effort', 'compact', 'sessions',
                      'search', 'permissions'):
             app.editor.load_text('/' + name)
@@ -121,7 +119,7 @@ def setup(api):
         assert not app.completion_names
 
 
-async def test_workspace_switch_uses_current_command_metadata(make_app, project, tmp_path):
+async def test_workspace_switch_uses_current_command_metadata(run_app, project, tmp_path):
     from tests.cli.tui.test_session_switching import saved_session
     from tests.support.tui import wait_for
 
@@ -137,8 +135,7 @@ async def test_workspace_switch_uses_current_command_metadata(make_app, project,
             'def setup(api):\n'
             f'    api.register_command("custom", lambda s,a: None, argument_hint="{hint}")\n'
         )
-    app = make_app(trust_project_extensions=False)
-    async with app.run_test() as pilot:
+    async with run_app(trust_project_extensions=False) as (app, pilot):
         await pilot.press(*'/custom')
         assert '[first]' in rendered(app)
         await app.change_conversation(path)
@@ -148,9 +145,8 @@ async def test_workspace_switch_uses_current_command_metadata(make_app, project,
         assert '[first]' not in rendered(app)
 
 
-async def test_hint_undo_redo_and_soft_wrap(make_app):
-    app = make_app()
-    async with app.run_test() as pilot:
+async def test_hint_undo_redo_and_soft_wrap(run_app):
+    async with run_app() as (app, pilot):
         await pilot.press(*'/model ')
         app.editor.history.checkpoint()
         await pilot.press('x')

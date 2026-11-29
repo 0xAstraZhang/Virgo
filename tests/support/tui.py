@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from contextlib import asynccontextmanager
 
 from textual.app import App, ComposeResult
 
@@ -54,6 +55,13 @@ class TranscriptApp(App):
 
     def compose(self) -> ComposeResult:
         yield Transcript(id="transcript")
+
+
+@asynccontextmanager
+async def mounted_transcript(**options):
+    """Mount a real Transcript in isolation and return its Textual pilot."""
+    async with TranscriptApp().run_test(**options) as pilot:
+        yield pilot.app.query_one(Transcript), pilot
 
 
 def saved_entry(message) -> dict:

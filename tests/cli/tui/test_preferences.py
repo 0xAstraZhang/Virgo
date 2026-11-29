@@ -56,10 +56,9 @@ async def test_picker_escape_does_not_cancel_background_startup_refresh(ui, make
         app.session.shutdown()
 
 
-async def test_effort_panel_previews_cancels_then_saves_default(ui, make_session):
-    session = make_session(ui=ui)
-    app = VirgoApp(session, ui)
-    async with app.run_test(size=(80, 24)) as pilot:
+async def test_effort_panel_previews_cancels_then_saves_default(run_app):
+    async with run_app() as (app, pilot):
+        session = app.session
         app.controller.submit("/effort")
         panel = app.query_one(PreferencePicker)
         await wait_for(pilot, lambda: panel.display and app.active_input is not None)
@@ -149,10 +148,9 @@ async def test_provider_group_combines_api_and_account_models_and_back_keeps_sel
         await wait_for(pilot, lambda: not app.controller.busy)
 
 
-async def test_model_panel_saves_default_and_cancel_keeps_it(ui, make_session):
-    session = make_session(ui=ui, settings={"providers": {"faux": {"models": {"test": {}, "other": {}}}}})
-    app = VirgoApp(session, ui)
-    async with app.run_test(size=(80, 24)) as pilot:
+async def test_model_panel_saves_default_and_cancel_keeps_it(run_app):
+    async with run_app(settings={"providers": {"faux": {"models": {"test": {}, "other": {}}}}}) as (app, pilot):
+        session = app.session
         app.controller.submit("/model")
         panel = app.query_one(PreferencePicker)
         await wait_for(pilot, lambda: panel.display)
@@ -231,10 +229,8 @@ async def test_closing_with_picker_open_releases_worker(ui, make_session):
         assert not ui._inputs
 
 
-async def test_picker_keeps_status_visible_with_scrolled_history_and_queued_commands(ui, make_session):
-    session = make_session(ui=ui, settings={"providers": {"faux": {"models": {"test": {}, "other": {}}}}})
-    app = VirgoApp(session, ui)
-    async with app.run_test(size=(80, 24)) as pilot:
+async def test_picker_keeps_status_visible_with_scrolled_history_and_queued_commands(run_app):
+    async with run_app(settings={"providers": {"faux": {"models": {"test": {}, "other": {}}}}}) as (app, pilot):
         await pilot.pause()
         await app.transcript.add_notice("\n".join(f"old line {i}" for i in range(80)))
         await pilot.pause()
@@ -269,10 +265,9 @@ async def test_picker_keeps_status_visible_with_scrolled_history_and_queued_comm
         await wait_for(pilot, lambda: app.controller.closed)
 
 
-async def test_repeated_confirmation_and_stale_answer_cannot_commit_next_picker(ui, make_session):
-    session = make_session(ui=ui)
-    app = VirgoApp(session, ui)
-    async with app.run_test(size=(80, 24)) as pilot:
+async def test_repeated_confirmation_and_stale_answer_cannot_commit_next_picker(run_app):
+    async with run_app() as (app, pilot):
+        session = app.session
         panel = app.query_one(PreferencePicker)
         app.controller.submit("/effort")
         await wait_for(pilot, lambda: panel.display)

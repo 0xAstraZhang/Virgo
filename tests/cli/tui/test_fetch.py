@@ -4,9 +4,9 @@
 from virgo.agent.types import AgentEvent
 from virgo.ai.types import AssistantMessage, RawContent, TextContent
 from virgo.cli.tui.app import VirgoApp
-from virgo.cli.tui.transcript import ToolView, Transcript
+from virgo.cli.tui.transcript import ToolView
 
-from tests.support.tui import TranscriptApp, saved_entry, wait_for
+from tests.support.tui import mounted_transcript, saved_entry, wait_for
 
 
 async def test_native_open_page_and_find_are_reading_events_live_and_replayed():
@@ -18,9 +18,7 @@ async def test_native_open_page_and_find_are_reading_events_live_and_replayed():
         TextContent("Read the page."),
     ])
 
-    app = TranscriptApp()
-    async with app.run_test(size=(90, 30)) as pilot:
-        view = app.query_one(Transcript)
+    async with mounted_transcript(size=(90, 30)) as (view, pilot):
         await view.consume(AgentEvent("message_start", message=message))
         await view.consume(AgentEvent("message_end", message=message))
         for replay in (False, True):

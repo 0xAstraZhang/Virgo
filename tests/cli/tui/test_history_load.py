@@ -21,7 +21,7 @@ from virgo.cli.tui import transcript as transcript_module
 from virgo.cli.tui.transcript import AssistantView, ToolView, Transcript
 from virgo.harness.store import SessionStore
 
-from tests.support.tui import TranscriptApp, saved_entry
+from tests.support.tui import TranscriptApp, mounted_transcript, saved_entry
 
 
 def custom(kind: str, **data) -> dict:
@@ -117,8 +117,7 @@ async def test_saved_blocked_boundary_replays_with_its_audit_fields(tmp_path, le
         boundary if legacy else {**audit, "effective": {"file_tools": grants}}
     )
 
-    async with TranscriptApp().run_test(size=(100, 24)) as pilot:
-        view = pilot.app.query_one(Transcript)
+    async with mounted_transcript(size=(100, 24)) as (view, pilot):
         await view.load_history(restored.branch())
         row = view.query_one(ToolView)
         assert row.status == "blocked" and row.has_class("error")
@@ -162,8 +161,7 @@ def test_older_runs_load_on_demand_and_match_a_full_replay(monkeypatch, toggle):
 async def test_prepending_older_runs_never_moves_the_reader(monkeypatch):
     monkeypatch.setattr(transcript_module, "HISTORY_RUNS", 4)
 
-    async with TranscriptApp().run_test(size=(80, 24)) as pilot:
-        view = pilot.app.query_one(Transcript)
+    async with mounted_transcript(size=(80, 24)) as (view, pilot):
         await view.load_history(session(40))
         await settle(pilot)
         assert "> Prompt 0" not in prompts(view)
@@ -178,8 +176,7 @@ async def test_prepending_older_runs_never_moves_the_reader(monkeypatch):
 async def test_page_up_while_older_runs_load_is_kept(monkeypatch):
     monkeypatch.setattr(transcript_module, "HISTORY_RUNS", 4)
 
-    async with TranscriptApp().run_test(size=(80, 24)) as pilot:
-        view = pilot.app.query_one(Transcript)
+    async with mounted_transcript(size=(80, 24)) as (view, pilot):
         await view.load_history(session(40))
         await settle(pilot)
         reader, page = view.children[0], view.scrollable_content_region.height
@@ -199,8 +196,7 @@ async def test_page_up_while_older_runs_load_is_kept(monkeypatch):
 async def test_opening_another_session_cancels_loading_older_runs(monkeypatch):
     monkeypatch.setattr(transcript_module, "HISTORY_RUNS", 4)
 
-    async with TranscriptApp().run_test(size=(80, 24)) as pilot:
-        view = pilot.app.query_one(Transcript)
+    async with mounted_transcript(size=(80, 24)) as (view, pilot):
         await view.load_history(session(40))
         await settle(pilot)
         view.scroll_to(y=0, animate=False, immediate=True)  # Queues older runs.
@@ -215,8 +211,7 @@ async def test_opening_another_session_cancels_loading_older_runs(monkeypatch):
 async def test_history_replay_is_mounted_and_laid_out_once(monkeypatch):
     monkeypatch.setattr(transcript_module, "HISTORY_RUNS", 1000)
 
-    async with TranscriptApp().run_test(size=(80, 24)) as pilot:
-        view = pilot.app.query_one(Transcript)
+    async with mounted_transcript(size=(80, 24)) as (view, pilot):
         await pilot.pause()
         mounts = []
         original_mount = view.mount

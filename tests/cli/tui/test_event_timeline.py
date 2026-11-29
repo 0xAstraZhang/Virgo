@@ -17,9 +17,9 @@ from virgo.ai.types import (
     UserMessage,
     message_to_dict,
 )
-from virgo.cli.tui.transcript import AssistantView, EventView, ToolView, Transcript
+from virgo.cli.tui.transcript import AssistantView, EventView, ToolView
 
-from tests.support.tui import TranscriptApp, saved_entry
+from tests.support.tui import mounted_transcript, saved_entry
 
 
 def result_message(call_id: str, text: str, name: str = "bash") -> ToolResultMessage:
@@ -35,9 +35,7 @@ def saved_result(message, agent: str = "main") -> dict:
 
 
 async def test_parallel_results_notifications_and_agents_share_arrival_order():
-    app = TranscriptApp()
-    async with app.run_test(size=(100, 40)) as pilot:
-        view = app.query_one(Transcript)
+    async with mounted_transcript(size=(100, 40)) as (view, pilot):
         await view.consume(AgentEvent("agent_start"))
         await view.consume(AgentEvent("turn_start"))
         await view.consume(AgentEvent("message_end", message=UserMessage("Run both tools")))
@@ -99,9 +97,7 @@ async def test_parallel_results_notifications_and_agents_share_arrival_order():
 
 
 async def test_streamed_blocks_update_in_place_without_losing_interleaved_events():
-    app = TranscriptApp()
-    async with app.run_test() as pilot:
-        view = app.query_one(Transcript)
+    async with mounted_transcript() as (view, pilot):
         await view.consume(AgentEvent("message_start", message=AssistantMessage()))
         await view.consume(AgentEvent("message_update", stream_event=StreamEvent(
             "thinking_delta", AssistantMessage([ThinkingContent("First")]), index=0
@@ -119,9 +115,7 @@ async def test_streamed_blocks_update_in_place_without_losing_interleaved_events
 
 
 async def test_anthropic_native_search_and_sources_are_folded_events():
-    app = TranscriptApp()
-    async with app.run_test() as pilot:
-        view = app.query_one(Transcript)
+    async with mounted_transcript() as (view, pilot):
         message = AssistantMessage([
             RawContent("anthropic", {
                 "type": "server_tool_use", "id": "native", "name": "web_search", "input": {"query": "release"},
@@ -149,9 +143,7 @@ async def test_anthropic_native_search_and_sources_are_folded_events():
 
 
 async def test_responses_native_completion_updates_call_before_final_text():
-    app = TranscriptApp()
-    async with app.run_test() as pilot:
-        view = app.query_one(Transcript)
+    async with mounted_transcript() as (view, pilot):
         await view.consume(AgentEvent("message_start", message=AssistantMessage()))
         for status in ("in_progress", "searching", "completed"):
             message = AssistantMessage([RawContent("openai-responses", {
@@ -170,9 +162,7 @@ async def test_responses_native_completion_updates_call_before_final_text():
 
 
 async def test_collapsed_events_fit_one_line_and_keep_bold_names_after_resizing():
-    app = TranscriptApp()
-    async with app.run_test(size=(80, 24)) as pilot:
-        view = app.query_one(Transcript)
+    async with mounted_transcript(size=(80, 24)) as (view, pilot):
         await view.consume(AgentEvent("message_end", message=AssistantMessage([
             TextContent("A very long\nmessage with 中文 " * 20),
             ToolCall("search", "web_search", {"query": "中文 and more words " * 30}),
@@ -205,9 +195,7 @@ async def test_collapsed_events_fit_one_line_and_keep_bold_names_after_resizing(
 
 @pytest.mark.parametrize(("is_error", "status"), [(False, "done"), (True, "failed")])
 async def test_mounted_call_header_updates_on_result_without_execution_start(is_error, status):
-    app = TranscriptApp()
-    async with app.run_test() as pilot:
-        view = app.query_one(Transcript)
+    async with mounted_transcript() as (view, pilot):
         await view.consume(AgentEvent("message_end", message=AssistantMessage([
             ToolCall("search", "web_search", {"query": "release"})
         ], stop_reason="tool_use")))
@@ -226,9 +214,7 @@ async def test_mounted_call_header_updates_on_result_without_execution_start(is_
 
 
 async def test_web_search_result_header_toggles_and_body_keeps_details_open():
-    app = TranscriptApp()
-    async with app.run_test(size=(80, 30)) as pilot:
-        view = app.query_one(Transcript)
+    async with mounted_transcript(size=(80, 30)) as (view, pilot):
         await view.consume(AgentEvent("message_end", message=AssistantMessage([
             ToolCall("search", "web_search", {"query": "release"})
         ], stop_reason="tool_use")))
@@ -241,13 +227,13 @@ async def test_web_search_result_header_toggles_and_body_keeps_details_open():
         await pilot.pause()
         assert result.header.content.plain == "▸ done · web_search · release"
         await pilot.click(result.header, offset=(5, 0))
-        await pilot.pause(app.CLICK_CHAIN_TIME_THRESHOLD + 0.05)
+        await pilot.pause(pilot.app.CLICK_CHAIN_TIME_THRESHOLD + 0.05)
         assert result.expanded and result.output.display
         assert result.header.content.plain == "▾ done · web_search · release"
         assert "Full search snippet" in str(result.output.content)
         assert run.show_thinking and run.thought_body.display
         await pilot.click(result.output, offset=(6, 1))
-        await pilot.pause(app.CLICK_CHAIN_TIME_THRESHOLD + 0.05)
+        await pilot.pause(pilot.app.CLICK_CHAIN_TIME_THRESHOLD + 0.05)
         assert result.expanded and result.output.display
         await pilot.click(result.header, offset=(5, 0))
         await pilot.pause()
@@ -257,9 +243,7 @@ async def test_web_search_result_header_toggles_and_body_keeps_details_open():
 
 
 async def test_history_custom_results_preserve_call_order_without_duplicates():
-    app = TranscriptApp()
-    async with app.run_test() as pilot:
-        view = app.query_one(Transcript)
+    async with mounted_transcript() as (view, pilot):
         result_a, result_b = result_message("a", "A"), result_message("b", "B")
         entries = [
             saved_entry(UserMessage("Check A and B")),
@@ -289,9 +273,7 @@ async def test_history_custom_results_preserve_call_order_without_duplicates():
 
 
 async def test_live_messages_are_visible_and_folds_are_independent():
-    app = TranscriptApp()
-    async with app.run_test(size=(80, 30)) as pilot:
-        view = app.query_one(Transcript)
+    async with mounted_transcript(size=(80, 30)) as (view, pilot):
         message = AssistantMessage([
             ThinkingContent(""),
             TextContent("Checking **sources**.\n\nPlease wait."),

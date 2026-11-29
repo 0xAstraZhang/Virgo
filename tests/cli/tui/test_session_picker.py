@@ -13,6 +13,7 @@ from textual.widgets import OptionList, Static
 from virgo.cli.tui.app import VirgoApp, terminal_theme
 from virgo.cli.tui.choices import PickerRow, relative_time
 from virgo.cli.tui.sessions import SessionPicker
+from virgo.i18n import Translator
 
 
 class PickerApp(App):
@@ -144,6 +145,21 @@ async def test_delete_requests_selected_path_and_success_selects_adjacent_sessio
         assert app.deletions == [deleted]
         await pilot.press("g", "n")
         assert app.result == "new"
+
+
+async def test_closed_pane_reverts_to_saved_and_archive_badges_follow_language():
+    item = saved("/project/chat", "/project", 100, 10)
+    picker = SessionPicker([item])
+    async with PickerApp(picker).run_test():
+        choices = picker.query_one(OptionList)
+        key = str(item["path"])
+        picker.set_statuses({key: "Waiting"})
+        assert choices.get_option(key).prompt.status == "Waiting"
+        picker.set_statuses({})
+        assert choices.get_option(key).prompt.status == "Saved"
+        picker.translator = Translator("zh-CN")
+        picker.set_statuses({})
+        assert choices.get_option(key).prompt.status == "已保存"
 
 
 async def test_removing_another_session_preserves_selection():

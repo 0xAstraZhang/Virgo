@@ -14,7 +14,7 @@ from rich.text import Text
 from textual import on
 from textual.containers import Vertical
 from textual.widgets import OptionList, Static
-from textual.widgets.option_list import Option
+from textual.widgets.option_list import Option, OptionDoesNotExist
 
 from ..i18n import tr
 
@@ -67,6 +67,26 @@ class PickerRow:
         line.append("  ")
         line.append_text(_cell(self.updated, updated_width, right=True))
         yield line
+
+
+class PickerList(OptionList):
+    """Replace a browser's rows and retain the highlight by stable option ID."""
+
+    @property
+    def selected_id(self) -> str | None:
+        option = self.highlighted_option
+        return option.id if option is not None else None
+
+    def replace_rows(self, rows: list[Option], preferred_id: str | None) -> None:
+        self.set_options(rows)
+        self.display = bool(rows)
+        if preferred_id is not None:
+            try:
+                self.highlighted = self.get_option_index(preferred_id)
+                return
+            except OptionDoesNotExist:
+                pass
+        self.action_first()
 
 
 class PromptPanel(Vertical):

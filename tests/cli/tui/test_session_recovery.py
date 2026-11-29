@@ -77,9 +77,9 @@ async def test_picker_reopens_corrupt_in_memory_history(make_session, monkeypatc
             await pilot.press("ctrl+r")
             await wait_for(pilot, lambda: isinstance(app.screen, SessionPicker))
             choices = app.screen.query_one(OptionList)
-            assert str(path) in app.screen._rows
+            assert str(path) in [option.id for option in choices.options]
             await pilot.pause()
-            assert app.screen._rows[str(path)]["status"] == "Unsaved — paused"
+            assert choices.get_option(str(path)).prompt.status == "Unsaved — paused"
             choices.highlighted = choices.get_option_index(str(path))
             await pilot.press("enter")
             await wait_for(pilot, lambda: app.session.main is original and has_reply(app, "unsaved answer"))

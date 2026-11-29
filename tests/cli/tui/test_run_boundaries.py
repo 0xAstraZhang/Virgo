@@ -12,7 +12,7 @@ from virgo.ai.types import (
 )
 from virgo.cli.tui.transcript import AssistantView, ToolView, Transcript
 
-from tests.support.tui import TranscriptApp, saved_entry
+from tests.support.tui import mounted_transcript, saved_entry
 
 
 def boundary(kind: str) -> dict:
@@ -29,8 +29,7 @@ async def tool_pair(view: Transcript, number: int) -> None:
 
 
 async def test_history_run_markers_keep_notification_wake_and_previous_final_separate():
-    async with TranscriptApp().run_test() as pilot:
-        view = pilot.app.query_one(Transcript)
+    async with mounted_transcript() as (view, pilot):
         await view.load_history([
             boundary("start"), saved_entry(UserMessage("First request")),
             saved_entry(AssistantMessage([TextContent("First answer")])), boundary("end"),
@@ -46,8 +45,7 @@ async def test_history_run_markers_keep_notification_wake_and_previous_final_sep
 
 
 async def test_repeated_call_ids_within_one_run_preserve_both_calls_and_results():
-    async with TranscriptApp().run_test() as pilot:
-        view = pilot.app.query_one(Transcript)
+    async with mounted_transcript() as (view, pilot):
         await view.consume(AgentEvent("agent_start"))
         await tool_pair(view, 1)
         await tool_pair(view, 2)
@@ -62,8 +60,7 @@ async def test_repeated_call_ids_within_one_run_preserve_both_calls_and_results(
 
 
 async def test_repeated_call_ids_across_runs_preserve_previous_rows():
-    async with TranscriptApp().run_test() as pilot:
-        view = pilot.app.query_one(Transcript)
+    async with mounted_transcript() as (view, pilot):
         for number in (1, 2):
             await view.consume(AgentEvent("agent_start"))
             await tool_pair(view, number)
@@ -82,8 +79,7 @@ async def test_repeated_call_ids_across_runs_preserve_previous_rows():
 
 
 async def test_legacy_notification_after_a_final_answer_starts_another_run():
-    async with TranscriptApp().run_test() as pilot:
-        view = pilot.app.query_one(Transcript)
+    async with mounted_transcript() as (view, pilot):
         await view.load_history([
             saved_entry(UserMessage("First request")),
             saved_entry(AssistantMessage([TextContent("First answer")])),

@@ -40,7 +40,9 @@ class CopyApp(SelectionCopyMixin, App):
         yield Input("secret-value", password=True, id="secret")
 
 
-def mock_mac_clipboard(monkeypatch):
+@pytest.fixture
+def copied(monkeypatch):
+    """Record the exact text sent to the mock macOS clipboard."""
     copied = []
     monkeypatch.setattr(selection_module, "sys", SimpleNamespace(platform="darwin"))
     monkeypatch.delenv("SSH_CONNECTION", raising=False)
@@ -60,9 +62,7 @@ def mock_mac_clipboard(monkeypatch):
 
 
 @pytest.mark.parametrize("gesture", ["drag", "double_click"])
-async def test_completed_selections_copy_user_answer_thinking_and_tool_text(monkeypatch, tmp_path, gesture):
-    copied = mock_mac_clipboard(monkeypatch)
-
+async def test_completed_selections_copy_user_answer_thinking_and_tool_text(copied, tmp_path, gesture):
     app = CopyApp(tmp_path)
     async with app.run_test(size=(100, 42)) as pilot:
         transcript = app.query_one(Transcript)
@@ -121,9 +121,7 @@ async def test_completed_selections_copy_user_answer_thinking_and_tool_text(monk
         assert not any("secret-value" in text for text in copied)
 
 
-async def test_editor_selection_copies_only_nonempty_mouse_selection(monkeypatch, tmp_path):
-    copied = mock_mac_clipboard(monkeypatch)
-
+async def test_editor_selection_copies_only_nonempty_mouse_selection(copied, tmp_path):
     app = CopyApp(tmp_path)
     async with app.run_test(size=(80, 24)) as pilot:
         await app.query_one(Transcript).add_notice("unrelated transcript text")
@@ -142,9 +140,7 @@ async def test_editor_selection_copies_only_nonempty_mouse_selection(monkeypatch
 
 
 @pytest.mark.parametrize("gesture", ["drag", "double_click"])
-async def test_scrollbar_does_not_recopy_old_selection_but_new_selection_copies_again(monkeypatch, tmp_path, gesture):
-    copied = mock_mac_clipboard(monkeypatch)
-
+async def test_scrollbar_does_not_recopy_old_selection_but_new_selection_copies_again(copied, tmp_path, gesture):
     app = CopyApp(tmp_path)
     async with app.run_test(size=(80, 24)) as pilot:
         transcript = app.query_one(Transcript)
@@ -185,9 +181,7 @@ async def test_scrollbar_does_not_recopy_old_selection_but_new_selection_copies_
         assert copied == [selected_text, selected_text]
 
 
-async def test_triple_click_copies_the_expanded_selection(monkeypatch, tmp_path):
-    copied = mock_mac_clipboard(monkeypatch)
-
+async def test_triple_click_copies_the_expanded_selection(copied, tmp_path):
     app = CopyApp(tmp_path)
     async with app.run_test(size=(80, 24)) as pilot:
         transcript = app.query_one(Transcript)
@@ -201,8 +195,7 @@ async def test_triple_click_copies_the_expanded_selection(monkeypatch, tmp_path)
         assert app.clipboard == app.screen.get_selected_text() == copied[-1]
 
 
-def test_macos_clipboard_failure_and_ssh_use_textual_fallback(monkeypatch, tmp_path):
-    copied = mock_mac_clipboard(monkeypatch)
+def test_macos_clipboard_failure_and_ssh_use_textual_fallback(monkeypatch, copied, tmp_path):
     app = CopyApp(tmp_path)
 
     def failed(*_args, **_kwargs):
@@ -331,8 +324,7 @@ def test_linux_clipboard_terminal_fallback_toast_only_when_no_native_tool(monkey
     assert_terminal_copy(clipboard_app, "fallback", toast=not wsl and not available)
 
 
-async def test_successful_copy_shows_brief_copied_notice_but_failure_does_not(monkeypatch, make_app):
-    copied = mock_mac_clipboard(monkeypatch)
+async def test_successful_copy_shows_brief_copied_notice_but_failure_does_not(monkeypatch, copied, make_app):
 
     app = make_app()
     async with app.run_test(notifications=True) as pilot:
@@ -386,9 +378,7 @@ def _heading_span(heading) -> tuple[int, int]:
     return start, min(heading.size.width - 1, start + max(0, text_len - 1))
 
 
-async def test_mouse_down_on_detached_markdown_heading_does_not_crash(monkeypatch, tmp_path):
-    copied = mock_mac_clipboard(monkeypatch)
-
+async def test_mouse_down_on_detached_markdown_heading_does_not_crash(monkeypatch, copied, tmp_path):
     app = CopyApp(tmp_path)
     async with app.run_test(size=(120, 30)) as pilot:
         transcript = app.query_one(Transcript)
@@ -449,9 +439,7 @@ async def test_mouse_down_on_detached_markdown_heading_does_not_crash(monkeypatc
     "case",
     ["stale_move_target", "start_block_replaced", "detached_before_mouse_up", "detached_during_auto_scroll"],
 )
-async def test_drag_selection_cancels_when_widgets_detach_mid_gesture(monkeypatch, tmp_path, case):
-    copied = mock_mac_clipboard(monkeypatch)
-
+async def test_drag_selection_cancels_when_widgets_detach_mid_gesture(copied, tmp_path, case):
     app = CopyApp(tmp_path)
     async with app.run_test(size=(100, 30)) as pilot:
         transcript = app.query_one(Transcript)
@@ -521,10 +509,8 @@ async def test_drag_selection_cancels_when_widgets_detach_mid_gesture(monkeypatc
 
 @pytest.mark.parametrize("same_final_text", [False, True])
 async def test_streaming_markdown_replacement_during_drag_does_not_crash_or_copy_stale_text(
-    monkeypatch, tmp_path, same_final_text
+    copied, tmp_path, same_final_text
 ):
-    copied = mock_mac_clipboard(monkeypatch)
-
     app = CopyApp(tmp_path)
     async with app.run_test(size=(100, 30)) as pilot:
         transcript = app.query_one(Transcript)
@@ -570,11 +556,9 @@ async def test_streaming_markdown_replacement_during_drag_does_not_crash_or_copy
         assert copied and "Gold Standard" in copied[-1]
 
 
-async def test_drag_across_session_picker_open_and_close_cancels_gesture(monkeypatch, make_app):
-    copied = mock_mac_clipboard(monkeypatch)
+async def test_drag_across_session_picker_open_and_close_cancels_gesture(run_app, copied):
 
-    app = make_app()
-    async with app.run_test(size=(100, 30)) as pilot:
+    async with run_app(size=(100, 30)) as (app, pilot):
         await pilot.pause()
         default_screen = app.screen
         assert isinstance(default_screen, SelectionScreen)

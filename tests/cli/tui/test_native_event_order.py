@@ -24,7 +24,7 @@ from virgo.ai.types import (
 )
 from virgo.cli.tui.transcript import AssistantView, Transcript
 
-from tests.support.tui import TranscriptApp
+from tests.support.tui import TranscriptApp, mounted_transcript
 
 
 @pytest.mark.parametrize("region", ["ordinary", "trailing", "fallback"])
@@ -43,9 +43,7 @@ async def test_answer_preserves_whitespace_blocks_live_and_in_history(region):
         expected += "\n\n"
     message = AssistantMessage(content, api="openai-responses")
 
-    app = TranscriptApp()
-    async with app.run_test(size=(80, 24)) as pilot:
-        view = app.query_one(Transcript)
+    async with mounted_transcript(size=(80, 24)) as (view, pilot):
         await view.consume(AgentEvent("message_start", message=message))
         await view.consume(AgentEvent("message_end", message=message))
         for replay in (False, True):
@@ -115,9 +113,7 @@ async def test_unreadable_thoughts_are_hidden_live_and_in_history():
     ], api="openai-responses")
     original = copy.deepcopy(message_to_dict(message))
 
-    app = TranscriptApp()
-    async with app.run_test(size=(80, 24)) as pilot:
-        view = app.query_one(Transcript)
+    async with mounted_transcript(size=(80, 24)) as (view, pilot):
         await view.consume(AgentEvent("message_end", message=message))
         for replay in (False, True):
             if replay:
@@ -246,9 +242,7 @@ async def test_reused_text_block_before_native_search_remains_visible_live_and_i
         {"type": "custom", "kind": "transcript_run_end", "data": {"agent": "main"}},
     ]
 
-    app = TranscriptApp()
-    async with app.run_test(size=(80, 24)) as pilot:
-        view = app.query_one(Transcript)
+    async with mounted_transcript(size=(80, 24)) as (view, pilot):
         for event in events:
             await view.consume(event)
         await view.consume(AgentEvent("message_end", message=message))
@@ -270,9 +264,7 @@ async def test_reused_text_block_before_native_search_remains_visible_live_and_i
 
 
 async def test_streamed_markdown_fence_crosses_text_block_boundary():
-    app = TranscriptApp()
-    async with app.run_test() as pilot:
-        view = app.query_one(Transcript)
+    async with mounted_transcript() as (view, pilot):
         message = AssistantMessage([TextContent("Example\n\n```python\n")])
         await view.consume(AgentEvent("message_start", message=message))
         message.content.append(TextContent("print(42)\n```"))

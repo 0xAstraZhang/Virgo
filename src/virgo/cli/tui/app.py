@@ -45,6 +45,7 @@ from .path_completion import (
 )
 from .preferences import PreferencePicker
 from .selection import SelectionCopyMixin
+from .sessions import session_key
 from .subagents import SubagentPicker, SubagentTraceScreen
 from .transcript import EventView, ToolView, Transcript, update_static
 
@@ -231,9 +232,6 @@ class VirgoApp(SelectionCopyMixin, App[int]):
         self.initial = initial
         self.pick_session = pick_session
         self.session_grouped = session.settings.get("tui.sessionGrouping", "workspace") != "none"
-        self._session_picker: SessionPicker | None = None
-        self._subagent_picker: SubagentPicker | None = None
-        self._trace_screen: SubagentTraceScreen | None = None
         self.exit_code = 0
         history = InputHistory(session.paths.user)
         self.register_theme(terminal_theme())
@@ -284,7 +282,7 @@ class VirgoApp(SelectionCopyMixin, App[int]):
 
     @property
     def active_input(self) -> int | None:
-        return self.state.active_input
+        return self.input_request.id if self.input_request else None
 
     @property
     def input_request(self) -> InputRequest | None:
@@ -334,10 +332,9 @@ class VirgoApp(SelectionCopyMixin, App[int]):
             self.session_browser_items(),
             current_path=self._pane.key,
             grouped=self.session_grouped,
-            current_status=self.session_browser_status(),
+            statuses=self.session_browser_statuses(),
         )
-        self._session_picker = picker
-        self.push_screen(picker, self.session_picked)
+        self.push_screen(picker, lambda path: self.session_picked(path, picker.grouped))
 
     def action_subagents(self) -> None:
         if self.controller.closing or self.has_modal:
@@ -346,11 +343,9 @@ class VirgoApp(SelectionCopyMixin, App[int]):
             self.hide_completions()
         items = self.session.subagent_store_for().list()
         picker = SubagentPicker(items)
-        self._subagent_picker = picker
         self.push_screen(picker, self._subagent_picked)
 
     def _subagent_picked(self, agent_id: str | None) -> None:
-        self._subagent_picker = None
         if agent_id:
             self.open_subagent_trace(agent_id)
         else:
@@ -371,12 +366,7 @@ class VirgoApp(SelectionCopyMixin, App[int]):
             description=summary.get("description", ""),
             status=summary.get("status", "done"),
         )
-        self._trace_screen = screen
-        self.push_screen(screen, self._trace_closed)
-
-    def _trace_closed(self, _result=None) -> None:
-        self._trace_screen = None
-        self.focus_composer()
+        self.push_screen(screen, lambda _: self.focus_composer())
 
     @on(ToolView.TraceRequested)
     def trace_requested(self, event: ToolView.TraceRequested) -> None:
@@ -384,29 +374,18 @@ class VirgoApp(SelectionCopyMixin, App[int]):
         self.open_subagent_trace(event.agent_id)
 
     def session_browser_items(self) -> list[dict]:
-        items = SessionStore.list_all(self.session.paths.user / "sessions")
-        retained = {
-            store.path: store.describe()
-            for pane in self._panes
-            for store in pane.controller.session.retained_stores()
-        }
-        items = [item for item in items if item["path"] not in retained] + list(retained.values())
+        items = {session_key(item): item for item in SessionStore.list_all(self.session.paths.user / "sessions")}
         for pane in self._panes:
-            controller = pane.controller
-            path = controller.session.store.path
+            for store in pane.controller.session.retained_stores():
+                item = store.describe()
+                items[session_key(item)] = item
+        for pane in self._panes:
             if self.pick_session and pane is self._pane:
                 continue
-            item = next((item for item in items if path is not None and item["path"] == path), None)
-            if item is None:
-                item = controller.session.store.describe()
-                items.append(item)
-            elif controller.session.store.save_error is not None:
-                item.update(controller.session.store.describe())
-            item["status"] = self.pane_status(pane)
-        statuses = self.session_browser_statuses()
-        for item in items:
-            item["status"] = statuses.get(str(item["path"]), item.get("status", tr(self, "ui.state.saved")))
-        return items
+            store = pane.controller.session.store
+            if pane.key not in items or store.save_error is not None:
+                items[pane.key] = store.describe()
+        return list(items.values())
 
     def session_browser_statuses(self) -> dict[str, str]:
         statuses = {
@@ -416,41 +395,26 @@ class VirgoApp(SelectionCopyMixin, App[int]):
             for pane in self._panes
             for store in pane.controller.session.retained_stores()
         }
-        statuses.update({str(pane.key): self.pane_status(pane) for pane in self._panes})
+        statuses.update({str(pane.key): self.session_browser_status(pane) for pane in self._panes})
         return statuses
 
     def can_change_session(self) -> bool:
         return (
             self.controller.can_switch
             and not self.ui.has_pending_requests
-            and self.active_input is None
-            and self.active_confirmation is None
-            and not self.state.input_requests
-            and not self.state.confirmations
+            and not self.state.has_requests
             and not self.session.has_save_failure
             and not self.session.has_pending_work()
         )
 
-    def session_browser_status(self) -> str:
-        if self.session.store.save_error is not None:
-            return tr(self, "ui.state.unsaved")
-        if (
-            self.active_input is not None
-            or self.active_confirmation is not None
-            or self.state.input_requests
-            or self.state.confirmations
-        ):
-            return tr(self, "ui.state.waiting")
-        return tr(self, "ui.state.ready") if self.controller.can_switch else tr(self, "ui.state.running")
-
-    def pane_status(self, pane: ConversationPane) -> str:
+    def session_browser_status(self, pane: ConversationPane | None = None) -> str:
+        pane = self._pane if pane is None else pane
         if pane.controller.session.store.save_error is not None:
             return tr(self, "ui.state.unsaved")
-        if pane is self._pane:
-            return self.session_browser_status()
-        if pane.controller.ui.has_pending_requests:
+        waiting = pane.state.has_requests if pane is self._pane else pane.controller.ui.has_pending_requests
+        if waiting:
             return tr(self, "ui.state.waiting")
-        return tr(self, "ui.state.ready") if pane.controller.can_switch else tr(self, "ui.state.running")
+        return tr(self, "ui.state.ready" if pane.controller.can_switch else "ui.state.running")
 
     @on(SessionPicker.GroupingChanged)
     def session_grouping_changed(self, event: SessionPicker.GroupingChanged) -> None:
@@ -464,8 +428,8 @@ class VirgoApp(SelectionCopyMixin, App[int]):
 
     @on(SessionPicker.DeleteRequested)
     def session_delete_requested(self, event: SessionPicker.DeleteRequested) -> None:
-        picker = self._session_picker
-        if picker is None:
+        picker = self.screen
+        if not isinstance(picker, SessionPicker):
             return
         owner = next(
             (pane for pane in self._panes if pane.controller.session.live_store(event.path) is not None), None
@@ -486,10 +450,8 @@ class VirgoApp(SelectionCopyMixin, App[int]):
         if current:
             self.history.reset()
 
-    def session_picked(self, path) -> None:
-        if self._session_picker is not None:
-            self.session_grouped = self._session_picker.grouped
-            self._session_picker = None
+    def session_picked(self, path, grouped: bool) -> None:
+        self.session_grouped = grouped
         startup = self.pick_session
         self.pick_session = False
         self.controller.browsing = False
@@ -626,12 +588,9 @@ class VirgoApp(SelectionCopyMixin, App[int]):
                 elif update.kind == "event":
                     self.activity.consume(update.payload)
                     await self.transcript.consume(update.payload)
-                    if (
-                        self._trace_screen is not None
-                        and self._trace_screen.is_mounted
-                        and update.payload.agent == self._trace_screen.agent_id
-                    ):
-                        await self._trace_screen.consume_event(update.payload)
+                    screen = self.screen
+                    if isinstance(screen, SubagentTraceScreen) and screen.is_mounted:
+                        await screen.consume_event(update.payload)
                 elif update.kind in ("subagent_started", "subagent_finished"):
                     info = update.payload
                     owner_id = info.get("session_id")
@@ -647,11 +606,11 @@ class VirgoApp(SelectionCopyMixin, App[int]):
                         handle = self.session.subagent_store_for().get(agent_id) if isinstance(agent_id, str) else None
                         status = handle.summary()["status"] if handle is not None else "done"
                         self.transcript.on_subagent_finished(info, status=status)
-                    trace = self._trace_screen
-                    if trace is not None and trace.is_mounted and trace.agent_id == agent_id:
-                        trace.set_status(status, description=description)
-                    if self._subagent_picker is not None and self._subagent_picker.is_mounted:
-                        self._subagent_picker.refresh_items(self.session.subagent_store_for().list())
+                    screen = self.screen
+                    if isinstance(screen, SubagentTraceScreen) and screen.is_mounted and screen.agent_id == agent_id:
+                        screen.set_status(status, description=description)
+                    elif isinstance(screen, SubagentPicker) and screen.is_mounted:
+                        screen.refresh_items(self.session.subagent_store_for().list())
                 elif update.kind == "warning":
                     self.notify(update.payload, severity="warning")
                 elif update.kind == "print":
@@ -674,11 +633,11 @@ class VirgoApp(SelectionCopyMixin, App[int]):
                 return
             self.show_next_confirmation()
             self.show_next_input()
-            if self._session_picker is not None and self._session_picker.is_mounted:
-                if self._session_picker.current_path != self._pane.key:
-                    self._session_picker.refresh_sessions(self.session_browser_items(), self._pane.key)
-                self._session_picker.set_current_status(self.session_browser_status())
-                self._session_picker.set_statuses(self.session_browser_statuses())
+            screen = self.screen
+            if isinstance(screen, SessionPicker) and screen.is_mounted:
+                if screen.current_path != self._pane.key:
+                    screen.refresh_sessions(self.session_browser_items(), self._pane.key)
+                screen.set_statuses(self.session_browser_statuses())
             previous_waiting = self.activity.waiting
             self.activity.waiting = (
                 tr(self, "ui.state.closing")
@@ -776,7 +735,6 @@ class VirgoApp(SelectionCopyMixin, App[int]):
         else:
             return
         self.hide_completions()
-        self.state.active_input = request.id
         self.state.input_request = request
         root = self._pane
         if request.preferences is not None:
@@ -828,7 +786,6 @@ class VirgoApp(SelectionCopyMixin, App[int]):
         request_id = self.active_input
         if request_id is None:
             return
-        self.state.active_input = None
         self.state.input_request = None
         root = self._pane
         root.query_one(PreferencePicker).close()

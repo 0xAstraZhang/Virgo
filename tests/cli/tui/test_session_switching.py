@@ -66,11 +66,9 @@ def test_switch_workspace_reloads_configuration_tools_and_services(ui, make_sess
         assert controller.wait_closed()
 
 
-def test_same_workspace_open_preserves_session_and_resets_history(ui, make_session, project):
+def test_same_workspace_open_preserves_session_and_resets_history(start_controller, project):
     path = saved_session(project)
-    session = make_session(ui=ui)
-    controller = RunController(session, ui)
-    controller.start()
+    session, controller = start_controller()
     assert controller.open_session(path)
     updates = pump(controller)
     assert controller.session is session
@@ -105,7 +103,7 @@ def test_missing_workspace_warns_without_activating_or_sending_initial(ui, make_
 
 
 @pytest.mark.parametrize("failure", ["missing-file", "invalid-settings"])
-def test_invalid_target_retains_previous_session_and_does_not_send_initial(ui, make_session, tmp_path, failure):
+def test_invalid_target_retains_previous_session_and_does_not_send_initial(start_controller, tmp_path, failure):
     target = tmp_path / "target"
     path = saved_session(target)
     if failure == "missing-file":
@@ -113,9 +111,7 @@ def test_invalid_target_retains_previous_session_and_does_not_send_initial(ui, m
     else:
         (target / ".virgo").mkdir()
         (target / ".virgo" / "settings.json").write_text("{")
-    previous = make_session(ui=ui)
-    controller = RunController(previous, ui)
-    controller.start()
+    previous, controller = start_controller()
     assert controller.open_session(path, initial="must not run")
     updates = pump(controller)
     assert controller.session is previous and not previous._shutdown_started
@@ -124,11 +120,9 @@ def test_invalid_target_retains_previous_session_and_does_not_send_initial(ui, m
 
 
 @pytest.mark.parametrize("pause_stage", ["construction", "old-shutdown"])
-def test_close_during_workspace_switch_stops_the_candidate(ui, make_session, tmp_path, monkeypatch, pause_stage):
+def test_close_during_workspace_switch_stops_the_candidate(start_controller, tmp_path, monkeypatch, pause_stage):
     path = saved_session(tmp_path / "target")
-    previous = make_session(ui=ui)
-    controller = RunController(previous, ui)
-    controller.start()
+    previous, controller = start_controller()
     entered, release = threading.Event(), threading.Event()
     created = []
     real_session = controller_module.AgentSession
@@ -264,13 +258,11 @@ def test_close_removes_empty_record_written_after_shutdown_hooks(ui, make_sessio
     assert not path.exists()
 
 
-def test_cross_workspace_tail_warning_survives_history_reset(ui, make_session, tmp_path):
+def test_cross_workspace_tail_warning_survives_history_reset(start_controller, tmp_path):
     path = saved_session(tmp_path / "target")
     with path.open("ab") as writer:
         writer.write(b'{"type":"mess')
-    previous = make_session(ui=ui)
-    controller = RunController(previous, ui)
-    controller.start()
+    previous, controller = start_controller()
     try:
         assert controller.open_session(path)
         updates = pump(controller)

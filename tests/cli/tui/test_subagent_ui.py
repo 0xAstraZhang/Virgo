@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import threading
 
+from textual.widgets import OptionList
+
 from virgo.ai.providers import faux
 from virgo.cli.tui.app import VirgoApp
 from virgo.cli.tui.subagents import SubagentPicker, SubagentTraceScreen
 from virgo.cli.tui.transcript import EventView, ToolView
 
-from tests.support.tui import has_reply, wait_for
+from tests.support.tui import has_reply, mounted_transcript, wait_for
 
 
 async def test_subagent_events_isolated_from_main_transcript_and_viewable_in_modal(ui, make_session):
@@ -80,11 +82,11 @@ async def test_subagents_command_opens_picker_and_navigates_to_trace(ui, make_se
 
         app.editor.load_text("/subagents")
         app.editor.action_submit()
-        await wait_for(pilot, lambda: isinstance(app.screen, SubagentPicker) and bool(app.screen._ids))
+        await wait_for(pilot, lambda: isinstance(app.screen, SubagentPicker) and app.screen.query_one(OptionList).option_count > 0)
 
         picker = app.screen
         assert isinstance(picker, SubagentPicker)
-        assert picker._ids == ["subagent-1"]
+        assert [option.id for option in picker.query_one(OptionList).options] == ["subagent-1"]
         await pilot.press("enter")
         await wait_for(pilot, lambda: isinstance(app.screen, SubagentTraceScreen) and app.screen._loaded)
         assert app.screen.agent_id == "subagent-1"
@@ -139,13 +141,9 @@ async def test_background_subagent_row_stays_running_until_completion_and_stream
 async def test_background_subagent_completion_before_and_after_ack_stays_terminal():
     from virgo.agent.types import AgentEvent, ToolResult
     from virgo.ai.types import AssistantMessage, TextContent, ToolCall, ToolResultMessage
-    from virgo.cli.tui.transcript import Transcript
 
-    from tests.support.tui import TranscriptApp
 
-    app = TranscriptApp()
-    async with app.run_test(size=(100, 32)) as pilot:
-        view = app.query_one(Transcript)
+    async with mounted_transcript(size=(100, 32)) as (view, pilot):
         await view.consume(AgentEvent("agent_start"))
         await view.consume(AgentEvent("turn_start"))
         await view.consume(

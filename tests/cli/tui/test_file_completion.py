@@ -66,12 +66,11 @@ def test_external_directory_scan_is_shallow_and_excludes_private_paths(project, 
     assert not scan_paths(SearchScope(private), project, private, Event()).available
 
 
-async def test_directory_navigation_empty_directory_and_parent_restore(make_app, project):
+async def test_directory_navigation_empty_directory_and_parent_restore(run_app, project):
     (project / "empty").mkdir()
     (project / "other").mkdir()
 
-    app = make_app()
-    async with app.run_test(size=(100, 30)) as pilot:
+    async with run_app(size=(100, 30)) as (app, pilot):
         await pilot.press("@")
         await wait_for(pilot, lambda: app.completion_names == ["./", "empty/", "other/"])
         options = app.query_one("#completions", OptionList)
@@ -98,13 +97,12 @@ async def test_directory_navigation_empty_directory_and_parent_restore(make_app,
         assert not options.display
 
 
-async def test_tab_opens_directories_and_inserts_files(make_app, project):
+async def test_tab_opens_directories_and_inserts_files(run_app, project):
     (project / "src").mkdir()
     (project / "src" / "nested").mkdir()
     (project / "src" / "nested" / "target.py").touch()
 
-    app = make_app()
-    async with app.run_test(size=(100, 30)) as pilot:
+    async with run_app(size=(100, 30)) as (app, pilot):
         await pilot.press("@")
         await wait_for(pilot, lambda: app.completion_names == ["./", "src/"])
         options = app.query_one("#completions", OptionList)
@@ -123,12 +121,11 @@ async def test_tab_opens_directories_and_inserts_files(make_app, project):
         assert not app.session.main.messages
 
 
-async def test_path_completion_replaces_only_active_mention_and_preserves_other_lines(make_app, project):
+async def test_path_completion_replaces_only_active_mention_and_preserves_other_lines(run_app, project):
     (project / "session.py").touch()
     (project / "other file.py").touch()
 
-    app = make_app()
-    async with app.run_test(size=(100, 30)) as pilot:
+    async with run_app(size=(100, 30)) as (app, pilot):
         app.editor.load_text("first line\ncompare @sess with @other")
         app.editor.move_cursor((1, len("compare @sess")))
         await wait_for(pilot, lambda: app.completion_names == ["session.py"])
@@ -141,13 +138,12 @@ async def test_path_completion_replaces_only_active_mention_and_preserves_other_
         assert not app.session.main.messages
 
 
-async def test_external_path_and_no_matches_do_not_submit(make_app, project, tmp_path):
+async def test_external_path_and_no_matches_do_not_submit(run_app, project, tmp_path):
     external = tmp_path / "outside"
     external.mkdir()
     (external / "target.txt").touch()
 
-    app = make_app()
-    async with app.run_test(size=(100, 30)) as pilot:
+    async with run_app(size=(100, 30)) as (app, pilot):
         app.editor.load_text("@../outside/")
         app.editor.move_cursor(app.editor.document.end)
         expected = [external.as_posix() + "/", (external / "target.txt").as_posix()]
@@ -168,12 +164,11 @@ async def test_external_path_and_no_matches_do_not_submit(make_app, project, tmp
         assert app.editor.cursor_location == (0, len("@no-such-file") - 1)
 
 
-async def test_reopening_picker_refreshes_files(make_app, project):
+async def test_reopening_picker_refreshes_files(run_app, project):
     old = project / "old.txt"
     old.touch()
 
-    app = make_app()
-    async with app.run_test(size=(100, 30)) as pilot:
+    async with run_app(size=(100, 30)) as (app, pilot):
         await pilot.press("@")
         await wait_for(pilot, lambda: "old.txt" in app.completion_names)
         await pilot.press("escape", "backspace")

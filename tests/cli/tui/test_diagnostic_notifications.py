@@ -8,12 +8,12 @@ from virgo.agent.types import AgentEvent
 from virgo.ai.providers import faux
 from virgo.ai.types import ImageContent, TextContent, UserMessage
 from virgo.cli.tui.app import VirgoApp
-from virgo.cli.tui.transcript import EventView, ToolView, Transcript
+from virgo.cli.tui.transcript import EventView, ToolView
 from virgo.harness.store import SessionStore
 
 from tests.support.harness import calls, tool_results
 from tests.support.shell import selected
-from tests.support.tui import TranscriptApp, has_reply, saved_entry, wait_for
+from tests.support.tui import has_reply, mounted_transcript, saved_entry, wait_for
 
 OPEN = '<notification source="diagnostics">'
 CLOSE = "</notification>"
@@ -89,8 +89,7 @@ async def test_user_authored_diagnostic_xml_stays_literal():
     literal = f"{OPEN}\nhello\n{CLOSE}"
     message = UserMessage([TextContent(literal), ImageContent("", "image/png")])
     expected = literal + "\n[image: image/png]"
-    async with TranscriptApp().run_test() as pilot:
-        view = pilot.app.query_one(Transcript)
+    async with mounted_transcript() as (view, pilot):
         await view.consume(AgentEvent("agent_start"))
         await view.consume(AgentEvent("turn_start"))
         for agent in ("main", "main", "explorer"):
@@ -109,8 +108,7 @@ async def test_user_authored_diagnostic_xml_stays_literal():
 async def test_notification_envelope_unwraps_in_transcript(opening, newline, delivery):
     body = f"Job finished{newline}  Details follow.  {newline}"
     message = UserMessage([TextContent(f"{opening}{newline}{body}{newline}{CLOSE}")], kind="notification")
-    async with TranscriptApp().run_test() as pilot:
-        view = pilot.app.query_one(Transcript)
+    async with mounted_transcript() as (view, pilot):
         if delivery == "live":
             await view.consume(AgentEvent("message_end", message=message))
         else:
@@ -129,8 +127,7 @@ async def test_notification_envelope_unwraps_in_transcript(opening, newline, del
     f"before {OPEN}\nhello\n{CLOSE}", f"{OPEN}\nhello\n{CLOSE}\nafter", f"{OPEN}\nunterminated",
 ])
 async def test_unframed_and_malformed_notifications_stay_literal(text):
-    async with TranscriptApp().run_test() as pilot:
-        view = pilot.app.query_one(Transcript)
+    async with mounted_transcript() as (view, pilot):
         await view.consume(AgentEvent("message_end", message=UserMessage(text, kind="notification")))
         row = view.query_one(EventView)
         assert row.kind == "notification" and row.header.content.plain.startswith("▸ Notification · ")
@@ -140,8 +137,7 @@ async def test_unframed_and_malformed_notifications_stay_literal(text):
 
 @pytest.mark.parametrize("body", ["", "  \t", "\n  unexpected </notification> in input\r\n  next line\n"])
 async def test_diagnostic_content_blocks_preserve_body_and_images(body):
-    async with TranscriptApp().run_test() as pilot:
-        view = pilot.app.query_one(Transcript)
+    async with mounted_transcript() as (view, pilot):
         message = UserMessage([TextContent(f"{OPEN}\r\n{body}\r\n{CLOSE}"), ImageContent("", "image/png")],
                               kind="notification")
         await view.load_history([saved_entry(message)])

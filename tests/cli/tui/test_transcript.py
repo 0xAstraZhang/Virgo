@@ -24,7 +24,7 @@ from virgo.ai.types import (
 from virgo.cli.tui import transcript as transcript_module
 from virgo.cli.tui.transcript import AssistantView, EventView, ToolView, Transcript
 
-from tests.support.tui import TranscriptApp, wait_for
+from tests.support.tui import TranscriptApp, mounted_transcript, wait_for
 
 
 def test_thought_preview_preserves_unicode_cells_after_long_whitespace():
@@ -45,9 +45,7 @@ async def refresh_transcript(view, pilot):
 
 
 async def test_stream_and_final_share_one_card_with_folded_thinking():
-    app = TranscriptApp()
-    async with app.run_test(size=(80, 24)) as pilot:
-        view = app.query_one(Transcript)
+    async with mounted_transcript(size=(80, 24)) as (view, pilot):
         await view.consume(AgentEvent("message_start", message=AssistantMessage()))
         for text in ("Hello", "Hello **世界**", "Hello **世界**\n\n```python\nprint(1)\n```"):
             message = AssistantMessage([ThinkingContent("Check carefully"), TextContent(text)])
@@ -82,9 +80,7 @@ async def test_stream_markdown_coalesces_and_serializes_final_flush(monkeypatch)
     # Freeze only the throttle clock so all deltas in a burst share a timestamp.
     monkeypatch.setattr(transcript_module, "time", SimpleNamespace(monotonic=lambda: 1000.0))
 
-    app = TranscriptApp()
-    async with app.run_test() as pilot:
-        view = app.query_one(Transcript)
+    async with mounted_transcript() as (view, pilot):
         await view.consume(AgentEvent("message_start", message=AssistantMessage([TextContent("")])))
         card = view.query_one(AssistantView)
         row = card.events[0]
@@ -141,9 +137,7 @@ async def test_detached_stream_replay_mounts_latest_text_once_and_unmount_cancel
     monkeypatch.setattr(Markdown, "update", observe)
     monkeypatch.setattr(transcript_module, "time", SimpleNamespace(monotonic=lambda: 1000.0))
 
-    app = TranscriptApp()
-    async with app.run_test() as pilot:
-        view = app.query_one(Transcript)
+    async with mounted_transcript() as (view, pilot):
         await view.load_history([
             {"type": "custom", "kind": "transcript_stream", "data": {
                 "stream_type": "text_delta", "index": 0, "block": {"type": "text", "text": text},
@@ -164,9 +158,7 @@ async def test_detached_stream_replay_mounts_latest_text_once_and_unmount_cancel
 
 
 async def test_retry_discards_partial_and_final_error_remains_visible():
-    app = TranscriptApp()
-    async with app.run_test() as pilot:
-        view = app.query_one(Transcript)
+    async with mounted_transcript() as (view, pilot):
         failed = AssistantMessage([TextContent("Partial from failed attempt")])
         await view.consume(AgentEvent("message_start", message=failed))
         await view.consume(AgentEvent("message_update", stream_event=StreamEvent("retry", failed)))
@@ -187,9 +179,7 @@ async def test_retry_discards_partial_and_final_error_remains_visible():
 
 async def test_failed_stream_with_partial_tool_call_keeps_failure_visible():
     for reason in ("error", "aborted", "refusal"):
-        app = TranscriptApp()
-        async with app.run_test() as pilot:
-            view = app.query_one(Transcript)
+        async with mounted_transcript() as (view, pilot):
             message = AssistantMessage(
                 [TextContent("Preparing a search"), ToolCall("partial", "web_search", {})],
                 stop_reason=reason, error_message="Stream disconnected during tool arguments",
@@ -204,9 +194,7 @@ async def test_failed_stream_with_partial_tool_call_keeps_failure_visible():
 
 
 async def test_tools_are_keyed_by_agent_and_call_and_preview_is_foldable():
-    app = TranscriptApp()
-    async with app.run_test() as pilot:
-        view = app.query_one(Transcript)
+    async with mounted_transcript() as (view, pilot):
         assistant = AssistantMessage(
             [ToolCall("shared-id", "bash", {"command": "pwd"})], stop_reason="tool_use"
         )
@@ -245,7 +233,7 @@ async def test_tools_are_keyed_by_agent_and_call_and_preview_is_foldable():
         assert main.status == "error"
         assert "failed · bash · pwd" in main.header.content.plain
         assert not main.header.styles.text_style.dim
-        assert main.header.styles.color == Color.parse(app.get_css_variables()["error"])
+        assert main.header.styles.color == Color.parse(pilot.app.get_css_variables()["error"])
         assert not main.output.display
         view.toggle_thinking()
         main.header.focus()
@@ -260,9 +248,7 @@ async def test_tools_are_keyed_by_agent_and_call_and_preview_is_foldable():
 
 
 async def test_sandbox_failure_shows_boundary_and_preserves_raw_evidence():
-    app = TranscriptApp()
-    async with app.run_test(size=(100, 24)) as pilot:
-        view = app.query_one(Transcript)
+    async with mounted_transcript(size=(100, 24)) as (view, pilot):
         await view.consume(AgentEvent(
             "tool_execution_start", tool_call_id="write-1", tool_name="write",
             args={"path": "settings.json", "content": "replacement"},
@@ -293,9 +279,7 @@ async def test_sandbox_failure_shows_boundary_and_preserves_raw_evidence():
 
 
 async def test_complete_branch_restores_pre_compaction_messages_and_new_resets():
-    app = TranscriptApp()
-    async with app.run_test() as pilot:
-        view = app.query_one(Transcript)
+    async with mounted_transcript() as (view, pilot):
         entries = [
             {"type": "message", "message": message_to_dict(UserMessage("old user text"))},
             {
@@ -321,9 +305,7 @@ async def test_complete_branch_restores_pre_compaction_messages_and_new_resets()
 
 
 async def test_streaming_preserves_manual_scroll_and_jump_resumes_following():
-    app = TranscriptApp()
-    async with app.run_test(size=(80, 24)) as pilot:
-        view = app.query_one(Transcript)
+    async with mounted_transcript(size=(80, 24)) as (view, pilot):
         entries = [
             {"type": "message", "message": message_to_dict(UserMessage(f"message {i}"))}
             for i in range(35)
@@ -353,9 +335,7 @@ async def test_streaming_preserves_manual_scroll_and_jump_resumes_following():
 
 @pytest.mark.parametrize("action", ["page_up", "scroll_home"])
 async def test_jump_then_manual_scroll_survives_refresh_and_new_messages(action):
-    app = TranscriptApp()
-    async with app.run_test(size=(80, 24)) as pilot:
-        view = app.query_one(Transcript)
+    async with mounted_transcript(size=(80, 24)) as (view, pilot):
         await view.load_history([
             {"type": "message", "message": message_to_dict(UserMessage(f"message {i}"))}
             for i in range(35)
@@ -395,9 +375,7 @@ async def test_jump_then_manual_scroll_survives_refresh_and_new_messages(action)
 
 
 async def test_user_start_and_end_do_not_duplicate_text():
-    app = TranscriptApp()
-    async with app.run_test() as pilot:
-        view = app.query_one(Transcript)
+    async with mounted_transcript() as (view, pilot):
         message = UserMessage("你好\nsecond line")
         await view.consume(AgentEvent("message_start", message=message))
         await view.consume(AgentEvent("message_end", message=message))
@@ -410,9 +388,7 @@ async def test_user_start_and_end_do_not_duplicate_text():
 
 
 async def test_inline_activity_is_separate_from_thought_folding_and_follows_prompt():
-    app = TranscriptApp()
-    async with app.run_test() as pilot:
-        view = app.query_one(Transcript)
+    async with mounted_transcript() as (view, pilot):
         await view.consume(AgentEvent("turn_start"))
         await view.consume(AgentEvent("message_end", message=UserMessage("question")))
         card = view.activity_card
@@ -511,9 +487,7 @@ async def test_presented_path_visible_in_full_during_run_and_replay(make_session
     session = make_session(faux.reply(tools=[("present_file", {"path": name})]), faux.reply("Done"), persist=True)
     session.prompt("Present the file.")
 
-    app = TranscriptApp()
-    async with app.run_test(size=(50, 20)) as pilot:
-        view = app.query_one(Transcript)
+    async with mounted_transcript(size=(50, 20)) as (view, pilot):
         for event in session.ui.events:
             await view.consume(event)
         for replay in (False, True):
