@@ -5,12 +5,12 @@ from __future__ import annotations
 import io
 import json
 import threading
-from importlib import import_module
 from pathlib import Path
 
 import pytest
 
 from virgo.agent.types import AgentEvent, ToolResult
+from virgo.cli import main as cli
 from virgo.cli import repl
 from virgo.cli.console import PrintUI, event_json
 from virgo.cli.tui.bridge import FullscreenUI
@@ -28,13 +28,12 @@ def _records(directory):
 
 @pytest.mark.parametrize(("error_type", "code"), [(ValueError, 2), (PermissionError, 2), (RuntimeError, 1)])
 def test_startup_failure_returns_nonzero_with_saved_traceback(monkeypatch, project, capsys, error_type, code):
-    cli = import_module("virgo.cli.main")
     monkeypatch.setattr(cli.sys, "stdin", io.StringIO(""))
 
     def broken(*args, **kwargs):
         raise error_type("startup unavailable")
 
-    monkeypatch.setattr(cli, "AgentSession", broken)
+    monkeypatch.setattr("virgo.harness.session.AgentSession", broken)
     assert cli.main(["-p", "-C", str(project), "hello"]) == code
     output = capsys.readouterr()
     assert not output.out and "startup unavailable" in output.err
@@ -47,7 +46,6 @@ def test_startup_failure_returns_nonzero_with_saved_traceback(monkeypatch, proje
 
 
 def test_startup_reporting_failure_does_not_mask_original(monkeypatch, project, capsys):
-    cli = import_module("virgo.cli.main")
     monkeypatch.setattr(cli.sys, "stdin", io.StringIO(""))
 
     def broken(*args, **kwargs):
@@ -56,15 +54,14 @@ def test_startup_reporting_failure_does_not_mask_original(monkeypatch, project, 
     def cannot_log(*args, **kwargs):
         raise OSError("diagnostic destination unavailable")
 
-    monkeypatch.setattr(cli, "AgentSession", broken)
-    monkeypatch.setattr(cli.DiagnosticLog, "record", cannot_log)
+    monkeypatch.setattr("virgo.harness.session.AgentSession", broken)
+    monkeypatch.setattr("virgo.harness.diagnostics.DiagnosticLog.record", cannot_log)
     assert cli.main(["-p", "-C", str(project), "hello"]) == 1
     stderr = capsys.readouterr().err
     assert "startup root cause" in stderr and "diagnostic destination unavailable" in stderr
 
 
 def test_print_command_failure_is_recorded_once_and_shutdown_runs(make_session, monkeypatch, capsys):
-    cli = import_module("virgo.cli.main")
     monkeypatch.setattr(cli.sys, "stdin", io.StringIO(""))
     session = make_session(ui=PrintUI())
 
@@ -72,7 +69,7 @@ def test_print_command_failure_is_recorded_once_and_shutdown_runs(make_session, 
         raise RuntimeError("command unavailable")
 
     session.commands.register("broken", broken)
-    monkeypatch.setattr(cli, "AgentSession", lambda *args, **kwargs: session)
+    monkeypatch.setattr("virgo.harness.session.AgentSession", lambda *args, **kwargs: session)
     assert cli.main(["-p", "/broken"]) == 1
     assert session._shutdown_started
     records = _records(session.paths.user / "logs")
@@ -84,7 +81,6 @@ def test_print_command_failure_is_recorded_once_and_shutdown_runs(make_session, 
 
 @pytest.mark.parametrize("interrupted", [False, True])
 def test_shutdown_failure_cannot_replace_the_original_exit_code(make_session, monkeypatch, capsys, interrupted):
-    cli = import_module("virgo.cli.main")
     monkeypatch.setattr(cli.sys, "stdin", io.StringIO(""))
     session = make_session(ui=PrintUI())
 
@@ -97,7 +93,7 @@ def test_shutdown_failure_cannot_replace_the_original_exit_code(make_session, mo
         raise OSError("shutdown failed second")
 
     monkeypatch.setattr(session, "prompt", broken_prompt)
-    monkeypatch.setattr(cli, "AgentSession", lambda *args, **kwargs: session)
+    monkeypatch.setattr("virgo.harness.session.AgentSession", lambda *args, **kwargs: session)
     # Restore shutdown before the fixture's own cleanup.
     with monkeypatch.context() as patch:
         patch.setattr(session, "shutdown", broken_shutdown)

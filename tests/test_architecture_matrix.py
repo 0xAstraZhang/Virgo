@@ -23,6 +23,7 @@ PACKAGE_LAYERS: dict[str, int] = {
     "virgo": 0,
     "virgo._gitignore": 0,
     "virgo._win32": 0,
+    "virgo.paths": 0,
     "virgo.i18n": 0,
     "virgo.diagnostics": 0,
     "virgo.execution_policy": 0,
