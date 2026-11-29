@@ -51,25 +51,35 @@ def _is_summary_call(call: dict) -> bool:
     return bool(msgs and msgs[-1].get("kind") == "compaction_prompt")
 
 
-def summarizer(ctx):
-    if _is_summary_request(ctx):
-        return faux.reply(
-            "## Goal & Constraints\nbuild the thing\n"
-            "## Completed Work & Decisions\nnone\n"
-            "## Current State & Open Issues\nin progress\n"
-            "## Next Steps\n1. finish"
-        )
-    return None
+SUMMARY_TEXT = (
+    "## Goal & Constraints\nbuild the thing\n"
+    "## Completed Work & Decisions\nnone\n"
+    "## Current State & Open Issues\nin progress\n"
+    "## Next Steps\n1. finish"
+)
+
+
+def faux_replies(replies):
+    return [faux.reply(reply) if isinstance(reply, str) else reply for reply in replies]
 
 
 def scripted(*replies):
-    """Responder: summary requests get a summary; other calls consume `replies` in order."""
-    queue = list(replies)
+    """Answer any summary request, consuming ordinary replies in order."""
+    queue = faux_replies(replies)
+    return lambda ctx: faux.reply(SUMMARY_TEXT) if _is_summary_request(ctx) else queue.pop(0)
 
-    def respond(ctx):
-        return summarizer(ctx) or queue.pop(0)
 
-    return respond
+def run_turn(session, prompt, *responses):
+    """Queue the provider responses for one real prompt, including tool or summary calls."""
+    faux.push("test", *faux_replies(responses))
+    session.prompt(prompt)
+
+
+def file_reads(project, names, line, repeats):
+    """Build real input files and their corresponding read calls in model order."""
+    for i, name in enumerate(names, 1):
+        (project / name).write_text(line.format(name=name) * repeats, encoding="utf-8")
+        yield faux.reply(tools=[("read", {"path": name}, f"r{i}")])
 
 
 def test_find_cut_never_splits_tool_pairs():
@@ -129,9 +139,7 @@ def test_manual_compaction_keeps_recent_and_strips_thinking(make_session, projec
     s = make_session(persist=True, settings={"compaction": {"keepRecentTokens": 10}})
     big = "data " * 2000
     for i in range(3):
-        resp = scripted(faux.reply(f"answer {i} {big}", thinking="secret reasoning"))
-        faux.push("test", resp)
-        s.prompt(f"question {i}")
+        run_turn(s, f"question {i}", scripted(faux.reply(f"answer {i} {big}", thinking="secret reasoning")))
     faux.push("test", scripted())
     res = s.compact(focus="the API")
     assert res is not None and res["tokens_before"] > 0 and res["strategy"] == "in_context"
@@ -177,8 +185,7 @@ def test_long_compaction_preserves_user_evidence_through_another_checkpoint_and_
     snippets = (original, first_correction, "Leave readiness checks for the next stage.")
     session = make_session(persist=True, settings={"compaction": {"keepRecentTokens": 256}})
     for prompt in snippets:
-        faux.push("test", scripted(faux.reply("verified fixture row " * 380)))
-        session.prompt(prompt)
+        run_turn(session, prompt, scripted("verified fixture row " * 380))
     faux.push("test", scripted())  # Deliberately generic summary omits every exact value.
     assert session.main.compact(reason="auto")["strategy"] == "in_context"
     first = session.store.last_compaction()
@@ -187,8 +194,7 @@ def test_long_compaction_preserves_user_evidence_through_another_checkpoint_and_
     assert "`L-14`" in session.main.messages[0].text()
 
     for prompt in (final_correction, "Proceed to the final verified handoff."):
-        faux.push("test", scripted(faux.reply("updated fixture row " * 380)))
-        session.prompt(prompt)
+        run_turn(session, prompt, scripted("updated fixture row " * 380))
     faux.push("test", scripted())
     assert session.main.compact(reason="auto")
     final = session.store.last_compaction()
@@ -213,8 +219,7 @@ def test_auto_compaction_replays_user_evidence_at_window_boundary(make_session, 
         added_tokens = input_tokens - session.main.context_tokens()
         assert added_tokens > 20_000
         prefix = "Review this neutral handoff and wait:"
-        faux.push("test", faux.reply(generic_summary), faux.reply("Acknowledged."))
-        session.prompt(prefix + "Z" * (4 * added_tokens - len(prefix)))
+        run_turn(session, prefix + "Z" * (4 * added_tokens - len(prefix)), generic_summary, "Acknowledged.")
 
     faux.push("test", faux.reply("Acknowledged."), faux.reply("Acknowledged."))
     session.prompt(original)
@@ -227,8 +232,7 @@ def test_auto_compaction_replays_user_evidence_at_window_boundary(make_session, 
     assert first["tokens_before"] == 90_000
     assert first["details"]["user_notes"] == [original]
 
-    faux.push("test", faux.reply("Acknowledged."))
-    session.prompt(correction)
+    run_turn(session, correction, "Acknowledged.")
     prompt_at(second_checkpoint_input)
     second = session.store.last_compaction()
     assert second["id"] != first["id"]
@@ -245,11 +249,9 @@ def test_auto_compaction_replays_user_evidence_at_window_boundary(make_session, 
 
 def test_auto_compaction_triggers_before_model_call(make_session):
     s = make_session(settings={"compaction": {"keepRecentTokens": 50}})
-    faux.push("test", scripted(faux.reply("x " * 1500)))
-    s.prompt("first")
+    run_turn(s, "first", scripted("x " * 1500))
     s.settings.set("compaction.triggerTokens", 300)
-    faux.push("test", scripted(), scripted(faux.reply("after compaction")))  # summary call comes first
-    s.prompt("second")
+    run_turn(s, "second", scripted(), scripted("after compaction"))
     assert s.main.messages[0].kind == "summary"
     assert s.main.agent.last_text == "after compaction"
 
@@ -272,7 +274,7 @@ def test_auto_compaction_and_task_share_request_budget(make_session, trigger, bu
     )
     session.prompt("Inspect the task before continuing.")
     session.settings.set("compaction.triggerTokens", trigger)
-    faux.handler("test", scripted(faux.reply("Task finished.")))
+    faux.handler("test", scripted("Task finished."))
 
     session.prompt("Continue the task.")
 
@@ -291,8 +293,11 @@ def test_auto_compaction_and_task_share_request_budget(make_session, trigger, bu
 def test_portable_compaction_reloads_image_in_kept_tail(make_session, pixel_png):
     session = make_session(faux.reply("earlier answer"), persist=True, settings={"compaction": {"keepRecentTokens": 1250}})
     session.prompt("earlier request")
-    faux.push("test", faux.reply(tools=[("read", {"path": "pixel.png"}, "read-1")]), faux.reply("done"))
-    session.prompt("Inspect the image. " * 20)
+    run_turn(
+        session, "Inspect the image. " * 20,
+        faux.reply(tools=[("read", {"path": "pixel.png"}, "read-1")]),
+        "done",
+    )
     faux.push("test", scripted())
     assert session.compact()["kept"] == 4
     restored, ids = SessionStore.load(session.store.path).build_context()
@@ -313,13 +318,8 @@ def test_portable_compaction_reloads_image_in_kept_tail(make_session, pixel_png)
 
 
 def test_l1_micro_compaction_prunes_old_tool_results_and_skips_l2(make_session, project):
-    for name in ("a.txt", "b.txt", "c.txt", "d.txt"):
-        (project / name).write_text((f"{name} line\n") * 400, encoding="utf-8")
     session = make_session(
-        faux.reply(tools=[("read", {"path": "a.txt"}, "r1")]),
-        faux.reply(tools=[("read", {"path": "b.txt"}, "r2")]),
-        faux.reply(tools=[("read", {"path": "c.txt"}, "r3")]),
-        faux.reply(tools=[("read", {"path": "d.txt"}, "r4")]),
+        *file_reads(project, ("a.txt", "b.txt", "c.txt", "d.txt"), "{name} line\n", 400),
         faux.reply("all read"),
         persist=True,
         settings={
@@ -343,12 +343,8 @@ def test_l1_micro_compaction_prunes_old_tool_results_and_skips_l2(make_session, 
 
 
 def test_l1_micro_compaction_skips_tiny_reclaim_to_preserve_cache(make_session, project):
-    for name in ("a.txt", "b.txt", "c.txt"):
-        (project / name).write_text("short content\n" * 20, encoding="utf-8")
     session = make_session(
-        faux.reply(tools=[("read", {"path": "a.txt"}, "r1")]),
-        faux.reply(tools=[("read", {"path": "b.txt"}, "r2")]),
-        faux.reply(tools=[("read", {"path": "c.txt"}, "r3")]),
+        *file_reads(project, ("a.txt", "b.txt", "c.txt"), "short content\n", 20),
         faux.reply("done"),
         settings={"compaction": {"keepRecentTokens": 50}},
     )
@@ -395,59 +391,46 @@ def test_l2_in_context_falls_back_to_serialized_on_tool_use_or_overflow(make_ses
 # ---------------------------------------------------------------------------
 
 
-def test_l3_overflow_recovery_prunes_before_summarizing(make_session, project):
-    for name in ("a.txt", "b.txt", "c.txt"):
-        (project / name).write_text((f"{name} payload\n") * 500, encoding="utf-8")
-    session = make_session(
-        faux.reply(tools=[("read", {"path": "a.txt"}, "r1")]),
-        faux.reply(tools=[("read", {"path": "b.txt"}, "r2")]),
-        faux.reply(tools=[("read", {"path": "c.txt"}, "r3")]),
-        faux.error("prompt is too long", kind="overflow"),
-        faux.reply("recovered after prune"),
-        persist=True,
-        settings={"compaction": {"pruneRatio": 0.0, "keepRecentTokens": 50}},
-    )
-    session.prompt("Read three files.")
+@pytest.fixture
+def overflow_after_reads(make_session, project):
+    def run(*replies):
+        session = make_session(
+            *file_reads(project, ("a.txt", "b.txt", "c.txt"), "{name} payload\n", 500),
+            faux.error("prompt is too long", kind="overflow"), *replies, persist=True,
+            settings={"compaction": {"pruneRatio": 0.0, "keepRecentTokens": 50}},
+        )
+        session.prompt("Read three files.")
+        assert session.store.last_compaction(mode="prune")["reason"] == "overflow"
+        return session
+
+    return run
+
+
+def test_l3_overflow_recovery_prunes_before_summarizing(overflow_after_reads):
+    session = overflow_after_reads(faux.reply("recovered after prune"))
     assert session.main.agent.last_text == "recovered after prune"
-    # Aggressive L1 prune resolved the overflow without calling L2 summarization.
     assert summary_calls(session) == []
-    assert session.store.last_compaction(mode="prune")["reason"] == "overflow"
     assert session.store.last_compaction(mode="summary") is None
 
 
-def test_l3_overflow_falls_back_to_serialized_summary_when_prune_retry_still_overflows(make_session, project):
-    for name in ("a.txt", "b.txt", "c.txt"):
-        (project / name).write_text((f"{name} payload\n") * 500, encoding="utf-8")
-    session = make_session(
-        faux.reply(tools=[("read", {"path": "a.txt"}, "r1")]),
-        faux.reply(tools=[("read", {"path": "b.txt"}, "r2")]),
-        faux.reply(tools=[("read", {"path": "c.txt"}, "r3")]),
-        faux.error("prompt is too long", kind="overflow"),
-        # Prune-only retry still overflows on token-dense input -> must fall back to L2 serialized summary.
-        faux.error("still too long after prune", kind="overflow"),
-        scripted(),
-        faux.reply("recovered after serialized summary"),
-        persist=True,
-        settings={"compaction": {"pruneRatio": 0.0, "keepRecentTokens": 50}},
+def test_l3_overflow_falls_back_to_serialized_summary_when_prune_retry_still_overflows(overflow_after_reads):
+    session = overflow_after_reads(
+        faux.error("still too long after prune", kind="overflow"), scripted(), faux.reply("recovered after serialized summary"),
     )
-    session.prompt("Read three files.")
     assert session.main.agent.last_text == "recovered after serialized summary"
-    assert session.store.last_compaction(mode="prune")["reason"] == "overflow"
     summary = session.store.last_compaction(mode="summary")
     assert summary is not None and summary["reason"] == "overflow" and summary["strategy"] == "serialized"
 
 
 def test_reactive_compaction_on_overflow(make_session):
     s = make_session()
-    faux.push("test", scripted(faux.reply("long " * 2000)))
-    s.prompt("first")
-    faux.push(
-        "test",
+    run_turn(s, "first", scripted("long " * 2000))
+    run_turn(
+        s, "second",
         faux.error("prompt is too long: 2000000 tokens > 1000000", kind="overflow"),
         scripted(),
-        scripted(faux.reply("fits now")),
+        scripted("fits now"),
     )
-    s.prompt("second")
     assert s.main.agent.last_text == "fits now"
     assert s.main.messages[0].kind == "summary"
     assert s.store.last_compaction()["strategy"] == "serialized"
@@ -499,21 +482,29 @@ def test_auto_compaction_waits_for_growth_from_first_reported_input(make_session
     assert len(estimates) == 2 and runtime.agent.last_text == "done"
 
 
+@pytest.fixture
+def compacted_with_usage(make_session, monkeypatch):
+    """Run a real checkpoint and report the given usage on its first ordinary follow-up."""
+    def build(configured_model, window, usage):
+        session = make_session(faux.reply("started"), faux.reply("summary"), settings={
+            "providers": {"faux": {"models": {configured_model: {"contextWindow": window}}}},
+        })
+        session.prompt("Start the task.")
+        assert session.main.compact(reason="auto")
+        install_responses(monkeypatch, AssistantMessage(provider="faux", model="test", usage=usage))
+        session.prompt("Continue.")
+        return session
+
+    return build
+
+
 @pytest.mark.parametrize("window, baseline, floor, due_at", [
     pytest.param(16_000, 12_000, 14_400, 14_400, id="small-window"),
     pytest.param(16_000, 5_000, 9_000, 12_800, id="below-trigger"),
     pytest.param(200_000, 190_000, 195_904, 195_904, id="near-large-window-limit"),
 ])
-def test_auto_compaction_growth_respects_context_budget(make_session, monkeypatch, window, baseline, floor, due_at):
-    session = make_session(faux.reply("started"), faux.reply("summary"), settings={
-        "providers": {"faux": {"models": {"test": {"contextWindow": window}}}},
-    })
-    session.prompt("Start the task.")
-    runtime = session.main
-    assert runtime.compact(reason="auto")
-    install_responses(monkeypatch, AssistantMessage(provider="faux", model="test", usage=Usage(input=baseline)))
-    session.prompt("Continue.")
-
+def test_auto_compaction_growth_respects_context_budget(compacted_with_usage, window, baseline, floor, due_at):
+    runtime = compacted_with_usage("test", window, Usage(input=baseline)).main
     assert runtime.compactor._auto_floor == floor
     assert not runtime.compactor.compaction_due()
     usage = runtime.messages[-1].usage
@@ -552,17 +543,9 @@ def test_auto_compaction_caps_estimated_floor_and_respects_trigger(make_session,
 
 
 @pytest.mark.parametrize("switch", ["set_model", "window_only", "fallback"])
-def test_auto_compaction_floor_resets_on_model_switch(make_session, monkeypatch, switch):
-    session = make_session(faux.reply("started"), faux.reply("summary"), settings={
-        "providers": {"faux": {"models": {"small": {"contextWindow": 16_000}}}},
-    })
+def test_auto_compaction_floor_resets_on_model_switch(compacted_with_usage, switch):
+    session = compacted_with_usage("small", 16_000, Usage(input=12_000, output=5000))
     runtime = session.main
-    session.prompt("Start the task.")
-    assert runtime.compact(reason="auto")
-    install_responses(monkeypatch, AssistantMessage(
-        provider="faux", model="test", usage=Usage(input=12_000, output=5000),
-    ))
-    session.prompt("Continue.")
     assert runtime.context_tokens() == 17_000
     assert runtime.compactor._auto_floor == 32_000
 
@@ -674,8 +657,7 @@ def test_incremental_compaction_rebuilds_file_lists_once(make_session):
                           details={"read_files": ["spec.md"], "modified_files": ["result.py"]})
     session = make_session(session=original.store.path, settings={"compaction": {"keepRecentTokens": 1}})
     for i in range(2):
-        faux.push("test", faux.reply("recent answer"), faux.reply(f"Earlier progress, step {i}\n\n{blocks}"))
-        session.prompt(f"next step {i}")
+        run_turn(session, f"next step {i}", "recent answer", f"Earlier progress, step {i}\n\n{blocks}")
         result = session.compact()
         expected = f"Earlier progress, step {i}\n\n{blocks}"
         assert result["summary"] == session.store.last_compaction()["summary"] == expected
@@ -707,8 +689,7 @@ def test_full_mid_turn_compaction_continues_after_tool_result(make_session, proj
     faux.push("test", faux.reply(tools=[("read", {"path": "spec.md"})]))
     if reason == "overflow":
         faux.push("test", faux.error("context overflow", kind="overflow"))
-    faux.push("test", faux.reply("Read spec.md successfully. The conclusion is ready to report."), faux.reply("Done"))
-    session.prompt(request)
+    run_turn(session, request, "Read spec.md successfully. The conclusion is ready to report.", "Done")
 
     entry = session.store.last_compaction()
     assert entry["reason"] == reason and entry["kept_ids"] == []
@@ -725,25 +706,21 @@ def test_auto_compaction_waits_for_growth_after_nonshrinking_summary(make_sessio
     runtime = session.main
     trigger = runtime.context_tokens()
     session.settings.set("compaction.triggerTokens", trigger)
-    faux.push("test", faux.reply("small task"), faux.reply("ok"))
-    session.prompt("hi")
+    run_turn(session, "hi", "small task", "ok")
     first = session.store.last_compaction()
     assert first["reason"] == "auto"
     assert runtime.context_tokens() >= first["tokens_before"] >= trigger
-    faux.push("test", faux.reply("still here"))
-    session.prompt("and now?")
+    run_turn(session, "and now?", "still here")
     assert session.store.last_compaction() == first
     assert runtime.agent.last_text == "still here"
 
     # The automatic guard must still allow a provider overflow and an explicit /compact.
-    faux.push("test", faux.error("context overflow", kind="overflow"), faux.reply("updated"), faux.reply("fits"))
-    session.prompt("next?")
+    run_turn(session, "next?", faux.error("context overflow", kind="overflow"), "updated", "fits")
     assert session.store.last_compaction()["reason"] == "overflow" and runtime.agent.last_text == "fits"
     faux.push("test", faux.reply("manual summary"))
     assert session.compact() and session.store.last_compaction()["reason"] == "manual"
 
-    faux.push("test", faux.reply("after growth"), faux.reply("finished"))
-    session.prompt("new material " * 2000)
+    run_turn(session, "new material " * 2000, "after growth", "finished")
     assert session.store.last_compaction()["reason"] == "auto" and runtime.agent.last_text == "finished"
 
 
@@ -751,15 +728,12 @@ def test_reported_usage_after_compaction_does_not_count_as_new_content(make_sess
     session = make_session(settings={"compaction": {"keepRecentTokens": 1, "pruneRatio": 0.0}})
     trigger = session.context_tokens()
     session.settings.set("compaction.triggerTokens", trigger)
-    faux.push("test", faux.reply("已读完文件。" * 300), faux.reply("ok"))
-    session.prompt("read the file")
+    run_turn(session, "read the file", "已读完文件。" * 300, "ok")
     first = session.store.last_compaction()
-    faux.push("test", faux.reply("yes"))
-    session.prompt("done?")
+    run_turn(session, "done?", "yes")
     assert session.store.last_compaction() == first and session.main.agent.last_text == "yes"
 
-    faux.push("test", faux.reply("updated summary"), faux.reply("done"))
-    session.prompt("new information " * 1000)
+    run_turn(session, "new information " * 1000, "updated summary", "done")
     second = session.store.last_compaction()
     assert second != first and second["reason"] == "auto" and session.main.agent.last_text == "done"
 
@@ -1093,7 +1067,7 @@ def test_summary_budget_tracks_evicted_input(make_session, monkeypatch, input_to
 def test_checkpoint_budget_counts_entire_replay_and_never_commits_overlarge_draft(make_session, monkeypatch, rewrite_fits):
     session = make_session(persist=True, settings={"compaction": {"keepRecentTokens": 0}})
     brief = "Release `AB-97`; do not change the region ordering."
-    faux.push("test", scripted(faux.reply("Historical work " * 1400)), scripted(faux.reply("Ready")))
+    faux.push("test", scripted("Historical work " * 1400), scripted("Ready"))
     session.prompt(brief)
     session.prompt("Continue after the handoff.")
     read = {f"src/read-{i:03d}.py" for i in range(180)}

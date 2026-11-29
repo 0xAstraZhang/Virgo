@@ -9,7 +9,6 @@ paired active state and explicit target ownership, including failed preparation.
 from __future__ import annotations
 
 import builtins
-import json
 from pathlib import Path
 
 import pytest
@@ -21,52 +20,14 @@ from virgo.harness.extensions import ExtensionAPI
 from virgo.harness.store import SessionStore
 
 from tests.support.harness import calls
+from tests.support.persistence import fail_session_write
 
 
 @pytest.mark.parametrize("failure", ["open", "write", "partial", "close", "serialize"])
 def test_failed_save_stops_requests_and_keeps_history(make_session, monkeypatch, failure):
     s = make_session(faux.reply("must not run"), persist=True)
-    original = builtins.open
-    dumps = json.dumps
     target = s.store.path
-
-    class BrokenFile:
-        def __enter__(self):
-            self.file = original(target, "a+b")
-            return self
-
-        def __getattr__(self, name):
-            return getattr(self.file, name)
-
-        def write(self, text):
-            if failure == "partial":
-                self.file.write(text[:10])
-            elif failure == "close":
-                return self.file.write(text)
-            raise OSError("disk unavailable")
-
-        def __exit__(self, *args):
-            self.file.close()
-            if failure == "close":
-                raise OSError("flush unavailable")
-
-    def open_file(path, *args, **kwargs):
-        if Path(path) == target and args[0] == "a+b":
-            if failure == "open":
-                raise OSError("disk unavailable")
-            return BrokenFile()
-        return original(path, *args, **kwargs)
-
-    def serialize(obj, *args, **kwargs):
-        if isinstance(obj, dict) and obj.get("kind") == "transcript_run_start":
-            raise ValueError("serialization unavailable")
-        return dumps(obj, *args, **kwargs)
-
-    with monkeypatch.context() as patch:
-        if failure == "serialize":
-            patch.setattr(json, "dumps", serialize)
-        else:
-            patch.setattr(builtins, "open", open_file)
+    with fail_session_write(monkeypatch, target, failure=failure):
         s.prompt("keep this input")
     saved = target.read_bytes() if target.exists() else b""
     s.prompt("keep the next input")

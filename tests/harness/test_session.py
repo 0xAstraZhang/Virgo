@@ -38,7 +38,14 @@ from virgo.harness.settings import Paths
 from virgo.harness.store import SessionStore, _locked_file
 
 from tests.support import REPO_ROOT
-from tests.support.harness import TORN_MESSAGE, RecordingUI, calls, write_legacy_session
+from tests.support.harness import (
+    TORN_MESSAGE,
+    RecordingUI,
+    calls,
+    tool_results,
+    write_legacy_session,
+    write_session_records,
+)
 from tests.support.http import bypass_proxies, fake_api
 from tests.support.sdk_streams import text_reply
 from tests.support.shell import selected
@@ -322,18 +329,11 @@ def test_session_numbers_outside_the_list_are_rejected(make_session, project, mo
 
 def test_moved_version_one_session_resumes(make_session, project, tmp_path):
     previous = tmp_path / "previous-project" / "saved.jsonl"
-    previous.parent.mkdir()
-    records = [
-        {"type": "session", "version": 1, "id": "previous", "cwd": str(previous.parent)},
-        {
-            "type": "message",
-            "id": "u1",
-            "parent_id": None,
-            "message": {"role": "user", "content": "remember the earlier task"},
-        },
-    ]
-    original = "".join(json.dumps(row) + "\n" for row in records)
-    previous.write_text(original)
+    original = write_session_records(
+        previous, previous.parent,
+        {"type": "message", "id": "u1", "parent_id": None, "message": {"role": "user", "content": "remember the earlier task"}},
+        id="previous",
+    )
     sessions = Paths(project).sessions
     sessions.mkdir(parents=True)
     migrated = sessions / previous.name
@@ -388,14 +388,13 @@ def test_commands_and_templates(make_session, project):
     (project / ".virgo" / "prompts" / "fix.md").write_text(
         "---\ndescription: fix an issue\n---\nFix issue $1 in ${2:-main}. $@"
     )
-    ui = RecordingUI()
-    s = make_session(faux.reply("ok"), ui=ui)
+    s = make_session(faux.reply("ok"))
     s.prompt("/help")
-    assert "/fix" in ui.text and "/compact" in ui.text
+    assert "/fix" in s.ui.text and "/compact" in s.ui.text
     s.prompt("/fix 42")
     assert calls()[0]["messages"][0]["content"] == "Fix issue 42 in main. 42"
     s.prompt("/nope")
-    assert "Unknown command" in ui.text
+    assert "Unknown command" in s.ui.text
 
 
 def test_command_hooks(make_session, python_command):
@@ -417,7 +416,7 @@ def test_command_hooks(make_session, python_command):
         faux.reply("ok"),
     )
     s.prompt("go")
-    r = [m for m in s.main.messages if isinstance(m, ToolResultMessage)]
+    r = tool_results(s)
     assert r[0].is_error and "no forbidden commands" in r[0].text()
     assert r[1].text() == "fine"
 
@@ -441,10 +440,9 @@ def test_user_extension_registers_tool_and_hook(make_session, project):
 
 
 def test_notify_wakes_idle_session(make_session):
-    ui = RecordingUI()
-    s = make_session(faux.reply("handled notification"), ui=ui)
+    s = make_session(faux.reply("handled notification"))
     s.notify("background thing done", source="jobs")
-    assert ui.woken.is_set() and len(s.wakeups) == 1
+    assert s.ui.woken.is_set() and len(s.wakeups) == 1
     assert s.run_pending()
     first = calls()[0]["messages"][0]
     assert '<notification source="jobs">' in first["content"][0]["text"]
@@ -452,14 +450,13 @@ def test_notify_wakes_idle_session(make_session):
 
 def test_examples_directory_loads(make_session):
     examples = REPO_ROOT / "examples" / "project"
-    ui = RecordingUI()
-    s = make_session(faux.reply("ok"), cwd=examples, ui=ui)
+    s = make_session(faux.reply("ok"), cwd=examples)
     assert "stats" in s.commands.names() and "inspect" in s.templates
     assert "code-review" in s.services["skills"]
     s.prompt("hi")
     system = calls()[0]["system"]
     assert "code-review" in system and "<agent_types>" not in system and "workflows" not in s.services
-    assert not [line for line in ui.lines if "failed" in line]
+    assert not [line for line in s.ui.lines if "failed" in line]
 
 
 def test_loop_notices_are_not_recorded_as_model_calls(make_session):
@@ -486,9 +483,6 @@ def test_post_tool_hook_feedback_keeps_image_results(make_session, project, pyth
 
 
 def test_post_tool_hook_feedback_keeps_terminate(make_session, python_command):
-    from virgo.agent.types import AgentTool
-    from virgo.ai.providers.faux import CALLS
-
     command = python_command("import sys; print('noted', file=sys.stderr); sys.exit(2)")
     hook = {"matcher": "finish", "command": command}
     session = make_session(faux.reply(tools=[("finish", {})]), settings={"hooks": {"PostToolUse": [hook]}})
@@ -504,7 +498,7 @@ def test_post_tool_hook_feedback_keeps_terminate(make_session, python_command):
     session.prompt("wrap up")
     result = next(m for m in session.main.messages if isinstance(m, ToolResultMessage))
     assert result.text().endswith("\n\n[hook feedback] noted")
-    assert len(CALLS["test"]) == 1  # terminate survived the hook: no follow-up model call
+    assert len(calls()) == 1  # terminate survived the hook: no follow-up model call
 
 
 def test_reopening_legacy_session_with_search_started_succeeds(make_session, project):
@@ -514,17 +508,12 @@ def test_reopening_legacy_session_with_search_started_succeeds(make_session, pro
     path = session.store.path
     assert path is not None
     # Simulate pre-refactor JSONL history where every assistant record contained `search_started`.
-    rewritten = []
-    assistant_index = 0
-    for line in path.read_text(encoding="utf-8").splitlines():
-        record = json.loads(line)
-        if record.get("type") == "message" and record["message"].get("role") == "assistant":
-            record["message"]["search_started"] = assistant_index == 1
-            if assistant_index == 1:
-                record["message"].pop("native_started", None)
-            assistant_index += 1
-        rewritten.append(json.dumps(record))
-    path.write_text("\n".join(rewritten) + "\n", encoding="utf-8")
+    records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    first, second = [r["message"] for r in records if r["type"] == "message" and r["message"]["role"] == "assistant"]
+    first["search_started"] = False
+    second["search_started"] = True
+    second.pop("native_started", None)
+    path.write_text("\n".join(json.dumps(row) for row in records) + "\n", encoding="utf-8")
 
     restored = SessionStore.load(path)
     messages, _ = restored.build_context()

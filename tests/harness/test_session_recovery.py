@@ -70,7 +70,7 @@ def test_late_background_save_failure_cannot_be_bypassed(make_session, monkeypat
 def test_sessions_command_reopens_unsaved_history(make_session, monkeypatch, partial):
     s = make_session(faux.reply("unsaved answer"), persist=True)
     original, path = s.main, s.store.path
-    with fail_session_write(monkeypatch, path, partial=partial,
+    with fail_session_write(monkeypatch, path, failure="partial" if partial else "write",
                             containing="unsaved answer" if partial else ""):
         s.prompt("unsaved question")
     saved = path.read_bytes()
@@ -114,7 +114,7 @@ def test_trash_removes_retained_session_from_recovery(make_session, monkeypatch,
     s = make_session(faux.reply("saved answer"), persist=True)
     s.prompt("saved question")
     path = s.store.path
-    with fail_session_write(monkeypatch, path, partial=True):
+    with fail_session_write(monkeypatch, path, failure="partial"):
         s.prompt("unsaved question")
     s.prompt("/new")
     s.trash_session(path)
