@@ -49,8 +49,23 @@ def make_session(make_session):
     return ready
 
 
-def test_catalog_only_offers_authenticated_or_explicit_local_models(make_session, monkeypatch):
+@pytest.fixture
+def deepseek_key(monkeypatch):
     monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+
+
+@pytest.fixture
+def make_picker_session(make_session):
+    def create(answer=None, **options):
+        return make_session(ui=PickerUI(answer), **options)
+    return create
+
+
+def offered_specs(session):
+    return {item.spec for item in model_choices(session)}
+
+
+def test_catalog_only_offers_authenticated_or_explicit_local_models(make_session, deepseek_key):
     session = make_session(
         settings={
             "model": "deepseek/deepseek-flash",
@@ -76,8 +91,7 @@ def test_catalog_only_offers_authenticated_or_explicit_local_models(make_session
     assert "local/broken" not in by_spec
 
 
-def test_release_order_is_newest_first_and_preserves_server_order_without_dates(make_session, monkeypatch, provider_catalogs):
-    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+def test_release_order_is_newest_first_and_preserves_server_order_without_dates(make_session, deepseek_key, provider_catalogs):
     provider_catalogs["deepseek"] = [
         CatalogModel("a-old", released_at=100),
         CatalogModel("z-new", released_at=300),
@@ -95,12 +109,11 @@ def test_release_order_is_newest_first_and_preserves_server_order_without_dates(
     assert session.model.spec == "deepseek/current"
 
 
-def test_catalog_uses_live_ids_instead_of_current_or_configured_models(make_session, monkeypatch, provider_catalogs):
-    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+def test_catalog_uses_live_ids_instead_of_current_or_configured_models(make_session, deepseek_key, provider_catalogs):
     provider_catalogs["deepseek"] = [CatalogModel("brand-new-model")]
     session = make_session(settings={"providers": {"deepseek": {"models": {"allowed": {}}}}})
     session.set_model("deepseek/unlisted")
-    choices = {model.spec for model in model_choices(session)}
+    choices = offered_specs(session)
     assert "deepseek/brand-new-model" in choices
     assert "deepseek/allowed" not in choices
     assert "deepseek/unlisted" not in choices
@@ -116,27 +129,27 @@ def test_catalog_prechecks_saved_login_endpoint_expiry_and_metadata(make_session
     }
     session.remember_model_metadata(session.resolve("openai-codex/_catalog"), [CatalogModel("gpt-6.1-terra")])
     session.auth.set("openai-codex", credential)
-    assert "openai-codex/gpt-6.1-terra" in {model.spec for model in model_choices(session)}
+    assert "openai-codex/gpt-6.1-terra" in offered_specs(session)
     for patch in (
         {"refresh": ""},
         {"accountId": ""},
         {"connection": {"api": "openai-codex", "baseUrl": "https://other.example"}},
     ):
         session.auth.set("openai-codex", {**credential, **patch})
-        assert "openai-codex/gpt-6.1-terra" not in {model.spec for model in model_choices(session)}
+        assert "openai-codex/gpt-6.1-terra" not in offered_specs(session)
     session.auth.set("openai-codex", {**credential, "refresh": "", "expires": time.time() + 3600})
-    assert "openai-codex/gpt-6.1-terra" in {model.spec for model in model_choices(session)}
+    assert "openai-codex/gpt-6.1-terra" in offered_specs(session)
 
 
-def test_catalog_refreshes_on_restart_and_keeps_cache_after_failure(make_session, monkeypatch, provider_catalogs):
-    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
-    session = make_session(settings={"providers": {"deepseek": {"models": {"new-model": {"contextWindow": 123456}}}}})
-    first = {item.spec for item in model_choices(session)}
+def test_catalog_refreshes_on_restart_and_keeps_cache_after_failure(make_session, deepseek_key, monkeypatch, provider_catalogs):
+    settings = {"providers": {"deepseek": {"models": {"new-model": {"contextWindow": 123456}}}}}
+    session = make_session(settings=settings)
+    first = offered_specs(session)
     assert "deepseek/deepseek-flash" in first
     provider_catalogs["deepseek"] = [CatalogModel("new-model", {"context_window": 234567, "reasoning": True})]
-    assert {item.spec for item in model_choices(session)} == first
-    session = make_session(settings={"providers": {"deepseek": {"models": {"new-model": {"contextWindow": 123456}}}}})
-    second = {item.spec for item in model_choices(session)}
+    assert offered_specs(session) == first
+    session = make_session(settings=settings)
+    second = offered_specs(session)
     assert "deepseek/new-model" in second and "deepseek/deepseek-flash" not in second
     resolved = session.resolve("deepseek/new-model")
     assert resolved.context_window == 123456 and resolved.reasoning
@@ -145,15 +158,14 @@ def test_catalog_refreshes_on_restart_and_keeps_cache_after_failure(make_session
         raise CatalogError("Model directory returned HTTP 503.")
 
     monkeypatch.setattr("virgo.harness.preferences.fetch_model_catalog", fail)
-    session = make_session(settings={"providers": {"deepseek": {"models": {"new-model": {"contextWindow": 123456}}}}})
-    assert "deepseek/new-model" in {item.spec for item in model_choices(session)}
+    session = make_session(settings=settings)
+    assert "deepseek/new-model" in offered_specs(session)
     assert session.resolve("deepseek/new-model").context_window == 123456
     assert session.discovered_models["deepseek/new-model"]["context_window"] == 234567
     assert "HTTP 503" in session.ui.text
 
 
-def test_one_provider_failure_does_not_hide_another_live_directory(make_session, monkeypatch):
-    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+def test_one_provider_failure_does_not_hide_another_live_directory(make_session, deepseek_key, monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
 
     def fetch(model, signal=None):
@@ -163,21 +175,19 @@ def test_one_provider_failure_does_not_hide_another_live_directory(make_session,
 
     monkeypatch.setattr("virgo.harness.preferences.fetch_model_catalog", fetch)
     session = make_session()
-    offered = {item.spec for item in model_choices(session)}
+    offered = offered_specs(session)
     assert "openai/live-chat" in offered
     assert not any(spec.startswith("deepseek/") for spec in offered)
 
 
-def test_empty_live_directory_explains_missing_provider(make_session, monkeypatch, provider_catalogs):
-    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+def test_empty_live_directory_explains_missing_provider(make_session, deepseek_key, provider_catalogs):
     provider_catalogs["deepseek"] = []
     session = make_session()
     assert not any(item.spec.startswith("deepseek/") for item in model_choices(session))
     assert "DeepSeek: the live directory returned no selectable models." in session.ui.text
 
 
-def test_invalid_saved_key_does_not_fall_back_to_environment(make_session, monkeypatch):
-    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+def test_invalid_saved_key_does_not_fall_back_to_environment(make_session, deepseek_key):
     session = make_session()
     session.auth.set("deepseek", {"type": "api_key", "key": ""})
     assert not any(model.spec.startswith("deepseek/") for model in model_choices(session))
@@ -200,7 +210,7 @@ def test_catalog_rejects_unsupported_api_and_missing_custom_endpoint(make_sessio
     session.auth.set("openai-codex", {
         "type": "oauth", "access": "test-access", "expires": time.time() + 3600, "accountId": "test-account",
     })
-    assert {model.spec for model in model_choices(session)} == {"faux/test"}
+    assert offered_specs(session) == {"faux/test"}
 
 
 @pytest.mark.parametrize("config", [
@@ -213,23 +223,21 @@ def test_account_catalog_requires_credentials_the_transport_can_use(make_session
     assert not any(model.spec.startswith("openai-codex/") for model in model_choices(session))
 
 
-def test_unavailable_current_model_offers_login_and_effort_remains_editable(make_session):
-    ui = PickerUI()
-    session = make_session(ui=ui)
+def test_unavailable_current_model_offers_login_and_effort_remains_editable(make_picker_session):
+    session = make_picker_session()
     session.set_model("anthropic/claude-opus-5-5")
     session.small_model = session.model
     session.prompt("/model")
-    assert not ui.requests and "/login" in ui.lines[-1]
-    ui.answer = PreferenceChoice(session.model.spec, "high", False)
+    assert not session.ui.requests and "/login" in session.ui.lines[-1]
+    session.ui.answer = PreferenceChoice(session.model.spec, "high", False)
     session.prompt("/effort")
     assert session.effort == "high"
 
 
 @pytest.mark.parametrize("both_cached", [False, True], ids=["partial-cache", "warm-cache"])
-def test_model_picker_during_two_provider_refresh(make_session, monkeypatch, both_cached):
-    ui = PickerUI()
+def test_model_picker_during_two_provider_refresh(make_picker_session, monkeypatch, both_cached):
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
-    session = make_session(ui=ui)
+    session = make_picker_session()
     monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
     connection = session.resolve("deepseek/_catalog")
     if both_cached:
@@ -246,16 +254,15 @@ def test_model_picker_during_two_provider_refresh(make_session, monkeypatch, bot
 
     monkeypatch.setattr(refresh, "wait", wait)
     configure_preference(session, "model")
-    offered = {model.spec for model in ui.requests[0].models}
+    offered = {model.spec for model in session.ui.requests[0].models}
     assert "openai/chat" in offered
     assert ("deepseek/cached" if both_cached else "deepseek/fresh") in offered
     assert refresh.is_set() == (not both_cached)
 
 
 @pytest.mark.parametrize("publish", [True, False], ids=["catalog-ready", "deadline"])
-def test_empty_picker_waits_in_bounded_slices_then_reads_catalog(make_session, monkeypatch, publish):
-    ui = PickerUI()
-    session = make_session(ui=ui)
+def test_empty_picker_waits_in_bounded_slices_then_reads_catalog(make_picker_session, monkeypatch, publish):
+    session = make_picker_session()
     session.set_model("deepseek-chat")
     session.small_model = session.model
     monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
@@ -279,35 +286,33 @@ def test_empty_picker_waits_in_bounded_slices_then_reads_catalog(make_session, m
     configure_preference(session, "model")
     if publish:
         assert elapsed == pytest.approx(0.1)
-        assert [model.spec for model in ui.requests[0].models] == ["deepseek/deepseek-reasoner"]
+        assert [model.spec for model in session.ui.requests[0].models] == ["deepseek/deepseek-reasoner"]
     else:
         assert elapsed == pytest.approx(5.0)
-        assert not ui.requests and "/login" in ui.lines[-1]
+        assert not session.ui.requests and "/login" in session.ui.lines[-1]
         assert not session.models.stop_event.is_set()
 
 
 @pytest.mark.parametrize("kind", ["model", "effort"])
-def test_cancelling_picker_preserves_session_settings_and_history(make_session, kind):
-    ui = PickerUI()
-    session = make_session(ui=ui)
+def test_cancelling_picker_preserves_session_settings_and_history(make_picker_session, kind):
+    session = make_picker_session()
     settings_before = copy.deepcopy(session.settings.data)
     branch_before = copy.deepcopy(session.store.branch())
     session.prompt(f"/{kind}")
-    assert ui.requests[0].kind == kind
-    assert ui.requests[0].model == "faux/test"
+    assert session.ui.requests[0].kind == kind
+    assert session.ui.requests[0].model == "faux/test"
     assert session.model.spec == "faux/test"
     assert session.effort is None
     assert session.settings.data == settings_before
     assert session.store.branch() == branch_before
     assert not (session.paths.user / "settings.json").exists()
-    assert ui.lines[-1].startswith(f"Kept {kind} as ")
+    assert session.ui.lines[-1].startswith(f"Kept {kind} as ")
     assert not faux.CALLS["test"]
 
 
-def test_model_session_choice_keeps_defaults_and_custom_provider(make_session):
-    ui = PickerUI(PreferenceChoice("local/custom", "high", False))
-    session = make_session(
-        ui=ui,
+def test_model_session_choice_keeps_defaults_and_custom_provider(make_picker_session):
+    session = make_picker_session(
+        PreferenceChoice("local/custom", "high", False),
         settings={"providers": {"local": {"api": "openai", "baseUrl": "http://localhost:8000/v1", "models": {"custom": {"contextWindow": 64000}}}}},
     )
     settings_before = copy.deepcopy(session.settings.data)
@@ -319,13 +324,11 @@ def test_model_session_choice_keeps_defaults_and_custom_provider(make_session):
     assert session.settings.data == settings_before
     assert not (session.paths.user / "settings.json").exists()
     assert not session.main.messages
-    assert "this session only" in ui.lines[-1]
+    assert "this session only" in session.ui.lines[-1]
 
 
-def test_saved_model_choice_preserves_other_settings_and_applies_to_future_sessions(make_session, monkeypatch):
-    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
-    ui = PickerUI(PreferenceChoice("deepseek/deepseek-flash", "max", True))
-    session = make_session(ui=ui)
+def test_saved_model_choice_preserves_other_settings_and_applies_to_future_sessions(make_picker_session, deepseek_key):
+    session = make_picker_session(PreferenceChoice("deepseek/deepseek-flash", "max", True))
     session.settings.save_user({"workMode": "plan", "permissions": {"approval": "never"}, "custom": {"keep": True}})
     session.prompt("/model")
     data = json.loads((session.paths.user / "settings.json").read_text())
@@ -341,14 +344,13 @@ def test_saved_model_choice_preserves_other_settings_and_applies_to_future_sessi
     assert loaded.get("model") == session.model.spec == "deepseek/deepseek-flash"
     assert session.small_model is session.model
     assert loaded.get("effort") == session.effort == "max"
-    assert "saved as default" in ui.lines[-1]
+    assert "saved as default" in session.ui.lines[-1]
     assert not session.main.messages
 
 
 @pytest.mark.parametrize("persist", [False, True])
-def test_effort_choice_only_changes_effort(make_session, persist):
-    ui = PickerUI(PreferenceChoice("faux/test", "xhigh", persist))
-    session = make_session(ui=ui)
+def test_effort_choice_only_changes_effort(make_picker_session, persist):
+    session = make_picker_session(PreferenceChoice("faux/test", "xhigh", persist))
     original_model = session.model
     session.prompt("/effort")
     assert session.effort == "xhigh"
@@ -370,8 +372,8 @@ def test_effort_choice_only_changes_effort(make_session, persist):
         ("effort", PreferenceChoice("deepseek/deepseek-flash", "high", True)),
     ],
 )
-def test_invalid_picker_choice_cannot_change_settings(make_session, kind, choice):
-    session = make_session(ui=PickerUI(choice))
+def test_invalid_picker_choice_cannot_change_settings(make_picker_session, kind, choice):
+    session = make_picker_session(choice)
     with pytest.raises(ValueError):
         configure_preference(session, kind)
     assert session.model.spec == "faux/test"
@@ -379,9 +381,8 @@ def test_invalid_picker_choice_cannot_change_settings(make_session, kind, choice
     assert not (session.paths.user / "settings.json").exists()
 
 
-def test_failed_default_write_leaves_runtime_unchanged(make_session, monkeypatch):
-    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
-    session = make_session(ui=PickerUI(PreferenceChoice("deepseek/deepseek-flash", "high", True)))
+def test_failed_default_write_leaves_runtime_unchanged(make_picker_session, deepseek_key, monkeypatch):
+    session = make_picker_session(PreferenceChoice("deepseek/deepseek-flash", "high", True))
 
     def fail(_patch):
         raise OSError("read-only settings")
@@ -393,37 +394,33 @@ def test_failed_default_write_leaves_runtime_unchanged(make_session, monkeypatch
     assert session.effort is None
 
 
-def test_explicit_arguments_and_nonpicker_clients_keep_command_behavior(make_session):
-    ui = PickerUI()
-    session = make_session(ui=ui)
+def test_explicit_arguments_and_nonpicker_clients_keep_command_behavior(make_picker_session):
+    session = make_picker_session()
     session.prompt("/model faux/other")
     session.prompt("/effort high")
     assert session.model.spec == "faux/other"
     assert session.effort == "high"
-    assert not ui.requests
+    assert not session.ui.requests
     assert not (session.paths.user / "settings.json").exists()
-    ui.supports_preferences = False
+    session.ui.supports_preferences = False
     session.prompt("/model")
     session.prompt("/effort")
-    assert not ui.requests
-    assert ui.lines[-1] == "effort: high→off"
-    assert ui.lines[-2].startswith("model: faux/other")
+    assert not session.ui.requests
+    assert session.ui.lines[-1] == "effort: high→off"
+    assert session.ui.lines[-2].startswith("model: faux/other")
 
 
-def test_picker_normalizes_unknown_effort_without_changing_cancelled_session(make_session):
-    ui = PickerUI()
-    session = make_session(ui=ui, settings={"effort": "future-level"})
+def test_picker_normalizes_unknown_effort_without_changing_cancelled_session(make_picker_session):
+    session = make_picker_session(settings={"effort": "future-level"})
     session.prompt("/effort")
-    assert ui.requests[0].effort == "high"
-    assert ui.requests[0].model == "faux/test"
+    assert session.ui.requests[0].effort == "high"
+    assert session.ui.requests[0].model == "faux/test"
     assert session.effort == "future-level"
 
 
 @pytest.mark.parametrize("kind", ["model", "effort"])
-def test_picker_rejects_effort_not_offered_by_selected_model(make_session, monkeypatch, kind):
-    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
-    ui = PickerUI(PreferenceChoice("deepseek/deepseek-flash", "medium", True))
-    session = make_session(ui=ui, settings={"effort": "medium"})
+def test_picker_rejects_effort_not_offered_by_selected_model(make_picker_session, deepseek_key, kind):
+    session = make_picker_session(PreferenceChoice("deepseek/deepseek-flash", "medium", True), settings={"effort": "medium"})
     if kind == "effort":
         session.set_model("deepseek/deepseek-flash")
     original = session.model
@@ -459,16 +456,14 @@ def test_effort_argument_validates_and_accepts_catalog_levels(make_session):
     assert session.effort == "none"
 
 
-def test_explicitly_empty_effort_map_allows_model_selection_only(make_session, monkeypatch):
-    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
-    ui = PickerUI()
-    session = make_session(ui=ui, settings={"providers": {"deepseek": {"reasoningEffortMap": {}}}})
-    ui.answer = PreferenceChoice("deepseek/deepseek-flash", "high", False)
+def test_explicitly_empty_effort_map_allows_model_selection_only(make_picker_session, deepseek_key):
+    session = make_picker_session(settings={"providers": {"deepseek": {"reasoningEffortMap": {}}}})
+    session.ui.answer = PreferenceChoice("deepseek/deepseek-flash", "high", False)
     with pytest.raises(ValueError):
         configure_preference(session, "model")
-    ui.answer = PreferenceChoice("deepseek/deepseek-flash", session.effort, False)
+    session.ui.answer = PreferenceChoice("deepseek/deepseek-flash", session.effort, False)
     configure_preference(session, "model")
     assert session.model.spec == "deepseek/deepseek-flash"
-    ui.requests.clear()
+    session.ui.requests.clear()
     configure_preference(session, "effort")
-    assert not ui.requests and session.effort is None
+    assert not session.ui.requests and session.effort is None
