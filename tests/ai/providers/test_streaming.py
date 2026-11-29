@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+from functools import partial
 
 import pytest
 
@@ -20,8 +21,9 @@ from virgo.ai.types import (
 )
 from virgo.ai.validate import INVALID_ARGUMENTS
 
-from tests.support.anthropic import ANTHROPIC_EVENTS
+from tests.support.anthropic import ANTHROPIC_EVENTS, block_events
 from tests.support.http import sse
+from tests.support.sdk_streams import chat_chunk
 
 
 def test_anthropic_streaming_roundtrip(server, monkeypatch):
@@ -69,7 +71,7 @@ def test_anthropic_http_errors_are_classified(server, monkeypatch):
     assert msg.stop_reason == "error" and msg.error_kind == "overflow"
 
 
-OPENAI_CHUNK = {"id": "c1", "object": "chat.completion.chunk", "created": 1, "model": "gpt-5"}
+openai_chunk = partial(chat_chunk, model="gpt-5", chunk_id="c1")
 
 
 @pytest.mark.parametrize(("api", "field", "expected"), [
@@ -126,8 +128,7 @@ def test_stream_dropped_mid_response_is_retryable(server, monkeypatch, provider)
         server["body"] = sse(ANTHROPIC_EVENTS[:7], named=True)
         model = ai.resolve_model("anthropic/claude-opus-5-5")
     else:
-        delta = {"index": 0, "delta": {"role": "assistant", "content": "Hel"}, "finish_reason": None}
-        server["body"] = f"data: {json.dumps({**OPENAI_CHUNK, 'choices': [delta]})}\n\n".encode()
+        server["body"] = sse([openai_chunk({"role": "assistant", "content": "Hel"})], done=False)
         model = ai.resolve_model("openai/gpt-5")
     model.base_url = server["url"]
     msg = ai.stream(model, Context("", [UserMessage("x")]), StreamOptions()).result()
@@ -203,9 +204,7 @@ def test_non_object_tool_arguments_are_marked_invalid(server, monkeypatch, provi
     if provider == "anthropic":
         events = [
             ANTHROPIC_EVENTS[0],
-            {**ANTHROPIC_EVENTS[8], "index": 0},
-            {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": arguments}},
-            {"type": "content_block_stop", "index": 0},
+            *block_events(0, ANTHROPIC_EVENTS[8]["content_block"], {"type": "input_json_delta", "partial_json": arguments}),
             *ANTHROPIC_EVENTS[-2:],
         ]
         server["body"] = sse(events, named=True)
@@ -213,8 +212,8 @@ def test_non_object_tool_arguments_are_marked_invalid(server, monkeypatch, provi
     else:
         call = {"index": 0, "id": "call_1", "type": "function", "function": {"name": "read", "arguments": arguments}}
         chunks = [
-            {**OPENAI_CHUNK, "choices": [{"index": 0, "delta": {"tool_calls": [call]}, "finish_reason": None}]},
-            {**OPENAI_CHUNK, "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+            openai_chunk({"tool_calls": [call]}),
+            openai_chunk({}, finish="tool_calls"),
         ]
         server["body"] = sse(chunks, named=False)
         model = ai.resolve_model("openai/gpt-5")
@@ -227,46 +226,14 @@ def test_non_object_tool_arguments_are_marked_invalid(server, monkeypatch, provi
 
 def test_openai_streaming_roundtrip(server, monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
-    base = {"id": "c1", "object": "chat.completion.chunk", "created": 1, "model": "gpt-5"}
+    call = {"index": 0, "id": "call_1", "type": "function", "function": {"name": "read", "arguments": '{"pa'}}
     chunks = [
-        {
-            **base,
-            "choices": [
-                {"index": 0, "delta": {"role": "assistant", "content": "Hel"}, "finish_reason": None}
-            ],
-        },
-        {**base, "choices": [{"index": 0, "delta": {"content": "lo"}, "finish_reason": None}]},
-        {
-            **base,
-            "choices": [
-                {
-                    "index": 0,
-                    "delta": {
-                        "tool_calls": [
-                            {
-                                "index": 0,
-                                "id": "call_1",
-                                "type": "function",
-                                "function": {"name": "read", "arguments": '{"pa'},
-                            }
-                        ]
-                    },
-                    "finish_reason": None,
-                }
-            ],
-        },
-        {
-            **base,
-            "choices": [
-                {
-                    "index": 0,
-                    "delta": {"tool_calls": [{"index": 0, "function": {"arguments": 'th": "a"}'}}]},
-                    "finish_reason": None,
-                }
-            ],
-        },
-        {**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
-        {**base, "choices": [], "usage": {"prompt_tokens": 9, "completion_tokens": 4, "total_tokens": 13}},
+        openai_chunk({"role": "assistant", "content": "Hel"}),
+        openai_chunk({"content": "lo"}),
+        openai_chunk({"tool_calls": [call]}),
+        openai_chunk({"tool_calls": [{"index": 0, "function": {"arguments": 'th": "a"}'}}]}),
+        openai_chunk({}, finish="tool_calls"),
+        openai_chunk(usage={"prompt_tokens": 9, "completion_tokens": 4, "total_tokens": 13}),
     ]
     server["body"] = sse(chunks, named=False)
     model = ai.resolve_model("openai/gpt-5")
@@ -291,10 +258,8 @@ def test_openai_streaming_roundtrip(server, monkeypatch):
 def test_openai_compatible_cache_usage(server, monkeypatch, cache_fields, expected_cached):
     monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
     chunks = [
-        {**OPENAI_CHUNK, "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": "stop"}]},
-        {**OPENAI_CHUNK, "choices": [], "usage": {
-            "prompt_tokens": 100, "completion_tokens": 4, "total_tokens": 104, **cache_fields,
-        }},
+        openai_chunk({"content": "ok"}, finish="stop"),
+        openai_chunk(usage={"prompt_tokens": 100, "completion_tokens": 4, "total_tokens": 104, **cache_fields}),
     ]
     server["body"] = sse(chunks, named=False)
     model = ai.resolve_model("deepseek/deepseek-flash")

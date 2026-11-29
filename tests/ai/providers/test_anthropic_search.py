@@ -10,7 +10,7 @@ import pytest
 from virgo.ai.providers import anthropic as anth
 from virgo.ai.types import Context, Model, RawContent, StreamOptions, TextContent, ToolSpec, UserMessage
 
-from tests.support.anthropic import ANTHROPIC_EVENTS
+from tests.support.anthropic import ANTHROPIC_EVENTS, block_events
 from tests.support.http import sse
 
 SEARCH = {"type": "web_search_20250305", "name": "web_search", "max_uses": 5}
@@ -45,23 +45,13 @@ def context(*, search=True):
 def search_events(*, stop="end_turn", result=None):
     return [
         ANTHROPIC_EVENTS[0],
-        {"type": "content_block_start", "index": 0,
-         "content_block": {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {}}},
-        {"type": "content_block_delta", "index": 0,
-         "delta": {"type": "input_json_delta", "partial_json": '{"query":"today'}},
-        {"type": "content_block_delta", "index": 0,
-         "delta": {"type": "input_json_delta", "partial_json": ' release"}'}},
-        {"type": "content_block_stop", "index": 0},
-        {"type": "content_block_start", "index": 1,
-         "content_block": SEARCH_RESULT if result is None else result},
-        {"type": "content_block_stop", "index": 1},
-        {"type": "content_block_start", "index": 2,
-         "content_block": {"type": "text", "text": "Released ", "citations": [CITATION]}},
-        {"type": "content_block_delta", "index": 2,
-         "delta": {"type": "text_delta", "text": "today."}},
-        {"type": "content_block_delta", "index": 2,
-         "delta": {"type": "citations_delta", "citation": {**CITATION, "url": "https://example.com/details"}}},
-        {"type": "content_block_stop", "index": 2},
+        *block_events(0, {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {}},
+                      {"type": "input_json_delta", "partial_json": '{"query":"today'},
+                      {"type": "input_json_delta", "partial_json": ' release"}'}),
+        *block_events(1, SEARCH_RESULT if result is None else result),
+        *block_events(2, {"type": "text", "text": "Released ", "citations": [CITATION]},
+                      {"type": "text_delta", "text": "today."},
+                      {"type": "citations_delta", "citation": {**CITATION, "url": "https://example.com/details"}}),
         {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": None},
          "usage": {"output_tokens": 20}},
         {"type": "message_stop"},

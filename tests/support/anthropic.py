@@ -1,5 +1,14 @@
 """Canned Anthropic Messages API wire data."""
 
+def block_events(index, content, *deltas):
+    """One Messages API content block, with zero or more streamed deltas."""
+    return [
+        {"type": "content_block_start", "index": index, "content_block": content},
+        *({"type": "content_block_delta", "index": index, "delta": part} for part in deltas),
+        {"type": "content_block_stop", "index": index},
+    ]
+
+
 # A complete streamed reply: signed thinking, text, then a tool call split across two deltas.
 ANTHROPIC_EVENTS = [
     {
@@ -15,37 +24,13 @@ ANTHROPIC_EVENTS = [
             "usage": {"input_tokens": 12, "output_tokens": 1, "cache_read_input_tokens": 100},
         },
     },
-    {
-        "type": "content_block_start",
-        "index": 0,
-        "content_block": {"type": "thinking", "thinking": "", "signature": ""},
-    },
-    {
-        "type": "content_block_delta",
-        "index": 0,
-        "delta": {"type": "thinking_delta", "thinking": "Let me think."},
-    },
-    {"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "sig-abc"}},
-    {"type": "content_block_stop", "index": 0},
-    {"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}},
-    {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "Reading it."}},
-    {"type": "content_block_stop", "index": 1},
-    {
-        "type": "content_block_start",
-        "index": 2,
-        "content_block": {"type": "tool_use", "id": "toolu_1", "name": "read", "input": {}},
-    },
-    {
-        "type": "content_block_delta",
-        "index": 2,
-        "delta": {"type": "input_json_delta", "partial_json": '{"path": "RE'},
-    },
-    {
-        "type": "content_block_delta",
-        "index": 2,
-        "delta": {"type": "input_json_delta", "partial_json": 'ADME.md"}'},
-    },
-    {"type": "content_block_stop", "index": 2},
+    *block_events(0, {"type": "thinking", "thinking": "", "signature": ""},
+                  {"type": "thinking_delta", "thinking": "Let me think."},
+                  {"type": "signature_delta", "signature": "sig-abc"}),
+    *block_events(1, {"type": "text", "text": ""}, {"type": "text_delta", "text": "Reading it."}),
+    *block_events(2, {"type": "tool_use", "id": "toolu_1", "name": "read", "input": {}},
+                  {"type": "input_json_delta", "partial_json": '{"path": "RE'},
+                  {"type": "input_json_delta", "partial_json": 'ADME.md"}'}),
     {
         "type": "message_delta",
         "delta": {"stop_reason": "tool_use", "stop_sequence": None},

@@ -8,6 +8,7 @@ from __future__ import annotations
 import copy
 import json
 from collections.abc import Iterable
+from io import StringIO
 
 from ..observed_usage import responses_usage
 from ..stream import EventStream, StreamEvent, aborted_event
@@ -173,7 +174,7 @@ def parse_events(events: Iterable, model: Model, out: AssistantMessage, opts: St
     """Convert SDK objects or decoded SSE dictionaries into Virgo stream events."""
     yield StreamEvent("start", out)
     slots: dict[int, int] = {}
-    buffers: dict[int, str] = {}
+    arguments: dict[int, str | StringIO] = {}
     finished: set[int] = set()
     reasoning_by_id: dict[str, ThinkingContent] = {}
     text_offsets: dict[tuple[int, int], int] = {}
@@ -234,7 +235,7 @@ def parse_events(events: Iterable, model: Model, out: AssistantMessage, opts: St
             call_id = item.get("call_id") or item.get("id") or f"call_{index}"
             item_id = item.get("id")
             block = ToolCall(f"{call_id}|{item_id}" if item_id else call_id, item.get("name", ""), {})
-            buffers[index] = item.get("arguments") or ""
+            arguments[index] = item.get("arguments") or ""
             event_kind = "toolcall_start"
         elif kind == "web_search_call":
             block, event_kind = RawContent(model.api, copy.deepcopy(item)), "native_tool_start"
@@ -277,7 +278,11 @@ def parse_events(events: Iterable, model: Model, out: AssistantMessage, opts: St
             event_kind = "native_tool_end" if item.get("type") == "web_search_call" else None
         else:
             raw = item.get("arguments")
-            block.arguments = parse_tool_arguments(raw if isinstance(raw, str) else buffers.get(index, ""))
+            if not isinstance(raw, str):
+                raw = arguments.get(index, "")
+                if isinstance(raw, StringIO):
+                    raw = raw.getvalue()
+            block.arguments = parse_tool_arguments(raw)
             block.name = item.get("name") or block.name
             event_kind = "toolcall_end"
         finished.add(index)
@@ -328,10 +333,15 @@ def parse_events(events: Iterable, model: Model, out: AssistantMessage, opts: St
             yield StreamEvent("thinking_delta", out, ci, delta)
         elif kind == "response.function_call_arguments.delta" and index in slots:
             delta = event.get("delta", "")
-            buffers[index] = buffers.get(index, "") + delta
+            buffer = arguments.get(index, "")
+            if not isinstance(buffer, StringIO):
+                arguments[index] = writer = StringIO()
+                writer.write(buffer)
+                buffer = writer
+            buffer.write(delta)
             yield StreamEvent("toolcall_delta", out, slots[index], delta)
-        elif kind == "response.function_call_arguments.done" and index in slots:
-            buffers[index] = event.get("arguments", buffers.get(index, ""))
+        elif kind == "response.function_call_arguments.done" and index in slots and "arguments" in event:
+            arguments[index] = event["arguments"]
         elif kind == "response.output_item.done":
             yield from finish(index, event["item"])
         elif kind in ("response.completed", "response.incomplete", "response.failed"):

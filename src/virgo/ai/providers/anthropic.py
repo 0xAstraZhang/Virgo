@@ -13,6 +13,8 @@ import copy
 import json
 import os
 import re
+from collections import defaultdict
+from io import StringIO
 
 from ..observed_usage import anthropic_usage
 from ..stream import EventStream, StreamEvent
@@ -243,7 +245,7 @@ def stream(model: Model, ctx: Context, opts: StreamOptions) -> EventStream:
 
 def _events(items, out: AssistantMessage):
     yield StreamEvent("start", out)
-    json_bufs: dict[int, str] = {}
+    argument_json: dict[int, StringIO] = defaultdict(StringIO)
     index_map: dict[int, int] = {}  # api block index -> out.content index
     completed = False
     reported = {}
@@ -275,13 +277,13 @@ def _events(items, out: AssistantMessage):
                 kind = "thinking_start"
             elif b.type == "tool_use":
                 out.content.append(ToolCall(b.id, b.name, b.input or {}))
-                json_bufs[ev.index] = ""
+                argument_json[ev.index] = StringIO()
                 kind = "toolcall_start"
             else:  # fallback / server blocks: echo back verbatim
                 out.content.append(RawContent("anthropic", b.model_dump(mode="json", exclude_none=True)))
                 kind = None
                 if b.type == "server_tool_use":
-                    json_bufs[ev.index] = ""
+                    argument_json[ev.index] = StringIO()
                     kind = "native_tool_start"
                     out.native_started = True
                 elif b.type in {"web_search_tool_result", "web_fetch_tool_result"}:
@@ -305,7 +307,7 @@ def _events(items, out: AssistantMessage):
             elif d.type == "signature_delta":
                 blk.signature = (blk.signature or "") + d.signature
             elif d.type == "input_json_delta":
-                json_bufs[ev.index] = json_bufs.get(ev.index, "") + d.partial_json
+                argument_json[ev.index].write(d.partial_json)
                 if isinstance(blk, ToolCall):
                     yield StreamEvent("toolcall_delta", out, i, d.partial_json)
                 elif isinstance(blk, RawContent) and blk.data.get("type") == "server_tool_use":
@@ -319,13 +321,13 @@ def _events(items, out: AssistantMessage):
             if i is None:
                 continue
             blk = out.content[i]
+            buffer = argument_json.pop(ev.index, None)
+            raw = buffer.getvalue() if buffer is not None else ""
             if isinstance(blk, ToolCall):
-                raw = json_bufs.pop(ev.index, "")
                 if raw.strip():
                     blk.arguments = parse_tool_arguments(raw)
                 yield StreamEvent("toolcall_end", out, i)
             elif isinstance(blk, RawContent) and blk.data.get("type") == "server_tool_use":
-                raw = json_bufs.pop(ev.index, "")
                 if raw.strip():
                     # Server calls belong to the API history; never turn them into client calls.
                     blk.data["input"] = json.loads(raw)

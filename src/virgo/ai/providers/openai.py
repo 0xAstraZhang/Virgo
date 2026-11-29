@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from io import StringIO
 
 from ..observed_usage import chat_usage
 from ..stream import EventStream, StreamEvent
@@ -165,7 +166,7 @@ def _events(items, out: AssistantMessage):
     yield StreamEvent("start", out)
     text_i: int | None = None
     think_i: int | None = None
-    calls: dict[int, tuple[int, str]] = {}  # openai index -> (content index, json buffer)
+    calls: dict[int, tuple[int, StringIO]] = {}  # wire index -> (content index, argument JSON)
     finish = None
     for chunk in items:
         if getattr(chunk, "usage", None):
@@ -203,21 +204,21 @@ def _events(items, out: AssistantMessage):
                 out.content.append(
                     ToolCall(tc.id or f"call_{tc.index}", (tc.function and tc.function.name) or "", {})
                 )
-                calls[tc.index] = (len(out.content) - 1, "")
+                calls[tc.index] = (len(out.content) - 1, StringIO())
                 yield StreamEvent("toolcall_start", out, calls[tc.index][0])
-            ci, buf = calls[tc.index]
+            ci, argument_json = calls[tc.index]
             if tc.function and tc.function.name and not out.content[ci].name:
                 out.content[ci].name = tc.function.name
             piece = (tc.function and tc.function.arguments) or ""
-            calls[tc.index] = (ci, buf + piece)
             if piece:
+                argument_json.write(piece)
                 yield StreamEvent("toolcall_delta", out, ci, piece)
         if ch.finish_reason:
             finish = ch.finish_reason
     if think_i is not None:
         yield StreamEvent("thinking_end", out, think_i)
-    for ci, buf in calls.values():
-        out.content[ci].arguments = parse_tool_arguments(buf)
+    for ci, argument_json in calls.values():
+        out.content[ci].arguments = parse_tool_arguments(argument_json.getvalue())
         yield StreamEvent("toolcall_end", out, ci)
     if text_i is not None:
         yield StreamEvent("text_end", out, text_i)

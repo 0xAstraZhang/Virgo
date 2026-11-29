@@ -276,3 +276,22 @@ def test_responses_reuses_connection_across_chunked_sse_tail_delay(chunked_tail_
             result = responses.stream(model(url), Context("", [UserMessage("hi")]), opts).result()
             assert result.stop_reason == "stop" and result.text() == "ok"
         assert len(peers) == 4 and len(set(peers)) == 1
+
+
+@pytest.mark.parametrize("completed_arguments", [False, True])
+def test_interleaved_argument_deltas_use_each_calls_final_value(completed_arguments):
+    calls = [{"type": "function_call", "call_id": str(i), "name": "write", "arguments": '{"body":'}
+             for i in range(2)]
+    events = [{"type": "response.output_item.added", "output_index": i, "item": call} for i, call in enumerate(calls)]
+    for i in (1, 0):
+        events.append({"type": "response.function_call_arguments.delta", "output_index": i, "delta": str(i) + "}"})
+    if completed_arguments:
+        events.append({"type": "response.function_call_arguments.done", "output_index": 1, "arguments": '{"body":8}'})
+    for i, call in enumerate(calls):
+        events.append({"type": "response.output_item.done", "output_index": i,
+                       "item": {key: value for key, value in call.items() if key != "arguments"}})
+    events.append({"type": "response.completed", "response": {"status": "completed"}})
+    out = AssistantMessage()
+    result = list(responses.parse_events(events, model(), out, StreamOptions()))
+    assert result[-1].type == "done" and out.stop_reason == "tool_use"
+    assert [call.arguments for call in out.tool_calls()] == [{"body": 0}, {"body": 8 if completed_arguments else 1}]

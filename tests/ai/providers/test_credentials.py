@@ -22,6 +22,7 @@ from virgo.ai.types import (
 
 from tests.support.anthropic import ANTHROPIC_EVENTS
 from tests.support.http import sse
+from tests.support.sdk_streams import chat_chunk
 
 
 def test_anthropic_saved_key_and_oauth_use_distinct_auth(server, monkeypatch):
@@ -63,12 +64,7 @@ def test_anthropic_saved_key_and_oauth_use_distinct_auth(server, monkeypatch):
 
 
 def _completion_body():
-    return sse(
-        [{"id": "chat-1", "object": "chat.completion.chunk", "created": 1, "model": "test", "choices": [
-            {"index": 0, "delta": {"content": "OK"}, "finish_reason": "stop"}
-        ]}],
-        named=False,
-    )
+    return sse([chat_chunk({"content": "OK"}, finish="stop")])
 
 
 def test_saved_key_rotation_and_removal_take_effect_next_call(server, monkeypatch):
