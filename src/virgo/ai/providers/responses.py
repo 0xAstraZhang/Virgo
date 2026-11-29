@@ -30,7 +30,7 @@ from ..validate import parse_tool_arguments
 from ..web import declarations, is_web_unsupported
 from ._errors import attach_error
 from ._http import ProviderError, sdk_stream
-from .openai import _client, classify_error
+from .openai import _client, classify_error, sdk_history
 from .reasoning import responses_effort
 
 
@@ -91,15 +91,12 @@ def convert_messages(messages: list, *, api: str = "openai-responses") -> list[d
                 items.pop()
             result.extend(items)
         elif isinstance(message, ToolResultMessage):
-            if any(isinstance(block, ImageContent) for block in message.content):
-                output = input_parts(message.content)
-            else:
-                output = message.text() or "(no output)"
+            parts, images = message.split_content()
             result.append(
                 {
                     "type": "function_call_output",
                     "call_id": message.tool_call_id.partition("|")[0],
-                    "output": output,
+                    "output": input_parts(message.content) if images else "\n".join(parts) or "(no output)",
                 }
             )
     return result
@@ -403,6 +400,6 @@ def stream(model: Model, ctx: Context, opts: StreamOptions) -> EventStream:
 
     return sdk_stream(
         out, opts, lambda bridge: _client(model, bridge),
-        lambda client: client.responses.create(**opts.request_params(build_params(model, ctx, opts))),
+        lambda client: client.responses.create(**sdk_history(opts.request_params(build_params(model, ctx, opts)), "input")),
         parse, on_error,
     )

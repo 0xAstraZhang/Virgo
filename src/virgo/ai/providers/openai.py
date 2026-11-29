@@ -98,12 +98,12 @@ def convert_messages(system: str, messages: list, send_reasoning: bool = False) 
                     msg["reasoning_content"] = reasoning
             out.append(msg)
         elif isinstance(m, ToolResultMessage):
-            text = m.text()
-            images = [image_part(b) for b in m.content if isinstance(b, ImageContent)]
+            parts, images = m.split_content()
+            text = "\n".join(parts)
             if images:
                 label = "Image" if len(images) == 1 else "Images"
                 attachments.append({"type": "text", "text": f"{label} from tool call {m.tool_call_id}."})
-                attachments.extend(images)
+                attachments.extend(image_part(b) for b in images)
                 text = text or "Image attached."
             out.append({"role": "tool", "tool_call_id": m.tool_call_id, "content": text or "(no output)"})
     if attachments:
@@ -152,11 +152,17 @@ def classify_error(e: Exception) -> tuple[str, str]:
     return "fatal", text
 
 
+def sdk_history(params: dict, field: str) -> dict:
+    # History already contains wire JSON. The SDK otherwise tries each item against
+    # every member of its input union. Supply the required field, then overlay its JSON.
+    return {**params, field: [], "extra_body": {field: params[field], **(params.get("extra_body") or {})}}
+
+
 def stream(model: Model, ctx: Context, opts: StreamOptions) -> EventStream:
     out = AssistantMessage(api="openai", provider=model.provider, model=model.id)
     return sdk_stream(
         out, opts, lambda bridge: _client(model, bridge),
-        lambda client: client.chat.completions.create(**opts.request_params(build_params(model, ctx, opts))),
+        lambda client: client.chat.completions.create(**sdk_history(opts.request_params(build_params(model, ctx, opts)), "messages")),
         lambda items, request: _events(items, out),
         lambda error, request: _stream_error(error, request, model, out),
     )

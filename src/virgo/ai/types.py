@@ -139,6 +139,15 @@ class ToolResultMessage:
     timestamp: float = field(default_factory=time.time)
     role: Literal["toolResult"] = "toolResult"
 
+    def split_content(self) -> tuple[list[str], list[ImageContent]]:
+        text, images = [], []
+        for block in self.content:
+            if isinstance(block, TextContent):
+                text.append(block.text)
+            elif isinstance(block, ImageContent):
+                images.append(block)
+        return text, images
+
     def text(self) -> str:
         return "\n".join(b.text for b in self.content if isinstance(b, TextContent))
 

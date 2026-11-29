@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import re
+from functools import lru_cache
 
 from .types import (
     AssistantMessage,
@@ -21,7 +22,7 @@ _ID_RE = re.compile(r"[^a-zA-Z0-9_-]")
 
 
 def normalize_tool_id(tid: str) -> str:
-    return _ID_RE.sub("_", tid)[:64] or "call"
+    return _ID_RE.sub("_", tid[:64]) or "call"
 
 
 def _foreign_tool_id(tid: str) -> str:
@@ -32,6 +33,21 @@ def _foreign_tool_id(tid: str) -> str:
     # A stable suffix also keeps the earlier request prefix fixed as history grows.
     suffix = hashlib.sha256(tid.encode()).hexdigest()[:12]
     return f"{normalized[:51]}_{suffix}"
+
+
+# Later requests replay earlier call IDs. Only retain IDs within the wire length limit.
+_recent_foreign_tool_id = lru_cache(maxsize=2048)(_foreign_tool_id)
+
+
+def _portable_document(data: dict) -> TextContent | None:
+    fetched = data.get("content")
+    if not isinstance(fetched, dict) or fetched.get("type") != "web_fetch_result":
+        return None
+    source = (fetched.get("content") or {}).get("source") or {}
+    body = source.get("data", "") if source.get("type") == "text" else "[PDF content is not portable to this provider]"
+    if len(body) > 32000:
+        body = body[:32000] + "\n[Portable content truncated]"
+    return TextContent(f"[Fetched document: {fetched.get('url', '')}]\n{body}")
 
 
 def normalize(messages: list, model: Model) -> list:
@@ -46,23 +62,21 @@ def normalize(messages: list, model: Model) -> list:
     """
     out: list = []
     open_calls: dict[str, ToolCall] = {}
+    requires_portable_ids = model.api in ("anthropic", "openai")
 
     def close_open():
         for call in open_calls.values():
-            out.append(
-                ToolResultMessage(
-                    tool_call_id=call.id,
-                    tool_name=call.name,
-                    content=[TextContent("No result provided (the call was interrupted).")],
-                    is_error=True,
-                )
-            )
+            out.append(ToolResultMessage(
+                call.id, call.name, [TextContent("No result provided (the call was interrupted).")], is_error=True,
+            ))
         open_calls.clear()
 
     for m in messages:
-        if isinstance(m, AssistantMessage):
+        if open_calls and not isinstance(m, ToolResultMessage):
             close_open()
-            if m.native_started and m.stop_reason in {"error", "aborted"}:
+        if isinstance(m, AssistantMessage):
+            interrupted = m.stop_reason in ("error", "aborted")
+            if m.native_started and interrupted:
                 from .web import add_source_links
 
                 m = copy.deepcopy(m)
@@ -72,54 +86,49 @@ def normalize(messages: list, model: Model) -> list:
             same_api = m.api == model.api
             same_provider = same_api and m.provider == model.provider
             blocks = []
-            if not same_provider:
-                for block in m.content:
-                    if isinstance(block, RawContent) and block.data.get("type") == "web_fetch_tool_result":
-                        fetched = block.data.get("content") or {}
-                        if isinstance(fetched, dict) and fetched.get("type") == "web_fetch_result":
-                            document = fetched.get("content") or {}
-                            source = document.get("source") or {}
-                            body = source.get("data", "") if source.get("type") == "text" else "[PDF content is not portable to this provider]"
-                            body = body[:32000] + ("\n[Portable content truncated]" if len(body) > 32000 else "")
-                            blocks.append(TextContent(f"[Fetched document: {fetched.get('url', '')}]\n{body}"))
-            source_calls: dict[str, ToolCall] = {}
-            result_ids = {b.data.get("tool_use_id") for b in m.content if isinstance(b, RawContent)
-                          and b.data.get("type") in {"web_search_tool_result", "web_fetch_tool_result"}}
+            documents = []
+            result_ids = {
+                b.data.get("tool_use_id") for b in m.content if isinstance(b, RawContent)
+                and b.data.get("type") in ("web_search_tool_result", "web_fetch_tool_result")
+            } if interrupted else ()
             for b in m.content:
-                if isinstance(b, TextContent) and (b.citations or b.native) and not same_provider:
-                    b = copy.copy(b)
-                    b.citations = []
-                    b.native = None
-                if isinstance(b, (ThinkingContent, RawContent)):
-                    if isinstance(b, RawContent) and b.api != model.api:
+                if isinstance(b, TextContent):
+                    if not b.text:
                         continue
-                    if (isinstance(b, RawContent) and not same_provider
-                            and b.data.get("type") in {"web_search_call", "server_tool_use", "web_search_tool_result", "web_fetch_tool_result"}):
+                    if not same_provider and (b.citations or b.native):
+                        b = copy.copy(b)
+                        b.citations = []
+                        b.native = None
+                elif isinstance(b, ToolCall):
+                    if interrupted:
                         continue
-                    if isinstance(b, RawContent) and m.stop_reason in {"error", "aborted"}:
-                        if b.data.get("type") == "web_search_call" and b.data.get("status") != "completed":
-                            continue
-                        if b.data.get("type") == "server_tool_use" and b.data.get("id") not in result_ids:
-                            continue
-                    if isinstance(b, ThinkingContent) and (not same_api or m.provider and not same_provider):
-                        continue
-                if isinstance(b, TextContent) and not b.text:
-                    continue
-                if isinstance(b, ToolCall):
                     source_id = b.id
-                    if model.api in ("anthropic", "openai") and (
-                        not same_api or m.provider != model.provider
-                    ):
-                        normalized_id = _foreign_tool_id(source_id)
-                        if normalized_id != source_id:
+                    if requires_portable_ids and not same_provider:
+                        convert = _recent_foreign_tool_id if len(source_id) <= 64 else _foreign_tool_id
+                        target_id = convert(source_id)
+                        if target_id != source_id:
                             b = copy.copy(b)
-                            b.id = normalized_id
-                    source_calls[source_id] = b
+                            b.id = target_id
+                    open_calls[source_id] = b
+                elif isinstance(b, ThinkingContent):
+                    if not same_api or (m.provider and not same_provider):
+                        continue
+                elif isinstance(b, RawContent):
+                    kind = b.data.get("type")
+                    if not same_provider and kind == "web_fetch_tool_result":
+                        if document := _portable_document(b.data):
+                            documents.append(document)
+                    if b.api != model.api or (not same_provider and kind in {
+                        "web_search_call", "server_tool_use", "web_search_tool_result", "web_fetch_tool_result",
+                    }):
+                        continue
+                    if interrupted and kind == "web_search_call" and b.data.get("status") != "completed":
+                        continue
+                    if interrupted and kind == "server_tool_use" and b.data.get("id") not in result_ids:
+                        continue
                 blocks.append(b)
-            if m.stop_reason in ("error", "aborted"):
-                # never replay tool calls from a broken turn
-                blocks = [b for b in blocks if not isinstance(b, ToolCall)]
-                source_calls.clear()
+            if documents:
+                blocks[:0] = documents
             if m.stop_reason == "aborted" and not any(
                 isinstance(b, RawContent) or (isinstance(b, TextContent) and b.text.strip()) for b in blocks
             ):
@@ -129,19 +138,15 @@ def normalize(messages: list, model: Model) -> list:
             nm = copy.copy(m)
             nm.content = blocks
             out.append(nm)
-            open_calls.update(source_calls)
-        elif isinstance(m, ToolResultMessage):
-            if m.tool_call_id not in open_calls:
+            continue
+        if isinstance(m, ToolResultMessage):
+            call = open_calls.pop(m.tool_call_id, None)
+            if call is None:
                 continue
-            call = open_calls.pop(m.tool_call_id)
-            result = _strip_images(m, model) if not model.vision else m
-            if result.tool_call_id != call.id:
-                result = copy.copy(result)
-                result.tool_call_id = call.id
-            out.append(result)
-        else:
-            close_open()
-            out.append(_strip_images(m, model) if not model.vision else m)
+            if m.tool_call_id != call.id:
+                m = copy.copy(m)
+                m.tool_call_id = call.id
+        out.append(m if model.vision else _strip_images(m, model))
     close_open()
     return out
 
@@ -164,11 +169,9 @@ def strip_thinking(messages: list) -> list:
     out = []
     for m in messages:
         if isinstance(m, AssistantMessage) and any(isinstance(b, ThinkingContent) for b in m.content):
-            nm = copy.copy(m)
-            nm.content = [b for b in m.content if not isinstance(b, ThinkingContent)]
-            if not nm.content and m.stop_reason != "aborted":
+            m = copy.copy(m)
+            m.content = [b for b in m.content if not isinstance(b, ThinkingContent)]
+            if not m.content and m.stop_reason != "aborted":
                 continue
-            out.append(nm)
-        else:
-            out.append(m)
+        out.append(m)
     return out
