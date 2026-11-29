@@ -1,7 +1,6 @@
 """Platform process-tree supervision primitives (POSIX process group & Windows Job Object)."""
 from __future__ import annotations
 
-import errno
 import os
 import signal
 import subprocess
@@ -41,24 +40,34 @@ class HostProcess:
         if hasattr(os, "waitid"):
             return os.waitid(os.P_PID, self.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is not None
 
-        # Python 3.11/3.12 on macOS do not expose waitid. kqueue observes
-        # exit without reaping and reports ESRCH if the child is already dead.
+        return self._darwin_exit(0)
+
+    def _darwin_exit(self, timeout):
+        # Register while the process group is pinned, then allow other threads
+        # to cancel or drain it while the kernel waits for the leader to exit.
         import select
 
         event = select.kevent(
             self.pid, filter=select.KQ_FILTER_PROC, flags=select.KQ_EV_ADD, fflags=select.KQ_NOTE_EXIT
         )
         with closing(select.kqueue()) as queue:
-            ready = queue.control([event], 1, 0)
-        if ready and ready[0].flags & select.KQ_EV_ERROR and ready[0].data != errno.ESRCH:
-            raise OSError(ready[0].data, os.strerror(ready[0].data))
-        return bool(ready)
+            with self._lock:
+                if self.returncode is not None:
+                    return True
+                try:
+                    queue.control([event], 0, 0)
+                except ProcessLookupError:
+                    return True
+            return bool(queue.control([], 1, timeout))
 
     def poll(self):
+        return self._collect(False)
+
+    def _collect(self, exited):
         with self._lock:
             if self._cleanup_error is not None:
                 raise self._cleanup_error
-            if self.returncode is not None or not self._leader_exited():
+            if self.returncode is not None or (not exited and not self._leader_exited()):
                 return self.returncode
             try:
                 os.killpg(self.pid, signal.SIGKILL)
@@ -86,6 +95,12 @@ class HostProcess:
             return code
 
     def wait(self, timeout=None):
+        if sys.platform == "darwin":
+            exited = self.returncode is not None or self._darwin_exit(None if timeout is None else max(0, timeout))
+            code = self._collect(exited)
+            if code is None:
+                raise subprocess.TimeoutExpired(self._process.args, timeout)
+            return code
         deadline = None if timeout is None else time.monotonic() + timeout
         while self.poll() is None:
             if deadline is not None and time.monotonic() >= deadline:
