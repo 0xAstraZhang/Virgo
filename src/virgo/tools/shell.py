@@ -543,7 +543,7 @@ def make_shell_tool(shell: Shell, jobs=None, *, execution=None, on_unavailable=N
                 ctx.t("tools.shell.job_started", id=job.id, kind=shell.kind, version=shell.version),
                 details={"job_id": job.id, "boundary": dict(job.boundary or {})},
             )
-        preview_bytes = args.get("preview_kib", _bash.DEFAULT_PREVIEW_KIB) * 1024
+        preview_bytes = int(args.get("preview_kib", _bash.DEFAULT_PREVIEW_KIB)) * 1024
         out, code, status = _bash.run_command(
             args["command"], ctx.cwd, timeout, ctx.signal, interpreter=shell, preview_bytes=preview_bytes,
             **({"execution_context": policy} if policy is not None else {}),

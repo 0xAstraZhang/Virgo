@@ -239,11 +239,12 @@ def test_short_job_result_keeps_text_without_spilling(make_session):
     assert model in preview.text()
 
 
-def test_foreground_preview_can_be_sized_without_rerunning_the_command(make_session):
+@pytest.mark.parametrize("preview_kib", [4, 4.0])
+def test_foreground_preview_can_be_sized_without_rerunning_the_command(make_session, preview_kib):
     session = make_session()
     command = python_command(selected(session), "print('KEY=42'); print('x' * 8192); print('DONE')")
-    preview = invoke(session, command, preview_kib=4)
-    assert not preview.is_error
+    preview = invoke(session, command, preview_kib=preview_kib)
+    assert not preview.is_error, preview.text()
     assert len(preview.text().encode()) <= 4096 and preview.text().endswith("DONE")
     assert "KEY=42" not in preview.text()
     match = poll_tool(session, "read_output", output_id=preview.details["output_id"], pattern="^KEY")
