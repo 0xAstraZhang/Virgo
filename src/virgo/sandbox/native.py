@@ -8,6 +8,7 @@ import threading
 import weakref
 from pathlib import Path
 
+from ..execution_policy import lexical_ancestors
 from ..execution_types import ExecutionFailed, ExecutionUnavailable
 from ..process import HostProcess
 from .platform import NativePolicy, _CommandScratch, platform_backend
@@ -114,7 +115,7 @@ class NativeExecutor:
         private = permissions.deny_roots("read")
         readonly = tuple(
             path for path in permissions.deny_roots("write")
-            if not any(path.is_relative_to(root) for root in private)
+            if lexical_ancestors(path).isdisjoint(private)
         )
         grants: dict[Path, bool] = {}
         for path in (*reads, *writes):
@@ -124,7 +125,7 @@ class NativeExecutor:
             if path == workspace or (
                 path.is_relative_to(workspace)
                 and (not writable or (permissions.allows(workspace, "write")
-                                      and not any(path.is_relative_to(ro) for ro in readonly)))
+                                      and lexical_ancestors(path).isdisjoint(readonly)))
             ):
                 continue
             if workspace.is_relative_to(path):
