@@ -17,9 +17,22 @@ Execution is core infrastructure layered across `virgo._win32`, `virgo.execution
 
 ## Broker file tools, OutputStore, and Host MCP
 
-- **File tools** (`virgo.tools.fs` + `virgo.file_access`) enforce `PermissionPolicy` directly inside the Broker with final-component `O_NOFOLLOW` and atomic temp-file `os.replace`, without a separate OS sandbox helper process (see [ADR 002](../decisions/002-execution-boundaries-and-broker-tools.md)). `read` prefixes text lines with 1-based line numbers (`<line>|`); `glob` and `grep` respect `.gitignore` by default (pure-Python, policy-checked, opt-out via `include_ignored=true`), and `grep` supports `content`, `files`, and `count` modes as well as `fixed_strings`.
-- **Command outputs** (`virgo.output_store.OutputStore`) are piped to the Broker and persisted per session under `<VIRGO_HOME>/outputs/session-<id>` using compact 16-char IDs (`out_<12-hex>`, backward-compatible with legacy 48-hex IDs), supporting pattern search, tail reads, line paging, and UTF-8 boundary-aligned byte pagination (`read_output`), session-trash cleanup, and a 7-day TTL. Untruncated foreground commands unlink their temporary spool immediately. Foreground shell calls accept `preview_kib` (1–50 KiB) to choose the size of their initial output. Longer output stays available under the same output ID. Partial byte pages carry a separate header with the output ID, actual zero-based byte range (exclusive end), total length and `next_offset`. The next request takes that cursor as `offset`. A null cursor marks EOF. Short complete outputs have no header. When `grep` encounters files larger than 5 MiB it reports how many it skipped.
+- **File tools** (`virgo.tools.fs` + `virgo.file_access`) enforce `PermissionPolicy` directly inside the Broker with final-component `O_NOFOLLOW` and atomic temp-file `os.replace`, without a separate OS sandbox helper process (see [ADR 002](../decisions/002-execution-boundaries-and-broker-tools.md)). `read` prefixes text lines with 1-based line numbers (`<line>|`); `glob` and `grep` respect `.gitignore` by default (pure-Python, policy-checked, opt-out via `include_ignored=true`), and `grep` supports `content`, `files`, and `count` modes as well as `fixed_strings`. The result counts encountered files skipped for exceeding 5 MiB.
+- **Command outputs** (`virgo.output_store.OutputStore`) are piped to the Broker and persisted per session under `<VIRGO_HOME>/outputs/session-<id>` using compact 16-char IDs (`out_<12-hex>`, backward-compatible with legacy 48-hex IDs), supporting pattern search, tail reads, line paging, and UTF-8 boundary-aligned byte pagination (`read_output`), session-trash cleanup, and a 7-day TTL. Untruncated foreground commands unlink their temporary spool immediately.
 - **MCP servers** share one connection across main and subagent runtimes. Virgo starts stdio servers via `HostContext.unrestricted` and `SandboxExecutor`; for URL transports, the Host client connects to the configured endpoint. Both enforce project trust and fingerprint-bound tool approvals (see [MCP configuration](../guides/extensions.md#mcp-mcp)).
 - Each POSIX Host command owns a process group (`HostProcess`); Windows Host commands run inside a kill-on-close Job Object (`WindowsProcess`).
+
+## Reading captured output
+
+Foreground shell calls take an optional `preview_kib` (1–50 KiB). A shortened preview includes an `output_id` for the full capture. On the same ID, any of these `read_output` arguments can be used:
+
+| Evidence wanted | Arguments in addition to `output_id` |
+|---|---|
+| A matching line and its neighbors | `pattern="ERROR", fixed_strings=true, context=2` |
+| A window of numbered lines | `line_offset=30, line_limit=10` |
+| The last ten lines | `tail=true, line_limit=10` |
+| A byte range | `offset=0, limit=4096` |
+
+A partial byte page starts with a header giving the zero-based range `[offset, end_offset)`, total bytes and `next_offset`. Pass the returned cursor as the next `offset` to account for UTF-8 alignment. For example, reading four bytes of `AB界CD` yields `AB` and `next_offset=2`. A null cursor marks the end. A complete output read from the beginning contains only the body.
 
 See also: [Architecture overview](architecture.md) · [Permissions & approvals](../guides/permissions.md) · [Execution acceptance](execution-acceptance.md) · [ADR 002](../decisions/002-execution-boundaries-and-broker-tools.md)

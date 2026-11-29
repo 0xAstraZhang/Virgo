@@ -120,9 +120,11 @@ def test_mcp_bounds_mixed_error_result_before_session_hook(report_session):
     assert [path.stem for path in store.directory.glob("*.log")] == [identifier]
     read = session.tool("read_output")
     page = read.execute({"output_id": identifier}, context(session.main))
-    assert page.as_text() == large[:MAX_BYTES] and page.details["next_offset"] == MAX_BYTES
+    assert f"next_offset={MAX_BYTES}]" in page.content[0].text
+    assert page.content[1].text == large[:MAX_BYTES] and page.details["next_offset"] == MAX_BYTES
     last = read.execute({"output_id": identifier, "offset": MAX_BYTES}, context(session.main))
-    assert last.as_text() == large[MAX_BYTES:] and last.details["next_offset"] is None
+    assert "next_offset=null]" in last.content[0].text
+    assert last.content[1].text == large[MAX_BYTES:] and last.details["next_offset"] is None
 
 
 def test_mcp_each_large_block_uses_originating_subagent_store(report_session):
