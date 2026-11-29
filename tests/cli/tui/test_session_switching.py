@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import threading
 
@@ -13,7 +12,6 @@ from virgo.ai.providers import faux
 from virgo.ai.types import UserMessage
 from virgo.cli.tui import controller as controller_module
 from virgo.cli.tui.app import VirgoApp
-from virgo.cli.tui.bridge import FullscreenUI
 from virgo.cli.tui.controller import RunController
 from virgo.cli.tui.sessions import SessionPicker
 from virgo.harness.settings import Paths
@@ -31,13 +29,12 @@ def saved_session(cwd):
     return store.path
 
 
-def test_switch_workspace_reloads_configuration_tools_and_services(make_session, tmp_path):
+def test_switch_workspace_reloads_configuration_tools_and_services(ui, make_session, tmp_path):
     target = tmp_path / "another-project"
     path = saved_session(target)
     (target / "AGENTS.md").write_text("Use the other workspace's instructions.")
     (target / ".virgo").mkdir()
     (target / ".virgo" / "settings.json").write_text(json.dumps({"effort": "high"}))
-    ui = FullscreenUI()
     previous = make_session(faux.reply("continued"), ui=ui, persist=True, extensions=False)
     original_context = previous.main.execution_context
     controller = RunController(previous, ui)
@@ -69,9 +66,8 @@ def test_switch_workspace_reloads_configuration_tools_and_services(make_session,
         assert controller.wait_closed()
 
 
-def test_same_workspace_open_preserves_session_and_resets_history(make_session, project):
+def test_same_workspace_open_preserves_session_and_resets_history(ui, make_session, project):
     path = saved_session(project)
-    ui = FullscreenUI()
     session = make_session(ui=ui)
     controller = RunController(session, ui)
     controller.start()
@@ -85,8 +81,7 @@ def test_same_workspace_open_preserves_session_and_resets_history(make_session, 
 
 
 @pytest.mark.parametrize("same_workspace", [False, True])
-def test_missing_workspace_warns_without_activating_or_sending_initial(make_session, project, tmp_path, same_workspace):
-    ui = FullscreenUI()
+def test_missing_workspace_warns_without_activating_or_sending_initial(ui, make_session, project, tmp_path, same_workspace):
     previous = make_session(ui=ui)
     target = project if same_workspace else tmp_path / "target"
     path = saved_session(target)
@@ -110,7 +105,7 @@ def test_missing_workspace_warns_without_activating_or_sending_initial(make_sess
 
 
 @pytest.mark.parametrize("failure", ["missing-file", "invalid-settings"])
-def test_invalid_target_retains_previous_session_and_does_not_send_initial(make_session, tmp_path, failure):
+def test_invalid_target_retains_previous_session_and_does_not_send_initial(ui, make_session, tmp_path, failure):
     target = tmp_path / "target"
     path = saved_session(target)
     if failure == "missing-file":
@@ -118,7 +113,6 @@ def test_invalid_target_retains_previous_session_and_does_not_send_initial(make_
     else:
         (target / ".virgo").mkdir()
         (target / ".virgo" / "settings.json").write_text("{")
-    ui = FullscreenUI()
     previous = make_session(ui=ui)
     controller = RunController(previous, ui)
     controller.start()
@@ -130,9 +124,8 @@ def test_invalid_target_retains_previous_session_and_does_not_send_initial(make_
 
 
 @pytest.mark.parametrize("pause_stage", ["construction", "old-shutdown"])
-def test_close_during_workspace_switch_stops_the_candidate(make_session, tmp_path, monkeypatch, pause_stage):
+def test_close_during_workspace_switch_stops_the_candidate(ui, make_session, tmp_path, monkeypatch, pause_stage):
     path = saved_session(tmp_path / "target")
-    ui = FullscreenUI()
     previous = make_session(ui=ui)
     controller = RunController(previous, ui)
     controller.start()
@@ -171,8 +164,7 @@ def test_close_during_workspace_switch_stops_the_candidate(make_session, tmp_pat
             candidate.shutdown()
 
 
-def test_browsing_pauses_wakeups_but_drains_deferred_commands(make_session):
-    ui = FullscreenUI()
+def test_browsing_pauses_wakeups_but_drains_deferred_commands(ui, make_session):
     session = make_session(faux.reply("notification handled"), ui=ui)
     entered, release = threading.Event(), threading.Event()
     session.commands.register("hold", lambda *_: (entered.set(), release.wait(3)))
@@ -195,9 +187,8 @@ def test_browsing_pauses_wakeups_but_drains_deferred_commands(make_session):
     assert session.main.agent.last_text == "notification handled"
 
 
-def test_open_and_new_are_rejected_while_helper_is_running(make_session, project):
+def test_open_and_new_are_rejected_while_helper_is_running(ui, make_session, project):
     path = saved_session(project)
-    ui = FullscreenUI()
     session = make_session(ui=ui)
     entered, release = threading.Event(), threading.Event()
     session.commands.register("waiting", lambda *_: (entered.set(), release.wait(3)), concurrent=True)
@@ -221,9 +212,8 @@ def test_open_and_new_are_rejected_while_helper_is_running(make_session, project
     assert not controller.open_session(path)
 
 
-def test_queued_commands_finish_before_session_can_be_opened(make_session, project):
+def test_queued_commands_finish_before_session_can_be_opened(ui, make_session, project):
     path = saved_session(project)
-    ui = FullscreenUI()
     session = make_session(ui=ui)
     entered, release = threading.Event(), threading.Event()
     session.commands.register("hold", lambda *_: (entered.set(), release.wait(3)))
@@ -245,8 +235,7 @@ def test_queued_commands_finish_before_session_can_be_opened(make_session, proje
     assert session.store.path == path
 
 
-def test_close_removes_empty_record_written_after_shutdown_hooks(make_session, monkeypatch):
-    ui = FullscreenUI()
+def test_close_removes_empty_record_written_after_shutdown_hooks(ui, make_session, monkeypatch):
     session = make_session(ui=ui, persist=True)
     session.set_model("faux/before")
     path = session.store.path
@@ -275,11 +264,10 @@ def test_close_removes_empty_record_written_after_shutdown_hooks(make_session, m
     assert not path.exists()
 
 
-def test_cross_workspace_tail_warning_survives_history_reset(make_session, tmp_path):
+def test_cross_workspace_tail_warning_survives_history_reset(ui, make_session, tmp_path):
     path = saved_session(tmp_path / "target")
     with path.open("ab") as writer:
         writer.write(b'{"type":"mess')
-    ui = FullscreenUI()
     previous = make_session(ui=ui)
     controller = RunController(previous, ui)
     controller.start()
@@ -298,7 +286,7 @@ def test_cross_workspace_tail_warning_survives_history_reset(make_session, tmp_p
         assert controller.wait_closed()
 
 
-def test_tui_busy_cross_workspace(make_session, tmp_path):
+async def test_tui_busy_cross_workspace(ui, make_session, tmp_path):
     """Busy TUI blocks session switching; switching workspaces resets trust and keeps extensions unloaded."""
     other = tmp_path / "other"
     other.mkdir()
@@ -310,7 +298,6 @@ def test_tui_busy_cross_workspace(make_session, tmp_path):
     ext.mkdir(parents=True)
     marker = other / "executed.txt"
     (ext / "probe.py").write_text(f'from pathlib import Path\nPath({str(marker)!r}).write_text("executed")\n')
-    ui = FullscreenUI()
     session = make_session(
         faux.reply("slow response", delay=20),
         ui=ui,
@@ -319,23 +306,20 @@ def test_tui_busy_cross_workspace(make_session, tmp_path):
         refresh_models=False,
     )
 
-    async def scenario():
-        app = VirgoApp(session, ui, initial="long request in A")
-        async with app.run_test(size=(100, 30)) as pilot:
-            await wait_for(pilot, lambda: session.main.agent.running)
-            assert not app.can_change_session()
-            await pilot.press("ctrl+r")
-            await wait_for(pilot, lambda: isinstance(app.screen, SessionPicker))
-            choices = app.screen.query_one(OptionList)
-            choices.highlighted = next(
-                i for i, option in enumerate(choices.options) if option.id == str(path)
-            )
-            await pilot.press("enter")
-            await wait_for(pilot, lambda: app.session.cwd == other)
-            assert not marker.exists()
-            assert not app.session.trust_project_extensions
-            assert session.main.agent.running
-            for pane in app._panes:
-                pane.controller.request_close()
-
-    asyncio.run(scenario())
+    app = VirgoApp(session, ui, initial="long request in A")
+    async with app.run_test(size=(100, 30)) as pilot:
+        await wait_for(pilot, lambda: session.main.agent.running)
+        assert not app.can_change_session()
+        await pilot.press("ctrl+r")
+        await wait_for(pilot, lambda: isinstance(app.screen, SessionPicker))
+        choices = app.screen.query_one(OptionList)
+        choices.highlighted = next(
+            i for i, option in enumerate(choices.options) if option.id == str(path)
+        )
+        await pilot.press("enter")
+        await wait_for(pilot, lambda: app.session.cwd == other)
+        assert not marker.exists()
+        assert not app.session.trust_project_extensions
+        assert session.main.agent.running
+        for pane in app._panes:
+            pane.controller.request_close()

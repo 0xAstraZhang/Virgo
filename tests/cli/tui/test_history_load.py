@@ -84,7 +84,7 @@ async def settle(pilot) -> None:
 
 
 @pytest.mark.parametrize("legacy", [False, True], ids=["compact", "legacy"])
-def test_saved_blocked_boundary_replays_with_its_audit_fields(tmp_path, legacy):
+async def test_saved_blocked_boundary_replays_with_its_audit_fields(tmp_path, legacy):
     path = tmp_path / "history.jsonl"
     store = SessionStore(None if legacy else path, tmp_path)
     call = ToolCall("call", "bash", {"command": "echo hello > settings.json"})
@@ -117,18 +117,15 @@ def test_saved_blocked_boundary_replays_with_its_audit_fields(tmp_path, legacy):
         boundary if legacy else {**audit, "effective": {"file_tools": grants}}
     )
 
-    async def replay():
-        async with TranscriptApp().run_test(size=(100, 24)) as pilot:
-            view = pilot.app.query_one(Transcript)
-            await view.load_history(restored.branch())
-            row = view.query_one(ToolView)
-            assert row.status == "blocked" and row.has_class("error")
-            assert all(s in str(row.header.content) for s in ("blocked", "Write paths", "settings.json"))
-            view.toggle_tools()
-            assert "Operation did not start." in str(row.output.content)
-            assert "Additional permission can be requested for this operation." in str(row.output.content)
-
-    asyncio.run(replay())
+    async with TranscriptApp().run_test(size=(100, 24)) as pilot:
+        view = pilot.app.query_one(Transcript)
+        await view.load_history(restored.branch())
+        row = view.query_one(ToolView)
+        assert row.status == "blocked" and row.has_class("error")
+        assert all(s in str(row.header.content) for s in ("blocked", "Write paths", "settings.json"))
+        view.toggle_tools()
+        assert "Operation did not start." in str(row.output.content)
+        assert "Additional permission can be requested for this operation." in str(row.output.content)
 
 
 @pytest.mark.parametrize("toggle", [None, "tools", "thinking"])
@@ -162,87 +159,75 @@ def test_older_runs_load_on_demand_and_match_a_full_replay(monkeypatch, toggle):
     assert lazy[1:] == eager[1:]
 
 
-def test_prepending_older_runs_never_moves_the_reader(monkeypatch):
+async def test_prepending_older_runs_never_moves_the_reader(monkeypatch):
     monkeypatch.setattr(transcript_module, "HISTORY_RUNS", 4)
 
-    async def scenario():
-        async with TranscriptApp().run_test(size=(80, 24)) as pilot:
-            view = pilot.app.query_one(Transcript)
-            await view.load_history(session(40))
-            await settle(pilot)
-            assert "> Prompt 0" not in prompts(view)
-            reader = view.children[0]
-            view.scroll_to(y=0, animate=False, immediate=True)
-            await settle(pilot)
-            top = view.content_region.y
-            assert view.children[0] is not reader
-            assert reader.region.y == top and view.scroll_y > 0
-
-    asyncio.run(scenario())
+    async with TranscriptApp().run_test(size=(80, 24)) as pilot:
+        view = pilot.app.query_one(Transcript)
+        await view.load_history(session(40))
+        await settle(pilot)
+        assert "> Prompt 0" not in prompts(view)
+        reader = view.children[0]
+        view.scroll_to(y=0, animate=False, immediate=True)
+        await settle(pilot)
+        top = view.content_region.y
+        assert view.children[0] is not reader
+        assert reader.region.y == top and view.scroll_y > 0
 
 
-def test_page_up_while_older_runs_load_is_kept(monkeypatch):
+async def test_page_up_while_older_runs_load_is_kept(monkeypatch):
     monkeypatch.setattr(transcript_module, "HISTORY_RUNS", 4)
 
-    async def scenario():
-        async with TranscriptApp().run_test(size=(80, 24)) as pilot:
-            view = pilot.app.query_one(Transcript)
-            await view.load_history(session(40))
-            await settle(pilot)
-            reader, page = view.children[0], view.scrollable_content_region.height
-            view._older_pending = True  # Hold the scroll trigger to start the load by hand.
-            view.scroll_to(y=page + 3, animate=False, immediate=True)
-            await pilot.pause()
-            load = asyncio.create_task(view._load_older())
-            while not view._prepending:
-                await asyncio.sleep(0)
-            view.action_page_up()
-            await load
-            await settle(pilot)
-            assert view.children[0] is not reader
-            assert view.scroll_y - reader.virtual_region.y == 3
-
-    asyncio.run(scenario())
+    async with TranscriptApp().run_test(size=(80, 24)) as pilot:
+        view = pilot.app.query_one(Transcript)
+        await view.load_history(session(40))
+        await settle(pilot)
+        reader, page = view.children[0], view.scrollable_content_region.height
+        view._older_pending = True  # Hold the scroll trigger to start the load by hand.
+        view.scroll_to(y=page + 3, animate=False, immediate=True)
+        await pilot.pause()
+        load = asyncio.create_task(view._load_older())
+        while not view._prepending:
+            await asyncio.sleep(0)
+        view.action_page_up()
+        await load
+        await settle(pilot)
+        assert view.children[0] is not reader
+        assert view.scroll_y - reader.virtual_region.y == 3
 
 
-def test_opening_another_session_cancels_loading_older_runs(monkeypatch):
+async def test_opening_another_session_cancels_loading_older_runs(monkeypatch):
     monkeypatch.setattr(transcript_module, "HISTORY_RUNS", 4)
 
-    async def scenario():
-        async with TranscriptApp().run_test(size=(80, 24)) as pilot:
-            view = pilot.app.query_one(Transcript)
-            await view.load_history(session(40))
-            await settle(pilot)
-            view.scroll_to(y=0, animate=False, immediate=True)  # Queues older runs.
-            await view.load_history(session(2, prompt="Other"))
-            await settle(pilot)
-            assert prompts(view) == ["> Legacy prompt", "> Other 0", "> Other 1"]
-            assert [(row.agent, row.call_id) for row in view.query(ToolView) if row.kind == "tool_call"] == [
-                ("main", "call-0"), ("main", "call-1"),
-            ]
-
-    asyncio.run(scenario())
+    async with TranscriptApp().run_test(size=(80, 24)) as pilot:
+        view = pilot.app.query_one(Transcript)
+        await view.load_history(session(40))
+        await settle(pilot)
+        view.scroll_to(y=0, animate=False, immediate=True)  # Queues older runs.
+        await view.load_history(session(2, prompt="Other"))
+        await settle(pilot)
+        assert prompts(view) == ["> Legacy prompt", "> Other 0", "> Other 1"]
+        assert [(row.agent, row.call_id) for row in view.query(ToolView) if row.kind == "tool_call"] == [
+            ("main", "call-0"), ("main", "call-1"),
+        ]
 
 
-def test_history_replay_is_mounted_and_laid_out_once(monkeypatch):
+async def test_history_replay_is_mounted_and_laid_out_once(monkeypatch):
     monkeypatch.setattr(transcript_module, "HISTORY_RUNS", 1000)
 
-    async def scenario():
-        async with TranscriptApp().run_test(size=(80, 24)) as pilot:
-            view = pilot.app.query_one(Transcript)
-            await pilot.pause()
-            mounts = []
-            original_mount = view.mount
+    async with TranscriptApp().run_test(size=(80, 24)) as pilot:
+        view = pilot.app.query_one(Transcript)
+        await pilot.pause()
+        mounts = []
+        original_mount = view.mount
 
-            def track_mount(*args, **kwargs):
-                mounts.append(len(args))
-                return original_mount(*args, **kwargs)
+        def track_mount(*args, **kwargs):
+            mounts.append(len(args))
+            return original_mount(*args, **kwargs)
 
-            monkeypatch.setattr(view, "mount", track_mount)
-            await view.load_history(session(40))
-            await settle(pilot)
-            # Replay builds widgets detached and mounts the transcript in one batch.
-            assert len(mounts) == 1 and mounts[0] >= 41
-            assert len(prompts(view)) == 41
-
-    asyncio.run(scenario())
+        monkeypatch.setattr(view, "mount", track_mount)
+        await view.load_history(session(40))
+        await settle(pilot)
+        # Replay builds widgets detached and mounts the transcript in one batch.
+        assert len(mounts) == 1 and mounts[0] >= 41
+        assert len(prompts(view)) == 41

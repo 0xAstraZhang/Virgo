@@ -2,13 +2,10 @@
 
 from __future__ import annotations
 
-import asyncio
 from threading import Event
 
 from textual.widgets import OptionList
 
-from virgo.cli.tui.app import VirgoApp
-from virgo.cli.tui.bridge import FullscreenUI
 from virgo.cli.tui.path_completion import (
     SearchScope,
     display_path,
@@ -69,139 +66,119 @@ def test_external_directory_scan_is_shallow_and_excludes_private_paths(project, 
     assert not scan_paths(SearchScope(private), project, private, Event()).available
 
 
-def test_directory_navigation_empty_directory_and_parent_restore(make_session, project):
+async def test_directory_navigation_empty_directory_and_parent_restore(make_app, project):
     (project / "empty").mkdir()
     (project / "other").mkdir()
 
-    async def scenario():
-        ui = FullscreenUI()
-        app = VirgoApp(make_session(ui=ui), ui)
-        async with app.run_test(size=(100, 30)) as pilot:
-            await pilot.press("@")
-            await wait_for(pilot, lambda: app.completion_names == ["./", "empty/", "other/"])
-            options = app.query_one("#completions", OptionList)
-            await pilot.press("down", "right")
-            await wait_for(pilot, lambda: app.editor.text == "@empty/" and app.completion_names == ["empty/"])
-            await pilot.press("left")
-            await wait_for(pilot, lambda: app.completion_names == ["./", "empty/", "other/"])
-            assert options.highlighted == 1
-            await pilot.press("right")
-            await wait_for(pilot, lambda: app.completion_names == ["empty/"])
-            await pilot.press("enter")
-            assert app.editor.text == "empty/ "
-            assert not options.display
-            assert not app.session.main.messages
-            app.editor.load_text("@empty/")
-            app.editor.move_cursor(app.editor.document.end)
-            await wait_for(pilot, lambda: app.completion_names == ["empty/"])
-            await pilot.press("tab")
-            assert app.editor.text == "@empty/"
-            assert options.display
-            assert not app.session.main.messages
-            await pilot.press("enter")
-            assert app.editor.text == "empty/ "
-            assert not options.display
-
-    asyncio.run(scenario())
+    app = make_app()
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.press("@")
+        await wait_for(pilot, lambda: app.completion_names == ["./", "empty/", "other/"])
+        options = app.query_one("#completions", OptionList)
+        await pilot.press("down", "right")
+        await wait_for(pilot, lambda: app.editor.text == "@empty/" and app.completion_names == ["empty/"])
+        await pilot.press("left")
+        await wait_for(pilot, lambda: app.completion_names == ["./", "empty/", "other/"])
+        assert options.highlighted == 1
+        await pilot.press("right")
+        await wait_for(pilot, lambda: app.completion_names == ["empty/"])
+        await pilot.press("enter")
+        assert app.editor.text == "empty/ "
+        assert not options.display
+        assert not app.session.main.messages
+        app.editor.load_text("@empty/")
+        app.editor.move_cursor(app.editor.document.end)
+        await wait_for(pilot, lambda: app.completion_names == ["empty/"])
+        await pilot.press("tab")
+        assert app.editor.text == "@empty/"
+        assert options.display
+        assert not app.session.main.messages
+        await pilot.press("enter")
+        assert app.editor.text == "empty/ "
+        assert not options.display
 
 
-def test_tab_opens_directories_and_inserts_files(make_session, project):
+async def test_tab_opens_directories_and_inserts_files(make_app, project):
     (project / "src").mkdir()
     (project / "src" / "nested").mkdir()
     (project / "src" / "nested" / "target.py").touch()
 
-    async def scenario():
-        ui = FullscreenUI()
-        app = VirgoApp(make_session(ui=ui), ui)
-        async with app.run_test(size=(100, 30)) as pilot:
-            await pilot.press("@")
-            await wait_for(pilot, lambda: app.completion_names == ["./", "src/"])
-            options = app.query_one("#completions", OptionList)
-            await pilot.press("tab")
-            assert app.editor.text == "@"
-            assert options.display
-            await pilot.press("down", "tab")
-            await wait_for(pilot, lambda: app.editor.text == "@src/"
-                           and app.completion_names == ["src/", "src/nested/"])
-            await pilot.press("down", "tab")
-            await wait_for(pilot, lambda: app.editor.text == "@src/nested/"
-                           and app.completion_names == ["src/nested/", "src/nested/target.py"])
-            await pilot.press("down", "tab")
-            assert app.editor.text == "src/nested/target.py "
-            assert not options.display
-            assert not app.session.main.messages
-
-    asyncio.run(scenario())
+    app = make_app()
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.press("@")
+        await wait_for(pilot, lambda: app.completion_names == ["./", "src/"])
+        options = app.query_one("#completions", OptionList)
+        await pilot.press("tab")
+        assert app.editor.text == "@"
+        assert options.display
+        await pilot.press("down", "tab")
+        await wait_for(pilot, lambda: app.editor.text == "@src/"
+                       and app.completion_names == ["src/", "src/nested/"])
+        await pilot.press("down", "tab")
+        await wait_for(pilot, lambda: app.editor.text == "@src/nested/"
+                       and app.completion_names == ["src/nested/", "src/nested/target.py"])
+        await pilot.press("down", "tab")
+        assert app.editor.text == "src/nested/target.py "
+        assert not options.display
+        assert not app.session.main.messages
 
 
-def test_path_completion_replaces_only_active_mention_and_preserves_other_lines(make_session, project):
+async def test_path_completion_replaces_only_active_mention_and_preserves_other_lines(make_app, project):
     (project / "session.py").touch()
     (project / "other file.py").touch()
 
-    async def scenario():
-        ui = FullscreenUI()
-        app = VirgoApp(make_session(ui=ui), ui)
-        async with app.run_test(size=(100, 30)) as pilot:
-            app.editor.load_text("first line\ncompare @sess with @other")
-            app.editor.move_cursor((1, len("compare @sess")))
-            await wait_for(pilot, lambda: app.completion_names == ["session.py"])
-            await pilot.press("tab")
-            assert app.editor.text == "first line\ncompare session.py with @other"
-            app.editor.move_cursor(app.editor.document.end)
-            await wait_for(pilot, lambda: app.completion_names == ["other file.py"])
-            await pilot.press("enter")
-            assert app.editor.text == 'first line\ncompare session.py with "other file.py" '
-            assert not app.session.main.messages
-
-    asyncio.run(scenario())
+    app = make_app()
+    async with app.run_test(size=(100, 30)) as pilot:
+        app.editor.load_text("first line\ncompare @sess with @other")
+        app.editor.move_cursor((1, len("compare @sess")))
+        await wait_for(pilot, lambda: app.completion_names == ["session.py"])
+        await pilot.press("tab")
+        assert app.editor.text == "first line\ncompare session.py with @other"
+        app.editor.move_cursor(app.editor.document.end)
+        await wait_for(pilot, lambda: app.completion_names == ["other file.py"])
+        await pilot.press("enter")
+        assert app.editor.text == 'first line\ncompare session.py with "other file.py" '
+        assert not app.session.main.messages
 
 
-def test_external_path_and_no_matches_do_not_submit(make_session, project, tmp_path):
+async def test_external_path_and_no_matches_do_not_submit(make_app, project, tmp_path):
     external = tmp_path / "outside"
     external.mkdir()
     (external / "target.txt").touch()
 
-    async def scenario():
-        ui = FullscreenUI()
-        app = VirgoApp(make_session(ui=ui), ui)
-        async with app.run_test(size=(100, 30)) as pilot:
-            app.editor.load_text("@../outside/")
-            app.editor.move_cursor(app.editor.document.end)
-            expected = [external.as_posix() + "/", (external / "target.txt").as_posix()]
-            await wait_for(pilot, lambda: app.completion_names == expected)
-            await pilot.press("down", "right", "tab")
-            path = (external / "target.txt").as_posix()
-            assert app.editor.text == quote_path(path, force=path.startswith("/")) + " "
-            app.editor.load_text("@no-such-file")
-            app.editor.move_cursor(app.editor.document.end)
-            await wait_for(pilot, lambda: app.state.path_completion is not None
-                           and not app.state.path_completion.pending)
-            await pilot.press("enter", "tab")
-            assert app.editor.text == "@no-such-file"
-            assert not app.session.main.messages
-            await pilot.press("escape")
-            assert not app.query_one("#completions", OptionList).display
-            await pilot.press("left")
-            assert app.editor.cursor_location == (0, len("@no-such-file") - 1)
-
-    asyncio.run(scenario())
+    app = make_app()
+    async with app.run_test(size=(100, 30)) as pilot:
+        app.editor.load_text("@../outside/")
+        app.editor.move_cursor(app.editor.document.end)
+        expected = [external.as_posix() + "/", (external / "target.txt").as_posix()]
+        await wait_for(pilot, lambda: app.completion_names == expected)
+        await pilot.press("down", "right", "tab")
+        path = (external / "target.txt").as_posix()
+        assert app.editor.text == quote_path(path, force=path.startswith("/")) + " "
+        app.editor.load_text("@no-such-file")
+        app.editor.move_cursor(app.editor.document.end)
+        await wait_for(pilot, lambda: app.state.path_completion is not None
+                       and not app.state.path_completion.pending)
+        await pilot.press("enter", "tab")
+        assert app.editor.text == "@no-such-file"
+        assert not app.session.main.messages
+        await pilot.press("escape")
+        assert not app.query_one("#completions", OptionList).display
+        await pilot.press("left")
+        assert app.editor.cursor_location == (0, len("@no-such-file") - 1)
 
 
-def test_reopening_picker_refreshes_files(make_session, project):
+async def test_reopening_picker_refreshes_files(make_app, project):
     old = project / "old.txt"
     old.touch()
 
-    async def scenario():
-        ui = FullscreenUI()
-        app = VirgoApp(make_session(ui=ui), ui)
-        async with app.run_test(size=(100, 30)) as pilot:
-            await pilot.press("@")
-            await wait_for(pilot, lambda: "old.txt" in app.completion_names)
-            await pilot.press("escape", "backspace")
-            old.unlink()
-            (project / "new.txt").touch()
-            await pilot.press("@")
-            await wait_for(pilot, lambda: "new.txt" in app.completion_names)
-            assert "old.txt" not in app.completion_names
-
-    asyncio.run(scenario())
+    app = make_app()
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.press("@")
+        await wait_for(pilot, lambda: "old.txt" in app.completion_names)
+        await pilot.press("escape", "backspace")
+        old.unlink()
+        (project / "new.txt").touch()
+        await pilot.press("@")
+        await wait_for(pilot, lambda: "new.txt" in app.completion_names)
+        assert "old.txt" not in app.completion_names

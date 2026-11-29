@@ -22,14 +22,13 @@ from virgo.ai.types import (
     UserMessage,
     message_to_dict,
 )
-from virgo.cli.tui.bridge import FullscreenUI
 from virgo.cli.tui.transcript import AssistantView, Transcript
 
 from tests.support.tui import TranscriptApp
 
 
 @pytest.mark.parametrize("region", ["ordinary", "trailing", "fallback"])
-def test_answer_preserves_whitespace_blocks_live_and_in_history(region):
+async def test_answer_preserves_whitespace_blocks_live_and_in_history(region):
     answer = [TextContent("First paragraph."), TextContent("\n\n"), TextContent("Second paragraph.")]
     search = RawContent("openai-responses", {
         "type": "web_search_call", "id": "search", "status": "completed",
@@ -44,27 +43,23 @@ def test_answer_preserves_whitespace_blocks_live_and_in_history(region):
         expected += "\n\n"
     message = AssistantMessage(content, api="openai-responses")
 
-    async def scenario():
-        app = TranscriptApp()
-        async with app.run_test(size=(80, 24)) as pilot:
-            view = app.query_one(Transcript)
-            await view.consume(AgentEvent("message_start", message=message))
-            await view.consume(AgentEvent("message_end", message=message))
-            for replay in (False, True):
-                if replay:
-                    await view.load_history([{"type": "message", "message": message_to_dict(message)}])
-                await pilot.pause()
-                card = view.query_one(AssistantView)
-                assert card.body.display
-                assert card.body._markdown == expected
-                assert len(card.body.query("MarkdownParagraph")) == 2
-                assert all(not event.display for event in card.answer_events)
-
-    asyncio.run(scenario())
+    app = TranscriptApp()
+    async with app.run_test(size=(80, 24)) as pilot:
+        view = app.query_one(Transcript)
+        await view.consume(AgentEvent("message_start", message=message))
+        await view.consume(AgentEvent("message_end", message=message))
+        for replay in (False, True):
+            if replay:
+                await view.load_history([{"type": "message", "message": message_to_dict(message)}])
+            await pilot.pause()
+            card = view.query_one(AssistantView)
+            assert card.body.display
+            assert card.body._markdown == expected
+            assert len(card.body.query("MarkdownParagraph")) == 2
+            assert all(not event.display for event in card.answer_events)
 
 
-def test_bridge_only_coalesces_matching_token_deltas():
-    ui = FullscreenUI()
+def test_bridge_only_coalesces_matching_token_deltas(ui):
     updates = [
         ("text_delta", 0, "a"), ("text_delta", 0, "ab"),
         ("text_delta", 1, "next block"),
@@ -81,7 +76,7 @@ def test_bridge_only_coalesces_matching_token_deltas():
     ]
 
 
-def test_native_search_completion_keeps_call_before_interleaved_message():
+async def test_native_search_completion_keeps_call_before_interleaved_message(ui):
     search = {"type": "web_search_call", "id": "ws_1", "status": "in_progress"}
     completed = {**search, "status": "completed", "action": {"type": "search", "query": "Virgo"}}
     wire = [
@@ -90,29 +85,25 @@ def test_native_search_completion_keeps_call_before_interleaved_message():
         {"type": "response.output_item.done", "output_index": 0, "item": completed},
         {"type": "response.output_text.delta", "output_index": 1, "delta": " now."},
     ]
-    ui = FullscreenUI()
     for event in parse_events(wire, Model("openai", "test", "openai-responses"), AssistantMessage(), StreamOptions()):
         if event.type not in ("start", "done", "error"):
             ui.on_event(AgentEvent("message_update", stream_event=event))
     updates = ui.drain()
 
-    async def scenario():
-        app = TranscriptApp()
-        async with app.run_test():
-            transcript = app.query_one(Transcript)
-            for update in updates:
-                await transcript.consume(update.payload)
-            rows = transcript.activity_card.events
-            assert [row.kind for row in rows] == ["tool_call", "text"]
-            assert rows[1].text == "Checking the release now."
-            assert rows[0].tool_name == "web_search"
-            assert rows[0].status == "done" and "Virgo" in rows[0].result
-            assert all(not row.expanded for row in rows)
-
-    asyncio.run(scenario())
+    app = TranscriptApp()
+    async with app.run_test():
+        transcript = app.query_one(Transcript)
+        for update in updates:
+            await transcript.consume(update.payload)
+        rows = transcript.activity_card.events
+        assert [row.kind for row in rows] == ["tool_call", "text"]
+        assert rows[1].text == "Checking the release now."
+        assert rows[0].tool_name == "web_search"
+        assert rows[0].status == "done" and "Virgo" in rows[0].result
+        assert all(not row.expanded for row in rows)
 
 
-def test_unreadable_thoughts_are_hidden_live_and_in_history():
+async def test_unreadable_thoughts_are_hidden_live_and_in_history():
     encrypted = json.dumps({"type": "reasoning", "summary": [], "encrypted_content": "opaque-secret"})
     message = AssistantMessage([
         ThinkingContent("", signature=encrypted),
@@ -124,32 +115,29 @@ def test_unreadable_thoughts_are_hidden_live_and_in_history():
     ], api="openai-responses")
     original = copy.deepcopy(message_to_dict(message))
 
-    async def scenario():
-        app = TranscriptApp()
-        async with app.run_test(size=(80, 24)) as pilot:
-            view = app.query_one(Transcript)
-            await view.consume(AgentEvent("message_end", message=message))
-            for replay in (False, True):
-                if replay:
-                    await view.load_history([{"type": "message", "message": original}])
-                await pilot.pause()
-                card = view.query_one(AssistantView)
-                thoughts = [e for e in card.events if e.kind == "thinking"]
-                assert not thoughts[0].display
-                assert thoughts[1].text == "Readable summary"
-                assert thoughts[1].display and not thoughts[1].output.display
-                assert all(not e.display for e in thoughts[2:])
-                card.set_thinking(True)
-                await pilot.pause()
-                assert thoughts[1].output.display
-                assert not thoughts[0].display
-                assert all(not e.display for e in thoughts[2:])
-                assert card.text == "Answer" and card.body.display
-                assert message_to_dict(card.message) == original
-                assert "opaque-secret" not in "".join(e.text for e in card.events)
-            assert message_to_dict(message) == original
-
-    asyncio.run(scenario())
+    app = TranscriptApp()
+    async with app.run_test(size=(80, 24)) as pilot:
+        view = app.query_one(Transcript)
+        await view.consume(AgentEvent("message_end", message=message))
+        for replay in (False, True):
+            if replay:
+                await view.load_history([{"type": "message", "message": original}])
+            await pilot.pause()
+            card = view.query_one(AssistantView)
+            thoughts = [e for e in card.events if e.kind == "thinking"]
+            assert not thoughts[0].display
+            assert thoughts[1].text == "Readable summary"
+            assert thoughts[1].display and not thoughts[1].output.display
+            assert all(not e.display for e in thoughts[2:])
+            card.set_thinking(True)
+            await pilot.pause()
+            assert thoughts[1].output.display
+            assert not thoughts[0].display
+            assert all(not e.display for e in thoughts[2:])
+            assert card.text == "Answer" and card.body.display
+            assert message_to_dict(card.message) == original
+            assert "opaque-secret" not in "".join(e.text for e in card.events)
+        assert message_to_dict(message) == original
 
 
 def _stream_entry(event):
@@ -234,7 +222,7 @@ def test_stream_history_retry_keeps_attempts_separate():
     _assert_history_matches_live(events, message, ["text", "retry", "text"])
 
 
-def test_reused_text_block_before_native_search_remains_visible_live_and_in_history():
+async def test_reused_text_block_before_native_search_remains_visible_live_and_in_history():
     # Some Responses providers append the answer to a text block opened before
     # search. Content indices then no longer describe when the answer arrived.
     message = AssistantMessage([TextContent("Checking. ")], api="openai-responses")
@@ -258,47 +246,41 @@ def test_reused_text_block_before_native_search_remains_visible_live_and_in_hist
         {"type": "custom", "kind": "transcript_run_end", "data": {"agent": "main"}},
     ]
 
-    async def scenario():
-        app = TranscriptApp()
-        async with app.run_test(size=(80, 24)) as pilot:
-            view = app.query_one(Transcript)
-            for event in events:
-                await view.consume(event)
-            await view.consume(AgentEvent("message_end", message=message))
-            for replay in (False, True):
-                if replay:
-                    await view.load_history(entries)
-                await pilot.pause()
-                card = view.query_one(AssistantView)
-                assert card.body.display
-                assert card.body._markdown == "Checking. The complete answer."
-                assert card.thought_body.display
-                assert len(card.answer_events) == 1
-                assert not card.answer_events[0].display
-                card.set_thinking(True)
-                await pilot.pause()
-                assert card.body.display
-                assert not card.answer_events[0].display
-                assert all(e.display for e in card.events if e.kind in ("tool_call", "sources"))
-
-    asyncio.run(scenario())
-
-
-def test_streamed_markdown_fence_crosses_text_block_boundary():
-    async def scenario():
-        app = TranscriptApp()
-        async with app.run_test() as pilot:
-            view = app.query_one(Transcript)
-            message = AssistantMessage([TextContent("Example\n\n```python\n")])
-            await view.consume(AgentEvent("message_start", message=message))
-            message.content.append(TextContent("print(42)\n```"))
-            await view.consume(AgentEvent("message_update", stream_event=StreamEvent("text_delta", message, index=1)))
-            await pilot.pause(0.2)
+    app = TranscriptApp()
+    async with app.run_test(size=(80, 24)) as pilot:
+        view = app.query_one(Transcript)
+        for event in events:
+            await view.consume(event)
+        await view.consume(AgentEvent("message_end", message=message))
+        for replay in (False, True):
+            if replay:
+                await view.load_history(entries)
+            await pilot.pause()
             card = view.query_one(AssistantView)
-            rows = [event for event in card.events if event.kind == "text"]
-            assert len(rows) == 1 and rows[0].output.source == message.text()
-            assert len(rows[0].query("MarkdownFence")) == 1
-            await view.consume(AgentEvent("message_end", message=message))
-            assert card.body.source == message.text()
+            assert card.body.display
+            assert card.body._markdown == "Checking. The complete answer."
+            assert card.thought_body.display
+            assert len(card.answer_events) == 1
+            assert not card.answer_events[0].display
+            card.set_thinking(True)
+            await pilot.pause()
+            assert card.body.display
+            assert not card.answer_events[0].display
+            assert all(e.display for e in card.events if e.kind in ("tool_call", "sources"))
 
-    asyncio.run(scenario())
+
+async def test_streamed_markdown_fence_crosses_text_block_boundary():
+    app = TranscriptApp()
+    async with app.run_test() as pilot:
+        view = app.query_one(Transcript)
+        message = AssistantMessage([TextContent("Example\n\n```python\n")])
+        await view.consume(AgentEvent("message_start", message=message))
+        message.content.append(TextContent("print(42)\n```"))
+        await view.consume(AgentEvent("message_update", stream_event=StreamEvent("text_delta", message, index=1)))
+        await pilot.pause(0.2)
+        card = view.query_one(AssistantView)
+        rows = [event for event in card.events if event.kind == "text"]
+        assert len(rows) == 1 and rows[0].output.source == message.text()
+        assert len(rows[0].query("MarkdownFence")) == 1
+        await view.consume(AgentEvent("message_end", message=message))
+        assert card.body.source == message.text()
