@@ -3,12 +3,16 @@ from __future__ import annotations
 
 import os
 import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
+import virgo.execution as ex
 from virgo.ai.providers import faux
 from virgo.execution import ExecutionUnavailable
 
+from tests.support.execution import profile_session
 from tests.support.harness import RecordingUI, tool_results
 
 
@@ -88,42 +92,28 @@ def test_posix_home_as_workspace_carves_out_private_dir(make_session, tmp_path, 
         session.shutdown()
 
 
+def _windows_sandbox(monkeypatch, *, supported, precheck):
+    """Replace Windows capability discovery on the actual session setup path."""
+    backend = SimpleNamespace(precheck_windows_sandbox=precheck)
+    monkeypatch.setattr("virgo.sandbox.windows_acl.is_windows_appcontainer_supported", lambda: supported)
+    monkeypatch.setitem(sys.modules, "virgo.sandbox.windows_sandbox", backend)
+    monkeypatch.setattr("virgo.sandbox.windows_sandbox", backend, raising=False)
+    monkeypatch.setattr("virgo.execution_policy.is_native_windows", lambda: True)
+    monkeypatch.setattr("virgo.harness.session.is_native_windows", lambda: True)
+    return backend
+
+
 def test_native_windows_defaults_to_workspace_edit_and_prechecks_appcontainer(project, monkeypatch):
     """Supported Win11 (Feature 60692039) defaults to Workspace-Edit with no experimental badge."""
-    import types
-
-    import virgo.execution_policy as ep
-    import virgo.harness.session as hs
-    import virgo.sandbox as sb
-    import virgo.sandbox.windows_acl as wa
-    from virgo.harness.session import AgentSession
-
-    precheck_calls = 0
-
-    def ok_precheck():
-        nonlocal precheck_calls
-        precheck_calls += 1
-
-    fake_ws = types.SimpleNamespace(
-        precheck_windows_sandbox=ok_precheck,
-    )
-    monkeypatch.setattr(wa, "is_windows_appcontainer_supported", lambda: True)
-    monkeypatch.setitem(sys.modules, "virgo.sandbox.windows_sandbox", fake_ws)
-    monkeypatch.setattr(sb, "windows_sandbox", fake_ws, raising=False)
-    monkeypatch.setattr(ep, "is_native_windows", lambda: True)
-    monkeypatch.setattr(hs, "is_native_windows", lambda: True)
-    import virgo.execution as ex
-
+    precheck = Mock()
+    fake_ws = _windows_sandbox(monkeypatch, supported=True, precheck=precheck)
     assert ex.is_windows_sandbox_supported() is True
     assert ex.default_execution_mode() == "workspace-edit"
 
     ui = RecordingUI()
-    session = AgentSession(
-        project, ui=ui, model="faux/test", session=None, extensions=False, refresh_models=False,
-    )
-    try:
+    with profile_session(project, ui=ui) as session:
         assert session.services["execution"].selected_mode_id == "workspace-edit"
-        assert precheck_calls >= 1
+        precheck.assert_called()
         # No startup No-Limit / WSL2 / experimental warning on supported Win11
         assert not any("experimental" in line.lower() or "no-limit" in line.lower() for line in ui.lines)
 
@@ -145,20 +135,13 @@ def test_native_windows_defaults_to_workspace_edit_and_prechecks_appcontainer(pr
             session.services["execution"].select_mode("read-only")
         assert exc_info.value.reason == "windows_network_isolation_unavailable"
         assert session.services["execution"].selected_mode_id == "workspace-edit"
-    finally:
-        session.shutdown()
 
 
 def test_unsupported_native_windows_defaults_to_no_limit_with_guidance(project, monkeypatch):
     """Unsupported Windows (without Feature 60692039 / \\Device\\Null AAP) defaults to No-Limit with 3 options."""
     import struct
-    import types
 
-    import virgo.execution_policy as ep
-    import virgo.harness.session as hs
-    import virgo.sandbox as sb
     import virgo.sandbox.windows_acl as wa
-    from virgo.harness.session import AgentSession
 
     # Pure-Python DACL check: stock Server 2025 (WD-only) fails, Win11 null.sys 0x1201BF (AC) passes,
     # explicit DENY on AC fails, and NULL DACL passes.
@@ -184,47 +167,23 @@ def test_unsupported_native_windows_defaults_to_no_limit_with_guidance(project, 
             dimension="windows_null_device",
         )
 
-    fake_ws = types.SimpleNamespace(
-        precheck_windows_sandbox=fail_null_device,
-    )
-    monkeypatch.setattr(wa, "is_windows_appcontainer_supported", lambda: False)
-    monkeypatch.setitem(sys.modules, "virgo.sandbox.windows_sandbox", fake_ws)
-    monkeypatch.setattr(sb, "windows_sandbox", fake_ws, raising=False)
-    monkeypatch.setattr(ep, "is_native_windows", lambda: True)
-    monkeypatch.setattr(hs, "is_native_windows", lambda: True)
-
-    import virgo.execution as ex
-
+    _windows_sandbox(monkeypatch, supported=False, precheck=fail_null_device)
     assert ex.is_windows_sandbox_supported() is False
     assert ex.default_execution_mode() == "no-limit"
 
     # Explicit No-Limit does not probe Windows AppContainer support or emit the default-downgrade notice.
     explicit_ui = RecordingUI()
-    probe_calls = 0
-
-    def fail_probe():
-        nonlocal probe_calls
-        probe_calls += 1
-        return False
+    fail_probe = Mock(return_value=False)
 
     monkeypatch.setattr(wa, "is_windows_appcontainer_supported", fail_probe)
-    explicit = AgentSession(
-        project, ui=explicit_ui, model="faux/test", session=None,
-        settings={"execution": {"mode": "no-limit"}}, extensions=False, refresh_models=False,
-    )
-    try:
+    with profile_session(project, ui=explicit_ui, settings={"execution": {"mode": "no-limit"}}) as explicit:
         assert explicit.services["execution"].selected_mode_id == "no-limit"
-        assert probe_calls == 0
+        fail_probe.assert_not_called()
         assert not any("WSL2" in line for line in explicit_ui.lines)
-    finally:
-        explicit.shutdown()
     monkeypatch.setattr(wa, "is_windows_appcontainer_supported", lambda: False)
 
     ui = RecordingUI()
-    session = AgentSession(
-        project, ui=ui, model="faux/test", session=None, extensions=False, refresh_models=False,
-    )
-    try:
+    with profile_session(project, ui=ui) as session:
         assert session.services["execution"].selected_mode_id == "no-limit"
         notice = "\n".join(ui.lines)
         assert "WSL2" in notice
@@ -234,13 +193,8 @@ def test_unsupported_native_windows_defaults_to_no_limit_with_guidance(project, 
 
         # Second startup in the same VIRGO_HOME must not repeat the one-time notice.
         ui2 = RecordingUI()
-        second = AgentSession(
-            project, ui=ui2, model="faux/test", session=None, extensions=False, refresh_models=False,
-        )
-        try:
+        with profile_session(project, ui=ui2):
             assert not any("WSL2" in line for line in ui2.lines)
-        finally:
-            second.shutdown()
 
         # Explicit sandbox selection fails closed with the 3 options rather than falling back silently.
         with pytest.raises(ExecutionUnavailable) as exc_info:
@@ -249,5 +203,3 @@ def test_unsupported_native_windows_defaults_to_no_limit_with_guidance(project, 
         msg = str(exc_info.value)
         assert "WSL2" in msg and "No-Limit" in msg and "Update Windows" in msg
         assert session.services["execution"].selected_mode_id == "no-limit"
-    finally:
-        session.shutdown()

@@ -5,8 +5,8 @@ import pytest
 
 from virgo.ai.providers import faux
 from virgo.cli.console import ConsoleBroker, TerminalUI
-from virgo.harness.session import AgentSession
 
+from tests.support.execution import child_runtime, profile_session
 from tests.support.harness import RecordingUI, calls, tool_results
 
 
@@ -172,24 +172,20 @@ def test_child_created_before_mode_change_keeps_its_origin_permissions(broker_se
     session = broker_session()
     manager = session.services["execution"]
     manager.select_mode("read-only")
-    child = session.create_runtime("queued-child", "subagent", parent=session.main)
-    try:
+    with child_runtime(session, "queued-child", parent=session.main) as child:
         manager.select_mode("workspace-edit")
         faux.push("test", faux.reply(tools=[("write", {"path": "child.txt", "content": "bad"})]),
                   faux.reply("done"))
         child.agent.prompt("Inspect the workspace")
         assert not manager.mode_for(child).write_paths
         assert not (session.cwd / "child.txt").exists()
-    finally:
-        session.release_runtime(child)
 
 
 def test_default_profile_is_workspace_edit_with_resource_approval(project):
     from virgo.execution import default_execution_mode
 
     expected = default_execution_mode()
-    session = AgentSession(project, model="faux/test", session=None, extensions=False, refresh_models=False)
-    try:
+    with profile_session(project) as session:
         assert session.services["execution"].selected_mode_id == expected
         if expected == "no-limit":
             assert session.services["execution"].name == "host"
@@ -197,18 +193,12 @@ def test_default_profile_is_workspace_edit_with_resource_approval(project):
         else:
             assert session.services["execution"].name == "sandbox"
             assert "request_permissions" in {t.name for t in session.main.tools}
-    finally:
-        session.shutdown()
 
 
 def test_explicit_no_limit_profile_is_host_without_resource_approval(project):
-    session = AgentSession(project, model="faux/test", session=None, extensions=False, refresh_models=False,
-                           settings={"execution": {"mode": "no-limit"}})
-    try:
+    with profile_session(project, settings={"execution": {"mode": "no-limit"}}) as session:
         assert session.services["execution"].name == "host"
         assert "request_permissions" not in {t.name for t in session.main.tools}
-    finally:
-        session.shutdown()
 
 
 def test_no_limit_sandbox_switch_preserves_the_active_host_and_child(broker_session):
@@ -217,8 +207,7 @@ def test_no_limit_sandbox_switch_preserves_the_active_host_and_child(broker_sess
     assert router.sandbox is None
     main = session.main
     main.prepare_run()
-    child = session.create_runtime("host-worker", "subagent", parent=main)
-    try:
+    with child_runtime(session, "host-worker", parent=main) as child:
         router.select_mode("read-only")
         assert main.execution_context.provider == "host"
         assert router.selected_mode_id == "read-only"
@@ -232,8 +221,6 @@ def test_no_limit_sandbox_switch_preserves_the_active_host_and_child(broker_sess
         main.prepare_run()
         assert main.execution_context.provider == "host"
         assert "request_permissions" not in [t.name for t in main.request_context([]).tools]
-    finally:
-        session.release_runtime(child)
 
 
 @pytest.mark.parametrize("legacy", ["workspace-write", "read-only", "disabled"])
@@ -265,17 +252,15 @@ def test_failed_preset_change_preserves_effective_and_saved_state(broker_session
 
 def test_child_approval_ceiling_survives_nested_creation_and_new_runs(broker_session):
     session = broker_session(ui=RecordingUI(["n"]), preset="read-only", approval="ask")
-    child = session.create_runtime("child", "subagent", parent=session.main, approval_policy="never")
-    grandchild = session.create_runtime("grandchild", "subagent", parent=child, approval_policy="ask")
-    try:
+    with (
+        child_runtime(session, "child", parent=session.main, approval_policy="never") as child,
+        child_runtime(session, "grandchild", parent=child, approval_policy="ask") as grandchild,
+    ):
         for runtime in (child, grandchild):
             faux.push("test", faux.reply(tools=[request(write_paths=["result.txt"])]), faux.reply("done"))
             runtime.agent.prompt("Request permission for the next operation")
             assert runtime.permission_snapshot.approval == "never"
             assert not session.ui.questions
-    finally:
-        session.release_runtime(grandchild)
-        session.release_runtime(child)
 
 
 def test_queued_child_uses_submitting_runs_approval_and_resources(broker_session, monkeypatch):
@@ -350,30 +335,27 @@ def test_next_preset_selected_after_admission_applies_to_next_task(broker_sessio
 ])
 def test_child_grant_respects_scope_of_changes_in_other_conversation(broker_session, monkeypatch, action, change_at, allowed):
     session = broker_session(ui=RecordingUI(["y"]), preset="read-only")
-    child = session.create_runtime("worker", "subagent", parent=session.main)
-    args = {"path": "result.txt", "content": "ok"}
-    session.new_session()
-    provider = session.services["execution"]
+    with child_runtime(session, "worker", parent=session.main) as child:
+        args = {"path": "result.txt", "content": "ok"}
+        session.new_session()
+        provider = session.services["execution"]
 
-    def switch(*_):
-        provider.command(session, action)
-        return "y"
+        def switch(*_):
+            provider.command(session, action)
+            return "y"
 
-    def dispatch(_):
-        if change_at == "dispatch":
-            switch()
-        return faux.reply(tools=[("write", args)])
+        def dispatch(_):
+            if change_at == "dispatch":
+                switch()
+            return faux.reply(tools=[("write", args)])
 
-    if change_at == "confirmation":
-        monkeypatch.setattr(session.ui, "confirm", switch)
-    try:
+        if change_at == "confirmation":
+            monkeypatch.setattr(session.ui, "confirm", switch)
         faux.push("test", faux.reply(tools=[request(write_paths=["result.txt"])]), dispatch, faux.reply("done"))
         child.agent.prompt("Create the approved file")
         assert child.permission_snapshot.mode.id == "read-only"
         target = session.cwd / "result.txt"
         assert (target.read_text() if target.exists() else None) == ("ok" if allowed else None)
-    finally:
-        session.release_runtime(child)
 
 
 def test_request_permissions_hidden_when_escalation_disabled(broker_session, project):

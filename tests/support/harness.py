@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import queue
 import threading
 import time
+from pathlib import Path
 
 from virgo import ai
 from virgo.agent.types import ToolCallEvent
@@ -141,3 +143,12 @@ def write_legacy_session(path, cwd, created, title="saved") -> None:
 
 
 TORN_MESSAGE = b'{"type":"message","id":"trunc-1","parent_id":"ae4d615c","message":{"role":"assistan'
+
+
+def configure_settings(project, *, local, user=None):
+    """Write settings to the project and the user directory isolated by the test fixture."""
+    if user is not None:
+        (Path(os.environ["VIRGO_HOME"]) / "settings.json").write_text(json.dumps(user))
+    directory = project / ".virgo"
+    directory.mkdir(exist_ok=True)
+    (directory / "settings.json").write_text(json.dumps(local))

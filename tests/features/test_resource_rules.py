@@ -8,6 +8,7 @@ from virgo.agent.types import ToolContext
 from virgo.ai.providers import faux
 from virgo.harness.resource_rules import ResourceRules
 
+from tests.support.execution import child_runtime
 from tests.support.harness import RecordingUI, tool_results
 
 
@@ -79,11 +80,8 @@ def test_saved_resource_scope_reuses_across_commands_and_isolates_projects_and_m
     assert not ask(session, None, None, reads).is_error
     assert len(session.ui.questions) == 2
 
-    child = session.create_runtime("worker", "subagent", parent=session.main, approval_policy="never")
-    try:
+    with child_runtime(session, "worker", parent=session.main, approval_policy="never") as child:
         assert ask(session, shell.name, command, reads, runtime=child).is_error
-    finally:
-        session.release_runtime(child)
     other_project = tmp_path / "other"
     other_project.mkdir()
     other = broker_session(cwd=other_project, preset="read-only")
