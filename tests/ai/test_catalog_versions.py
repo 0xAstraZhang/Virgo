@@ -60,7 +60,7 @@ def test_official_stable_release_is_cached_without_credentials(monkeypatch):
         assert "authorization" not in request.headers and "chatgpt-account-id" not in request.headers
         return httpx.Response(200, json={"name": "@openai/codex", "version": "0.200.0"})
 
-    monkeypatch.setattr(versions.httpx, "Client", lambda **kw: original(transport=httpx.MockTransport(serve), **kw))
+    monkeypatch.setattr(httpx, "Client", lambda **kw: original(transport=httpx.MockTransport(serve), **kw))
     model = resolve_model("openai-codex/test", {"openai-codex": {"apiKey": "secret", "headers": {"x-secret": "secret"}}})
     state = versions.CodexCatalogVersion(model)
     assert state.choose() == "0.200.0"
@@ -157,7 +157,7 @@ def test_cli_metadata_failure_is_optional(tmp_path, monkeypatch):
 ])
 def test_invalid_release_metadata_cannot_replace_verified_version(monkeypatch, metadata):
     original = httpx.Client
-    monkeypatch.setattr(versions.httpx, "Client", lambda **kw: original(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=metadata)), **kw))
+    monkeypatch.setattr(httpx, "Client", lambda **kw: original(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=metadata)), **kw))
     state = resolver()
     state.remember("0.210.0")
     assert state.choose(force=True) == "0.210.0"
