@@ -11,7 +11,7 @@ from virgo.ai.providers import faux
 from virgo.ai.types import ToolResultMessage
 from virgo.diagnostics import capture_error
 
-from .test_loop import echo_tool, make_agent
+from tests.support.agent import echo_tool, make_agent, run_agent
 
 
 def fail(*args):
@@ -52,8 +52,7 @@ def test_tool_failures_capture_stage_cause_and_call_identity(stage):
 def test_routine_tool_error_keeps_text_and_metadata_without_a_diagnostic():
     tool = AgentTool("failure", "", {"type": "object"},
                      lambda *args: ToolResult.error("command exited 7", details={"exit_code": 7}))
-    agent, _ = make_agent([tool], faux.reply(tools=[("failure", {}, "call-9")]), faux.reply("done"))
-    agent.prompt("go")
+    agent, _ = run_agent([tool], faux.reply(tools=[("failure", {}, "call-9")]), faux.reply("done"))
     result = next(m for m in agent.messages if isinstance(m, ToolResultMessage))
     assert result.details["exit_code"] == 7
     assert result.is_error and result.text() == "command exited 7"
@@ -65,8 +64,7 @@ def test_diagnostic_size_limit_does_not_truncate_tool_result_content():
     output = "large failing command output\n" * 2000
     tool = AgentTool("failure", "", {"type": "object"},
                      lambda *args: ToolResult.error(output, error_kind="fatal"))
-    agent, _ = make_agent([tool], faux.reply(tools=[("failure", {})]), faux.reply("done"))
-    agent.prompt("go")
+    agent, _ = run_agent([tool], faux.reply(tools=[("failure", {})]), faux.reply("done"))
     result = next(m for m in agent.messages if isinstance(m, ToolResultMessage))
     assert result.text() == output
     assert len(result.details["error"]["message"]) < len(output)
@@ -75,18 +73,16 @@ def test_diagnostic_size_limit_does_not_truncate_tool_result_content():
 @pytest.mark.parametrize("field", ["before_tool_call", "before_tool_execute"])
 def test_permission_block_keeps_original_diagnostic(field):
     diagnostic = capture_error("policy unavailable", phase="permission.check")
-    agent, _ = make_agent([echo_tool()], faux.reply(tools=[("echo", {})]), faux.reply("done"),
+    agent, _ = run_agent([echo_tool()], faux.reply(tools=[("echo", {})]), faux.reply("done"),
                           **{field: lambda *args: Block("denied", details={"error": diagnostic})})
-    agent.prompt("go")
     result = next(m for m in agent.messages if isinstance(m, ToolResultMessage))
     assert result.is_error and result.details["error"] == diagnostic
 
 
 def test_invalid_tool_return_becomes_error_without_losing_other_parallel_results():
     tool = AgentTool("invalid", "", {"type": "object"}, lambda *args: None)
-    agent, _ = make_agent([tool, echo_tool()], faux.reply(tools=[("invalid", {}), ("echo", {"x": "ok"})]),
+    agent, _ = run_agent([tool, echo_tool()], faux.reply(tools=[("invalid", {}), ("echo", {"x": "ok"})]),
                           faux.reply("done"))
-    agent.prompt("go")
     results = [m for m in agent.messages if isinstance(m, ToolResultMessage)]
     assert results[0].is_error and results[0].details["error"]["exception_type"] == "TypeError"
     assert results[1].text() == "echo:ok" and not results[1].is_error
@@ -146,8 +142,7 @@ def test_user_cancelled_tool_result_has_no_failure_diagnostic():
         return ToolResult.error("partial output\n\n[Command aborted]")
 
     tool = AgentTool("cancel", "", {"type": "object"}, cancel)
-    agent, _ = make_agent([tool], faux.reply(tools=[("cancel", {})]))
-    agent.prompt("go")
+    agent, _ = run_agent([tool], faux.reply(tools=[("cancel", {})]))
     result = next(m for m in agent.messages if isinstance(m, ToolResultMessage))
     assert "Command aborted" in result.text()
     assert "error" not in (result.details or {})

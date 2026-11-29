@@ -672,17 +672,12 @@ class Runtime:
                 if outcome == "cancelled":
                     yield aborted_event(AssistantMessage())
                     return
-                if outcome == "pruned":
+                overflow_summarized = outcome != "pruned"
+                if outcome in ("pruned", "summarized"):
                     overflow_pruned = True
                     record_call(self.accounting_store, request_model, failed, purpose="retry",
                                 started=self._call_started, duration=duration, effort=opts.effort, agent=self.name)
                     continue
-                if outcome == "summarized":
-                    overflow_summarized = True
-                    record_call(self.accounting_store, request_model, failed, purpose="retry",
-                                started=self._call_started, duration=duration, effort=opts.effort, agent=self.name)
-                    continue
-                overflow_summarized = True
             elif failed.error_kind == "retryable" and retries < max_retries and not signal.is_set():
                 retries += 1
                 text = (failed.error_message or "").lower()
