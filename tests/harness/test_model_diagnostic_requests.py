@@ -12,6 +12,7 @@ import pytest
 from virgo.agent.types import AgentTool, ToolResult
 from virgo.ai.types import Model, ToolResultMessage, UserMessage
 
+from tests.support.diagnostics import chained_error
 from tests.support.http import bypass_proxies, serve, sse
 
 
@@ -90,10 +91,7 @@ def configure(session, api, url, execute):
 
 
 def fail_with_cause(*_args):
-    try:
-        raise FileNotFoundError("backend adapter manifest is missing")
-    except FileNotFoundError as cause:
-        raise RuntimeError("backend operation failed") from cause
+    raise chained_error("backend operation failed", FileNotFoundError("backend adapter manifest is missing"))
 
 
 def test_chat_request_follows_parallel_reads_with_one_attachment(make_session, monkeypatch, project, pixel_png):

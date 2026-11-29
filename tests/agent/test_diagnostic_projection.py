@@ -20,6 +20,7 @@ from virgo.ai.types import (
 from virgo.harness.diagnostic_view import project_tool_result
 
 from tests.support.agent import echo_tool, make_agent, run_agent
+from tests.support.diagnostics import chained_error, inject_tool_failure
 
 
 def _result(agent):
@@ -53,10 +54,7 @@ def test_projection_sees_final_hooks_and_recorded_evidence_once_in_provider_cont
     rendered = []
 
     def failure(*_):
-        try:
-            raise FileNotFoundError("required project file missing")
-        except FileNotFoundError as cause:
-            raise RuntimeError("operation could not finish") from cause
+        raise chained_error("operation could not finish", FileNotFoundError("required project file missing"))
 
     def hook(*_):
         raise LookupError("result hook failed")
@@ -104,14 +102,7 @@ def test_execution_facts_distinguish_failure_boundaries(stage):
         return "created"
 
     tool = AgentTool("work", "", {"type": "object"}, run, side_effect="read")
-    config = {}
-    if stage == "prepare":
-        tool.prepare_arguments = fail
-    elif stage == "execute":
-        tool.execute = fail
-    else:
-        config[{"preflight": "before_tool_call", "permission": "before_tool_execute",
-                "result_hook": "after_tool_call"}[stage]] = fail
+    config = inject_tool_failure(tool, stage, fail)
     agent, _ = run_agent([tool], faux.reply(tools=[("work", {})]), faux.reply("next"), **config)
     facts = _result(agent).details["execution"]
     if stage in {"prepare", "preflight", "permission"}:

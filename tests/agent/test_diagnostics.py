@@ -12,27 +12,17 @@ from virgo.ai.types import ToolResultMessage
 from virgo.diagnostics import capture_error
 
 from tests.support.agent import echo_tool, make_agent, run_agent
+from tests.support.diagnostics import chained_error, inject_tool_failure
 
 
 def fail(*args):
-    try:
-        raise ValueError("root failure")
-    except ValueError as cause:
-        raise RuntimeError("outer failure") from cause
+    raise chained_error("outer failure", ValueError("root failure"))
 
 
 @pytest.mark.parametrize("stage", ["prepare", "preflight", "permission", "execute", "result_hook"])
 def test_tool_failures_capture_stage_cause_and_call_identity(stage):
     tool = echo_tool("failing")
-    config = {}
-    if stage == "prepare":
-        tool.prepare_arguments = fail
-    elif stage == "execute":
-        tool.execute = fail
-    else:
-        field = {"preflight": "before_tool_call", "permission": "before_tool_execute",
-                 "result_hook": "after_tool_call"}[stage]
-        config[field] = fail
+    config = inject_tool_failure(tool, stage, fail)
     agent, events = make_agent([tool], faux.reply(tools=[("failing", {"x": "private argument"}, "call-7")]),
                                faux.reply("recovered"), **config)
     agent.prompt("private prompt")

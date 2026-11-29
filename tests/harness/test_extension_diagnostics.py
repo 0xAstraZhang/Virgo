@@ -10,6 +10,7 @@ import pytest
 
 from virgo.harness.extensions import EventBus, _run_hook
 
+from tests.support.diagnostics import chained_error
 from tests.support.persistence import diagnostic_records
 
 
@@ -19,10 +20,7 @@ def test_handler_failure_retains_cause_and_dispatch_context_without_interrupting
     bus = EventBus(on_diagnostic=lambda details, args: records.append((details, args)))
 
     def broken(value):
-        try:
-            raise ValueError("missing extension configuration")
-        except ValueError as cause:
-            raise RuntimeError("cannot prepare context") from cause
+        raise chained_error("cannot prepare context", ValueError("missing extension configuration"))
 
     bus.on("context", broken)
     bus.on("context", lambda value: seen.append(value))

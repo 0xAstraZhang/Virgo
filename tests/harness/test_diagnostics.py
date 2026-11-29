@@ -12,36 +12,31 @@ import pytest
 from virgo.agent import AgentTool, ToolResult
 from virgo.ai import catalog
 from virgo.ai.providers import faux
-from virgo.ai.types import ToolResultMessage, UserMessage
+from virgo.ai.types import UserMessage
 from virgo.ai.validate import INVALID_ARGUMENTS
 from virgo.diagnostics import capture_error, error_summary, safe_text, sanitize
 from virgo.execution import ExecutionFailed, ExecutionUnavailable
 from virgo.harness.diagnostics import DiagnosticLog
 from virgo.harness.store import SessionStore
 
+from tests.support.diagnostics import chained_error, session_records
 from tests.support.harness import tool_results
 from tests.support.persistence import diagnostic_records, fail_session_write
 from tests.support.sandbox import python_command
 from tests.support.shell import selected
 
 
-def records(session):
-    return diagnostic_records(session.diagnostics.path)
+def tool_error():
+    return chained_error("outer failure", ValueError("inner failure"))
 
 
-def chained_error():
-    try:
-        raise ValueError("inner failure")
-    except ValueError as cause:
-        try:
-            raise RuntimeError("outer failure") from cause
-        except RuntimeError as error:
-            return error
+def raise_tool_error(*_):
+    raise tool_error()
 
 
 def test_capture_preserves_chain_and_locations_without_locals_or_source():
     private_local = "a private local variable that must not be captured"
-    details = capture_error(chained_error(), phase="tool.execute", context={"tool_call_id": "call-7"})
+    details = capture_error(tool_error(), phase="tool.execute", context={"tool_call_id": "call-7"})
     assert details["code"] == "TOOL_EXECUTE_FAILED"
     assert details["cause_chain"][0]["exception_type"] == "RuntimeError"
     assert details["cause_chain"][1]["exception_type"] == "ValueError"
@@ -51,6 +46,7 @@ def test_capture_preserves_chain_and_locations_without_locals_or_source():
     assert details["context"]["tool_call_id"] == "call-7"
     assert private_local not in json.dumps(details)
     assert 'raise ValueError(' not in details["traceback"]
+    assert 'raise cause' not in details["traceback"]
     assert "RuntimeError: outer failure" in error_summary(details)
 
 
@@ -103,7 +99,7 @@ def test_routine_shell_and_file_errors_only_surface_as_tool_results(make_session
         assert "[Diagnostic evidence;" not in message.text()
         assert message.details["execution"]["outcome"] == "returned_error"
         assert "error" not in message.details
-    assert not records(session)
+    assert not session_records(session)
     assert not SessionStore.load(session.store.path).custom("runtime_diagnostic")
     assert not [text for text, style in notices if style == "error"]
 
@@ -119,7 +115,7 @@ def test_invalid_calls_return_an_inline_error_without_crash_reporting(make_sessi
     result, = tool_results(session)
     assert result.is_error and result.text()
     assert result.details["execution"]["started"] is False
-    assert not records(session) and not session.store.custom("runtime_diagnostic")
+    assert not session_records(session) and not session.store.custom("runtime_diagnostic")
 
 
 @pytest.mark.parametrize(("fault", "status", "started", "effects"), [
@@ -151,7 +147,7 @@ def test_shell_fault_evidence_is_queryable_without_replay(broker_session, monkey
     assert boundary["payload_started"] == started and boundary["side_effects"] == effects
     error = result.details["error"]
     assert error["kind"] == "fatal" and error["error_id"] in session.ui.text
-    assert records(session)[0]["error_id"] == error["error_id"]
+    assert session_records(session)[0]["error_id"] == error["error_id"]
     page = json.loads(evidence.text())
     assert page["status"] == "ok" and page["error_id"] == error["error_id"]
 
@@ -173,7 +169,7 @@ def test_returned_execution_faults_and_denials_keep_scoped_evidence(make_session
     error = result.details["error"]
     assert error["kind"] == kind
     assert (error["error_id"] in session.ui.text) == (kind == "fatal")
-    assert records(session)[0]["error_id"] == error["error_id"]
+    assert session_records(session)[0]["error_id"] == error["error_id"]
     assert session.main.diagnostic_access.read(error["error_id"], "summary")["status"] == "ok"
 
 
@@ -244,7 +240,7 @@ def test_diagnostic_log_history_is_complete_and_only_touches_its_own_files(tmp_p
 
 def test_log_write_failure_keeps_original_diagnostic_on_stderr(tmp_path, monkeypatch, capsys):
     log = DiagnosticLog(tmp_path / "logs")
-    error = capture_error(chained_error(), phase="tool.execute")
+    error = capture_error(tool_error(), phase="tool.execute")
 
     def fail(*args, **kwargs):
         raise PermissionError("diagnostic directory is read-only")
@@ -270,9 +266,9 @@ def test_retry_failure_survives_success_and_reload_without_prompt_contents(make_
     assert calls[0]["attempt"] == 1 and calls[0]["max_retries"] == 3
     assert failure["context"]["run_id"] and failure["context"]["model_call_id"]
     assert failure["context"]["session_id"] == session.store.id
-    assert records(session)[0]["error_id"] == failure["error_id"]
-    assert "private user prompt" not in json.dumps(records(session))
-    assert "private answer" not in json.dumps(records(session))
+    assert session_records(session)[0]["error_id"] == failure["error_id"]
+    assert "private user prompt" not in json.dumps(session_records(session))
+    assert "private answer" not in json.dumps(session_records(session))
     assert session.main.messages[-1].text() == "private answer"
 
 
@@ -280,7 +276,7 @@ def test_final_model_error_is_written_once_and_exposed_with_its_log_path(make_se
     session = make_session(faux.error("provider unavailable"), persist=True)
     session.prompt("work")
     failure = session.main.messages[-1].error_details
-    assert len(records(session)) == 1
+    assert len(session_records(session)) == 1
     assert failure["error_id"] in session.ui.text
     assert str(session.diagnostics.path) in session.ui.text
     restored = SessionStore.load(session.store.path).build_context()[0][-1]
@@ -301,26 +297,21 @@ def test_auxiliary_and_child_errors_keep_original_owner_after_session_switch(mak
     assert child.messages[-1].error_details["context"]["agent"] == "worker"
     assert len(original.custom("model_call")) == 2
     assert not session.store.custom("model_call")
-    assert len(records(session)) == 2
-    raw = json.dumps(records(session))
+    assert len(session_records(session)) == 2
+    raw = json.dumps(session_records(session))
     assert "private review" not in raw and "private child prompt" not in raw
 
 
 def test_tool_failure_and_recovered_result_hook_keep_original_evidence(make_session):
     session = make_session(faux.reply(tools=[("broken", {})]), faux.reply("done"), persist=True)
 
-    def broken(args, context):
-        raise chained_error()
-
-    session.register_tool(AgentTool("broken", "failure", {"type": "object"}, broken))
-    session.main.tools = session.tools_for("main")
-    session.main.agent.cfg.tools = session.main.tools
+    session.register_tool(AgentTool("broken", "failure", {"type": "object"}, raise_tool_error))
     session.bus.on("tool_result", lambda result, *_: ToolResult.text("recovered"))
     session.prompt("work")
-    tool = next(message for message in session.main.messages if isinstance(message, ToolResultMessage))
+    tool = tool_results(session)[0]
     assert not tool.is_error and tool.text() == "recovered"
     assert tool.details["related_errors"][0]["exception_type"] == "RuntimeError"
-    failure = records(session)[0]
+    failure = session_records(session)[0]
     assert failure["context"]["tool_name"] == "broken"
     assert failure["context"]["tool_call_id"] == tool.tool_call_id
     assert "inner failure" in failure["traceback"]
@@ -330,20 +321,13 @@ def test_policy_exception_stays_fail_closed_and_preserves_diagnostic_id(make_ses
     session = make_session(faux.reply(tools=[("write", {"path": "blocked.txt", "content": "private"})]),
                            faux.reply("done"), persist=True)
 
-    class BrokenPolicy:
-        def preflight(self, ev):
-            return None
-
-        def before_execute(self, ev):
-            raise chained_error()
-
-    monkeypatch.setattr(session.services["execution"], "before_execute", BrokenPolicy().before_execute)
+    monkeypatch.setattr(session.services["execution"], "before_execute", raise_tool_error)
     session.prompt("write")
     assert not (project / "blocked.txt").exists()
-    result = next(message for message in session.main.messages if isinstance(message, ToolResultMessage))
+    result = tool_results(session)[0]
     failure = result.details["error"]
     assert failure["phase"] == "permission.before_execute" and result.is_error
-    saved = records(session)
+    saved = session_records(session)
     assert len(saved) == 1 and saved[0]["error_id"] == failure["error_id"]
     assert "inner failure" in saved[0]["traceback"]
 
@@ -352,15 +336,15 @@ def test_session_save_failure_uses_independent_log_and_keeps_unsaved_history(mak
     session = make_session(faux.reply("must not run"), persist=True)
     with fail_session_write(monkeypatch, session.store.path):
         session.prompt("accepted prompt")
-    failure = records(session)[0]
+    failure = session_records(session)[0]
     assert failure["phase"] == "session.save"
     assert failure["context"]["session_file"] == str(session.store.path)
     assert failure["cause_chain"][1]["exception_type"] == "OSError"
     assert "unsaved" in session.ui.text and failure["error_id"] in session.ui.text
     assert any(message.text() == "accepted prompt" for message in session.main.messages)
-    count = len(records(session))
+    count = len(session_records(session))
     session.prompt("queued prompt")
-    assert len(records(session)) == count
+    assert len(session_records(session)) == count
 
 
 def test_failing_ui_does_not_destroy_original_error_or_recurse(make_session, monkeypatch, capsys):
@@ -370,12 +354,12 @@ def test_failing_ui_does_not_destroy_original_error_or_recurse(make_session, mon
         raise RuntimeError("UI failed")
 
     monkeypatch.setattr(session.ui, "print", fail)
-    error = chained_error()
+    error = tool_error()
     original = session.report_error(error, phase="session.run")
     duplicate = session.report_error(error, phase="cli.run")
     assert duplicate["error_id"] == original["error_id"]
-    assert len(records(session)) == 1
-    assert "inner failure" in records(session)[0]["traceback"]
+    assert len(session_records(session)) == 1
+    assert "inner failure" in session_records(session)[0]["traceback"]
     assert "UI failed" in capsys.readouterr().err
 
 
@@ -396,12 +380,9 @@ def test_catalog_worker_retains_cause_behind_safe_public_message(make_session, m
 def test_system_section_failure_is_recorded_without_breaking_construction(make_session):
     session = make_session()
 
-    def fail(role):
-        raise chained_error()
-
-    session.sections.append((50, "broken-section", fail))
+    session.sections.append((50, "broken-section", raise_tool_error))
     session.main.rebuild_system()
-    failure = records(session)[0]
+    failure = session_records(session)[0]
     assert failure["phase"] == "extension.system_section"
     assert failure["context"]["section"] == "broken-section"
     assert "inner failure" in failure["traceback"]
@@ -410,7 +391,7 @@ def test_system_section_failure_is_recorded_without_breaking_construction(make_s
 def test_diagnostics_command_inspects_records_without_changing_model_history(make_session):
     session = make_session()
     session.main.messages.append(UserMessage("existing context"))
-    error = session.report_error(chained_error(), phase="test")
+    error = session.report_error(tool_error(), phase="test")
     session.prompt("/diagnostics")
     assert error["error_id"] in session.ui.text
     session.prompt(f"/diagnostics {error['error_id'][:12]}")

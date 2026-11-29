@@ -8,12 +8,17 @@ from virgo.ai.types import UserMessage
 from virgo.diagnostics import capture_error
 
 
+def saved_conversation(make_session, title):
+    session = make_session(persist=True, refresh_models=False)
+    runtime, owner = session.main, session.store
+    owner.append_message(UserMessage(title))
+    return session, runtime, owner
+
+
 @pytest.mark.parametrize("current", [True, False])
 def test_trash_removes_late_notification_and_diagnostic_destination(make_session, trash, current):
-    session = make_session(persist=True, refresh_models=False)
-    original = session.main
-    owner, path = original.store, original.store.path
-    owner.append_message(UserMessage("saved conversation"))
+    session, original, owner = saved_conversation(make_session, "saved conversation")
+    path = owner.path
     if not current:
         session.new_session()
     session.trash_session(path)
@@ -33,9 +38,7 @@ def test_trash_removes_late_notification_and_diagnostic_destination(make_session
 
 
 def test_failed_trash_keeps_owner_without_registering_unactivated_replacement(make_session, monkeypatch):
-    session = make_session(persist=True, refresh_models=False)
-    original, owner = session.main, session.store
-    owner.append_message(UserMessage("keep this conversation"))
+    session, original, owner = saved_conversation(make_session, "keep this conversation")
     owners_before = dict(session._main_runtimes)
 
     def fail(_path):
@@ -52,9 +55,7 @@ def test_failed_trash_keeps_owner_without_registering_unactivated_replacement(ma
 
 
 def test_restored_session_rebinds_same_id_to_new_runtime(make_session, trash):
-    session = make_session(persist=True, refresh_models=False)
-    original, owner = session.main, session.store
-    owner.append_message(UserMessage("restorable conversation"))
+    session, original, owner = saved_conversation(make_session, "restorable conversation")
     path = owner.path
     session.new_session()
     active = session.main
@@ -77,9 +78,7 @@ def test_restored_session_rebinds_same_id_to_new_runtime(make_session, trash):
 
 @pytest.mark.parametrize("operation", ["notify", "retain_diagnostics"])
 def test_deleted_runtime_cannot_receive_stale_lookup_delivery(make_session, monkeypatch, trash, operation):
-    session = make_session(persist=True, refresh_models=False)
-    original, owner = session.main, session.store
-    owner.append_message(UserMessage("delete before delivery commits"))
+    session, original, owner = saved_conversation(make_session, "delete before delivery commits")
     path = owner.path
     evidence = capture_error("late evidence", phase="background.run")
     lookup = session.runtime_for_store

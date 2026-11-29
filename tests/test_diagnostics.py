@@ -11,6 +11,7 @@ from virgo.diagnostics import capture_error, error_summary, safe_text, sanitize
 from virgo.harness.diagnostic_access import DiagnosticAccess
 from virgo.harness.diagnostics import DiagnosticLog
 
+from tests.support.diagnostics import chained_error
 from tests.support.persistence import diagnostic_records
 
 
@@ -116,13 +117,8 @@ def test_log_preprocessing_failure_preserves_original_error_on_stderr(tmp_path, 
 
 @pytest.mark.parametrize("limit", [512, 1000, 4096])
 def test_large_log_record_keeps_causes_with_bounded_query_pages(tmp_path, limit):
-    try:
-        try:
-            raise ValueError("root cause " + "r" * 20_000)
-        except ValueError as cause:
-            raise RuntimeError("outer cause " + "o" * 50_000) from cause
-    except RuntimeError as error:
-        details = capture_error(error, phase="tool.execute")
+    error = chained_error("outer cause " + "o" * 50_000, ValueError("root cause " + "r" * 20_000))
+    details = capture_error(error, phase="tool.execute")
     log = DiagnosticLog(tmp_path)
     saved = log.record(details)
     access = DiagnosticAccess(page_bytes=limit)
@@ -149,13 +145,8 @@ def test_default_budget_keeps_full_diagnostic_stack(tmp_path):
 
 
 def test_multilingual_record_preserves_causes_and_query_byte_budget(tmp_path):
-    try:
-        try:
-            raise ValueError("根因是服务器断开。" * 1000)
-        except ValueError as cause:
-            raise RuntimeError("模型调用失败，请查看诊断。" * 1000) from cause
-    except RuntimeError as error:
-        details = capture_error(error, phase="tool.execute")
+    error = chained_error("模型调用失败，请查看诊断。" * 1000, ValueError("根因是服务器断开。" * 1000))
+    details = capture_error(error, phase="tool.execute")
     log = DiagnosticLog(tmp_path)
     saved = log.record(details)
     assert "logging_error" not in saved
