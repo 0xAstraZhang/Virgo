@@ -8,6 +8,7 @@ cleanup; this plugin only wraps that manager with tools and a command.
 from __future__ import annotations
 
 import time
+from dataclasses import replace
 
 from ..agent.types import AgentTool, ToolContext, ToolResult
 from ..diagnostics import error_summary
@@ -20,6 +21,7 @@ from ..harness.diagnostic_view import (
 )
 from ..harness.extensions import ExtensionAPI
 from ..harness.jobs import Job, JobManager
+from ..i18n import Translator
 from ..tools.output import bound, display_output, read_output
 
 JOB_OUTPUT_PREVIEW_BYTES = 8 * 1024
@@ -63,6 +65,7 @@ def _failed_job_capsules(
 
 def setup(api: ExtensionAPI) -> None:
     jobs: JobManager = api.services["jobs"]
+    english = Translator()
 
     def find(args: dict, ctx: ToolContext) -> Job | ToolResult:
         runtime = api.runtime_for_context(ctx)
@@ -90,12 +93,27 @@ def setup(api: ExtensionAPI) -> None:
             return job
         runtime = api.runtime_for_context(ctx)
         wait = min(float(args.get("wait") or 0), 600)
-        end = time.time() + wait
-        while job.status == "running" and time.time() < end and not ctx.signal.is_set():
-            time.sleep(0.2)
+        end = time.monotonic() + wait
+        while job.status == "running" and not ctx.signal.is_set():
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                break
+            job.done.wait(min(remaining, 0.2))
+        status = job.status
         label = job.label if len(job.label) <= 300 else job.label[:300] + "…"
-        head = f"{job.id} [{ctx.t('features.jobs.state.' + job.status)}] {ctx.t('features.jobs.kind.' + job.kind)}: {label} ({job.elapsed()})"
-        details = {"job_id": job.id, "status": job.status, "exit_code": job.exit_code}
+        head = f"{job.id} [{ctx.t('features.jobs.state.' + status)}] {ctx.t('features.jobs.kind.' + job.kind)}: {label} ({job.elapsed()})"
+        details = {"job_id": job.id, "status": status, "exit_code": job.exit_code}
+        if job.kind == "agent" and status == "running":
+            activity = job.child_activity
+            summary = ctx.t("features.jobs.child_pending", count=activity.returned)
+            details.update(tool_results_returned=activity.returned, output_id=None, output_bytes=None, truncated=False)
+            if activity.tool:
+                summary += " " + ctx.t("features.jobs.last_tool", tool=activity.tool,
+                                       event=ctx.t("features.jobs.tool_" + activity.event))
+                details.update(last_tool=activity.tool, last_tool_event=activity.event)
+            return ToolResult.text(head + "\n" + summary, details)
+        if job.exit_code is not None:
+            head += ctx.t("features.jobs.exit_code", code=job.exit_code)
         if job.boundary is not None:
             details["boundary"] = job.boundary
         if job.error_details is not None:
@@ -106,24 +124,29 @@ def setup(api: ExtensionAPI) -> None:
             job, details, query_tool=query_tool, budget=MAX_DIAGNOSTIC_BYTES * 2,
         )
         capsule_text = "\n".join(capsules)
-        full_head = f"{head}\n{capsule_text}" if capsule_text else head
-        heading = full_head.encode("utf-8")
-        # A long diagnostic can use any space left after the output ID and tail are rendered.
-        reserved_bytes = min(len(heading) + 1, JOB_OUTPUT_PREVIEW_BYTES // 2)
-        body_bytes = JOB_OUTPUT_PREVIEW_BYTES - reserved_bytes
+        captured = None
         if job.log is not None:
             try:
-                captured = read_output(job.log, max_bytes=body_bytes, execution_context=job.execution_context)
+                captured = read_output(job.log, max_bytes=JOB_OUTPUT_PREVIEW_BYTES, execution_context=job.execution_context)
             except FileAccessDenied as error:
                 return ToolResult.error(str(error), details={**details, "status": "resource_denied", "boundary": {
                     **job.execution_context.describe(), "kind": "resource_denied", "dimension": error.dimension,
                     "target": error.target, "payload_started": False, "side_effects": "none",
                 }})
-        else:
+            if not captured.truncated:
+                head += "\n" + ctx.t("features.jobs.captured", count=captured.total_bytes, output_id=str(job.log))
+        full_head = f"{head}\n{capsule_text}" if capsule_text else head
+        heading = full_head.encode("utf-8")
+        # A long diagnostic can use any space left after the output ID and tail are rendered.
+        reserved_bytes = min(len(heading) + 1, JOB_OUTPUT_PREVIEW_BYTES // 2)
+        body_bytes = JOB_OUTPUT_PREVIEW_BYTES - reserved_bytes
+        if captured is None:
             captured = bound(
                 job.result, ctx.cwd, job.id, keep="tail", max_bytes=body_bytes,
                 execution_context=api.services["execution"].for_context(ctx),
             )
+        elif not captured.truncated and len(captured.text.encode("utf-8")) > body_bytes:
+            captured = replace(captured, truncated=True)
         if (job.log is None or job.kind == "agent") and not captured.truncated:
             displayed = captured.text or ctx.t("features.jobs.no_output")
         else:
@@ -174,10 +197,13 @@ def setup(api: ExtensionAPI) -> None:
     api.register_tool(
         AgentTool(
             "job_output",
-            "Show a background job's status and output. wait=N blocks up to N seconds for it to finish.",
+            english("tools.job_output.description"),
             {
                 "type": "object",
-                "properties": {"id": {"type": "string"}, "wait": {"type": "number"}},
+                "properties": {
+                    "id": {"type": "string", "description": english("tools.job_output.parameters.properties.id.description")},
+                    "wait": {"type": "number", "description": english("tools.job_output.parameters.properties.wait.description")},
+                },
                 "required": ["id"],
             },
             output,
@@ -190,7 +216,7 @@ def setup(api: ExtensionAPI) -> None:
     api.register_tool(
         AgentTool(
             "job_kill",
-            "Stop a background job.",
+            english("tools.job_kill.description"),
             {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
             kill,
             side_effect="write",

@@ -30,7 +30,7 @@ BASH_PARAMS = {
         },
         "timeout": {
             "type": "number",
-            "description": f"Seconds (default {DEFAULT_TIMEOUT}, max {MAX_TIMEOUT})",
+            "description": f"Command time limit in seconds (foreground default {DEFAULT_TIMEOUT}, maximum {MAX_TIMEOUT}).",
         },
     },
     "required": ["command"],

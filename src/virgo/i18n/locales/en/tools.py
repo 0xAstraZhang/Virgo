@@ -1,7 +1,8 @@
 """English tools messages."""
 
 MESSAGES = {
-    "tools.agent.background": " background=true returns immediately with a job_id and sends a completion notification.",
+    "tools.agent.background": " background=true immediately returns job_id for this run and agent_id for follow-up. "
+    "job_output shows tool activity while the child works. Completion sends its result.",
     "tools.agent.description": "Delegate a self-contained task to a sub-agent. Omit agent_id to start a fresh "
     "context, or pass a previously returned agent_id from this session to reuse that sub-agent with its prior "
     "context. The child sees its delegated prompt and its own history. Its final answer returns to the caller. "
@@ -123,11 +124,14 @@ MESSAGES = {
     "tools.grep.parameters.properties.mode.description": "Output mode: 'content' (matching lines, default), "
     "'files' (matching file paths), or 'count' (match count per file)",
     "tools.grep.parameters.properties.path.description": "File or directory (default: working directory)",
-    "tools.job_kill.description": "Stop a background job.",
+    "tools.job_kill.description": "Request that a background job stop. The receipt reports a stop request or an observed terminal state.",
     "tools.job_kill.label": "Stop job",
-    "tools.job_output.description": "Show a background job's status and output. wait=N blocks up to N seconds "
-    "for it to finish.",
+    "tools.job_output.description": "Inspect a background job. Shell jobs report captured stdout/stderr and an output_id for read_output. "
+    "Running sub-agents report tool activity. Their answer or failure becomes available at completion. "
+    "The default returns immediately.",
     "tools.job_output.label": "Background output",
+    "tools.job_output.parameters.properties.id.description": "The job_id returned by the background launch.",
+    "tools.job_output.parameters.properties.wait.description": "Seconds to wait for completion (default 0, capped at 600). The job can still be running when this call returns.",
     "tools.output.aborted": "{text}\n\n[Command aborted]",
     "tools.output.budget": "{shown}\n"
     "\n"
@@ -188,8 +192,7 @@ MESSAGES = {
     "tools.read_output.parameters.properties.line_offset.description": "1-based line number to start reading or searching from.",
     "tools.read_output.parameters.properties.max_matches.description": "Maximum number of matches to return when searching with pattern (default 100).",
     "tools.read_output.parameters.properties.offset.description": "0-based byte offset to start reading from.",
-    "tools.read_output.parameters.properties.output_id.description": "Opaque output_id from a truncated "
-    "command or tool result.",
+    "tools.read_output.parameters.properties.output_id.description": "Opaque output_id from a background job or a saved tool result.",
     "tools.read_output.parameters.properties.pattern.description": "Search output lines with a Python regular expression (or literal string with fixed_strings=true).",
     "tools.read_output.parameters.properties.tail.description": "Read from the end of the output (last limit bytes, or last line_limit lines).",
     "tools.read_output.pattern_required": "fixed_strings, ignore_case, context, and max_matches require pattern.",
@@ -235,7 +238,8 @@ MESSAGES = {
     "tools.search.rate_limit": "Search service rate limit reached. Try again later.",
     "tools.search.timeout": "Web search timed out. Try again later.",
     "tools.search.timeout_config": "search.timeout must be a positive number of seconds.",
-    "tools.shell.background": " background=true returns a job ID before the command finishes.",
+    "tools.shell.background": " background=true returns a job_id and a live output_id for read_output. "
+    "job_output shows status and captured output. Completion sends a notification. Omitting timeout leaves the background command without a time limit.",
     "tools.shell.description": "Run {syntax} commands, pipelines, scripts and project CLIs in the working directory.\n{environment}\n"
     "{errors} Foreground output defaults to the last {max_lines} lines / {max_kb} KiB. Longer "
     "output is saved with an output_id for read_output.{background}",
@@ -252,15 +256,15 @@ MESSAGES = {
     "tools.shell.errors.powershell": "Cmdlet errors stop execution. Native command failures also stop "
     "execution; handle expected nonzero statuses explicitly.",
     "tools.shell.errors.sh": "Stops on unhandled command errors; earlier pipeline failures may be hidden.",
-    "tools.shell.job_started": "Started background job {id} using {kind} {version}. You will be notified when "
-    "it finishes; job_output shows progress.",
+    "tools.shell.job_started": "Started background job {id} using {kind} {version}. job_id={id} for job_output or job_kill. "
+    "Captured stdout/stderr: read_output output_id={output_id}. Completion sends a notification.",
     "tools.shell.label": "{syntax}",
     "tools.shell.none_available": "No supported shell is available; install PowerShell 7 or Bash and use "
     "/shell.",
     "tools.shell.parameters.properties.background.description": "Run in the background; job_output/job_kill "
     "manage the job.",
     "tools.shell.parameters.properties.preview_kib.description": "Foreground output preview size in KiB. Longer output is available through read_output.",
-    "tools.shell.parameters.properties.timeout.description": "Seconds (default 300, max 3600)",
+    "tools.shell.parameters.properties.timeout.description": "Command time limit in seconds (foreground default 300, maximum 3600).",
     "tools.shell.powershell_version": "PowerShell requires Windows PowerShell 5.1 or PowerShell 7+.",
     "tools.shell.probe_failed_details": "Shell unavailable: {executable} ({reason}; exit_code={code}; "
     "stdout={stdout}; stderr={stderr})",

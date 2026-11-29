@@ -152,6 +152,34 @@ def poll_tool(session, name, **args):
 
 
 @pytest.mark.parametrize("engine", ENGINES)
+def test_background_shell_receipt_opens_live_log_and_query_reports_captured_bytes(make_session, engine):
+    session = make_session()
+    session.prompt(f"/shell {engine}")
+    command = python_command(selected(session), (
+        "from pathlib import Path; import sys,time\n"
+        "while not Path('print').exists(): time.sleep(0.02)\n"
+        "sys.stdout.buffer.write(b'READY\\n'); sys.stdout.buffer.flush()\n"
+        "while not Path('release').exists(): time.sleep(0.02)\n"
+    ))
+    receipt = invoke(session, command, background=True)
+    job = next(iter(session.services["jobs"].jobs.values()))
+    try:
+        oid = str(job.log)
+        assert f"output_id={oid}" in receipt.text() and receipt.details["output_id"] == oid
+        empty = poll_tool(session, "job_output", id=job.id)
+        assert "[running]" in empty.text() and "0 bytes" in empty.text() and oid in empty.text()
+        (session.cwd / "print").touch()
+        wait_until(lambda: job.log._path.stat().st_size == 6)
+        assert "READY" in poll_tool(session, "read_output", output_id=oid).text()
+        snapshot = poll_tool(session, "job_output", id=job.id)
+        assert all(item in snapshot.text() for item in ("[running]", "6 bytes", oid, "READY"))
+    finally:
+        (session.cwd / "release").touch()
+    terminal = poll_tool(session, "job_output", id=job.id, wait=5)
+    assert "[completed]" in terminal.text() and "exit code 0" in terminal.text()
+
+
+@pytest.mark.parametrize("engine", ENGINES)
 def test_noisy_daemon_job_output_preview_and_full_spool(make_session, engine):
     session = make_session()
     session.prompt(f"/shell {engine}")

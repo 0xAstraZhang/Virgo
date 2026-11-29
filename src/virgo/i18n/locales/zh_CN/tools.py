@@ -1,7 +1,7 @@
 """Simplified Chinese tools messages."""
 
 MESSAGES = {
-    "tools.agent.background": "background=true 会立即返回 job_id，任务结束时会发来通知。",
+    "tools.agent.background": "background=true 会立即返回用于查询本次运行的 job_id 和可用于追问的 agent_id。运行期间 job_output 可查看工具活动，任务结束时会通知结果。",
     "tools.agent.description": "把独立任务委派给子代理。省略 agent_id 会创建全新上下文，传入本次会话中的 agent_id 可延续该子代理的对话。"
     "子代理看到委派的 prompt 和自己的历史，最终回答会返回调用方。它共享调用方的工作目录和执行权限，可以修改获准写入的文件。"
     "独立的前台调用可以并行，整批结束后主代理收到结果。{background}",
@@ -97,10 +97,12 @@ MESSAGES = {
     "tools.grep.parameters.properties.mode.description": "输出模式：'content'（匹配行内容，默认）、'files'（匹配文件路径）或 'count'（每个文件的匹配行数）",
     "tools.grep.parameters.properties.path.description": "文件或目录（默认工作目录）",
     "tools.grep.parameters.properties.limit.description": "content 模式的最大匹配行数，或 files/count 模式的最大匹配文件数（默认 100）。",
-    "tools.job_kill.description": "停止后台任务。",
+    "tools.job_kill.description": "请求停止后台任务。回执会说明已请求停止，或给出已观察到的终态。",
     "tools.job_kill.label": "停止任务",
-    "tools.job_output.description": "查看后台任务的状态和输出。wait=N 最多等待 N 秒，让任务完成。",
+    "tools.job_output.description": "查看后台任务。Shell 任务返回已捕获的标准输出和标准错误，可用 output_id 通过 read_output 读取。子代理运行时返回工具活动，结束后提供答复或失败原因。默认立即返回。",
     "tools.job_output.label": "后台任务输出",
+    "tools.job_output.parameters.properties.id.description": "后台启动回执中的 job_id。",
+    "tools.job_output.parameters.properties.wait.description": "等待任务结束的秒数，默认 0，最多等待 600 秒。返回时任务可能仍在运行。",
     "tools.output.aborted": "{text}\n\n[命令已中止]",
     "tools.output.budget": "{shown}\n"
     "\n"
@@ -153,7 +155,7 @@ MESSAGES = {
     "tools.read_output.parameters.properties.line_offset.description": "起始行号（从 1 开始），用于按行读取或继续搜索。",
     "tools.read_output.parameters.properties.max_matches.description": "使用 pattern 搜索时最多返回的匹配数（默认 100）。",
     "tools.read_output.parameters.properties.offset.description": "从 0 开始的起始字节偏移量。",
-    "tools.read_output.parameters.properties.output_id.description": "截断后的命令或工具结果返回的 output_id。",
+    "tools.read_output.parameters.properties.output_id.description": "后台任务或已保存的工具结果返回的不透明 output_id。",
     "tools.read_output.parameters.properties.pattern.description": "使用 Python 正则表达式（或在 fixed_strings=true 时按字面量字符串）搜索输出行。",
     "tools.read_output.parameters.properties.tail.description": "从输出末尾读取（末尾 limit 字节，或末尾 line_limit 行）。",
     "tools.read_output.pattern_required": "fixed_strings、ignore_case、context 和 max_matches 需要配合 pattern 使用。",
@@ -187,7 +189,7 @@ MESSAGES = {
     "tools.search.rate_limit": "已达到搜索服务频率限制，请稍后重试。",
     "tools.search.timeout": "联网搜索超时，请稍后重试。",
     "tools.search.timeout_config": "search.timeout 必须为正数，单位为秒。",
-    "tools.shell.background": " background=true 会在命令完成前返回任务 ID。",
+    "tools.shell.background": " background=true 会返回 job_id，以及可用 read_output 读取实时日志的 output_id。job_output 可查看状态和已捕获的输出，结束时会通知。省略 timeout 时，后台命令没有预设时限。",
     "tools.shell.description": "在工作目录中运行 {syntax} 命令、管道、脚本和项目 CLI。\n{environment}\n"
     "{errors} 前台输出默认展示末尾最多 {max_lines} 行 / {max_kb} KiB。更长的输出会保存并返回 output_id，可用 read_output 读取。{background}",
     "tools.shell.environment": "命令工具: {tool}\n"
@@ -199,12 +201,12 @@ MESSAGES = {
     "tools.shell.errors.posix": "Bash/Zsh 遇到未处理的命令或管道失败会停止。",
     "tools.shell.errors.powershell": "Cmdlet 错误会停止执行。原生命令失败同样会停止执行；请显式处理预期的非零状态。",
     "tools.shell.errors.sh": "遇到未处理的命令错误会停止；管道中较早的失败可能不会显现。",
-    "tools.shell.job_started": "已使用 {kind} {version} 启动后台任务 {id}。完成后会通知你；可用 job_output 查看进度。",
+    "tools.shell.job_started": "已使用 {kind} {version} 启动后台任务 {id}。job_output 和 job_kill 可使用 job_id={id}。已捕获的标准输出和标准错误可用 read_output output_id={output_id} 读取。任务结束时会通知。",
     "tools.shell.label": "{syntax}",
     "tools.shell.none_available": "没有可用的受支持 Shell；请安装 PowerShell 7 或 Bash，然后使用 /shell。",
     "tools.shell.parameters.properties.background.description": "在后台运行；使用 job_output/job_kill 管理任务。",
     "tools.shell.parameters.properties.preview_kib.description": "前台输出预览大小，单位为 KiB。较长的原文可通过 read_output 查阅。",
-    "tools.shell.parameters.properties.timeout.description": "秒数（默认 300，最大 3600）",
+    "tools.shell.parameters.properties.timeout.description": "命令运行时限，单位为秒。前台默认 300，最大 3600。",
     "tools.shell.powershell_version": "PowerShell 需要 Windows PowerShell 5.1 或 PowerShell 7 及以上版本。",
     "tools.shell.probe_failed_details": "Shell 不可用: "
     "{executable}（{reason}；exit_code={code}；stdout={stdout}；stderr={stderr}）",
