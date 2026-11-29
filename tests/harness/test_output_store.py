@@ -101,6 +101,52 @@ def test_search_cursor_survives_a_tiny_preview(make_session, project):
         session.shutdown()
 
 
+def test_saved_search_keeps_distant_hit_visible(make_session, project):
+    session = make_session()
+    record = save_output("界" * 900 + "NEEDLE\n", project, "fixture", execution_context=session.main.execution_context)
+    faux.script("test", faux.reply(tools=[("read_output", {"output_id": record.id, "pattern": "NEEDLE"})]),
+                faux.reply("done"))
+    session.prompt("find the marker")
+    body = convert_messages("", tool_results(session)[-1:])[0]["content"]
+    assert "1:…" in body and "NEEDLE" in body and len(body) < 520
+
+
+def test_saved_search_reports_unsearched_bytes_and_can_resume(make_session, project):
+    session = make_session()
+    prefix = "first\n"
+    wide = "a" * (1024 * 1024) + "NEEDLE\n"
+    record = save_output(prefix + wide + "last NEEDLE\n", project, "fixture",
+                         execution_context=session.main.execution_context)
+
+    def query(**params):
+        faux.script("test", faux.reply(tools=[("read_output", {"output_id": record.id, **params})]),
+                    faux.reply("done"))
+        session.prompt("inspect")
+        return convert_messages("", tool_results(session)[-1:])[0]["content"]
+
+    body = query(pattern="NEEDLE")
+    assert "line 2" in body and "line_offset=3" in body and "no matches" not in body.lower()
+    assert f"[{len(prefix)}, {len(prefix) + len(wide)})" in body
+    assert "3:last NEEDLE" in query(pattern="NEEDLE", line_offset=3)
+    assert "NEEDLE" in query(offset=len(prefix) + len(wide) - 7, limit=7)
+
+
+@pytest.mark.parametrize("extra", ["", "b"])
+def test_regex_end_anchor_only_matches_a_complete_line(make_session, project, extra):
+    session = make_session()
+    data = "x" * (1024 * 1024 - 1) + "A" + extra
+    record = save_output(data, project, "fixture", execution_context=session.main.execution_context)
+    faux.script("test", faux.reply(tools=[("read_output", {"output_id": record.id, "pattern": "A$"})]),
+                faux.reply("done"))
+    session.prompt("inspect")
+    result = tool_results(session)[-1]
+    if extra:
+        assert result.details["matches"] == 0 and result.details["truncated"]
+        assert "[0, 1048577)" in result.text() and "line_offset=" not in result.text()
+    else:
+        assert result.details["matches"] == 1 and result.text().endswith("A")
+
+
 def test_read_output_survives_session_resume(make_session, project):
     """Output spilled in a persisted session remains readable after session resume."""
     payload = "line-content-" + ("你好世界🚀" * 10000)
