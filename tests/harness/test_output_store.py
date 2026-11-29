@@ -12,6 +12,7 @@ from virgo.ai.providers.openai import convert_messages
 from virgo.execution import FileAccessDenied, HostContext
 from virgo.i18n import Translator
 from virgo.output_store import OutputStore
+from virgo.tools import output
 from virgo.tools.output import MAX_BYTES, MAX_LINES, CommandOutput, budget, display_output, save_output
 
 from tests.support.harness import tool_results
@@ -35,12 +36,28 @@ def test_display_output_reports_custom_byte_budget(language, notice):
     assert len(preview.encode()) <= 4096 and tail and output.text.endswith(tail)
 
 
+@pytest.mark.parametrize("truncate", [output.truncate_head, output.truncate_tail])
+def test_large_text_previews_only_allocate_the_requested_window(truncate):
+    import tracemalloc
+
+    text = "行\r\n" * 120_000
+    tracemalloc.start()
+    try:
+        shown, cut = truncate(text, max_lines=4, max_bytes=32)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert cut and shown == "行\r\n" * 4
+    assert peak < 128 * 1024
+
+
 @pytest.mark.parametrize("language", ["en", "zh-CN"])
 @pytest.mark.parametrize("keep", ["head", "tail"])
 @pytest.mark.parametrize("original", [
     "row \n" * (MAX_LINES + 1),
     "🚀界" * (MAX_BYTES // 7 + 1),
-], ids=["lines", "utf8-bytes"])
+    "b" * 65_535 + "\r\n" + "界" * 65_536 + "\u2028last",
+], ids=["lines", "utf8-bytes", "mixed-line-endings-across-blocks"])
 def test_budget_includes_localized_notice_and_id(tmp_path, original, keep, language):
     ctx = HostContext.unrestricted(tmp_path, outputs=OutputStore(tmp_path / "records"))
     t = Translator(language)

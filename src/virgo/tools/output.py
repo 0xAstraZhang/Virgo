@@ -12,7 +12,7 @@ from pathlib import Path
 
 from ..ai.types import TextContent
 from ..i18n import Translator
-from ..output_store import OutputRecord, private_output_store
+from ..output_store import OutputRecord, leading_utf8_continuations, private_output_store
 
 MAX_LINES = 2000
 MAX_BYTES = 50 * 1024
@@ -39,34 +39,62 @@ def _cut_bytes(text: str, max_bytes: int, from_end: bool) -> str:
     return data.decode("utf-8", errors="ignore")
 
 
+def _preview(text: str, max_lines: int, max_bytes: int, *, tail: bool) -> tuple[str, bool]:
+    # Every character encodes to at least one byte. Keep a lookahead character
+    # to distinguish an exact fit from a byte cut, including a split CRLF.
+    window = text
+    if max_bytes > 0 and max_lines > 0 and len(text) > max_bytes:
+        width = max_bytes + 1
+        window = text[-width:] if tail else text[:width]
+    lines = window.splitlines(keepends=True)
+    if len(lines) > max_lines:
+        window = "".join(lines[-max_lines:] if tail else lines[:max_lines])
+    data = _encode(window)
+    if len(data) <= max_bytes:
+        return window, len(window) < len(text) or len(lines) > max_lines
+    if tail:
+        shown = data[-max_bytes:].decode("utf-8", errors="ignore")
+        newline = shown.find("\n")
+        return (shown[newline + 1:] if 0 <= newline < len(shown) - 1 else shown), True
+    shown = data[:max_bytes].decode("utf-8", errors="ignore")
+    return shown[:shown.rfind("\n") + 1] or shown, True
+
+
 def truncate_head(text: str, max_lines: int = MAX_LINES, max_bytes: int = MAX_BYTES) -> tuple[str, bool]:
-    lines = text.splitlines(keepends=True)
-    cut = len(lines) > max_lines
-    out = "".join(lines[:max_lines])
-    if len(_encode(out)) > max_bytes:
-        out = _cut_bytes(out, max_bytes, from_end=False)
-        out = out[: out.rfind("\n") + 1] or out
-        cut = True
-    return out, cut
+    return _preview(text, max_lines, max_bytes, tail=False)
 
 
 def truncate_tail(text: str, max_lines: int = MAX_LINES, max_bytes: int = MAX_BYTES) -> tuple[str, bool]:
-    lines = text.splitlines(keepends=True)
-    cut = len(lines) > max_lines
-    out = "".join(lines[-max_lines:]) if cut else text
-    if len(_encode(out)) > max_bytes:
-        out = _cut_bytes(out, max_bytes, from_end=True)
-        nl = out.find("\n")
-        out = out[nl + 1 :] if 0 <= nl < len(out) - 1 else out
-        cut = True
-    return out, cut
+    return _preview(text, max_lines, max_bytes, tail=True)
+
+
+_TEXT_BLOCK = 64 * 1024
+_LINE_BREAKS = "\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+
+
+def _blocks(text: str):
+    for start in range(0, len(text), _TEXT_BLOCK):
+        yield text[start:start + _TEXT_BLOCK]
+
+
+def _line_count(text: str) -> int:
+    count = 0
+    previous = ""
+    for block in _blocks(text):
+        # splitlines counts a partial line at both sides of a block boundary.
+        if previous and (previous not in _LINE_BREAKS or previous == "\r" and block.startswith("\n")):
+            count -= 1
+        count += len(block.splitlines())
+        previous = block[-1]
+    return count
 
 
 def save_output(text: str, cwd: Path, prefix: str, *, execution_context=None) -> OutputRecord:
     record, stream = open_output(cwd, prefix, execution_context=execution_context)
     try:
         with stream:
-            stream.write(_encode(text))
+            for block in _blocks(text):
+                stream.write(_encode(block))
     except BaseException:
         record.unlink(missing_ok=True)
         raise
@@ -78,7 +106,8 @@ def bound(text: str, cwd: Path, prefix: str, keep: str = "head", *, max_bytes: i
     """Bound in-memory text, spilling the full text to private storage when it is cut."""
     shown, cut = (truncate_tail if keep == "tail" else truncate_head)(text, max_bytes=max_bytes)
     record = save_output(text, cwd, prefix, execution_context=execution_context) if cut else None
-    return CommandOutput(shown, record, cut, len(_encode(text)))
+    size = len(text) if text.isascii() else sum(len(_encode(block)) for block in _blocks(text))
+    return CommandOutput(shown, record, cut, size)
 
 
 def exceeds_budget(text: str) -> bool:
@@ -91,7 +120,7 @@ def budget(text: str, cwd: Path, prefix: str, keep: str = "head", *, t=None, exe
         return text
     record = save_output(text, cwd, prefix, execution_context=execution_context)
     t = t or Translator()
-    total = len(text.splitlines())
+    total = _line_count(text)
     where = t("tools.output.last" if keep == "tail" else "tools.output.first")
 
     def render(shown: str, count: int) -> str:
@@ -117,8 +146,7 @@ def read_output(record: OutputRecord, *, max_bytes: int = MAX_BYTES, max_lines: 
     data, total, start = store.read(record, limit=max_bytes, tail=True)
     # Don't render the continuation bytes of a UTF-8 character cut by the seek.
     if start:
-        while data and data[0] & 0xC0 == 0x80:
-            data = data[1:]
+        data = data[leading_utf8_continuations(data, len(data)):]
     text, cut = truncate_tail(
         data.decode("utf-8", errors="replace"), max_bytes=max_bytes, max_lines=max_lines
     )
@@ -369,77 +397,53 @@ def _read_output_lines(
 ):
     from ..agent import ToolResult
 
+    def footer(end: int) -> str:
+        return ctx.t("tools.read_output.lines_more", start=start_line, end=end, next_line=end + 1)
+
     chunk: list[str] = []
     size = 0
-    has_more = False
-    end_line = start_line - 1
-
-    with store.open_read(record) as (raw_stream, total_bytes):
-        if total_bytes == 0:
-            return ToolResult.text(
-                ctx.t("tools.output.empty"),
-                details={
-                    "output_id": record.id,
-                    "mode": "lines",
-                    "lines": [0, 0],
-                    "next_line_offset": None,
-                    "total_bytes": 0,
-                },
-            )
+    with store.open_read(record) as (stream, total):
+        details = {"output_id": record.id, "mode": "lines", "lines": [0, 0],
+                   "next_line_offset": None, "total_bytes": total}
+        if not total:
+            return ToolResult.text(ctx.t("tools.output.empty"), details=details)
         try:
-            reached, eof_total = _skip_to_line(raw_stream, start_line, ctx.signal)
+            reached, eof_total = _skip_to_line(stream, start_line, ctx.signal)
         except InterruptedError:
             return ToolResult.error(ctx.t("tools.read_output.cancelled"), details={"cancelled": True})
-        if not reached or raw_stream.tell() >= total_bytes:
+        position = stream.tell()
+        if not reached or position >= total:
             total_lines = eof_total if not reached else start_line - 1
             return ToolResult.error(ctx.t("tools.fs.offset", offset=start_line, total=total_lines))
 
-        lineno = start_line
-        while True:
-            if (lineno - start_line) % 4096 == 0 and ctx.signal.is_set():
+        has_more = False
+        for number in range(start_line, start_line + max_lines):
+            if (number - start_line) % 4096 == 0 and ctx.signal.is_set():
                 return ToolResult.error(ctx.t("tools.read_output.cancelled"), details={"cancelled": True})
-            if len(chunk) >= max_lines:
-                has_more = raw_stream.tell() < total_bytes
+            raw = stream.readline(byte_limit + 1)
+            if not raw:
                 break
-            raw_bytes = raw_stream.readline(byte_limit + 1)
-            if not raw_bytes:
-                break
-            line_exceeds_raw = len(raw_bytes) > byte_limit or (
-                not raw_bytes.endswith(b"\n") and raw_stream.tell() < total_bytes
-            )
-            formatted = f"{lineno}|{raw_bytes.decode('utf-8', errors='replace')}"
-            line_bytes = len(_encode(formatted))
-            has_following = raw_stream.tell() < total_bytes
-            reserve = (
-                len(_encode(ctx.t("tools.read_output.lines_more", start=start_line, end=lineno, next_line=lineno + 1)))
-                if has_following
-                else 0
-            )
-            if line_exceeds_raw or size + line_bytes + reserve > byte_limit:
+            more = position + len(raw) < total
+            row = f"{number}|{raw.decode('utf-8', errors='replace')}"
+            width = len(_encode(row))
+            reserve = len(_encode(footer(number))) if more else 0
+            if (more and not raw.endswith(b"\n")) or len(raw) > byte_limit or size + width + reserve > byte_limit:
                 if chunk:
                     has_more = True
                     break
-                return ToolResult.error(
-                    ctx.t("tools.read_output.long_line", line=lineno, limit=_limit_label(byte_limit))
-                )
-            size += line_bytes
-            chunk.append(formatted)
-            end_line = lineno
-            lineno += 1
-
+                return ToolResult.error(ctx.t("tools.read_output.long_line", line=number, limit=_limit_label(byte_limit)))
+            chunk.append(row)
+            size += width
+            position += len(raw)
+        else:
+            has_more = position < total
+    end = start_line + len(chunk) - 1
     text = "".join(chunk)
     if has_more:
-        text += ctx.t("tools.read_output.lines_more", start=start_line, end=end_line, next_line=end_line + 1)
-    return ToolResult.text(
-        text,
-        details={
-            "output_id": record.id,
-            "mode": "lines",
-            "lines": [start_line, end_line],
-            "next_line_offset": (end_line + 1) if has_more else None,
-            "total_bytes": total_bytes,
-        },
-    )
+        text += footer(end)
+        details["next_line_offset"] = end + 1
+    details["lines"] = [start_line, end]
+    return ToolResult.text(text, details=details)
 
 
 def _read_output_tail_lines(
@@ -472,9 +476,7 @@ def _read_output_tail_lines(
 
     partial_first = tail_start > 0 and not prev_byte_is_nl
     if partial_first and raw_window:
-        skip = 0
-        while skip < len(raw_window) and skip < 3 and (raw_window[skip] & 0xC0) == 0x80:
-            skip += 1
+        skip = leading_utf8_continuations(raw_window)
         if skip and skip < len(raw_window):
             raw_window = raw_window[skip:]
 
