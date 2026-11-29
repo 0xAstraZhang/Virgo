@@ -1,5 +1,5 @@
 """Shared native acceptance bodies; each platform owns its test identities."""
-from tests.support.sandbox import python_command, run
+from tests.support.sandbox import python_command, run, run_tool
 
 
 def generic_process_stdio(native, project):
@@ -118,9 +118,7 @@ assert path.read_text() == 'after'
 
 
 def live_workspace_reader_observes_edit(native, project):
-    from virgo.ai.providers import faux
-
-    from tests.support.harness import tool_results, wait_until
+    from tests.support.harness import wait_until
 
     source = project / "watched.txt"
     source.write_text("before")
@@ -142,9 +140,7 @@ Path('reader-observed').write_text(source.read_text())
     try:
         wait_until((project / "reader-ready").exists, timeout=15)
         arguments = {"path": "watched.txt", "edits": [{"old_text": "before", "new_text": "after"}]}
-        faux.script("test", faux.reply(tools=[("edit", arguments)]), faux.reply("done"))
-        native.prompt("Save the edit while the reader is running")
-        edited = tool_results(native)[-1]
+        edited = run_tool(native, "Save the edit while the reader is running", "edit", arguments)
         assert not edited.is_error, edited.text()
         assert source.read_text() == "after"
         assert job.done.wait(20) and job.status == "completed", job.result

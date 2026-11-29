@@ -5,6 +5,7 @@ on:
     paths:
       - 'src/virgo/**'
       - 'ci/measure_permission_modes.py'
+      - 'ci/setup_linux_runner.sh'
       - 'ci/prepare_windows_null_device.py'
       - 'tests/test_permission_timing.py'
       - '.github/workflows/permission-timing.yml'
@@ -43,16 +44,7 @@ jobs:
       - name: Install native Linux dependencies
         if: runner.os == 'Linux'
         shell: bash
-        run: |
-          missing=()
-          command -v bwrap >/dev/null 2>&1 || missing+=(bubblewrap)
-          if [ "${#missing[@]}" -gt 0 ]; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq --no-install-recommends "${missing[@]}"
-          fi
-          if sysctl kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          fi
+        run: bash ci/setup_linux_runner.sh
       - name: Install locked dependencies
         run: uv sync --locked --dev
       - name: Align Windows Server runner null device with Win11 Feature 60692039

@@ -22,14 +22,16 @@ def python_command(session, source):
     return shlex.join(argv)
 
 
-def run(session, command, **arguments):
-    faux.script(
-        "test",
-        faux.reply(tools=[(selected(session).tool_name, {"command": command, **arguments})]),
-        faux.reply("done"),
-    )
-    session.prompt("Execute this isolation acceptance operation")
+def run_tool(session, prompt, tool, arguments):
+    """Dispatch one faux-model tool call through the real session."""
+    faux.script("test", faux.reply(tools=[(tool, arguments)]), faux.reply("done"))
+    session.prompt(prompt)
     return tool_results(session)[-1]
+
+
+def run(session, command, **arguments):
+    return run_tool(session, "Execute this isolation acceptance operation", selected(session).tool_name,
+                    {"command": command, **arguments})
 
 
 def native_session(make_session, platforms):

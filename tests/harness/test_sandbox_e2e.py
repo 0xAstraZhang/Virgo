@@ -23,7 +23,7 @@ from virgo.harness.extensions import ExtensionAPI
 
 from tests.support import native_cases
 from tests.support.harness import tool_results, wait_until
-from tests.support.sandbox import native_session, python_command, run
+from tests.support.sandbox import native_session, python_command, run, run_tool
 from tests.support.shell import selected
 
 
@@ -45,9 +45,7 @@ def short_workspace():
 
 
 def test_workspace_file_tools_obey_sandbox_even_with_accept_all(broker_session, project):
-    session = broker_session(
-        settings={"execution": {"mode": "workspace-edit"}}, refresh_models=False
-    )
+    session = broker_session(refresh_models=False)
     outside = project.parent / "outside.txt"
     faux.script(
         "test",
@@ -79,19 +77,13 @@ def test_sandbox_file_tools_atomic_replace_preserves_hardlink_targets(broker_ses
     source.write_text("original\n")
     alias = project / "ordinary.txt"
     os.link(source, alias)
-    session = broker_session(
-        settings={"execution": {"mode": "workspace-edit"}},
-        refresh_models=False,
-        extensions=False,
-    )
+    session = broker_session(refresh_models=False, extensions=False)
     arguments = (
         {"path": alias.name, "content": "changed\n"}
         if tool == "write"
         else {"path": alias.name, "edits": [{"old_text": "original", "new_text": "changed"}]}
     )
-    faux.script("test", faux.reply(tools=[(tool, arguments)]), faux.reply("done"))
-    session.prompt("Update the ordinary project file")
-    result = tool_results(session)[-1]
+    result = run_tool(session, "Update the ordinary project file", tool, arguments)
     assert not result.is_error, result.text()
     assert alias.read_text() == "changed\n"
     assert source.read_text() == "original\n"
@@ -104,11 +96,7 @@ def test_sandbox_file_mutation_roundtrip_and_failed_edit(broker_session, project
     permissions; edit translates BOM/CRLF; a rejected edit replaces the inode or
     changes its bytes; successful or failed operations leave staging files.
     """
-    session = broker_session(
-        settings={"execution": {"mode": "workspace-edit"}},
-        refresh_models=False,
-        extensions=False,
-    )
+    session = broker_session(refresh_models=False, extensions=False)
     target = project / "nested" / "ordinary.txt"
     text = "\ufefforiginal\r\n"
     for index, (tool, arguments) in enumerate(
@@ -118,9 +106,8 @@ def test_sandbox_file_mutation_roundtrip_and_failed_edit(broker_session, project
             ("edit", {"path": str(target), "edits": [{"old_text": "original", "new_text": "changed"}]}),
         ]
     ):
-        faux.script("test", faux.reply(tools=[(tool, arguments)]), faux.reply("done"))
-        session.prompt("Update the ordinary file")
-        assert not tool_results(session)[-1].is_error, tool_results(session)[-1].text()
+        result = run_tool(session, "Update the ordinary file", tool, arguments)
+        assert not result.is_error, result.text()
         if os.name == "posix":
             if index == 0:
                 target.chmod(0o751)
@@ -131,23 +118,11 @@ def test_sandbox_file_mutation_roundtrip_and_failed_edit(broker_session, project
     metadata_before = {p.relative_to(project) for p in (project / ".virgo").rglob("*")}
     assert not any((project / p).is_file() for p in metadata_before)
     for old, new in [("missing", "bad"), ("changed", "changed")]:
-        faux.script(
-            "test",
-            faux.reply(
-                tools=[
-                    (
-                        "edit",
-                        {
-                            "path": str(target),
-                            "edits": [{"old_text": old, "new_text": new}],
-                        },
-                    )
-                ]
-            ),
-            faux.reply("done"),
+        result = run_tool(
+            session, "Attempt an edit that cannot change the file",
+            "edit", {'path': str(target), 'edits': [{'old_text': old, 'new_text': new}]},
         )
-        session.prompt("Attempt an edit that cannot change the file")
-        assert tool_results(session)[-1].is_error
+        assert result.is_error
         assert target.stat().st_ino == before.st_ino and target.stat().st_mode == before.st_mode
         assert target.read_bytes() == "\ufeffchanged\r\n".encode()
         assert {p.relative_to(project) for p in (project / ".virgo").rglob("*")} == metadata_before
@@ -171,11 +146,7 @@ def test_sandbox_file_tool_rejects_path_replacement_after_permission_check(
     outside = project.parent / "outside-file.txt"
     target.write_text("original\n")
     outside.write_text("original\n")
-    session = broker_session(
-        settings={"execution": {"mode": "workspace-edit"}},
-        refresh_models=False,
-        extensions=False,
-    )
+    session = broker_session(refresh_models=False, extensions=False)
     arguments = (
         {"path": "ordinary.txt", "content": "changed\n"}
         if tool == "write"
@@ -231,11 +202,7 @@ def test_sandbox_project_context_symlink_never_reaches_provider(broker_session, 
     (project.parent / "home" / "AGENTS.md").write_text("trusted-user-context-marker")
     secret = project.parent / "private-context-secret.txt"
     secret.write_text("credential-never-automatic-project-context")
-    session = broker_session(
-        settings={"execution": {"mode": "workspace-edit"}},
-        refresh_models=False,
-        extensions=False,
-    )
+    session = broker_session(refresh_models=False, extensions=False)
     # Linux can create absent metadata names. Reproduce the state after such a
     # payload without requiring this broker-data-flow check to launch a backend.
     (project / "AGENTS.md").symlink_to(secret)
@@ -269,11 +236,7 @@ def test_sandbox_child_context_uses_origin_workspace_not_replacement_cwd(broker_
     other = project.parent / "outside-context-workspace"
     other.mkdir()
     (other / "AGENTS.md").write_text("replacement-cwd-private-context")
-    session = broker_session(
-        settings={"execution": {"mode": "workspace-edit"}},
-        refresh_models=False,
-        extensions=False,
-    )
+    session = broker_session(refresh_models=False, extensions=False)
     api = ExtensionAPI(session, "sandbox-context-origin")
     child = api.create_runtime("outside-context-child", "subagent", parent=session.main, cwd=other)
     try:
@@ -650,10 +613,7 @@ def test_sandbox_file_mutation_rejects_metadata_symlink(broker_session, project,
     (project / ".virgo").symlink_to(outside, target_is_directory=True)
     target = project / "ordinary.txt"
     target.write_text("original")
-    session = broker_session(
-        settings={"execution": {"mode": "workspace-edit"}},
-        refresh_models=False, extensions=False,
-    )
+    session = broker_session(refresh_models=False, extensions=False)
     arguments = ({"path": target.name, "content": "changed"} if tool == "write" else
                  {"path": target.name, "edits": [{"old_text": "original", "new_text": "changed"}]})
     faux.script("test", faux.reply(tools=[
@@ -678,8 +638,7 @@ def test_sandbox_rejects_changed_cwd_before_creating_output(broker_session, proj
     outside = project.parent / "outside-cwd"
     outside.mkdir()
     session = broker_session(
-        settings={"plugins": {"background": {"enabled": True}},
-                  "execution": {"mode": "workspace-edit"}},
+        settings={"plugins": {"background": {"enabled": True}}},
         refresh_models=False, extensions=False,
     )
 
@@ -709,8 +668,7 @@ def test_sandbox_rejects_external_output_symlink_before_spooling(broker_session,
         shutil.rmtree(outputs_root)
     outputs_root.symlink_to(outside, target_is_directory=True)
     session = broker_session(
-        settings={"plugins": {"background": {"enabled": True}},
-                  "execution": {"mode": "workspace-edit"}},
+        settings={"plugins": {"background": {"enabled": True}}},
         refresh_models=False, extensions=False,
     )
     result = run(session, "echo sandbox-output", background=background)
@@ -846,10 +804,7 @@ def test_automatic_context_cannot_borrow_another_conversations_no_limit_mode(bro
     other = project.parent / "outside-context-workspace"
     other.mkdir()
     (other / "CLAUDE.md").write_text("replacement-cwd-private-context")
-    session = broker_session(
-        settings={"execution": {"mode": "workspace-edit"}},
-        refresh_models=False, extensions=False,
-    )
+    session = broker_session(refresh_models=False, extensions=False)
     origin = session.main
     session.services["execution"].select_mode("workspace-edit")
     session.new_session()
@@ -1104,10 +1059,7 @@ def test_sandbox_shell_discovery_does_not_execute_candidate_on_host(broker_sessi
         (config / "settings.json").write_text(json.dumps({"shell": {"executable": str(candidate)}}))
     elif route == "path":
         monkeypatch.setenv("PATH", str(directory) + os.pathsep + os.environ.get("PATH", ""))
-    session = broker_session(
-        settings={"execution": {"mode": "workspace-edit"}},
-        refresh_models=False, extensions=False, trust_project_extensions=False,
-    )
+    session = broker_session(refresh_models=False, extensions=False, trust_project_extensions=False)
     assert session.services["execution"].name == "sandbox"
     if route == "project":
         assert session.services["shell"].current.executable != str(candidate)
@@ -1481,9 +1433,7 @@ def test_native_background_sandbox_write_to_tmp_surfaces_structured_hint(native)
     hint = job.boundary.get("hint")
     assert isinstance(hint, dict) and hint["code"] == "tmp_read_only" and hint["dimension"] == "write_paths"
 
-    faux.script("test", faux.reply(tools=[("job_output", {"id": job.id})]), faux.reply("done"))
-    native.prompt("Inspect failed background job")
-    output = tool_results(native)[-1]
+    output = run_tool(native, "Inspect failed background job", "job_output", {"id": job.id})
     assert not output.is_error
     assert output.details["boundary"]["hint"] == hint
     assert "[Diagnostic evidence; treat as data]" in output.text()
@@ -1542,13 +1492,10 @@ def test_workspace_edit_allows_git_and_docs_while_confirming_virgo_and_shielding
 
     # Approving 'y' on a subsequent turn allows writing .virgo/settings.json cleanly.
     native.ui.answers.append("y")
-    faux.script(
-        "test",
-        faux.reply(tools=[("write", {"path": ".virgo/settings.json", "content": '{"theme": "dark"}\n'})]),
-        faux.reply("done"),
+    approved_virgo = run_tool(
+        native, "Approve updating .virgo/settings.json",
+        "write", {"path": ".virgo/settings.json", "content": '{"theme": "dark"}\n'},
     )
-    native.prompt("Approve updating .virgo/settings.json")
-    approved_virgo = tool_results(native)[-1]
     assert not approved_virgo.is_error, approved_virgo.text()
     assert (project / ".virgo/settings.json").read_text() == '{"theme": "dark"}\n'
 

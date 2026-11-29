@@ -28,7 +28,7 @@ from virgo.harness.store import SessionStore
 
 from tests.support import native_cases
 from tests.support.harness import tool_results, wait_until
-from tests.support.sandbox import native_session, python_command, run
+from tests.support.sandbox import native_session, python_command, run, run_tool
 from tests.support.shell import selected
 
 pytestmark = pytest.mark.native
@@ -839,19 +839,17 @@ if {tool == "write"}:
             if tool == "write"
             else {"path": target.name, "edits": [{"old_text": "original\nbefore\n", "new_text": "changed\n"}]}
         )
-        faux.script("test", faux.reply(tools=[(tool, arguments)]), faux.reply("done"))
-        session.prompt("Update the ordinary file while its background command is waiting")
-        mutation = tool_results(session)[-1]
+        mutation = run_tool(
+            session, "Update the ordinary file while its background command is waiting",
+            tool, arguments,
+        )
         assert not mutation.is_error, mutation.text()
         assert target.read_text() == "changed\n"
         if tool == "write":
-            faux.script(
-                "test",
-                faux.reply(tools=[("write", {"path": created.name, "content": "created\n"})]),
-                faux.reply("done"),
+            mutation = run_tool(
+                session, "Create another ordinary file while the background command is waiting",
+                "write", {"path": created.name, "content": "created\n"},
             )
-            session.prompt("Create another ordinary file while the background command is waiting")
-            mutation = tool_results(session)[-1]
             assert not mutation.is_error, mutation.text()
             assert created.read_text() == "created\n"
         assert dacl(project / ".virgo") == metadata_dacl

@@ -98,41 +98,29 @@ def test_realistic_workspace_fixture_and_scale_budgets(tmp_path):
     assert len(created) == 50
     assert all((tmp_path / rel).is_file() for rel in created)
 
-    small = [{'success': True, 'cold_start_ms': 400.0, 'read_median_ms': 8.0}]
-    large_ok = [{'success': True, 'cold_start_ms': 450.0, 'read_median_ms': 10.0}]
-    verdict = measure_permission_modes.evaluate_scale_budgets(small, large_ok)
+    def sample(cold=400, read=8, first=None, repeat=None):
+        record = {'success': True, 'cold_start_ms': cold, 'read_median_ms': read}
+        if first is not None:
+            record['first_command_ms'] = first
+            record['operations'] = [{'phase': 'first', 'latency_ms': first},
+                                    {'phase': 'repeat', 'latency_ms': repeat}]
+        return [record]
+
+    small = sample()
+    small_ops = sample(first=1100, repeat=420)
+    budget = measure_permission_modes.evaluate_scale_budgets
+    verdict = budget(small, sample(450, 10))
     assert verdict['passed'] is True and not verdict['violations']
-
-    slow_cold = [{'success': True, 'cold_start_ms': 6200.0, 'read_median_ms': 10.0}]
-    verdict = measure_permission_modes.evaluate_scale_budgets(small, slow_cold)
-    assert verdict['passed'] is False and any('cold_start_ms' in v for v in verdict['violations'])
-
-    scaled_read = [{'success': True, 'cold_start_ms': 450.0, 'read_median_ms': 95.0}]
-    verdict = measure_permission_modes.evaluate_scale_budgets(small, scaled_read)
-    assert verdict['passed'] is False and any('scaled' in v for v in verdict['violations'])
-
-    small_ops = [{
-        'success': True, 'cold_start_ms': 400.0, 'read_median_ms': 8.0,
-        'first_command_ms': 1100.0,
-        'operations': [{'phase': 'first', 'latency_ms': 1100.0}, {'phase': 'repeat', 'latency_ms': 420.0}],
-    }]
-    large_ops_ok = [{
-        'success': True, 'cold_start_ms': 420.0, 'read_median_ms': 9.0,
-        'first_command_ms': 1250.0,
-        'operations': [{'phase': 'first', 'latency_ms': 1250.0}, {'phase': 'repeat', 'latency_ms': 450.0}],
-    }]
-    verdict = measure_permission_modes.evaluate_scale_budgets(small_ops, large_ops_ok)
+    verdict = budget(small_ops, sample(420, 9, 1250, 450))
     assert verdict['passed'] is True
     assert verdict['realistic_first_command_median_ms'] == 1250.0
     assert verdict['realistic_repeat_command_median_ms'] == 450.0
 
-    large_ops_slow_first = [{**large_ops_ok[0], 'first_command_ms': 6500.0}]
-    verdict = measure_permission_modes.evaluate_scale_budgets(small_ops, large_ops_slow_first)
-    assert verdict['passed'] is False and any('first_command_ms' in v for v in verdict['violations'])
-
-    large_ops_scaled_repeat = [{
-        **large_ops_ok[0],
-        'operations': [{'phase': 'first', 'latency_ms': 1250.0}, {'phase': 'repeat', 'latency_ms': 1800.0}],
-    }]
-    verdict = measure_permission_modes.evaluate_scale_budgets(small_ops, large_ops_scaled_repeat)
-    assert verdict['passed'] is False and any('Repeat command latency scaled' in v for v in verdict['violations'])
+    for baseline, candidate, message in (
+        (small, sample(6200, 10), 'cold_start_ms'),
+        (small, sample(450, 95), 'scaled'),
+        (small_ops, sample(420, 9, 6500, 450), 'first_command_ms'),
+        (small_ops, sample(420, 9, 1250, 1800), 'Repeat command latency scaled'),
+    ):
+        verdict = budget(baseline, candidate)
+        assert verdict['passed'] is False and any(message in v for v in verdict['violations']), verdict
