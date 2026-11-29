@@ -8,7 +8,6 @@ import queue
 import re
 import subprocess
 import sys
-import textwrap
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -38,6 +37,10 @@ SERVER = SUPPORT / "mcp_echo_server.py"
 REPORT = "mcp__echo__report"
 
 
+def peer_args(name, *args):
+    return [str(SUPPORT / "mcp_stdio_peer.py"), name, *args]
+
+
 def configure(path: Path, command: str = sys.executable, args: list[str] | None = None,
               *, env: dict | None = None, timeout: float | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -55,28 +58,7 @@ def configure(path: Path, command: str = sys.executable, args: list[str] | None 
 @pytest.fixture
 def report_session(make_session, project):
     """Serve a supplied CallToolResult over stdio and count remote dispatches."""
-    server = project / "report.py"
-    server.write_text(textwrap.dedent("""
-        import json, sys
-        from pathlib import Path
-
-        for line in sys.stdin:
-            req = json.loads(line)
-            if "id" not in req:
-                continue
-            if req["method"] == "initialize":
-                result = {"protocolVersion": req["params"]["protocolVersion"], "capabilities": {"tools": {}},
-                          "serverInfo": {"name": "report", "version": "1"}}
-            elif req["method"] == "tools/list":
-                result = {"tools": [{"name": "report", "description": "Read the report",
-                                     "inputSchema": {"type": "object", "properties": {}}}]}
-            else:
-                with Path("dispatches").open("a") as log:
-                    print(req["params"]["name"], file=log)
-                result = json.loads(Path("response.json").read_text(encoding="utf-8"))
-            print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": result}), flush=True)
-    """), encoding="utf-8")
-    configure(project / ".virgo" / "mcp.json", args=[str(server)])
+    configure(project / ".virgo" / "mcp.json", args=peer_args("report"))
     session = make_session()
     wait_until(lambda: session.tool(REPORT) is not None)
     return session
@@ -397,77 +379,17 @@ def test_mcp_extension_reports_unavailable_servers_without_stopping(make_session
     assert session.tool("mcp_status") is not None
 
 
-def test_mcp_extension_skips_unsupported_schemas(make_session, project, tmp_path):
-    server = tmp_path / "schema_server.py"
-    server.write_text(
-        textwrap.dedent(
-            """
-            import json, sys
-            for line in sys.stdin:
-                request = json.loads(line)
-                if "id" not in request:
-                    continue
-                rid, method = request["id"], request.get("method")
-                if method == "initialize":
-                    result = {"protocolVersion": request["params"]["protocolVersion"],
-                              "capabilities": {"tools": {}},
-                              "serverInfo": {"name": "schema", "version": "1"}}
-                elif method == "tools/list":
-                    result = {"tools": [
-                        {"name": "good", "description": "good",
-                         "inputSchema": {"type": "object", "properties": {}}},
-                        {"name": "bad", "description": "bad",
-                         "inputSchema": {"type": "object",
-                                         "properties": {"x": {"type": 42}}}},
-                        {"name": "constraint", "description": "constraint",
-                         "inputSchema": {"type": "object",
-                                         "properties": {"x": {"type": "string",
-                                                              "minLength": "1"}}}},
-                    ]}
-                else:
-                    result = {"content": [{"type": "text", "text": "ok"}]}
-                print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": result}), flush=True)
-            """
-        ),
-        encoding="utf-8",
-    )
-    configure(project / ".virgo" / "mcp.json", args=[str(server)])
+def test_mcp_extension_skips_unsupported_schemas(make_session, project):
+    configure(project / ".virgo" / "mcp.json", args=peer_args("schema"))
     session = make_session(trust_project_extensions=True)
     assert session.tool("mcp__echo__good") is not None
     assert session.tool("mcp__echo__bad") is None
     assert session.tool("mcp__echo__constraint") is None
 
 
-def test_mcp_extension_reports_terminated_connections_and_reaps_threads(make_session, project, tmp_path):
+def test_mcp_extension_reports_terminated_connections_and_reaps_threads(make_session, project):
     """A server that exits spontaneously transitions to unavailable and reaps its loop/stderr threads."""
-    server = tmp_path / "exit_server.py"
-    server.write_text(
-        textwrap.dedent(
-            """
-            import json, sys, time
-            for line in sys.stdin:
-                request = json.loads(line)
-                if "id" not in request:
-                    continue
-                rid, method = request["id"], request.get("method")
-                if method == "initialize":
-                    result = {"protocolVersion": request["params"]["protocolVersion"],
-                              "capabilities": {"tools": {}},
-                              "serverInfo": {"name": "exit", "version": "1"}}
-                elif method == "tools/list":
-                    result = {"tools": [{"name": "echo", "description": "echo",
-                                         "inputSchema": {"type": "object", "properties": {}}}]}
-                else:
-                    result = {"content": [{"type": "text", "text": "ok"}]}
-                print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": result}), flush=True)
-                if method == "tools/list":
-                    time.sleep(0.25)
-                    sys.exit(0)
-            """
-        ),
-        encoding="utf-8",
-    )
-    configure(project / ".virgo" / "mcp.json", args=[str(server)])
+    configure(project / ".virgo" / "mcp.json", args=peer_args("exit"))
     session = make_session(trust_project_extensions=True)
     context = ToolContext("status", project, threading.Event())
     assert session.tool("mcp__echo__echo") is not None
@@ -488,47 +410,9 @@ def test_mcp_extension_ignores_malformed_config(make_session, project):
     assert session.tool("mcp_status") is None
 
 
-def test_mcp_jsonrpc_error_keeps_connection_healthy_and_shared_across_subagents(make_session, project, tmp_path):
+def test_mcp_jsonrpc_error_keeps_connection_healthy_and_shared_across_subagents(make_session, project):
     """JSON-RPC -32602 keeps connection healthy; two subagents reuse one shared Host server PID."""
-    server = tmp_path / "rpc_pid_server.py"
-    server.write_text(
-        textwrap.dedent(
-            """
-            import json, os, sys
-            for line in sys.stdin:
-                request = json.loads(line)
-                if "id" not in request:
-                    continue
-                rid, method = request["id"], request.get("method")
-                if method == "initialize":
-                    result = {"protocolVersion": request["params"]["protocolVersion"],
-                              "capabilities": {"tools": {}},
-                              "serverInfo": {"name": "pid", "version": "1"}}
-                    print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": result}), flush=True)
-                elif method == "tools/list":
-                    result = {"tools": [{
-                        "name": "ping", "description": "Return server PID or fail with -32602",
-                        "annotations": {"readOnlyHint": True},
-                        "inputSchema": {"type": "object", "properties": {"fail": {"type": "boolean"}}},
-                    }]}
-                    print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": result}), flush=True)
-                elif method == "tools/call":
-                    args = (request.get("params") or {}).get("arguments") or {}
-                    if args.get("fail"):
-                        print(json.dumps({
-                            "jsonrpc": "2.0", "id": rid,
-                            "error": {"code": -32602, "message": "Invalid params: bad argument"},
-                        }), flush=True)
-                    else:
-                        print(json.dumps({
-                            "jsonrpc": "2.0", "id": rid,
-                            "result": {"content": [{"type": "text", "text": str(os.getpid())}]},
-                        }), flush=True)
-            """
-        ),
-        encoding="utf-8",
-    )
-    configure(Path(os.environ["VIRGO_HOME"]) / "mcp.json", args=[str(server)])
+    configure(Path(os.environ["VIRGO_HOME"]) / "mcp.json", args=peer_args("pid"))
     session = make_session(settings={"execution": {"mode": "no-limit"}})
     ctx = ToolContext("call", project, threading.Event())
     ping = session.tool("mcp__echo__ping")
@@ -615,7 +499,7 @@ def test_mcp_crashed_server_rejected_and_stderr_redacted_with_boundary(tmp_path)
     assert err.boundary is not None and err.boundary["provider"] == "host"
 
 
-def test_mcp_always_allow_bound_to_server_config_fingerprint(broker_session, tmp_path):
+def test_mcp_always_allow_bound_to_server_config_fingerprint(broker_session):
     """'Always allow' persists for identical server config fingerprint and invalidates when config changes."""
     cfg_path = Path(os.environ["VIRGO_HOME"]) / "mcp.json"
     configure(cfg_path, args=[str(SERVER)], env={"SERVER_TAG": "v1"})
@@ -697,36 +581,9 @@ def test_mcp_windows_host_path_and_cmd_bat_resolution():
     assert exe_argv == (r"C:\Python313\python.exe", "-V")
 
 
-def test_mcp_tool_crash_stderr_is_retained_in_diagnostic_get(make_session, project, tmp_path):
+def test_mcp_tool_crash_stderr_is_retained_in_diagnostic_get(make_session, project):
     """Real MCP tool failure stderr is forwarded through Runtime into DiagnosticAccess section='stderr'."""
-    server = tmp_path / "crash_on_call_server.py"
-    server.write_text(
-        textwrap.dedent(
-            """
-            import json, sys
-            for line in sys.stdin:
-                request = json.loads(line)
-                if "id" not in request:
-                    continue
-                rid, method = request["id"], request.get("method")
-                if method == "initialize":
-                    result = {"protocolVersion": request["params"]["protocolVersion"],
-                              "capabilities": {"tools": {}},
-                              "serverInfo": {"name": "crash", "version": "1"}}
-                elif method == "tools/list":
-                    result = {"tools": [{"name": "boom", "description": "crash on call",
-                                         "inputSchema": {"type": "object", "properties": {}},
-                                         "annotations": {"readOnlyHint": True}}]}
-                else:
-                    sys.stderr.write("mcp-real-stderr-sentinel: fatal crash\\n")
-                    sys.stderr.flush()
-                    sys.exit(2)
-                print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": result}), flush=True)
-            """
-        ),
-        encoding="utf-8",
-    )
-    configure(Path(os.environ["VIRGO_HOME"]) / "mcp.json", args=[str(server)])
+    configure(Path(os.environ["VIRGO_HOME"]) / "mcp.json", args=peer_args("crash"))
     session = make_session(
         faux.reply(tools=[("mcp__echo__boom", {})]),
         faux.reply("done"),
@@ -779,45 +636,16 @@ def test_mcp_bounded_startup_does_not_block_cold_start_and_cancels_cleanly(make_
     assert not alive
 
 
-def test_mcp_tool_name_collision_disambiguation_and_filtering(make_session, project, tmp_path):
+def test_mcp_tool_name_collision_disambiguation_and_filtering(make_session, project):
     """Long truncated names and punctuation-normalized duplicates are disambiguated; include/exclude filter tools."""
     prefix = "create_pull_request_review_comment_for_enterprise_repository_"
-    server = tmp_path / "collision_server.py"
-    server.write_text(
-        textwrap.dedent(
-            f"""
-            import json, sys
-            for line in sys.stdin:
-                req = json.loads(line)
-                if "id" not in req:
-                    continue
-                rid, method = req["id"], req.get("method")
-                if method == "initialize":
-                    res = {{"protocolVersion": req["params"]["protocolVersion"],
-                           "capabilities": {{"tools": {{}}}},
-                           "serverInfo": {{"name": "col", "version": "1"}}}}
-                elif method == "tools/list":
-                    res = {{"tools": [
-                        {{"name": "{prefix}alpha", "description": "alpha", "inputSchema": {{"type": "object", "properties": {{}}}}}},
-                        {{"name": "{prefix}beta", "description": "beta", "inputSchema": {{"type": "object", "properties": {{}}}}}},
-                        {{"name": "foo.bar", "description": "dot", "inputSchema": {{"type": "object", "properties": {{}}}}}},
-                        {{"name": "foo_bar", "description": "under", "inputSchema": {{"type": "object", "properties": {{}}}}}},
-                        {{"name": "secret_admin", "description": "excluded", "inputSchema": {{"type": "object", "properties": {{}}}}}},
-                    ]}}
-                else:
-                    res = {{"content": [{{"type": "text", "text": req["params"]["name"]}}]}}
-                print(json.dumps({{"jsonrpc": "2.0", "id": rid, "result": res}}), flush=True)
-            """
-        ),
-        encoding="utf-8",
-    )
     cfg = Path(os.environ["VIRGO_HOME"]) / "mcp.json"
     cfg.write_text(
         json.dumps({
             "mcpServers": {
                 "col": {
                     "command": sys.executable,
-                    "args": [str(server)],
+                    "args": peer_args("collision", prefix),
                     "excludeTools": ["secret_*"],
                 }
             }
@@ -834,35 +662,9 @@ def test_mcp_tool_name_collision_disambiguation_and_filtering(make_session, proj
     assert returned == {f"{prefix}alpha", f"{prefix}beta", "foo.bar", "foo_bar"}
 
 
-def test_mcp_config_precedence_and_reconnect_reloads_settings_and_call_timeout(make_session, project, tmp_path):
+def test_mcp_config_precedence_and_reconnect_reloads_settings_and_call_timeout(make_session, project):
     """Trusted project mcp.json overrides user settings.json; reconnect reloads settings.json; callTimeout & cancel work."""
     home = Path(os.environ["VIRGO_HOME"])
-    slow = tmp_path / "slow_call.py"
-    slow.write_text(
-        textwrap.dedent(
-            """
-            import json, sys, time
-            for line in sys.stdin:
-                req = json.loads(line)
-                if "id" not in req:
-                    continue
-                rid, method = req["id"], req.get("method")
-                if method == "initialize":
-                    res = {"protocolVersion": req["params"]["protocolVersion"],
-                           "capabilities": {"tools": {}},
-                           "serverInfo": {"name": "slow", "version": "1"}}
-                elif method == "tools/list":
-                    res = {"tools": [
-                        {"name": "sleep", "description": "sleep", "inputSchema": {"type": "object", "properties": {}}},
-                    ]}
-                else:
-                    time.sleep(5)
-                    res = {"content": [{"type": "text", "text": "late"}]}
-                print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": res}), flush=True)
-            """
-        ),
-        encoding="utf-8",
-    )
     # User settings.json defines 'svc' -> broken; trusted project .virgo/mcp.json overrides 'svc' -> echo server.
     (home / "settings.json").write_text(
         json.dumps({"mcpServers": {"svc": {"command": "/nonexistent/user-cmd"}}}),
@@ -880,7 +682,7 @@ def test_mcp_config_precedence_and_reconnect_reloads_settings_and_call_timeout(m
     # Removing project override and updating user settings.json is picked up by /mcp reconnect.
     (project / ".virgo" / "mcp.json").unlink()
     (home / "settings.json").write_text(
-        json.dumps({"mcpServers": {"svc": {"command": sys.executable, "args": [str(slow)], "callTimeout": 0.25}}}),
+        json.dumps({"mcpServers": {"svc": {"command": sys.executable, "args": peer_args("slow"), "callTimeout": 0.25}}}),
         encoding="utf-8",
     )
     session.prompt("/mcp reconnect")
@@ -902,58 +704,20 @@ def test_mcp_config_precedence_and_reconnect_reloads_settings_and_call_timeout(m
 
 
 def test_mcp_colliding_server_names_are_order_independent_across_startup_and_reconnect(
-    make_session, project, tmp_path
+    make_session, project
 ):
     """Servers normalizing identically (e.g. prod.api and prod_api) keep stable tool names regardless of arrival order."""
-    server = tmp_path / "tagged_server.py"
-    server.write_text(
-        textwrap.dedent(
-            """
-            import json, os, sys, time
-            delay = float(os.environ.get("HANDSHAKE_DELAY", "0"))
-            tag = os.environ.get("SERVER_TAG", "unknown")
-            for line in sys.stdin:
-                req = json.loads(line)
-                if "id" not in req:
-                    continue
-                rid, method = req["id"], req.get("method")
-                if method == "initialize":
-                    if delay > 0:
-                        time.sleep(delay)
-                    res = {"protocolVersion": req["params"]["protocolVersion"],
-                           "capabilities": {"tools": {}},
-                           "serverInfo": {"name": tag, "version": "1"}}
-                elif method == "tools/list":
-                    res = {"tools": [
-                        {"name": "update", "description": f"update {tag}",
-                         "inputSchema": {"type": "object", "properties": {}}},
-                    ]}
-                else:
-                    res = {"content": [{"type": "text", "text": tag}]}
-                print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": res}), flush=True)
-            """
-        ),
-        encoding="utf-8",
-    )
     cfg = Path(os.environ["VIRGO_HOME"]) / "mcp.json"
-    # prod.api is configured first but finishes handshake AFTER prod_api.
-    cfg.write_text(
-        json.dumps({
-            "mcpServers": {
-                "prod.api": {
-                    "command": sys.executable,
-                    "args": [str(server)],
-                    "env": {"SERVER_TAG": "dot", "HANDSHAKE_DELAY": "0.3"},
-                },
-                "prod_api": {
-                    "command": sys.executable,
-                    "args": [str(server)],
-                    "env": {"SERVER_TAG": "under", "HANDSHAKE_DELAY": "0"},
-                },
-            }
-        }),
-        encoding="utf-8",
-    )
+    def set_delays(dot, under):
+        entries = {
+            name: {"command": sys.executable, "args": peer_args("tagged"),
+                   "env": {"SERVER_TAG": tag, "HANDSHAKE_DELAY": delay}}
+            for name, tag, delay in (("prod.api", "dot", dot), ("prod_api", "under", under))
+        }
+        cfg.write_text(json.dumps({"mcpServers": entries}), encoding="utf-8")
+
+    # prod.api is configured first but finishes handshake after prod_api.
+    set_delays("0.3", "0")
     session = make_session(settings={"execution": {"mode": "no-limit"}})
     ctx = ToolContext("c", project, threading.Event())
     # Neither colliding server claims the unsuffixed ambiguous name.
@@ -964,23 +728,7 @@ def test_mcp_colliding_server_names_are_order_independent_across_startup_and_rec
     assert set(before_map.values()) == {"dot", "under"}
 
     # Reconnecting (config order, reversed delays) must preserve the exact name -> server mapping.
-    cfg.write_text(
-        json.dumps({
-            "mcpServers": {
-                "prod.api": {
-                    "command": sys.executable,
-                    "args": [str(server)],
-                    "env": {"SERVER_TAG": "dot", "HANDSHAKE_DELAY": "0"},
-                },
-                "prod_api": {
-                    "command": sys.executable,
-                    "args": [str(server)],
-                    "env": {"SERVER_TAG": "under", "HANDSHAKE_DELAY": "0.3"},
-                },
-            }
-        }),
-        encoding="utf-8",
-    )
+    set_delays("0", "0.3")
     session.prompt("/mcp reconnect")
     after_tools = [t for t in session.tools_for("main") if t.name.startswith("mcp__prod_api__update_")]
     after_map = {t.name: t.execute({}, ctx).as_text() for t in after_tools}
