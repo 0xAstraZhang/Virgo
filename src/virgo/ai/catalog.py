@@ -11,8 +11,6 @@ import time
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 
-import httpx
-
 from ..diagnostics import capture_error
 from .auth import authenticated_model
 from .catalog_versions import CodexCatalogVersion, VersionCancelled, VersionError
@@ -182,6 +180,8 @@ def _model(row: dict, api: str) -> CatalogModel | None:
 
 
 def _read_catalog(model: Model, signal, stopped: threading.Event, version=None) -> list[CatalogModel]:
+    import httpx
+
     url, headers, params = _request(model, version)
     results = {}
     cursors = set()

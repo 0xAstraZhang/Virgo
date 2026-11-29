@@ -12,8 +12,6 @@ import threading
 import time
 from pathlib import Path
 
-import httpx
-
 from .auth import AuthStore
 from .types import Model
 
@@ -120,6 +118,8 @@ class CodexCatalogVersion:
                     pass
 
     def _published_version(self) -> str:
+        import httpx
+
         self._check_cancel()
         # A separate, unauthenticated client: never send provider credentials to the registry.
         with httpx.Client(timeout=2.0, follow_redirects=False) as client:
@@ -139,6 +139,8 @@ class CodexCatalogVersion:
         return version
 
     def choose(self, *, force=False, exclude: set[str] | None = None) -> str:
+        import httpx
+
         self._check_cancel()
         if self.override:
             if version := valid_version(self.override):

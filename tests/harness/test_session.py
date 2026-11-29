@@ -44,6 +44,22 @@ from tests.support.sdk_streams import text_reply
 from tests.support.shell import selected
 
 
+def test_offline_session_runs_without_loading_http_transport(project):
+    script = textwrap.dedent("""
+        import sys
+        from virgo.harness import AgentSession
+
+        session = AgentSession(model="faux/offline", session=None, refresh_models=False)
+        try:
+            session.prompt("hello")
+            assert session.main.messages[-1].text() == "(faux) You said: hello"
+            assert "httpx" not in sys.modules
+        finally:
+            session.shutdown()
+    """)
+    subprocess.run([sys.executable, "-c", script], cwd=project, check=True, timeout=30)
+
+
 def test_session_persists_and_resumes(make_session, project):
     s = make_session(
         faux.reply(tools=[("read", {"path": "nope.txt"})]), faux.reply("first answer"), persist=True

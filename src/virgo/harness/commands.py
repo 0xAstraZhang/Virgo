@@ -14,8 +14,6 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-import yaml
-
 from ..agent.types import AgentTool, ToolResult
 from ..i18n import Translator, available_languages
 from .contracts import CommandHost
@@ -91,6 +89,8 @@ def parse_frontmatter(text: str) -> tuple[dict, str]:
         return {}, text
     for i in range(1, len(lines)):
         if lines[i].strip() == "---":
+            import yaml
+
             try:
                 meta = yaml.safe_load("".join(lines[1:i])) or {}
             except yaml.YAMLError:

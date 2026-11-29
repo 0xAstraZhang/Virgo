@@ -43,7 +43,7 @@ def search_http(monkeypatch):
         assert "authorization" not in request.headers
         return httpx.Response(200, text='<a class="result__a" href="https://python.org/">Python</a>')
 
-    monkeypatch.setattr("virgo.tools.web.httpx.Client", lambda **kw: original(**kw, transport=httpx.MockTransport(handler)))
+    monkeypatch.setattr("httpx.Client", lambda **kw: original(**kw, transport=httpx.MockTransport(handler)))
     return state
 
 

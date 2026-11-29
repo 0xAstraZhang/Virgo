@@ -16,8 +16,6 @@ from datetime import UTC, datetime
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
-import httpx
-
 from ..agent.types import AgentTool, ToolResult
 from ..i18n import Translator
 from .output import save_output, truncate_head
@@ -95,6 +93,8 @@ def _public(address, t=None, *, error_key="tools.fetch.public_only"):
 
 
 def validate_url(url, t=None):
+    import httpx
+
     t = t or Translator()
     if not isinstance(url, str) or not url or len(url) > 8192 or any(c.isspace() or ord(c) < 32 for c in url):
         raise FetchError(t("tools.fetch.url_size"))
@@ -231,6 +231,8 @@ class _Page(HTMLParser):
 
 
 def _http(url, maximum, timeout, ctx, deadline, review):
+    import httpx
+
     for redirect in range(6):
         _check(ctx, deadline)
         url = validate_url(url, ctx.t)
@@ -293,6 +295,8 @@ def _http(url, maximum, timeout, ctx, deadline, review):
 def make_web_fetch(settings, *, resolve_backend, resolve_api_key, before_fetch=None, review_redirect=None,
                    execution_context=None):
     def execute(args, ctx):
+        import httpx
+
         started = time.monotonic()
         try:
             config = settings() if callable(settings) else settings

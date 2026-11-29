@@ -11,8 +11,6 @@ from datetime import UTC, datetime
 from html.parser import HTMLParser
 from urllib.parse import parse_qs, urlsplit
 
-import httpx
-
 from ..agent.types import AgentTool, ToolContext, ToolResult
 from ..i18n import Translator
 
@@ -146,6 +144,8 @@ def _check_cancelled(ctx: ToolContext) -> None:
 def _fetch(
     url: str, params: dict, headers: dict, timeout: float, ctx: ToolContext, *, json_body: dict | None = None
 ) -> str:
+    import httpx
+
     _check_cancelled(ctx)
     deadline = time.monotonic() + timeout
     with httpx.Client(timeout=timeout, follow_redirects=False) as client:
@@ -186,6 +186,8 @@ def make_web_search(
     """Create a search tool; resolve the backend and credentials at each execution."""
 
     def execute(args: dict, ctx: ToolContext) -> ToolResult:
+        import httpx
+
         try:
             _check_cancelled(ctx)
             query = args.get("query")
