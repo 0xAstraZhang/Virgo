@@ -69,6 +69,18 @@ def test_budget_reports_truncation_only_when_text_is_cut(tmp_path):
         assert f"showing the {where} {len(body.splitlines())} of {MAX_LINES + 5} lines" in notice
 
 
+@pytest.mark.parametrize("retain", [False, True])
+def test_in_memory_session_retains_outputs_only_for_evaluation(make_session, project, tmp_path, retain):
+    session = make_session(eval_artifacts=tmp_path / "eval" if retain else None)
+    outputs = session.output_store_for(session.store)
+    record = save_output("result", project, "fixture", execution_context=session.main.execution_context)
+    session.shutdown()
+    assert outputs.directory.exists() is retain
+    if retain:
+        reopened = OutputStore(outputs.directory)
+        assert reopened.read(reopened.lookup(record.id))[0] == b"result"
+
+
 def test_byte_cursor_is_visible_in_provider_messages(make_session, project):
     session = make_session(extensions=False, refresh_models=False)
     payload = "AB界CD"

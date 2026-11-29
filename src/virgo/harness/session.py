@@ -495,28 +495,36 @@ class AgentSession:
                     agent=agent, tool_call_id=tool_call_id, request_metadata=metadata)
         return message
 
+    def _artifact_store(self, cache, kind, store, *, retain_ephemeral=False):
+        session_id = store.id if store is not None else "ephemeral"
+        if session_id not in cache:
+            persist = retain_ephemeral or (store is not None and store.path is not None)
+            cache[session_id] = kind.for_session(self.paths.state, session_id, persist=persist)
+        return cache[session_id]
+
     def output_store_for(self, store) -> OutputStore:
-        """Return the per-session persistent OutputStore for ``store``."""
+        """Return the per-session OutputStore for ``store``."""
         with self._lock:
-            session_id = store.id if store is not None else "ephemeral"
-            existing = self._output_stores.get(session_id)
-            if existing is None:
-                persist = self.retain_eval_outputs or (store is not None and store.path is not None)
-                existing = OutputStore.for_session(self.paths.state, session_id, persist=persist)
-                self._output_stores[session_id] = existing
-            return existing
+            return self._artifact_store(self._output_stores, OutputStore, store,
+                                        retain_ephemeral=self.retain_eval_outputs)
 
     def subagent_store_for(self, store=None) -> SubagentStore:
         """Return the per-session SubagentStore for ``store`` (defaulting to the active store)."""
         with self._lock:
             target = store if store is not None else self.store
-            session_id = target.id if target is not None else "ephemeral"
-            existing = self._subagent_stores.get(session_id)
-            if existing is None:
-                persist = target is not None and target.path is not None
-                existing = SubagentStore.for_session(self.paths.state, session_id, persist=persist)
-                self._subagent_stores[session_id] = existing
-            return existing
+            return self._artifact_store(self._subagent_stores, SubagentStore, target)
+
+    def _discard_artifacts(self, session_id, *, include_unopened=False, keep_outputs=False):
+        for cache, kind, keep in (
+            (self._output_stores, OutputStore, keep_outputs),
+            (self._subagent_stores, SubagentStore, False),
+        ):
+            handle = cache.pop(session_id, None)
+            if handle is not None:
+                if not keep:
+                    handle.delete_all()
+            elif include_unopened:
+                kind.delete_session(self.paths.state, session_id)
 
     def _open_store(self, session) -> SessionStore:
         if session is None:
@@ -677,16 +685,7 @@ class AgentSession:
             self._retained_sessions.pop(path, None)
             for store in stores:
                 self._main_runtimes.pop(store.id, None)
-                output_store = self._output_stores.pop(store.id, None)
-                if output_store is not None:
-                    output_store.delete_all()
-                else:
-                    OutputStore.delete_session(self.paths.state, store.id)
-                subagent_store = self._subagent_stores.pop(store.id, None)
-                if subagent_store is not None:
-                    subagent_store.delete_all()
-                else:
-                    SubagentStore.delete_session(self.paths.state, store.id)
+                self._discard_artifacts(store.id, include_unopened=True)
             if current:
                 self._activate_store(replacement, runtime=runtime)
 
@@ -1312,21 +1311,11 @@ class AgentSession:
         """Remove only empty stores visited by this process, including abandoned /new sessions."""
         for store in self._visited_stores:
             try:
-                if store.path is None:
-                    output_store = self._output_stores.pop(store.id, None)
-                    if output_store is not None and not self.retain_eval_outputs:
-                        output_store.delete_all()
-                    subagent_store = self._subagent_stores.pop(store.id, None)
-                    if subagent_store is not None:
-                        subagent_store.delete_all()
-                else:
+                ephemeral = store.path is None
+                if not ephemeral:
                     store.discard_if_empty()
-                    if not store.path.exists():
-                        output_store = self._output_stores.pop(store.id, None)
-                        if output_store is not None:
-                            output_store.delete_all()
-                        subagent_store = self._subagent_stores.pop(store.id, None)
-                        if subagent_store is not None:
-                            subagent_store.delete_all()
+                    if store.path.exists():
+                        continue
+                self._discard_artifacts(store.id, keep_outputs=ephemeral and self.retain_eval_outputs)
             except OSError as error:
                 self.report_error(error, phase="session.cleanup", store=store)
