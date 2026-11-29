@@ -9,6 +9,7 @@ import json
 import os
 import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -1084,6 +1085,13 @@ def test_untrusted_project_shell_is_stripped_in_no_limit_mode(make_session, proj
         encoding="utf-8",
     )
     candidate.chmod(0o755)
+    # First launch of a newly written executable on macOS can exceed a shell
+    # version probe's timeout. Verify the fixture, then start both trust checks
+    # with a launchable shell and no evidence of an earlier execution.
+    preflight = subprocess.run([str(candidate)], capture_output=True, check=True, timeout=30)
+    assert preflight.stdout == b"5.2.0" and sentinel.read_text() == "host probe executed\n"
+    sentinel.unlink()
+
 
     monkeypatch.delenv("VIRGO_SHELL", raising=False)
     user_settings = Path(os.environ["VIRGO_HOME"]) / "settings.json"
