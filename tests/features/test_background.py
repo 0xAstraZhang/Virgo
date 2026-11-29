@@ -9,6 +9,7 @@ import pytest
 from virgo.agent.types import ToolContext
 from virgo.ai.providers import faux
 from virgo.harness import jobs as supervision
+from virgo.i18n import Translator
 
 from tests.support.harness import RecordingUI, calls, last_message_text, tool_results, wait_until
 from tests.support.shell import selected
@@ -35,6 +36,80 @@ def test_background_job_notifies_idle_session(make_session, python_command):
 
 def pending_work(session) -> bool:
     return any(session.bus.emit("pending_work", session))
+
+
+def test_running_child_reports_only_this_runs_observed_tool_results(make_session):
+    session = make_session()
+    (session.cwd / "note.txt").write_text("private child evidence")
+    before_read, after_read = threading.Event(), threading.Event()
+    allow_read, allow_finish = threading.Event(), threading.Event()
+
+    def respond(ctx):
+        if "You are a Virgo sub-agent" in ctx.system:
+            if not any(message.role == "toolResult" for message in ctx.messages):
+                before_read.set()
+                assert allow_read.wait(5)
+                return faux.reply(tools=[("read", {"path": "note.txt"})])
+            after_read.set()
+            assert allow_finish.wait(5)
+            return faux.reply("final finding")
+        return faux.reply("done")
+
+    def query(job_id="job1", **kwargs):
+        faux.push("test", faux.reply(tools=[("job_output", {"id": job_id, **kwargs})]))
+        session.prompt("inspect")
+        return last_message_text(calls()[-1])
+
+    faux.handler("test", respond)
+    faux.push("test", faux.reply(tools=[("agent", {"description": "inspect", "prompt": "read", "background": True})]))
+    try:
+        session.prompt("delegate")
+        assert before_read.wait(5)
+        first = query(wait=0.01)
+        assert "job1 [running]" in first and "Tool results returned: 0" in first
+        assert "Final answer pending" in first
+        allow_read.set()
+        assert after_read.wait(5)
+        second = query()
+        assert "Tool results returned: 1" in second and "read (success)" in second
+        assert "Final answer pending" in second and "private child evidence" not in second
+    finally:
+        allow_read.set()
+        allow_finish.set()
+    session.wait_idle(timeout=5)
+    assert "final finding" in query()
+
+    # Reusing the child's conversation starts fresh job accounting.
+    allow_finish.clear()
+    after_read.clear()
+    faux.push("test", faux.reply(tools=[("agent", {
+        "description": "follow up", "prompt": "continue", "agent_id": "subagent-1", "background": True,
+    })]))
+    try:
+        session.prompt("continue the child")
+        assert after_read.wait(5)
+        assert "Tool results returned: 0" in query("job2")
+    finally:
+        allow_finish.set()
+    session.wait_idle(timeout=5)
+
+
+@pytest.mark.parametrize("language,pending,immediate", [
+    ("en", "tool activity", "immediately"), ("zh-CN", "工具活动", "立即"),
+])
+def test_job_tool_specs_describe_live_output_and_optional_wait(make_session, language, pending, immediate):
+    session = make_session()
+    t = Translator(language)
+    shell = session.tool(selected(session).tool_name).spec(t)
+    agent = session.tool("agent").spec(t)
+    query = session.tool("job_output").spec(t)
+    assert all(name in shell.description for name in ("background=true", "output_id", "timeout"))
+    assert all(name in agent.description for name in ("job_id", "agent_id", pending))
+    assert pending in query.description and immediate in query.description
+    assert "600" in query.parameters["properties"]["wait"]["description"]
+    assert query.parameters["required"] == ["id"]
+    child_shell = next(tool for tool in session.tools_for("subagent") if tool.name == shell.name).spec(t)
+    assert "background=true" not in child_shell.description
 
 
 def test_long_child_notification_allows_query_and_followup(make_session):
@@ -71,6 +146,33 @@ def test_long_child_notification_allows_query_and_followup(make_session):
               faux.reply("done"))
     resumed.prompt("read the start")
     assert "FIRST" in tool_results(resumed)[-1].text()
+
+
+def test_poll_during_result_save_returns_pending_then_the_notification_output_id(make_session, monkeypatch):
+    session = make_session()
+    saving, release = threading.Event(), threading.Event()
+    save = supervision.save_output
+
+    def store_answer(*args, **kwargs):
+        saving.set()
+        assert release.wait(5)
+        return save(*args, **kwargs)
+
+    monkeypatch.setattr(supervision, "save_output", store_answer)
+    job = session.services["jobs"].start_callable("worker", lambda _: "a" * 10000)
+    try:
+        assert saving.wait(5)
+        faux.push("test", faux.reply(tools=[("job_output", {"id": job.id})]), faux.reply("done"))
+        session.prompt("snapshot")
+        assert "[running]" in tool_results(session)[-1].text()
+    finally:
+        release.set()
+    assert job.done.wait(5)
+    session.wait_idle(timeout=5)
+    note = next(m.text() for m in session.main.messages if getattr(m, "kind", None) == "notification")
+    faux.push("test", faux.reply(tools=[("job_output", {"id": job.id})]), faux.reply("done"))
+    session.prompt("read")
+    assert str(job.log) in note and str(job.log) in tool_results(session)[-1].text()
 
 
 def test_stop_completed_job_reports_terminal_state(make_session):

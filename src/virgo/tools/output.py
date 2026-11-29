@@ -661,7 +661,7 @@ def make_read_output_tool(resolve_context):
             "properties": {
                 "output_id": {
                     "type": "string",
-                    "description": "Opaque output_id from a truncated command or tool result.",
+                    "description": "Opaque output_id from a background job or a saved tool result.",
                 },
                 "offset": {
                     "type": "integer",

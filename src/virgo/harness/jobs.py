@@ -21,7 +21,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ..agent.types import ToolResult
+from ..agent.types import AgentEvent, ToolResult
 from ..diagnostics import capture_error, error_summary, safe_text
 from ..execution import ExecutionCancelled, ExecutionFailed, ExecutionUnavailable, cleanup_process
 from ..tools.bash import kill_tree, spawn
@@ -30,6 +30,13 @@ from ..tools.shell import Shell, sandbox_failure_details
 from .contracts import JobHost
 
 _NOTIFICATION_PREVIEW_CHARS = 1200
+
+
+@dataclass(frozen=True)
+class ChildActivity:
+    returned: int = 0
+    tool: str | None = None
+    event: str | None = None
 
 
 @dataclass
@@ -55,6 +62,19 @@ class Job:
     boundary: dict | None = None
     execution_context: object = field(default=None, repr=False)
     related_errors: list[dict] = field(default_factory=list)
+    child_activity: ChildActivity = ChildActivity()
+
+    def observe_child_tool(self, event: AgentEvent) -> None:
+        if event.type not in ("tool_execution_start", "tool_execution_end"):
+            return
+        # Agent dispatch serializes events. Readers see one immutable snapshot per run.
+        returned = self.child_activity.returned
+        outcome = "requested"
+        if event.type == "tool_execution_end":
+            returned += 1
+            outcome = "error" if event.is_error else "success"
+        tool = " ".join(event.tool_name[:128].split()) if event.tool_name else None
+        self.child_activity = ChildActivity(returned, tool, outcome)
 
     def elapsed(self) -> str:
         return f"{(self.ended or time.time()) - self.started:.0f}s"
@@ -84,8 +104,15 @@ class JobManager:
         # Core supervision outlives capability plugins: it is registered first,
         # so its cleanup runs after those plugins released their own resources.
         session.register_cleanup("core.jobs", self.shutdown)
+        session.bus.on("runtime_created", self._track_child, owner="core.jobs")
         session.bus.on("runtime_abort", self._abort_runtime, owner="core.jobs")
         session.bus.on("pending_work", lambda _session: bool(self.unreported()), owner="core.jobs")
+
+    def _track_child(self, runtime) -> None:
+        if runtime.role == "subagent" and runtime.job_id is not None:
+            job = self.get(runtime.job_id)
+            if job is not None and job.kind == "agent" and job.accounting_store is runtime.accounting_store:
+                runtime.agent.subscribe(job.observe_child_tool)
 
     def set_background_enabled(self, enabled: bool) -> None:
         enabled = bool(enabled)
@@ -453,10 +480,19 @@ class JobManager:
                 raise
 
     def _finish(self, job: Job, status: str) -> None:
-        with self._lock:
-            job.status = status
-            job.ended = time.time()
         try:
+            # Publish a terminal agent snapshot only after the shared answer ID is ready.
+            spill_error = None
+            if job.kind == "agent" and len(job.result) > _NOTIFICATION_PREVIEW_CHARS and job.execution_context is not None:
+                try:
+                    job.log = save_output(job.result, job.cwd, job.id, execution_context=job.execution_context)
+                except Exception as error:
+                    spill_error = error
+            with self._lock:
+                job.ended = time.time()
+                job.status = status
+            if spill_error is not None:
+                self._report(job, spill_error, phase="background.output")
             try:
                 if job.log is not None and job.kind != "agent":
                     captured = read_output(job.log, max_bytes=4800, execution_context=job.execution_context)
@@ -465,12 +501,6 @@ class JobManager:
                 else:
                     out = job.result.strip()
                     total, unit = len(out), "chars"
-                    if total > _NOTIFICATION_PREVIEW_CHARS and job.execution_context is not None:
-                        # Job IDs are process-local. A resumed conversation can still read this record.
-                        try:
-                            job.log = save_output(job.result, job.cwd, job.id, execution_context=job.execution_context)
-                        except Exception as error:
-                            self._report(job, error, phase="background.output")
             except Exception as error:
                 if job.status != "killed":
                     job.status = "failed"
@@ -508,7 +538,7 @@ class JobManager:
                     unit=self.session.t("features.jobs.unit." + unit),
                     id=job.id,
                 )
-                if job.kind == "agent":
+                if job.log is not None:
                     text += f" [read_output output_id={job.log}]"
             hint = job.boundary.get("hint") if isinstance(job.boundary, dict) else None
             if isinstance(hint, dict) and isinstance(hint.get("message"), str) and hint["message"]:

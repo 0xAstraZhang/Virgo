@@ -540,8 +540,8 @@ def make_shell_tool(shell: Shell, jobs=None, *, execution=None, on_unavailable=N
                 execution_context=policy, cancellation=ctx.signal,
             )
             return ToolResult.text(
-                ctx.t("tools.shell.job_started", id=job.id, kind=shell.kind, version=shell.version),
-                details={"job_id": job.id, "boundary": dict(job.boundary or {})},
+                ctx.t("tools.shell.job_started", id=job.id, kind=shell.kind, version=shell.version, output_id=str(job.log)),
+                details={"job_id": job.id, "output_id": str(job.log), "boundary": dict(job.boundary or {})},
             )
         preview_bytes = int(args.get("preview_kib", _bash.DEFAULT_PREVIEW_KIB)) * 1024
         out, code, status = _bash.run_command(
