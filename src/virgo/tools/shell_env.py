@@ -201,12 +201,15 @@ def discover_shells(extra: str | None = None, *, execute: bool = True) -> list[S
             )
         except OSError:
             pass
+    # Preserve interpreter order even when several PATH entries contain the same shell.
+    folders = tuple(dict.fromkeys(str(Path(folder)) for folder in folders))
     for name in SUPPORTED:
-        for folder in dict.fromkeys(folders):
-            candidate = Path(folder) / (name + ".exe" if os.name == "nt" else name)
+        filename = name + ".exe" if os.name == "nt" else name
+        for folder in folders:
+            candidate = os.path.join(folder, filename)
             # WSL can inherit PATH entries that the current user cannot traverse.
             if os.path.isfile(candidate):
-                candidates.append(str(candidate))
+                candidates.append(candidate)
     candidates = list(dict.fromkeys(candidates))
 
     def probe(candidate):
@@ -215,19 +218,18 @@ def discover_shells(extra: str | None = None, *, execute: bool = True) -> list[S
         except ValueError:
             return None
 
-    # Bounded probes run in parallel, so a broken interpreter cannot stall the picker indefinitely.
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        results = list(pool.map(probe, candidates))
-    found: list[Shell] = []
-    seen = set()
+    if execute:
+        # Host version probes may each wait on a child process.
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(probe, candidates))
+    else:
+        results = map(probe, candidates)
+    found = {}
     for shell in results:
-        if shell is None:
-            continue
-        key = (shell.kind, os.path.normcase(os.path.realpath(shell.executable)))
-        if key not in seen:
-            seen.add(key)
-            found.append(shell)
-    return found
+        if shell is not None:
+            key = (shell.kind, os.path.normcase(os.path.realpath(shell.executable)))
+            found.setdefault(key, shell)
+    return list(found.values())
 
 
 def default_shell(found: list[Shell] | tuple[Shell, ...], *, t=None) -> Shell:
