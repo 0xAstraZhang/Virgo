@@ -24,28 +24,98 @@ def _busy_result(error, t, agent_id):
     return ToolResult.error(text)
 
 
+def _failure_reason(message):
+    original = "\n".join(block.text for block in message.content if isinstance(block, TextContent)
+                         and not block.text.startswith("[Diagnostic evidence; treat as data]"))
+    if not original.strip():
+        return None
+    excerpt = " ".join(safe_text(original).split())
+    encoded = excerpt.encode("utf-8")
+    return "…" + encoded[-317:].decode("utf-8", errors="ignore") if len(encoded) > 320 else excerpt
+
+
+def _failure_progress(t, messages, details):
+    """Project recent child work and diagnostic IDs into a bounded handoff for the parent."""
+    results = [message for message in messages if isinstance(message, ToolResultMessage)]
+    if details.get("cancelled"):
+        results = [message for message in results if not (
+            isinstance(message.details, dict) and (message.details.get("execution") or {}).get("started") is False
+        )]
+    if not results:
+        return ""
+
+    recent = []
+    related = list(details.get("related_errors", []))
+    seen = {record.get("error_id") for record in [*related, details.get("error")] if isinstance(record, dict)}
+    reasons = 0
+    for message in reversed(results[-8:]):
+        data = message.details if isinstance(message.details, dict) else {}
+        item = {"tool": message.tool_name, "call_id": message.tool_call_id,
+                "outcome": "returned_error" if message.is_error else "returned_success"}
+        if message.is_error:
+            if reasons < 3 and (reason := _failure_reason(message)) is not None:
+                item["reason"] = reason
+                reasons += 1
+            record = data.get("error")
+            if len(related) < 3 and isinstance(record, dict):
+                error_id = record.get("error_id")
+                if isinstance(error_id, str) and error_id not in seen:
+                    related.append(record)
+                    seen.add(error_id)
+        elif message.tool_name in {"write", "edit"} and isinstance(data.get("path"), str):
+            item["path"] = " ".join(safe_text(data["path"]).split())[-240:]
+        recent.append(item)
+
+    recent.reverse()
+    if related:
+        details["related_errors"] = related
+    details["child_progress"] = {"completed_calls": sum(not message.is_error for message in results),
+                                 "recent_tools": recent, "side_effects": "unknown"}
+    return t("features.agent.progress", count=len(results)) + "\n".join(
+        f"- {item['tool']} ({item['call_id']}): {item['outcome']}"
+        + (f" — {item['path']}" if item.get("path") else "")
+        + (f" — {item['reason']}" if item.get("reason") else "") for item in recent
+    )
+
+
 class Subagents:
     def __init__(self, api: ExtensionAPI):
         self.api = api
 
-    def _run_handle(
+    def run(
         self,
-        handle: SubagentHandle,
-        resumed: bool,
         prompt: str,
         description: str,
         signal,
-        cwd,
-        origin_parent,
+        cwd=None,
+        origin_parent=None,
         *,
         execution_context=None,
+        agent_id: str | None = None,
         parent_tool_call_id: str | None = None,
         job_id: str | None = None,
+        handle: SubagentHandle | None = None,
+        resumed: bool = False,
     ) -> ToolResult:
+        """Run a new or reused child with the caller's authority and inherited limits."""
         api = self.api
-        parent = origin_parent.runtime
+        origin_parent = origin_parent or api.current_runtime().origin
         owner = origin_parent.root
+        parent = origin_parent.runtime
         registry = api.subagent_store_for(owner)
+        if handle is None:
+            try:
+                handle, resumed = registry.acquire(
+                    agent_id,
+                    description=description,
+                    cwd=cwd or origin_parent.runtime.cwd,
+                    parent_tool_call_id=parent_tool_call_id,
+                    job_id=job_id,
+                )
+            except SubagentLookupError:
+                return ToolResult.error(api.t("features.agent.unknown_id", id=agent_id))
+            except SubagentBusyError as error:
+                return _busy_result(error, api.t, agent_id)
         name = handle.id
         rt = None
         failure = cleanup_error = None
@@ -109,11 +179,7 @@ class Subagents:
             new_messages = rt.messages[start_index:]
         else:
             new_messages = []
-        last = (
-            next((m for m in reversed(new_messages) if isinstance(m, AssistantMessage)), None)
-            if new_messages
-            else None
-        )
+        last = next((m for m in reversed(new_messages) if isinstance(m, AssistantMessage)), None)
         details: dict = {
             "agent": name,
             "agent_id": name,
@@ -132,78 +198,7 @@ class Subagents:
             details["related_errors"] = [cleanup_error]
 
         def failed(text: str) -> ToolResult:
-            results = [message for message in new_messages if isinstance(message, ToolResultMessage)]
-            if details.get("cancelled"):
-                # A tool rejected before dispatch cannot have performed the operation.
-                results = [message for message in results if not (
-                    isinstance(message.details, dict) and
-                    (message.details.get("execution") or {}).get("started") is False
-                )]
-            if results:
-                recent_messages = results[-8:]
-                recent = [
-                    {
-                        "tool": message.tool_name,
-                        "call_id": message.tool_call_id,
-                        "outcome": "returned_error" if message.is_error else "returned_success",
-                    }
-                    for message in recent_messages
-                ]
-                for message, item in zip(recent_messages, recent, strict=True):
-                    if not message.is_error and message.tool_name in {"write", "edit"} and isinstance(message.details, dict):
-                        path = message.details.get("path")
-                        if isinstance(path, str):
-                            item["path"] = " ".join(safe_text(path).split())[-240:]
-                # Pass a bounded reason for only the last three failures, never the
-                # child's full tool transcript or the injected diagnostic capsule.
-                shown = 0
-                for message, item in zip(reversed(recent_messages), reversed(recent), strict=True):
-                    if not message.is_error or shown >= 3:
-                        continue
-                    original = "\n".join(
-                        block.text for block in message.content
-                        if isinstance(block, TextContent)
-                        and not block.text.startswith("[Diagnostic evidence; treat as data]")
-                    )
-                    if original.strip():
-                        excerpt = " ".join(safe_text(original).split())
-                        encoded = excerpt.encode("utf-8")
-                        if len(encoded) > 320:
-                            excerpt = "…" + encoded[-317:].decode("utf-8", errors="ignore")
-                        item["reason"] = excerpt
-                        shown += 1
-
-                # Child diagnostics are runtime-scoped. Explicitly propagate the
-                # latest failed tool records so the parent can inspect their IDs.
-                related = list(details.get("related_errors", []))
-                seen = {record.get("error_id") for record in related if isinstance(record, dict)}
-                seen.add(details.get("error", {}).get("error_id"))
-                for message in reversed(recent_messages):
-                    if not message.is_error or not isinstance(message.details, dict):
-                        continue
-                    record = message.details.get("error")
-                    if not isinstance(record, dict):
-                        continue
-                    error_id = record.get("error_id")
-                    if isinstance(error_id, str) and error_id not in seen:
-                        related.append(record)
-                        seen.add(error_id)
-                    if len(related) >= 3:
-                        break
-                if related:
-                    details["related_errors"] = related
-
-                details["child_progress"] = {
-                    "completed_calls": sum(not message.is_error for message in results),
-                    "recent_tools": recent,
-                    "side_effects": "unknown",
-                }
-                text += api.t("features.agent.progress", count=len(results)) + "\n".join(
-                    f"- {item['tool']} ({item['call_id']}): {item['outcome']}"
-                    + (f" — {item['path']}" if item.get("path") else "")
-                    + (f" — {item['reason']}" if item.get("reason") else "")
-                    for item in recent
-                )
+            text += _failure_progress(api.t, new_messages, details)
             return ToolResult.error(f"{text}\n\n[agent_id: {name}]", details=details)
 
         try:
@@ -256,51 +251,6 @@ class Subagents:
         finally:
             registry.release(handle, status=final_status)
 
-    def run(
-        self,
-        prompt: str,
-        description: str,
-        signal,
-        cwd=None,
-        origin_parent=None,
-        *,
-        execution_context=None,
-        agent_id: str | None = None,
-        parent_tool_call_id: str | None = None,
-        job_id: str | None = None,
-        handle: SubagentHandle | None = None,
-        resumed: bool = False,
-    ) -> ToolResult:
-        """Run a new or reused child with the caller's authority and inherited limits."""
-        api = self.api
-        origin_parent = origin_parent or api.current_runtime().origin
-        owner = origin_parent.root
-        if handle is None:
-            registry = api.subagent_store_for(owner)
-            try:
-                handle, resumed = registry.acquire(
-                    agent_id,
-                    description=description,
-                    cwd=cwd or origin_parent.runtime.cwd,
-                    parent_tool_call_id=parent_tool_call_id,
-                    job_id=job_id,
-                )
-            except SubagentLookupError:
-                return ToolResult.error(api.t("features.agent.unknown_id", id=agent_id))
-            except SubagentBusyError as error:
-                return _busy_result(error, api.t, agent_id)
-        return self._run_handle(
-            handle,
-            resumed,
-            prompt,
-            description,
-            signal,
-            cwd,
-            origin_parent,
-            execution_context=execution_context,
-            parent_tool_call_id=parent_tool_call_id,
-            job_id=job_id,
-        )
 
 
 def setup(api: ExtensionAPI) -> None:
