@@ -6,8 +6,8 @@ skill reads use the captured resource context, including during child setup.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from html import escape
 from pathlib import Path
-from xml.sax.saxutils import escape
 
 from ..harness.commands import parse_frontmatter
 from ..harness.extensions import ExtensionAPI, Handled
@@ -69,8 +69,8 @@ def setup(api: ExtensionAPI) -> None:
         if not available:
             return None
         items = '\n'.join(
-            f'<skill><name>{escape(skill.name)}</name><description>{escape(skill.description)}</description>'
-            f'<location>{escape(str(skill.path))}</location></skill>' for skill in available.values()
+            f'<skill><name>{escape(skill.name, quote=False)}</name><description>{escape(skill.description, quote=False)}</description>'
+            f'<location>{escape(str(skill.path), quote=False)}</location></skill>' for skill in available.values()
         )
         return ('<skills>\nSkills provide optional specialized instructions. Read a skill\'s SKILL.md before using it. '
                 'Paths mentioned inside a skill are relative to the skill\'s directory.\n'

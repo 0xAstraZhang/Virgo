@@ -1,10 +1,20 @@
 """Virgo: a lightweight, extensible coding agent harness."""
 
-from importlib.metadata import PackageNotFoundError, version
-
-try:
-    __version__ = version("virgo")
-except PackageNotFoundError:  # running from a source checkout without install
-    __version__ = "0.0.0"
-
 __all__ = ["__version__"]
+
+
+def __getattr__(name):
+    if name != "__version__":
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        value = version("virgo")
+    except PackageNotFoundError:
+        value = "0.0.0"
+    globals()[name] = value
+    return value
+
+
+def __dir__():
+    return sorted(set(globals()) | set(__all__))

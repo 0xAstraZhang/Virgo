@@ -34,7 +34,7 @@ def transport(monkeypatch):
             requests.append(request)
             return handler(request)
 
-        monkeypatch.setattr(catalog.httpx, "Client", lambda **kw: original(transport=httpx.MockTransport(serve), **kw))
+        monkeypatch.setattr(httpx, "Client", lambda **kw: original(transport=httpx.MockTransport(serve), **kw))
         return requests
 
     return install

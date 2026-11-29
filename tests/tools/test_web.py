@@ -45,7 +45,7 @@ def transport(monkeypatch):
         assert kwargs["follow_redirects"] is False
         return original(**kwargs, transport=httpx.MockTransport(handler))
 
-    monkeypatch.setattr("virgo.tools.web.httpx.Client", client)
+    monkeypatch.setattr("httpx.Client", client)
     return state
 
 

@@ -36,7 +36,7 @@ def http(monkeypatch):
         return httpx.Response(state["status"], stream=httpx.ByteStream(state["body"].encode()),
                               headers=state["headers"])
 
-    monkeypatch.setattr(web_fetch.httpx, "Client",
+    monkeypatch.setattr(httpx, "Client",
                         lambda **kw: real_client(**kw, transport=httpx.MockTransport(handler)))
     monkeypatch.setattr(web_fetch, "_addresses", lambda host, port, ctx, deadline: ["93.184.216.34"])
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)

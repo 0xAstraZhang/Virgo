@@ -13,11 +13,12 @@ from concurrent.futures import Future
 from contextlib import AsyncExitStack, closing
 from contextvars import ContextVar
 from http.cookiejar import CookieJar
-
-import anyio
-import httpx
+from typing import TYPE_CHECKING
 
 from ..stream import EventStream, StreamEvent, aborted_event
+
+if TYPE_CHECKING:
+    import httpx
 
 
 class ProviderError(Exception):
@@ -58,6 +59,8 @@ class _HandshakeGuard:
             self.stream = None
         elif name.endswith(".start_tls.failed") and isinstance(info["exception"], asyncio.CancelledError):
             if self.stream is not None:
+                import anyio
+
                 with anyio.CancelScope(shield=True):
                     await self.stream.aclose()
                 self.stream = None
@@ -102,6 +105,8 @@ class _CodexRoute:
     _cookie_pair = re.compile(rb'(__oailb|__cflb)=("?)[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]*\2')
 
     def __init__(self):
+        import httpx
+
         self.cookies = httpx.Cookies()
         self.turn_states = {}
 
@@ -144,6 +149,8 @@ class AsyncSDKBridge:
 
     def http_client(self):
         if self._http_client is None:
+            import httpx
+
             self._http_client = httpx.AsyncClient(
                 timeout=httpx.Timeout(60.0, connect=15.0),
                 event_hooks={"request": [_trace_request]},
@@ -301,6 +308,8 @@ class _SDKRequest:
         async with AsyncExitStack() as resources:
             _request.set(self)
             resources.push_async_callback(self.close_generators)
+            import anyio
+
             self.scope = anyio.CancelScope()
             with self.scope:
                 self.check_signal()
@@ -405,6 +414,8 @@ def classify_error(error: Exception, token: str = "") -> tuple[str, str]:
         text = text.replace(token, "[redacted]")
     if isinstance(error, ProviderError):
         return error.kind, text
+    import httpx
+
     if isinstance(error, (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)):
         return "retryable", "Connection to the model provider failed. Please retry."
     return "fatal", text
