@@ -33,9 +33,45 @@ from .types import (
 def stream(model: Model, context: Context, options: StreamOptions | None = None) -> EventStream:
     """Stream one assistant message. Never raises: failures arrive as an `error` event."""
     options = options or StreamOptions()
+    request_observer = options.request_observer
+    attempt_observer = options.attempt_observer
+    request_id = uuid.uuid4().hex if request_observer or attempt_observer else None
+    started = None
+
+    if attempt_observer is not None:
+        attempt_observer({"id": request_id, "phase": "attempt_start", "api": model.api,
+                          "provider": model.provider, "model": model.id})
+
+    def dispatched_event(event: dict) -> None:
+        if request_observer is not None:
+            request_observer(event)
+        if attempt_observer is not None:
+            attempt_observer(event)
+
+    def finish_observation(terminal, last=None) -> None:
+        observed = terminal if terminal is not None else last
+        event = {
+            "id": request_id,
+            "stop_reason": terminal.stop_reason if terminal is not None else "incomplete",
+            "error_kind": getattr(observed, "error_kind", None),
+        }
+        if started is not None:
+            dispatched_event({
+                **event, "phase": "end", "duration_s": round(time.monotonic() - started, 6),
+                "usage": getattr(observed, "reported_usage", None) or empty_usage(),
+                "provider_reported_cost_usd": None,
+            })
+        elif attempt_observer is not None:
+            attempt_observer({**event, "phase": "attempt_end"})
+
+    def aborted_stream(message):
+        event = aborted_event(message)
+        finish_observation(event.partial)
+        return EventStream(iter([event]), message)
+
     if options.signal is not None and options.signal.is_set():
         fallback = AssistantMessage(api=model.api, provider=model.provider, model=model.id)
-        return EventStream(iter([aborted_event(fallback)]), fallback)
+        return aborted_stream(fallback)
     try:
         from .auth import authenticated_model
 
@@ -59,17 +95,14 @@ def stream(model: Model, context: Context, options: StreamOptions | None = None)
             options.before_dispatch(model, options)
             if options.signal is not None and options.signal.is_set():
                 fallback = AssistantMessage(api=model.api, provider=model.provider, model=model.id)
-                return EventStream(iter([aborted_event(fallback)]), fallback)
-        observer = options.request_observer
-        started = None
-        request_id = uuid.uuid4().hex if observer is not None else None
+                return aborted_stream(fallback)
 
         def dispatch():
             nonlocal started
             if started is not None:
                 return
             started = time.monotonic()
-            observer({
+            dispatched_event({
                 "id": request_id, "phase": "start", "api": model.api,
                 "provider": model.provider, "model": model.id,
                 "effort": resolved_effort(model, options.effort).wire,
@@ -78,13 +111,13 @@ def stream(model: Model, context: Context, options: StreamOptions | None = None)
                 "usage_source": "synthetic" if model.api == "faux" else "provider",
             })
 
-        if observer is not None:
+        if request_id is not None:
             options = replace(options, on_dispatch=dispatch)
         result = impl.stream(model, context, options)
     except Exception as e:  # noqa: BLE001 - e.g. optional dependency missing
         msg = AssistantMessage(api=model.api, provider=model.provider, model=model.id, stop_reason="error")
         if options.signal is not None and options.signal.is_set():
-            return EventStream(iter([aborted_event(msg)]), msg)
+            return aborted_stream(msg)
         secrets = (model.options.get("apiKey"), model.options.get("token"),
                    os.environ.get(model.api_key_env or ""))
         msg.error_kind = "fatal"
@@ -93,6 +126,7 @@ def stream(model: Model, context: Context, options: StreamOptions | None = None)
             secrets=secrets,
         )
         msg.error_message = safe_text(f"{type(e).__name__}: {msg.error_details['message']}", secrets=secrets)
+        finish_observation(msg)
         return EventStream(iter([StreamEvent("error", msg)]), msg)
 
     def events():
@@ -119,15 +153,8 @@ def stream(model: Model, context: Context, options: StreamOptions | None = None)
             try:
                 result.close()
             finally:
-                if observer is not None and started is not None:
-                    observed = terminal if terminal is not None else last
-                    observer({
-                        "id": request_id, "phase": "end",
-                        "duration_s": round(time.monotonic() - started, 6),
-                        "stop_reason": terminal.stop_reason if terminal is not None else "incomplete",
-                        "usage": getattr(observed, "reported_usage", None) or empty_usage(),
-                        "provider_reported_cost_usd": None,
-                    })
+                if request_id is not None:
+                    finish_observation(terminal, last)
 
     return EventStream(events(), AssistantMessage(api=model.api, provider=model.provider, model=model.id))
 
@@ -171,6 +198,7 @@ def complete(
     effort: str | None = "low",
     signal=None,
     request_observer=None,
+    attempt_observer=None,
 ) -> AssistantMessage:
     """One-shot, tool-free completion (used for compaction summaries).
 
@@ -181,7 +209,8 @@ def complete(
     limit = completion_token_limit(model, max_tokens)
     ctx = Context(system=system, messages=[UserMessage(prompt)], tools=[])
     message = stream(model, ctx, StreamOptions(signal=signal, max_tokens=limit, effort=effort,
-                                               request_observer=request_observer)).result()
+                                               request_observer=request_observer,
+                                               attempt_observer=attempt_observer)).result()
     # Internal request metadata is deliberately not a dataclass field or model-visible content.
     message.request_metadata = completion_request_metadata(model, effort, limit)
     return message

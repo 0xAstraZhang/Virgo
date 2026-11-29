@@ -80,9 +80,10 @@ def _remove_provider_keys(data: dict, provider: str, keys: tuple[str, ...], *, p
 class Paths:
     """Where Virgo keeps things. ``VIRGO_HOME`` overrides the user directory (default ~/.virgo)."""
 
-    def __init__(self, cwd: Path, home: Path | None = None):
+    def __init__(self, cwd: Path, home: Path | None = None, state: Path | None = None):
         self.cwd = Path(cwd).resolve()
         self.user = Path(home or os.environ.get("VIRGO_HOME") or Path.home() / ".virgo")
+        self.state = Path(state).resolve() if state is not None else self.user
         self.project = self.cwd / ".virgo"
 
     def both(self, *parts: str) -> list[Path]:
@@ -92,7 +93,7 @@ class Paths:
     @property
     def sessions(self) -> Path:
         slug = str(self.cwd).strip("/\\").replace("/", "-").replace("\\", "-").replace(":", "") or "root"
-        return self.user / "sessions" / slug
+        return self.state / "sessions" / slug
 
 
 def _read_json(path: Path) -> dict | None:

@@ -528,17 +528,20 @@ def _in_context_summarize(
         effort=effort,
         prompt_cache_key=rt.diagnostic_id,
         io_bridge=session.io_bridge,
-        request_observer=session.run_telemetry.observer("compaction", rt.name)
-        if session.run_telemetry is not None else None,
     )
     max_retries = min(2, max(0, int(session.settings.get("retry.maxRetries", 3))))
     wait_budget = max(0.0, float(session.settings.get("retry.maxWaitSeconds", 120)))
     retries = 0
     attempt = 0
+    model_call_id = uuid.uuid4().hex
     while True:
         attempt += 1
         started = time.monotonic()
         rt.request_budget.consume()
+        if session.run_telemetry is not None:
+            opts = replace(opts, attempt_observer=session.run_telemetry.observer(
+                "compaction", rt.name, model_call_id=model_call_id, attempt=attempt,
+            ))
         msg = ai.stream(model, ctx, opts).result()
         msg.request_metadata = ai.completion_request_metadata(model, effort, limit)
 
@@ -582,7 +585,7 @@ def _in_context_summarize(
 
         rt.record_model_error(msg, purpose="compaction", notify=True, context={
             "model": model.spec, "api": msg.api or model.api,
-            "model_call_id": uuid.uuid4().hex, "attempt": attempt,
+            "model_call_id": model_call_id, "attempt": attempt,
             "run_id": rt.run_id if rt.agent.running else None,
             "duration": round(time.monotonic() - started, 6),
         })

@@ -427,11 +427,14 @@ class TerminalUI(UI):
 class PrintUI(UI):
     """`-p` mode: nothing interactive; messages go to stderr, the answer to stdout."""
 
-    def __init__(self, json_mode: bool = False):
+    def __init__(self, json_mode: bool = False, *, run_id: str | None = None):
         self.json_mode = json_mode
         self.command_output = False
         self._command_depth = 0
         self._lock = threading.Lock()  # sub-agents emit from other threads
+        self._run_id = run_id
+        self._sequence = 0
+        self._started = time.monotonic() if run_id is not None else None
 
     def command_begin(self) -> None:
         self._command_depth += 1
@@ -450,11 +453,10 @@ class PrintUI(UI):
     def command_result(self, text: str) -> None:
         with self._lock:
             self.command_output = True
-            print(
-                json.dumps({"type": "command_result", "text": text}, ensure_ascii=False)
-                if self.json_mode
-                else text
-            )
+            if self.json_mode:
+                self._write_event({"type": "command_result", "text": text})
+            else:
+                print(text)
 
     def print(self, text: str, style: str | None = None) -> None:
         if style in ("error", "warn"):
@@ -466,22 +468,20 @@ class PrintUI(UI):
     def save_failed(self, session_id: str, path: str, message: str) -> None:
         self.print(message, "error")
         if self.json_mode:
-            with self._lock:
-                print(
-                    json.dumps(
-                        {
-                            "type": "session_save_failed",
-                            "session_id": session_id,
-                            "path": path,
-                            "message": message,
-                        }
-                    )
-                )
+            self.telemetry_event({"type": "session_save_failed", "session_id": session_id,
+                                  "path": path, "message": message})
+
+    def _write_event(self, event: dict) -> None:
+        if self._started is not None:
+            self._sequence += 1
+            event = {**event, "run_id": self._run_id, "seq": self._sequence,
+                     "elapsed_s": round(time.monotonic() - self._started, 6)}
+        sys.stdout.write(json.dumps(event, ensure_ascii=False, default=str) + "\n")
+        sys.stdout.flush()
 
     def telemetry_event(self, event: dict) -> None:
         with self._lock:
-            sys.stdout.write(json.dumps(event, ensure_ascii=False) + "\n")
-            sys.stdout.flush()
+            self._write_event(event)
 
     def on_event(self, ev: AgentEvent) -> None:
         if (not self.json_mode and ev.type == "tool_execution_end" and ev.agent == "main"
@@ -489,10 +489,7 @@ class PrintUI(UI):
             with self._lock:
                 print(ev.result.as_text(), file=sys.stderr)
         if self.json_mode:
-            line = json.dumps(event_json(ev), ensure_ascii=False, default=str)
-            with self._lock:  # one complete JSONL record per write
-                sys.stdout.write(line + "\n")
-                sys.stdout.flush()
+            self.telemetry_event(event_json(ev))
 
 
 def event_json(ev: AgentEvent) -> dict:
