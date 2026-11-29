@@ -181,10 +181,10 @@ def _limit_label(byte_limit: int) -> str:
     )
 
 
-def _iter_bounded_lines(stream):
+def _iter_bounded_lines(stream, start_line: int):
     """Yield whole lines or the byte range of a line too wide for regex search."""
-    lineno = 0
-    end = 0
+    lineno = start_line - 1
+    end = stream.tell()
     while True:
         start = end
         raw = stream.readline(_MAX_SCAN_LINE_BYTES + 1)
@@ -243,30 +243,28 @@ def _search_output(
         nonlocal out_bytes, last_emitted
         if lineno <= last_emitted:
             return True
-        pieces: list[str] = []
-        if out and context_lines > 0 and lineno > last_emitted + 1:
-            pieces.append("--")
-        pieces.append(f"{lineno}{sep}{text}")
-        chunk = ("\n" if out else "") + "\n".join(pieces)
-        chunk_bytes = len(_encode(chunk))
-        if out and out_bytes + chunk_bytes > body_budget:
+        row = f"{lineno}{sep}{text}"
+        if out and context_lines and lineno > last_emitted + 1:
+            row = "--\n" + row
+        size = len(_encode(row)) + bool(out)
+        if out and out_bytes + size > body_budget:
             return False
-        if not out and chunk_bytes > body_budget:
-            clipped = _cut_bytes(pieces[-1], max(1, body_budget), from_end=False)
-            pieces[-1] = clipped
-            chunk = "\n".join(pieces)
-            chunk_bytes = len(_encode(chunk))
-        out.extend(pieces)
-        out_bytes += chunk_bytes
+        if size > body_budget:
+            row = _cut_bytes(row, max(1, body_budget), from_end=False)
+            size = len(_encode(row))
+        out.append(row)
+        out_bytes += size
         last_emitted = lineno
         return True
 
     with store.open_read(record) as (raw_stream, total_bytes):
-        for lineno, line, start, end in _iter_bounded_lines(raw_stream):
+        try:
+            _skip_to_line(raw_stream, start_line, ctx.signal)
+        except InterruptedError:
+            return ToolResult.error(ctx.t("tools.read_output.cancelled"), details={"cancelled": True})
+        for lineno, line, start, end in _iter_bounded_lines(raw_stream, start_line):
             if lineno % 4096 == 0 and ctx.signal.is_set():
                 return ToolResult.error(ctx.t("tools.read_output.cancelled"), details={"cancelled": True})
-            if lineno < start_line:
-                continue
             if line is None:
                 more = lineno + 1 if end < total_bytes else None
                 notice = ctx.t("tools.read_output.search_gap", line=lineno, start=start, end=end)
@@ -282,8 +280,6 @@ def _search_output(
                     "truncated": True, "unsearched_bytes": [start, end], "next_line_offset": more,
                 })
             match = rx.search(line)
-            row_budget = max(0, body_budget - len(str(lineno)) - 1)
-            clipped = search_excerpt(line, match, max_bytes=row_budget) if match else search_excerpt(line)
             if match is not None:
                 if matches >= max_matches:
                     truncated = True
@@ -297,7 +293,8 @@ def _search_output(
                 if truncated:
                     break
                 before.clear()
-                if not try_emit(lineno, ":", clipped):
+                row_budget = max(0, body_budget - len(str(lineno)) - 1)
+                if not try_emit(lineno, ":", search_excerpt(line, match, max_bytes=row_budget)):
                     truncated = True
                     stop_line = lineno - 1
                     break
@@ -305,27 +302,15 @@ def _search_output(
                 after_remaining = context_lines
                 stop_line = lineno
             elif after_remaining > 0:
-                if not try_emit(lineno, "-", clipped):
+                if not try_emit(lineno, "-", search_excerpt(line)):
                     truncated = True
                     stop_line = lineno - 1
                     break
                 after_remaining -= 1
                 stop_line = lineno
             elif context_lines > 0:
-                before.append((lineno, clipped))
+                before.append((lineno, search_excerpt(line)))
 
-    if not out:
-        return ToolResult.text(
-            ctx.t("tools.fs.no_matches"),
-            details={
-                "output_id": record.id,
-                "mode": "search",
-                "matches": 0,
-                "total_bytes": total_bytes,
-                "truncated": False,
-                "next_line_offset": None,
-            },
-        )
     if truncated:
         next_line = max(start_line, stop_line + 1)
         notice = ctx.t("tools.read_output.search_more", count=matches, line=stop_line, next_line=next_line)
@@ -333,7 +318,7 @@ def _search_output(
     else:
         next_line = None
     return ToolResult.text(
-        "\n".join(out),
+        "\n".join(out) or ctx.t("tools.fs.no_matches"),
         details={
             "output_id": record.id,
             "mode": "search",
@@ -363,14 +348,12 @@ def _skip_to_line(stream, start_line: int, signal) -> tuple[bool, int]:
             return False, total
         last_byte = chunk[-1:]
         count = chunk.count(b"\n")
-        if seen + count >= needed:
-            # Find the exact byte position right after the (needed - seen)-th newline in chunk.
-            pos = -1
-            for _ in range(needed - seen):
-                pos = chunk.find(b"\n", pos + 1)
-            back = len(chunk) - (pos + 1)
-            if back:
-                stream.seek(-back, 1)
+        reached = min(needed, seen + count)
+        if reached // 4096 != seen // 4096 and signal.is_set():
+            raise InterruptedError
+        if reached == needed:
+            remaining = chunk.split(b"\n", needed - seen)[-1]
+            stream.seek(-len(remaining), 1)
             return True, 0
         seen += count
 
@@ -424,13 +407,6 @@ def _read_output_lines(
             line_exceeds_raw = len(raw_bytes) > byte_limit or (
                 not raw_bytes.endswith(b"\n") and raw_stream.tell() < total_bytes
             )
-            if line_exceeds_raw:
-                if chunk:
-                    has_more = True
-                    break
-                return ToolResult.error(
-                    ctx.t("tools.read_output.long_line", line=lineno, limit=_limit_label(byte_limit))
-                )
             formatted = f"{lineno}|{raw_bytes.decode('utf-8', errors='replace')}"
             line_bytes = len(_encode(formatted))
             has_following = raw_stream.tell() < total_bytes
@@ -439,7 +415,7 @@ def _read_output_lines(
                 if has_following
                 else 0
             )
-            if size + line_bytes + reserve > byte_limit:
+            if line_exceeds_raw or size + line_bytes + reserve > byte_limit:
                 if chunk:
                     has_more = True
                     break
@@ -477,17 +453,6 @@ def _read_output_tail_lines(
     from ..agent import ToolResult
 
     with store.open_read(record) as (raw_stream, total_bytes):
-        if total_bytes == 0:
-            return ToolResult.text(
-                ctx.t("tools.output.empty"),
-                details={
-                    "output_id": record.id,
-                    "mode": "tail_lines",
-                    "lines": [0, 0],
-                    "total_lines": 0,
-                    "total_bytes": 0,
-                },
-            )
         tail_start = max(0, total_bytes - byte_limit)
         lines_before = 0
         prev_byte_is_nl = True
@@ -514,28 +479,15 @@ def _read_output_tail_lines(
             raw_window = raw_window[skip:]
 
     window_lines = raw_window.decode("utf-8", errors="replace").splitlines(keepends=True)
-    if not window_lines:
-        return ToolResult.text(
-            ctx.t("tools.output.empty"),
-            details={
-                "output_id": record.id,
-                "mode": "tail_lines",
-                "lines": [0, 0],
-                "total_lines": lines_before,
-                "total_bytes": total_bytes,
-            },
-        )
     total_lines = lines_before + len(window_lines)
     start_idx = max(0, len(window_lines) - line_limit)
-    candidates = [
-        (lines_before + 1 + idx, window_lines[idx], partial_first and idx == 0)
-        for idx in range(start_idx, len(window_lines))
-    ]
-
-    selected: list[tuple[int, str]] = []
+    selected: list[str] = []
     size = 0
     clipped_single = False
-    for lineno, raw_line, is_partial in reversed(candidates):
+    for idx in range(len(window_lines) - 1, start_idx - 1, -1):
+        lineno = lines_before + idx + 1
+        raw_line = window_lines[idx]
+        is_partial = partial_first and idx == 0
         needs_footer = lineno > 1 or is_partial
         footer = (
             ctx.t("tools.read_output.tail_lines", start=lineno, end=total_lines, total=total_lines)
@@ -545,13 +497,9 @@ def _read_output_tail_lines(
         footer_bytes = len(_encode(footer))
         formatted = f"{lineno}|{raw_line}"
         line_bytes = len(_encode(formatted))
-        if selected:
-            if is_partial or size + line_bytes + footer_bytes > byte_limit:
+        if is_partial or size + line_bytes + footer_bytes > byte_limit:
+            if selected:
                 break
-            selected.append((lineno, formatted))
-            size += line_bytes
-            continue
-        if is_partial or line_bytes + footer_bytes > byte_limit:
             available = byte_limit - footer_bytes
             if available <= 0:
                 return ToolResult.error(
@@ -565,15 +513,14 @@ def _read_output_tail_lines(
                 formatted = _cut_bytes(formatted, available, from_end=True)
             line_bytes = len(_encode(formatted))
             clipped_single = True
-        selected.append((lineno, formatted))
+        selected.append(formatted)
         size += line_bytes
         if clipped_single:
             break
 
-    selected.reverse()
-    first_no = selected[0][0]
-    last_no = selected[-1][0]
-    text = "".join(item for _, item in selected)
+    last_no = total_lines if selected else 0
+    first_no = last_no - len(selected) + 1 if selected else 0
+    text = "".join(reversed(selected)) or ctx.t("tools.output.empty")
     if first_no > 1 or clipped_single:
         text += ctx.t("tools.read_output.tail_lines", start=first_no, end=last_no, total=total_lines)
     return ToolResult.text(

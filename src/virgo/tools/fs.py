@@ -7,6 +7,7 @@ import difflib
 import fnmatch
 import re
 import threading
+from collections import deque
 from contextlib import ExitStack
 from dataclasses import replace
 from functools import cache
@@ -40,7 +41,7 @@ def file_lock(path: Path) -> threading.Lock:
 
 def _display(p: Path, cwd: Path) -> str:
     try:
-        return str(p.relative_to(Path(cwd).resolve()))
+        return str(p.relative_to(cwd))
     except ValueError:
         return str(p)
 
@@ -62,15 +63,13 @@ def _read(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
     if p.is_dir():
         return ToolResult.error(ctx.t("tools.fs.is_directory", path=args["path"]))
     try:
-        if p.suffix.lower() in IMAGE_TYPES:
-            data = access.read_bytes(p)
-            if len(data) > 5 * 1024 * 1024:
+        mime = IMAGE_TYPES.get(p.suffix.lower())
+        if mime:
+            limit = 5 * 1024 * 1024
+            raw = access.read_bytes(p, max_bytes=limit)
+            if raw is None or len(raw) > limit:
                 return ToolResult.error(ctx.t("tools.fs.large_image"))
-            return image_result(
-                base64.b64encode(data).decode(),
-                IMAGE_TYPES[p.suffix.lower()],
-                ctx.t("tools.fs.image", name=p.name),
-            )
+            return image_result(base64.b64encode(raw).decode(), mime, ctx.t("tools.fs.image", name=p.name))
         raw = access.read_bytes(p)
     except FileNotFoundError:
         return ToolResult.error(ctx.t("tools.fs.file_missing", path=args["path"]))
@@ -190,7 +189,7 @@ def _write(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
     n = len(data)
     verb = ctx.t("tools.fs.overwrite") if existed else ctx.t("tools.fs.create")
     return ToolResult.text(
-        ctx.t("tools.fs.written", verb=verb, path=_display(p, ctx.cwd), size=n),
+        ctx.t("tools.fs.written", verb=verb, path=_display(p, Path(ctx.cwd).resolve()), size=n),
         details={"path": str(p), "created": not existed},
     )
 
@@ -213,59 +212,47 @@ WRITE = AgentTool(
 # edit
 # ---------------------------------------------------------------------------
 
-_CHAR_MAP = str.maketrans(
-    {
-        "\u2018": "'",
-        "\u2019": "'",
-        "\u201a": "'",
-        "\u201b": "'",
-        "\u201c": '"',
-        "\u201d": '"',
-        "\u201e": '"',
-        "\u2013": "-",
-        "\u2014": "-",
-        "\u2212": "-",
-        "\u00a0": " ",
-        "\u2009": " ",
-        "\u202f": " ",
-        "\u3000": " ",
-    }
-)
+_CHAR_MAP = str.maketrans({
+    char: normal
+    for normal, variants in {
+        "'": "‘’‚‛",
+        '"': "“”„",
+        "-": "–—−",
+        " ": "\u00a0\u2009\u202f\u3000",
+    }.items()
+    for char in variants
+})
 
 
-def _find_all(hay: str, needle: str) -> list[int]:
-    out, i = [], hay.find(needle)
-    while i != -1:
-        out.append(i)
-        i = hay.find(needle, i + 1)
-    return out
+def _matching_spans(text: str, needle: str) -> list[tuple[int, int]]:
+    spans = []
+    start = text.find(needle)
+    while start >= 0:
+        spans.append((start, start + len(needle)))
+        start = text.find(needle, start + 1)
+    return spans
 
 
 def _locate(content: str, old: str) -> tuple[list[tuple[int, int]], str]:
     """Find spans of `old` in `content`. Exact first, then tolerant matching."""
-    spans = [(i, i + len(old)) for i in _find_all(content, old)]
+    spans = _matching_spans(content, old)
     if spans:
         return spans, "exact"
     # 1:1 character normalization keeps offsets aligned
     nc, no = content.translate(_CHAR_MAP), old.translate(_CHAR_MAP)
-    spans = [(i, i + len(no)) for i in _find_all(nc, no)]
+    spans = _matching_spans(nc, no)
     if spans:
         return spans, "normalized"
     # line-based match ignoring trailing whitespace
-    c_lines = content.split("\n")
-    o_lines = old.translate(_CHAR_MAP).split("\n")
-    ends_with_newline = bool(o_lines) and o_lines[-1] == ""
-    if ends_with_newline:
-        o_lines = o_lines[:-1]
-    key = [line.rstrip() for line in o_lines]
-    if not key:
-        return [], ""
+    c_lines = nc.split("\n")
+    ends_with_newline = no.endswith("\n")
+    key = [line.rstrip() for line in no.removesuffix("\n").split("\n")]
     starts = [0]
     for line in c_lines:
         starts.append(starts[-1] + len(line) + 1)
-    norm = [line.translate(_CHAR_MAP).rstrip() for line in c_lines]
+    norm = [line.rstrip() for line in c_lines]
     for i in range(len(c_lines) - len(key) + 1):
-        if norm[i : i + len(key)] == key:
+        if norm[i] == key[0] and norm[i : i + len(key)] == key:
             end = starts[i + len(key)] - 1  # the newline ending the last matched line, or end of file
             if ends_with_newline and end < len(content):
                 end += 1  # old_text covered that newline too; new_text supplies its own
@@ -345,12 +332,15 @@ def _edit(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
                 fallback_notes.append(ctx.t("tools.fs.edit_match_" + how, index=n, first=first, last=last))
             spans.append((start, end, new))
         spans.sort()
-        for (_, e1, _), (s2, _, _) in zip(spans, spans[1:], strict=False):
-            if s2 < e1:
+        pieces = []
+        previous_end = 0
+        for start, end, replacement in spans:
+            if start < previous_end:
                 return ToolResult.error(ctx.t("tools.fs.edit_overlap"))
-        updated = content
-        for s, e, new in reversed(spans):
-            updated = updated[:s] + new + updated[e:]
+            pieces.extend((content[previous_end:start], replacement))
+            previous_end = end
+        pieces.append(content[previous_end:])
+        updated = "".join(pieces)
         if updated == content:
             return ToolResult.error(ctx.t("tools.fs.edit_unchanged"))
         final = updated.replace("\n", "\r\n") if crlf else updated
@@ -371,7 +361,7 @@ def _edit(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
     return ToolResult.text(
         ctx.t(
             "tools.fs.edited",
-            path=_display(p, ctx.cwd),
+            path=_display(p, Path(ctx.cwd).resolve()),
             count=len(spans),
             replacements=ctx.t("tools.fs.replacements" if len(spans) > 1 else "tools.fs.replacement"),
         ) + "".join("\n" + note for note in fallback_notes),
@@ -453,8 +443,13 @@ def glob_match(path: str, pattern: str) -> bool:
     segments are collapsed to prevent exponential backtracking. A pattern without
     ``/`` matches the file name at any depth.
     """
-    parts = tuple(path.split("/"))
-    segments = _collapse_glob(pattern)
+    return _match_segments(path, _collapse_glob(pattern))
+
+
+def _match_segments(path: str, segments: tuple[str, ...]) -> bool:
+    if len(segments) == 2 and segments[0] == "**":
+        return fnmatch.fnmatchcase(path.rpartition("/")[2], segments[1])
+    parts = path.split("/")
 
     @cache
     def match(pi: int, si: int) -> bool:
@@ -470,6 +465,12 @@ def glob_match(path: str, pattern: str) -> bool:
     return match(0, 0)
 
 
+def _walk(access, base: Path, args: dict):
+    include_ignored = bool(args.get("include_ignored"))
+    return access.walk_files(base, {".git"} if include_ignored else IGNORE_DIRS,
+                             max_files=MAX_WALK_FILES, respect_gitignore=not include_ignored)
+
+
 def _glob(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
     access = access or HostContext(ctx.cwd)
     try:
@@ -479,21 +480,16 @@ def _glob(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
     access.check_read(base)
     if not base.is_dir():
         return ToolResult.error(ctx.t("tools.fs.not_directory", path=args.get("path")))
-    pattern = args["pattern"]
-    include_ignored = bool(args.get("include_ignored"))
-    ignore_dirs = {".git"} if include_ignored else IGNORE_DIRS
-    hits = []
-    entries = access.walk_files(
-        base, ignore_dirs, max_files=MAX_WALK_FILES, respect_gitignore=not include_ignored
-    )
-    modified = {}
-    for f, info in entries:
-        if glob_match(f.relative_to(base).as_posix(), pattern):
-            hits.append(f)
-            modified[f] = info.st_mtime if info is not None else 0
-    hits.sort(key=lambda f: modified[f], reverse=True)
+    segments = _collapse_glob(args["pattern"])
+    hits = [
+        (path, info.st_mtime if info is not None else 0)
+        for path, info in _walk(access, base, args)
+        if _match_segments(path.relative_to(base).as_posix(), segments)
+    ]
+    hits.sort(key=lambda hit: hit[1], reverse=True)
     limit = 200
-    lines = [_display(f, ctx.cwd) for f in hits[:limit]]
+    cwd = Path(ctx.cwd).resolve()
+    lines = [_display(path, cwd) for path, _ in hits[:limit]]
     if not lines:
         return ToolResult.text(ctx.t("tools.fs.no_matches"))
     if len(hits) > limit:
@@ -525,6 +521,17 @@ GLOB = AgentTool(
 )
 
 
+def _grep_lines(raw: bytes):
+    """Split complete chunks lazily, preserving Unicode and CRLF line boundaries."""
+    start = 0
+    while start < len(raw):
+        # LF terminates a line even after CR and never splits a UTF-8 code point.
+        newline = raw.find(b"\n", start + 16 * 1024)
+        stop = len(raw) if newline < 0 else newline + 1
+        yield from raw[start:stop].decode("utf-8", errors="replace").splitlines()
+        start = stop
+
+
 def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
     access = access or HostContext(ctx.cwd)
     flags = re.IGNORECASE if args.get("ignore_case") else 0
@@ -545,15 +552,9 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
     base_is_dir = base.is_dir()
     if not base_is_dir and not base.exists():
         return ToolResult.error(ctx.t("tools.fs.file_missing", path=args.get("path") or "."))
-    include_ignored = bool(args.get("include_ignored"))
-    ignore_dirs = {".git"} if include_ignored else IGNORE_DIRS
-    files = [base] if base.is_file() else (
-        path
-        for path, _info in access.walk_files(
-            base, ignore_dirs, max_files=MAX_WALK_FILES, respect_gitignore=not include_ignored
-        )
-    )
-    gl = args.get("glob")
+    files = [base] if base.is_file() else (path for path, _ in _walk(access, base, args))
+    cwd = Path(ctx.cwd).resolve()
+    glob_segments = _collapse_glob(args["glob"]) if args.get("glob") else ()
     ctxn = int(args.get("context") or 0)
     limit = int(args.get("limit") or 100)
     out: list[str] = []
@@ -561,9 +562,9 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
     file_hits = 0
     skipped_large = 0
     for f in files:
-        if gl:
+        if glob_segments:
             rel = f.relative_to(base).as_posix() if base_is_dir else f.name
-            if not glob_match(rel, gl):
+            if not _match_segments(rel, glob_segments):
                 continue
         try:
             raw = access.read_bytes(f, max_bytes=MAX_GREP_FILE_BYTES)
@@ -578,40 +579,38 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
             continue
         if b"\x00" in raw[:8192]:
             continue
-        lines = raw.decode("utf-8", errors="replace").splitlines()
-        if mode == "files":
-            if any(rx.search(line) for line in lines):
+        lines = _grep_lines(raw)
+        path = _display(f, cwd)
+        if mode in {"files", "count"}:
+            matching = (line for line in lines if rx.search(line))
+            if next(matching, None) is not None:
                 file_hits += 1
                 if file_hits > limit:
                     break
-                out.append(_display(f, ctx.cwd))
+                if mode == "count":
+                    count = 1 + sum(1 for _ in matching)
+                    matches += count
+                    out.append(f"{path}:{count}")
+                else:
+                    out.append(path)
             continue
-        if mode == "count":
-            count = sum(1 for line in lines if rx.search(line))
-            if count:
-                file_hits += 1
-                if file_hits > limit:
-                    break
-                matches += count
-                out.append(f"{_display(f, ctx.cwd)}:{count}")
-            continue
-        last_shown = -1
-        after_until = -1
-        for i, line in enumerate(lines):
+        before = deque(maxlen=max(0, min(ctxn, len(raw))))
+        after = 0
+        for number, line in enumerate(lines, 1):
             match = rx.search(line)
-            if match is None:
-                if i <= after_until:
-                    out.append(f"{_display(f, ctx.cwd)}-{i + 1}-{search_excerpt(line)}")
-                    last_shown = i
-                continue
-            matches += 1
-            if matches > limit:
-                break
-            for j in range(max(last_shown + 1, i - ctxn), i):
-                out.append(f"{_display(f, ctx.cwd)}-{j + 1}-{search_excerpt(lines[j])}")
-            out.append(f"{_display(f, ctx.cwd)}:{i + 1}:{search_excerpt(line, match)}")
-            last_shown = i
-            after_until = i + ctxn
+            if match is not None:
+                matches += 1
+                if matches > limit:
+                    break
+                out.extend(f"{path}-{n}-{search_excerpt(text)}" for n, text in before)
+                before.clear()
+                out.append(f"{path}:{number}:{search_excerpt(line, match)}")
+                after = ctxn
+            elif after > 0:
+                out.append(f"{path}-{number}-{search_excerpt(line)}")
+                after -= 1
+            elif ctxn > 0:
+                before.append((number, line))
         if matches > limit:
             break
     if not out:

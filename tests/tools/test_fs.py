@@ -225,6 +225,13 @@ def test_glob_and_grep(project):
     )
 
 
+def test_grep_context_crosses_chunk_and_unicode_line_boundaries(project):
+    data = b"pad\n" * 4095 + b"pre\r\n" + "needle\u2028next".encode() + b"\xff\r\n"
+    (project / "mixed").write_bytes(data)
+    result = GREP.execute({"pattern": "needle", "path": "mixed", "context": 1}, ctx(project))
+    assert result.as_text().splitlines() == ["mixed-4096-pre", "mixed:4097:needle", "mixed-4098-next�"]
+
+
 def test_glob_patterns_respect_path_segments(project):
     for name in ("main.py", "src/top.py", "src/pkg/a.py", "src/pkg/sub/c.py", "src/pkg/notes.md", "docs/a.py"):
         (project / name).parent.mkdir(parents=True, exist_ok=True)
