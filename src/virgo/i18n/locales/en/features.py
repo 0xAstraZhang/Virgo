@@ -2,16 +2,16 @@
 
 MESSAGES = {
     "features.agent.aborted": "Sub-agent was aborted.",
-    "features.agent.background": "Started background agent {id} ({agent_id}: {description}). You will be notified when it "
-    "finishes; use job_output to read its result.",
+    "features.agent.background": "Started background agent {id} ({description}). job_id={id} for job_output/job_kill; "
+    "agent_id={agent_id} for follow-up after completion. A completion notification will arrive.",
     "features.agent.background_disabled": "Background execution is disabled for this session.",
     "features.agent.busy": "Sub-agent {id} is already running.",
     "features.agent.failed": "Sub-agent failed: {error}",
     "features.agent.list_empty": "No sub-agents in this session.",
     "features.agent.total_turn_limit": "This sub-agent has used all {turns} assistant turns allowed by "
-    "subagents.maxTotalTurns in this session. Inspect its completed work before continuing.",
+    "subagents.maxTotalTurns in this session.",
     "features.agent.turn_limit": "Sub-agent stopped at its {turns}-turn limit without finishing. "
-    "Inspect completed work before delegating a smaller task or increasing subagents.maxTurns.",
+    "Remaining assistant turns for this agent_id: {remaining}.",
     "features.agent.incomplete": "Sub-agent stopped without a completed answer: {reason}. "
     "Check the failure and completed work before deciding how to continue.",
     "features.agent.no_answer": "The sub-agent produced no answer.",
@@ -56,7 +56,7 @@ MESSAGES = {
     "features.jobs.last_output": "Last output",
     "features.jobs.missing": "No job {id}. Known: {known}",
     "features.jobs.more": "\n"
-    "[{total} {unit} total — use job_output id={id} for the log path and bounded output]",
+    "[{total} {unit} total — job_output id={id} retrieves the job output]",
     "features.jobs.no_output": "(no output yet)",
     "features.jobs.no_shell": "No shell is available; use /shell to select one.",
     "features.jobs.none": "none",
@@ -68,7 +68,8 @@ MESSAGES = {
     "features.jobs.state.failed": "failed",
     "features.jobs.state.killed": "killed",
     "features.jobs.state.running": "running",
-    "features.jobs.stopping": "Stopping {id}.",
+    "features.jobs.stopping": "Stop requested for {id}.",
+    "features.jobs.terminal": "{id} has already ended ({state}).",
     "features.jobs.unit.bytes": "bytes",
     "features.jobs.unit.chars": "chars",
     "features.permission.read_paths": "Read access: {path}",

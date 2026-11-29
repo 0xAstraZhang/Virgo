@@ -35,6 +35,10 @@ class SubagentLookupError(SubagentError):
 class SubagentBusyError(SubagentError):
     """Requested sub-agent is currently executing another task."""
 
+    def __init__(self, agent_id: str, job_id: str | None):
+        super().__init__(f"Sub-agent {agent_id!r} is already running.")
+        self.job_id = job_id
+
 
 @dataclass
 class SubagentHandle:
@@ -194,7 +198,7 @@ class SubagentStore:
                 if handle is None:
                     raise SubagentLookupError(f"Unknown sub-agent {agent_id!r} in this session.")
                 if handle.active:
-                    raise SubagentBusyError(f"Sub-agent {agent_id!r} is already running.")
+                    raise SubagentBusyError(agent_id, handle.job_id)
                 resumed = True
             else:
                 new_id = self._next_id_locked()

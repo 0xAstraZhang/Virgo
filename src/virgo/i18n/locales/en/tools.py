@@ -1,12 +1,13 @@
 """English tools messages."""
 
 MESSAGES = {
-    "tools.agent.background": " Set background=true to keep working while it runs.",
+    "tools.agent.background": " background=true returns immediately with a job_id and sends a completion notification.",
     "tools.agent.description": "Delegate a self-contained task to a sub-agent. Omit agent_id to start a fresh "
     "context, or pass a previously returned agent_id from this session to reuse that sub-agent with its prior "
-    "context. It cannot see this main conversation, so include needed context; only its final answer and "
-    "[agent_id: ...] come back. Several calls in one response run in parallel. Children inherit "
-    "the originating task execution boundary.{background}",
+    "context. The child sees its delegated prompt and its own history. Its final answer returns to the caller. "
+    "It shares the caller's working directory and execution "
+    "permissions, including allowed file changes. Independent foreground calls can run together; the next "
+    "model turn receives their results after the batch ends.{background}",
     "tools.agent.label": "Agent",
     "tools.agent.parameters.properties.agent_id.description": "Optional existing sub-agent ID from this session to "
     "reuse with its prior context.",

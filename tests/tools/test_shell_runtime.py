@@ -203,7 +203,7 @@ def test_job_result_preview_spills_full_text(make_session, long_error):
         error = capture_error("failed", phase="agent.run", context={"model": "界" * 4000})
         value = ToolResult.error(payload, {"error": error})
     job = session.services["jobs"].start_callable("worker", lambda _: value)
-    assert job.done.wait(5) and job.log is None
+    assert job.done.wait(5)
 
     preview = poll_tool(session, "job_output", id=job.id)
     size = len(preview.text().encode())

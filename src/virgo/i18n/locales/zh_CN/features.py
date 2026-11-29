@@ -2,15 +2,13 @@
 
 MESSAGES = {
     "features.agent.aborted": "子代理已中止。",
-    "features.agent.background": "已启动后台子代理 {id}（{agent_id}: {description}）。完成后会通知你；用 job_output 读取结果。",
+    "features.agent.background": "已启动后台子代理 {id}（{description}）。job_id={id} 用于 job_output/job_kill，agent_id={agent_id} 用于结束后追问。任务结束时会收到通知。",
     "features.agent.background_disabled": "当前会话已禁用后台执行。",
     "features.agent.busy": "子代理 {id} 正在运行中。",
     "features.agent.failed": "子代理失败: {error}",
     "features.agent.list_empty": "当前会话暂无子代理。",
-    "features.agent.total_turn_limit": "此子代理已用完 subagents.maxTotalTurns 允许的 {turns} 轮会话总额度。"
-    "请先检查已完成的工作再继续。",
-    "features.agent.turn_limit": "子代理达到 {turns} 轮上限，任务尚未完成。"
-    "先检查已经完成的工作，再缩小任务范围或调整 subagents.maxTurns。",
+    "features.agent.total_turn_limit": "此子代理已用完 subagents.maxTotalTurns 允许的 {turns} 轮会话总额度。",
+    "features.agent.turn_limit": "子代理达到本次运行的 {turns} 轮上限，任务尚未完成。此 agent_id 累计额度还剩 {remaining} 轮。",
     "features.agent.incomplete": "子代理未生成完整的最终回答：{reason}。"
     "请先核对错误信息和已完成的工作，再决定后续操作。",
     "features.agent.no_answer": "子代理未生成回答。",
@@ -51,7 +49,7 @@ MESSAGES = {
     "features.jobs.kind.powershell": "PowerShell",
     "features.jobs.last_output": "最新输出",
     "features.jobs.missing": "找不到任务 {id}。已知任务: {known}",
-    "features.jobs.more": "\n[共 {total} {unit} — 使用 job_output id={id} 获取日志路径和有限长度的输出]",
+    "features.jobs.more": "\n[共 {total} {unit}，可用 job_output id={id} 查看任务输出]",
     "features.jobs.no_output": "（尚无输出）",
     "features.jobs.no_shell": "没有可用的 Shell；请用 /shell 选择。",
     "features.jobs.none": "无",
@@ -61,7 +59,8 @@ MESSAGES = {
     "features.jobs.state.failed": "失败",
     "features.jobs.state.killed": "已终止",
     "features.jobs.state.running": "运行中",
-    "features.jobs.stopping": "正在停止 {id}。",
+    "features.jobs.stopping": "已请求停止 {id}。",
+    "features.jobs.terminal": "{id} 已结束（{state}）。",
     "features.jobs.unit.bytes": "字节",
     "features.jobs.unit.chars": "字符",
     "features.permission.read_paths": "读取权限：{path}",

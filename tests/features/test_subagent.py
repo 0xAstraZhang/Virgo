@@ -95,6 +95,36 @@ def test_subagent_schema_exposes_capabilities_not_types(make_session):
     assert "<agent_types>" not in session.main.system
 
 
+@pytest.mark.parametrize("answer", [("fixture line\n" * 5000) + "END", "fixture " * 8000 + "END"],
+                         ids=["many-lines", "one-line"])
+def test_long_foreground_answer_keeps_resume_id_visible(make_session, answer):
+    from virgo.ai.providers.openai import convert_messages
+
+    session = make_session(faux.reply(tools=[("agent", {"description": "read", "prompt": "inspect"})]),
+                           faux.reply(answer), faux.reply("done"))
+    session.prompt("delegate")
+    body = convert_messages("", tool_results(session)[-1:])[0]["content"]
+    assert "subagent-1" in body and "read_output" in body and "fixture" in body
+    assert "END" not in body
+
+
+def test_cancelled_child_reports_completed_write(make_session, project):
+    session = make_session(faux.reply(tools=[("agent", {"description": "create", "prompt": "save"})]),
+                           faux.reply(tools=[("write", {"path": "marker.txt", "content": "fixture"})]),
+                           faux.reply("done"))
+
+    def cancel_after_write(event, runtime):
+        if runtime.role == "subagent" and event.type == "tool_execution_end" and event.tool_name == "write":
+            runtime.agent.signal.set()
+
+    session.bus.on("agent_event", cancel_after_write)
+    session.prompt("delegate")
+    result = tool_results(session)[-1]
+    assert (project / "marker.txt").read_text() == "fixture"
+    assert result.details["cancelled"]
+    assert all(word in result.text() for word in ("write", "marker.txt", "returned_success", "subagent-1"))
+
+
 def test_subagent_inherits_parent_readonly_file_boundary(broker_session, project):
     target = project / "forbidden.txt"
     child_tools = []
@@ -244,6 +274,7 @@ def test_subagent_rejects_unknown_and_busy_agent_id(make_session):
     assert bg_start.details["background"] is True
     assert busy_err.is_error
     assert "subagent-1" in busy_err.text()
+    assert bg_start.details["job_id"] in busy_err.text()
 
 
 def test_subagent_traces_removed_when_session_trashed(make_session):
@@ -370,6 +401,7 @@ def test_subagent_total_turns_survive_compaction_and_session_resume(make_session
     faux.handler("test", lambda _: lookup)
     child = first.services["subagents"].run("look", "first", None)
     assert child.details["status"] == "turn_limit"
+    assert child.details["remaining_turns"] == 1 and "Remaining assistant turns for this agent_id: 1" in child.as_text()
     handle = first.subagent_store_for().get(child.details["agent_id"])
     handle.store.append("compaction", summary="Previous findings", kept_ids=[])
     first.shutdown()
