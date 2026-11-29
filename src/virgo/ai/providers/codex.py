@@ -82,8 +82,9 @@ def _events(model: Model, ctx: Context, opts: StreamOptions, out: AssistantMessa
         if opts.prompt_cache_key:
             headers.setdefault("session-id", opts.prompt_cache_key)
             headers.setdefault("thread-id", opts.prompt_cache_key)
+        body = params if params is not None else build_params(model, ctx, opts)
         events = json_events(
-            _endpoint(model), headers, params if params is not None else build_params(model, ctx, opts), opts.signal,
+            _endpoint(model), headers, opts.request_params(body), opts.signal,
             io_bridge=opts.io_bridge, codex_session=opts.prompt_cache_key or "", on_dispatch=opts.on_dispatch,
         )
         for event in responses.parse_events(

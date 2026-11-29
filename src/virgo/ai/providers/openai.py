@@ -165,7 +165,7 @@ def stream(model: Model, ctx: Context, opts: StreamOptions) -> EventStream:
     out = AssistantMessage(api="openai", provider=model.provider, model=model.id)
     return sdk_stream(
         out, opts, lambda bridge: _client(model, bridge),
-        lambda client: client.chat.completions.create(**build_params(model, ctx, opts)),
+        lambda client: client.chat.completions.create(**opts.request_params(build_params(model, ctx, opts))),
         lambda items, request: _events(items, out),
         lambda error, request: _stream_error(error, request, model, out),
     )

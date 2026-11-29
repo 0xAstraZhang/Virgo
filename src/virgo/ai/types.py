@@ -244,3 +244,13 @@ class StreamOptions:
     request_observer: Callable[[dict], None] | None = field(default=None, repr=False, compare=False)
     attempt_observer: Callable[[dict], None] | None = field(default=None, repr=False, compare=False)
     on_dispatch: Callable[[], None] | None = field(default=None, repr=False, compare=False)
+    # ai.stream gives each observed attempt its own options before calling the adapter.
+    dispatch_budget: dict | None = field(default=None, init=False, repr=False, compare=False)
+
+    def request_params(self, params: dict) -> dict:
+        """Capture only the output limit from the parameters handed to the transport."""
+        if self.request_observer is not None or self.attempt_observer is not None:
+            field_name = next((key for key in ("max_tokens", "max_completion_tokens", "max_output_tokens")
+                               if key in params), None)
+            self.dispatch_budget = {"field": field_name, "value": params.get(field_name)}
+        return params

@@ -400,6 +400,6 @@ def stream(model: Model, ctx: Context, opts: StreamOptions) -> EventStream:
 
     return sdk_stream(
         out, opts, lambda bridge: _client(model, bridge),
-        lambda client: client.responses.create(**build_params(model, ctx, opts)),
+        lambda client: client.responses.create(**opts.request_params(build_params(model, ctx, opts))),
         parse, on_error,
     )
