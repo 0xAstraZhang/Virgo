@@ -188,26 +188,20 @@ def localize_tool(tool: _ToolT, translator: Translator) -> _ToolT:
     def schema(value, path):
         if not isinstance(value, dict):
             return copy.deepcopy(value)
-        out = copy.deepcopy(value)
-        for name in ("description", "title"):
-            item, key = value.get(name), f"{path}.{name}"
-            if (
-                isinstance(item, str)
-                and translator.has(key)
-                and (not english.has(key) or item == english(key))
-            ):
+        out = {} if type(value) is dict else copy.deepcopy(value)
+        memo = {id(value): out}
+        for name, item in value.items():
+            key = f"{path}.{name}"
+            if (name in ("description", "title") and isinstance(item, str) and translator.has(key)
+                    and (not english.has(key) or item == english(key))):
                 out[name] = translator(key)
-        if isinstance(value.get("properties"), dict):
-            out["properties"] = {
-                key: schema(item, f"{path}.properties.{key}") for key, item in value["properties"].items()
-            }
-        if "items" in value:
-            item = value["items"]
-            out["items"] = (
-                [schema(child, f"{path}.items.{index}") for index, child in enumerate(item)]
-                if isinstance(item, list)
-                else schema(item, f"{path}.items")
-            )
+            elif name == "properties" and isinstance(item, dict):
+                out[name] = {k: schema(child, f"{key}.{k}") for k, child in item.items()}
+            elif name == "items":
+                out[name] = ([schema(child, f"{key}.{i}") for i, child in enumerate(item)]
+                             if isinstance(item, list) else schema(item, key))
+            else:
+                out[name] = copy.deepcopy(item, memo)
         return out
 
     result.parameters = schema(source.parameters, f"{prefix}.parameters")

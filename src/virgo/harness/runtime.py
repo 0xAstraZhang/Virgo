@@ -509,9 +509,13 @@ class Runtime:
 
     def context_tokens(self, *, estimate_only: bool = False) -> int:
         # Status refreshes must not invoke extension hooks or search approvals.
+        if not estimate_only:
+            reported = compaction_mod.reported_context_tokens(self.messages, self.compacted_at)
+            if reported is not None:
+                return reported
         context = self._base_context(self.messages)
-        valid_from = len(context.messages) if estimate_only else self.compacted_at
-        return compaction_mod.estimate_tokens(context.messages, valid_from, system=context.system, tools=context.tools)
+        return compaction_mod.estimate_tokens(context.messages, len(context.messages),
+                                              system=context.system, tools=context.tools)
 
     def _base_context(self, messages: list, *, report_errors: bool = False) -> Context:
         """Assemble instructions and schemas; only actual requests report formatting failures."""

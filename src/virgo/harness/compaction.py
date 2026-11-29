@@ -176,10 +176,7 @@ def _message_tokens(m) -> int:
     )
 
 
-def estimate_tokens(
-    messages: list, valid_from: int = 0, *, system: str = "", tools: list[ToolSpec] | None = None,
-) -> int:
-    """Use reported usage, or estimate the full prompt including instructions and tools."""
+def reported_context_tokens(messages: list, valid_from: int) -> int | None:
     for i in range(len(messages) - 1, valid_from - 1, -1):
         m = messages[i]
         if (
@@ -188,6 +185,16 @@ def estimate_tokens(
             and m.stop_reason not in ("error", "aborted")
         ):
             return m.usage.total + sum(_message_tokens(x) for x in messages[i + 1 :])
+    return None
+
+
+def estimate_tokens(
+    messages: list, valid_from: int = 0, *, system: str = "", tools: list[ToolSpec] | None = None,
+) -> int:
+    """Use reported usage, or estimate the full prompt including instructions and tools."""
+    reported = reported_context_tokens(messages, valid_from)
+    if reported is not None:
+        return reported
     # Reported usage already includes the system prompt and tool definitions.
     # Add them only when no valid usage exists (new, legacy or compacted context).
     overhead = _text_tokens(system) + sum(
@@ -810,40 +817,29 @@ class CompactionController:
             prune_ratio = float(s.get("compaction.pruneRatio", 0.6))
             trigger_ratio = float(s.get("compaction.triggerRatio", 0.8)) or 0.8
             prune_threshold = int(summary_threshold * (prune_ratio / trigger_ratio)) if prune_ratio > 0 else 0
-        if prune_threshold >= summary_threshold:
-            prune_threshold = 0
-        return prune_threshold, summary_threshold
+        floor = self.cap_floor(self._auto_floor, window)
+        prune = max(prune_threshold, floor) if 0 < prune_threshold < summary_threshold else 0
+        return prune, max(summary_threshold, floor)
+
+    def _due_action(self, model) -> Literal["prune", "summary"] | None:
+        if not self.rt.compaction or not self.rt.session.settings.get("compaction.enabled", True):
+            return None
+        window = model.context_window
+        if self._length_recovery is not None:
+            if (self._length_recovery == "pending" and window > 0
+                    and self.rt.context_tokens() >= self.cap_floor(window, window)):
+                return "summary"
+            return None
+        prune, summary = self._thresholds(model)
+        tokens = self.rt.context_tokens()
+        if tokens >= summary:
+            return "summary"
+        return "prune" if prune and tokens >= prune else None
 
     def compaction_due(self, model=None) -> bool:
         target = model or self.rt.model
         self.reset(unless_model=target)
-        s = self.rt.session.settings
-        if not self.rt.compaction or not s.get("compaction.enabled", True):
-            return False
-        window = target.context_window
-        if self._length_recovery is not None:
-            return (
-                self._length_recovery == "pending"
-                and window > 0
-                and self.rt.context_tokens() >= self.cap_floor(window, window)
-            )
-        return self.rt.context_tokens() >= self._summary_trigger(target)
-
-    def _summary_trigger(self, model) -> int:
-        _, threshold = self._thresholds(model)
-        return max(threshold, self.cap_floor(self._auto_floor, model.context_window))
-
-    def _prune_due(self, model) -> bool:
-        s = self.rt.session.settings
-        if not self.rt.compaction or not s.get("compaction.enabled", True):
-            return False
-        if self._length_recovery is not None:
-            return False
-        prune_threshold, _ = self._thresholds(model)
-        if prune_threshold <= 0:
-            return False
-        floor = self.cap_floor(self._auto_floor, model.context_window)
-        return self.rt.context_tokens() >= max(prune_threshold, floor)
+        return self._due_action(target) == "summary"
 
     def _arm_post_compaction_floor(self, model) -> None:
         after = self.rt.context_tokens(estimate_only=True)
@@ -857,17 +853,18 @@ class CompactionController:
         self.reset(unless_model=target)
         if not self.rt.can_run():
             return "ok"
-        if self.compaction_due(target):
+        action = self._due_action(target)
+        if action == "summary":
             if self._length_recovery is None:
                 plan = _plan_prune_tool_results(self.rt, model=target)
-                if plan and self.rt.context_tokens() - plan.reclaimed < self._summary_trigger(target):
+                if plan and self.rt.context_tokens() - plan.reclaimed < self._thresholds(target)[1]:
                     _apply_prune_plan(self.rt, plan, reason="auto")
                     self._arm_post_compaction_floor(target)
                     return "ok"
             # Summarize intact tool results when pruning would still leave L2 due.
             outcome = self.compact_outcome(reason="auto", model=target)
             return "cancelled" if outcome == "cancelled" else "ok"
-        if self._prune_due(target):
+        if action == "prune":
             pruned = prune_tool_results(self.rt, model=target, reason="auto")
             if pruned is not None:
                 self._arm_post_compaction_floor(target)
