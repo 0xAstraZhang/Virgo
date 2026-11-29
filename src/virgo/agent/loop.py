@@ -73,11 +73,13 @@ def run_loop(
                 if signal.is_set() or (cfg.can_run is not None and not cfg.can_run()):
                     return
                 # Only put a recovery prompt in history once its turn can run.
-                if length_prompt:
-                    push(UserMessage(cfg.t(length_prompt), kind="continue"))
-                    length_prompt = None
+                recovery_used = length_prompt
+                length_prompt = None
+                if recovery_used:
+                    push(UserMessage(cfg.t(recovery_used), kind="continue"))
                     if signal.is_set() or (cfg.can_run is not None and not cfg.can_run()):
                         return
+                    length_continues += 1
                 turns += 1
                 msg = _stream_assistant(messages, cfg, emit, signal)
                 messages.append(msg)
@@ -124,13 +126,14 @@ def run_loop(
                     length_continues = 0
                     length_fragments.clear()
                 elif length_continues < MAX_LENGTH_CONTINUES:
-                    length_continues += 1
                     fragment = msg.text()
                     length_fragments.append(fragment)
-                    length_prompt = (
-                        "core.agent.length_continue" if fragment.strip()
-                        else "core.agent.length_continue_empty"
-                    )
+                    if fragment.strip():
+                        length_prompt = "core.agent.length_continue"
+                    elif recovery_used in (None, "core.agent.length_continue"):
+                        length_prompt = "core.agent.length_continue_empty"
+                    elif recovery_used == "core.agent.length_continue_empty" and cfg.tools:
+                        length_prompt = "core.agent.length_smaller_step"
             if signal.is_set():
                 return
             pending = follow_ups()
@@ -138,8 +141,8 @@ def run_loop(
                 length_continues = 0
                 length_fragments.clear()
                 continue
-            # Stop hooks cannot extend the retry budget. A queued follow-up above is explicit input.
-            if length_continues >= MAX_LENGTH_CONTINUES:
+            # An unresolved truncation may resume on explicit input, but not via a stop hook.
+            if truncated:
                 return
             cont = cfg.should_stop(messages) if cfg.should_stop else None
             if cont is not None:

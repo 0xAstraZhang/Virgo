@@ -39,6 +39,8 @@ Virgo 将运行时能力划分为三层，对应不同的覆盖优先级与故�
 
 ## 运行时托管与任务隔离
 
+当助手以 `length` 结束且没有发起工具调用时，Agent 循环会续写已有的可见片段，或请求给出简短答案或工具调用。如果后一种请求仍只得到空白或推理，且有可用工具，循环会提示尝试一个更小、可验证的步骤；否则以 `length` 结束。自动续跑仍以两次为上限。收到用户新输入后，恢复流程重新开始。
+
 - **`AgentSession` 与 `Runtime`**：`AgentSession` 持有用户设置、权限模式、扩展、持久化存储和 Core `JobManager`；`Runtime` 承载单条模型对话循环（主会话与子 Agent）。
 - **不可变执行上下文**：每次任务启动时捕获原始的 `HostContext` 或 `SandboxContext` 以及锚定在当前分支叶节点的 `ExecutionOrigin`。子 Agent 与后台任务沿用该捕获上下文和分支归属，不受后续 UI 切换模式、分支或会话的影响。
 - **Core 托管后台任务**：`JobManager` 统一负责后台任务的生命周期、完成通知与清理；`background` 和 `subagent` 插件只提供模型工具（`job_output`、`job_kill`、`agent`）和 `/jobs` 命令。

@@ -401,7 +401,10 @@ def test_print_reports_incomplete_response_after_length_continuations(project, m
                      "--permission", "no-limit", "-m", "faux/limited", "hello"])
     output = capsys.readouterr()
     assert code == 1
-    assert len(faux.CALLS["limited"]) == 3
+    requests = faux.CALLS["limited"]
+    assert len(requests) == 3
+    if not partial:
+        assert requests[1]["messages"][-1]["content"] != requests[2]["messages"][-1]["content"]
     assert prefix in output.err and warning in output.err
     if fmt == "text":
         assert output.out == ""

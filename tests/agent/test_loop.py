@@ -298,8 +298,8 @@ def test_compacted_length_continuation_discards_fragments_on_interruption(reason
 
 def test_length_stop_exhausts_two_continuations_without_running_stop_hooks():
     should_stop = Mock(return_value=Continue("keep going"))
-    truncated = faux.reply(thinking="reasoning", stop_reason="length")
-    agent, _ = make_agent([], truncated, truncated, truncated, faux.error("unexpected fourth call"),
+    agent, _ = make_agent([], *(faux.reply(part, stop_reason="length") for part in ("a", "b", "c")),
+                          faux.error("unexpected fourth call"),
                           should_stop=should_stop)
     agent.prompt("go")
     assert len(faux.CALLS["loop"]) == 3
@@ -319,6 +319,45 @@ def test_length_stop_recovers_into_tool_use():
     results = [m for m in agent.messages if isinstance(m, ToolResultMessage)]
     assert len(results) == 1 and results[0].text() == "echo:ok"
     assert agent.messages[-1].stop_reason == "stop" and agent.last_text == "finished"
+
+
+@pytest.mark.parametrize("recover", [True, False])
+def test_stalled_length_recovery_can_take_one_smaller_tool_step(recover):
+    blank = faux.reply(thinking="private work", stop_reason="length")
+
+    def respond(ctx):
+        if recover and ctx.messages[-1].text() == agent.cfg.t("core.agent.length_smaller_step"):
+            return faux.reply(tools=[("echo", {"x": "checkpoint"})])
+        return blank
+
+    should_stop = Mock(return_value=None)
+    agent, _ = make_agent([echo_tool()], blank, respond, respond, faux.reply("done"), should_stop=should_stop)
+    agent.prompt("go")
+    prompts = [m.text() for m in agent.messages if isinstance(m, UserMessage) and m.kind == "continue"]
+    assert len(prompts) == len(set(prompts)) == 2
+    results = [m.text() for m in agent.messages if isinstance(m, ToolResultMessage)]
+    if recover:
+        assert results == ["echo:checkpoint"] and agent.last_text == "done"
+    else:
+        assert results == [] and agent.messages[-1].stop_reason == "length"
+        assert len(faux.CALLS["loop"]) == 3
+        should_stop.assert_not_called()
+
+
+@pytest.mark.parametrize("follow_up", [False, True])
+def test_stalled_length_recovery_without_tools_yields_to_queued_user_input(follow_up):
+    blank = faux.reply(thinking="private work", stop_reason="length")
+    should_stop = Mock(return_value=None)
+    agent, _ = make_agent([], blank, blank, faux.reply("new answer"), should_stop=should_stop)
+    if follow_up:
+        agent.follow_up("new request")
+    agent.prompt("go")
+    user_kinds = [call["messages"][-1]["kind"] for call in faux.CALLS["loop"]]
+    if follow_up:
+        assert user_kinds == [None, "continue", None] and agent.last_text == "new answer"
+    else:
+        assert user_kinds == [None, "continue"] and agent.messages[-1].stop_reason == "length"
+        should_stop.assert_not_called()
 
 
 def test_length_stop_delivers_queued_follow_up_after_exhaustion():
@@ -349,7 +388,7 @@ def test_length_continuations_reset_after_a_normal_turn_or_tool_call(intervening
 def test_length_stop_delivers_steering_instead_of_an_automatic_prompt():
     truncated = faux.reply(stop_reason="length")
     agent, _ = make_agent(
-        [], faux.reply("old direction", stop_reason="length"), truncated, truncated, faux.reply("done")
+        [echo_tool()], faux.reply("old direction", stop_reason="length"), truncated, truncated, faux.reply("done")
     )
     agent.steer("change direction")
     agent.prompt("go")
@@ -360,7 +399,7 @@ def test_length_stop_delivers_steering_instead_of_an_automatic_prompt():
 
 def test_length_stop_steering_resets_exhausted_continuation_budget():
     truncated = faux.reply(stop_reason="length")
-    agent, _ = make_agent([], truncated, truncated, truncated, truncated, faux.reply("done"))
+    agent, _ = make_agent([echo_tool()], truncated, truncated, truncated, truncated, faux.reply("done"))
     turns_seen = 0
 
     def steer_on_third_truncation(event):
