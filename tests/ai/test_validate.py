@@ -24,7 +24,10 @@ def test_validate_coercions():
     v, errs = validate({"n": "4", "flag": "true", "items": "one", "obj": '{"k": "v"}'}, schema)
     assert errs == [] and v == {"n": 4, "flag": True, "items": ["one"], "obj": {"k": "v"}}
     _, errs = validate({"obj": {}}, schema)
-    assert any("n: required" in e for e in errs) and any("k: required" in e for e in errs)
+    assert errs == ["$.n: required", "$.obj.k: required"]
+    value, errs = validate({"obj": {}, "items": None, "n": "four"}, schema)
+    assert value == {"obj": {}, "n": "four"}
+    assert errs == ["$.n: expected integer, got str", "$.obj.k: required"]
 
 
 def test_tool_arguments_must_be_a_json_object():

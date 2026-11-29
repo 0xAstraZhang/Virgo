@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import math
+from itertools import chain, repeat
 from typing import Any
 
 _PY = {
@@ -31,17 +32,18 @@ def _is(value: Any, t: str) -> bool:
     return isinstance(value, _PY.get(t, object))
 
 
+def _matches(value: Any, types: str | list[str]) -> bool:
+    return any(_is(value, t) for t in types) if isinstance(types, list) else _is(value, types)
+
+
 def _coerce(value: Any, t: str) -> Any:
     if isinstance(value, str):
         s = value.strip()
-        if t == "integer":
+        if t in ("integer", "number"):
             try:
+                if t == "number" and any(c in s for c in ".eE"):
+                    return float(s)
                 return int(s)
-            except ValueError:
-                return value
-        if t == "number":
-            try:
-                return float(s) if any(c in s for c in ".eE") else int(s)
             except ValueError:
                 return value
         if t == "boolean" and s.lower() in ("true", "false"):
@@ -68,16 +70,15 @@ def validate(value: Any, schema: dict, path: str = "$") -> tuple[Any, list[str]]
         return value, []
     errors: list[str] = []
     types = schema.get("type")
-    if types is not None:
-        tlist = types if isinstance(types, list) else [types]
-        if not any(_is(value, t) for t in tlist):
-            for t in tlist:
-                coerced = _coerce(value, t)
-                if _is(coerced, t):
-                    value = coerced
-                    break
-            else:
-                return value, [f"{path}: expected {'/'.join(tlist)}, got {type(value).__name__}"]
+    if types is not None and not _matches(value, types):
+        names = types if isinstance(types, list) else [types]
+        for t in names:
+            coerced = _coerce(value, t)
+            if _is(coerced, t):
+                value = coerced
+                break
+        else:
+            return value, [f"{path}: expected {'/'.join(names)}, got {type(value).__name__}"]
 
     if "enum" in schema and value not in schema["enum"]:
         errors.append(f"{path}: must be one of {schema['enum']}")
@@ -97,35 +98,35 @@ def validate(value: Any, schema: dict, path: str = "$") -> tuple[Any, list[str]]
             errors.append(f"{path}: must have at most {schema['maxItems']} items")
         if "items" in schema:
             item_schema = schema["items"]
-            out = []
-            if isinstance(item_schema, dict):
-                for i, item in enumerate(value):
-                    v, errs = validate(item, item_schema, f"{path}[{i}]")
-                    out.append(v)
+            schemas = repeat(item_schema) if isinstance(item_schema, dict) else item_schema
+            out = list(value)
+            if isinstance(item_schema, (dict, list)):
+                for i, (item, sub) in enumerate(zip(value, schemas, strict=False)):
+                    out[i], errs = validate(item, sub, f"{path}[{i}]")
                     errors.extend(errs)
-            elif isinstance(item_schema, list):
-                for i, item in enumerate(value):
-                    if i < len(item_schema):
-                        v, errs = validate(item, item_schema[i], f"{path}[{i}]")
-                        out.append(v)
-                        errors.extend(errs)
-                    else:
-                        out.append(item)
-            else:
-                out = list(value)
             value = out
     elif isinstance(value, dict):
         props = schema.get("properties", {})
+        required = schema.get("required", [])
         out = dict(value)
-        for req in schema.get("required", []):
-            if req not in out:
-                errors.append(f"{path}.{req}: required")
-        for key, sub in props.items():
-            if key in out and not (out[key] is None and key not in schema.get("required", [])):
-                out[key], errs = validate(out[key], sub, f"{path}.{key}")
-                errors.extend(errs)
-            elif key in out and out[key] is None:
-                del out[key]  # treat explicit null for optional fields as absent
+        for key in required:
+            if key not in out:
+                errors.append(f"{path}.{key}: required")
+        invalid = {}
+        for key, item in value.items():
+            if key not in props:
+                continue
+            if item is None and key not in required:
+                del out[key]  # Treat explicit null for optional fields as absent.
+            else:
+                out[key], errs = validate(item, props[key], f"{path}.{key}")
+                if errs:
+                    invalid[key] = errs
+        if invalid:
+            # Report nested errors in schema order, even when the caller reordered the fields.
+            for key in props:
+                if key in invalid:
+                    errors.extend(invalid[key])
         if schema.get("additionalProperties") is False:
             extra = [k for k in out if k not in props]
             if extra:
@@ -156,14 +157,9 @@ def valid_schema(schema: Any, depth: int = 0) -> bool:
     for key in ("minimum", "maximum"):
         if key in schema and (type(schema[key]) not in (int, float) or not math.isfinite(schema[key])):
             return False
-    if "items" in schema:
-        items = schema["items"]
-        if isinstance(items, list):
-            if not all(valid_schema(child, depth + 1) for child in items):
-                return False
-        elif not valid_schema(items, depth + 1):
-            return False
-    return all(valid_schema(child, depth + 1) for child in properties.values())
+    items = schema.get("items", [])
+    children = chain(items if isinstance(items, list) else (items,), properties.values())
+    return all(valid_schema(child, depth + 1) for child in children)
 
 
 INVALID_ARGUMENTS = "__invalid_json__"
