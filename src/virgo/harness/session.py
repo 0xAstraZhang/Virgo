@@ -144,6 +144,7 @@ class AgentSession:
         self.effort_override: str | None = self.settings.get("effort")
         self._io_bridge: AsyncSDKBridge | None = None
         self._shutdown_started = False
+        self._wakeup = threading.Event()
         self.busy = False
         self.command_exit_code = 0
         self.wakeups: deque = deque()
@@ -1141,7 +1142,7 @@ class AgentSession:
                     wake = rt.can_run()
             self.bus.emit("agent_end", rt)
         if wake:
-            self.ui.wake()
+            self._wake()
 
     def run_pending(self) -> bool:
         """Run queued notifications, if any. Returns True if a run happened."""
@@ -1220,6 +1221,10 @@ class AgentSession:
                 (runtime.agent.steer if mode == "steer" else runtime.agent.follow_up)(msg)
                 return
             self.wakeups.append(msg)
+        self._wake()
+
+    def _wake(self) -> None:
+        self._wakeup.set()
         self.ui.wake()
 
     def abort(self) -> None:
@@ -1252,15 +1257,17 @@ class AgentSession:
 
     def wait_idle(self, timeout: float = 600.0) -> None:
         """Process notifications until nothing is pending (used by print mode)."""
-        deadline = time.time() + timeout
-        while time.time() < deadline:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self._wakeup.clear()
             if not self.main.can_run():
                 return
             if self.run_pending():
                 continue
             if not self.has_pending_work() and not self.wakeups:
                 return
-            time.sleep(0.1)
+            # Plugins can also finish pending work without delivering a notification.
+            self._wakeup.wait(min(0.1, deadline - time.monotonic()))
 
     @property
     def io_bridge(self) -> AsyncSDKBridge:
