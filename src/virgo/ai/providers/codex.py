@@ -46,7 +46,6 @@ def stream(model: Model, ctx: Context, opts: StreamOptions) -> EventStream:
 
 def _events(model: Model, ctx: Context, opts: StreamOptions, out: AssistantMessage):
     token = model.options.get("apiKey", "")
-    events = None
     try:
         if cancelled(opts.signal):
             raise ProviderError("Aborted by user.", "aborted")
@@ -68,24 +67,21 @@ def _events(model: Model, ctx: Context, opts: StreamOptions, out: AssistantMessa
             headers.setdefault("session-id", opts.prompt_cache_key)
             headers.setdefault("thread-id", opts.prompt_cache_key)
         body = build_params(model, ctx, opts)
-        events = json_events(
+        with json_events(
             _endpoint(model), headers, opts.request_params(body), opts.signal,
             io_bridge=opts.io_bridge, codex_session=opts.prompt_cache_key or "", on_dispatch=opts.on_dispatch,
-        )
-        for event in responses.parse_events(
-            _normalize_events(events), model, out, opts,
-            web_search=bool(ctx.web_tools),
-        ):
-            if out.error_message:
-                attach_error(out, None, model, token=token)
-            if event.type == "done":
-                events.close(drain=True)
-            elif event.type == "error":
-                events.close()
-            yield event
+        ) as (events, allow_drain):
+            for event in responses.parse_events(
+                _normalize_events(events), model, out, opts, web_search=bool(ctx.web_tools),
+            ):
+                if out.error_message:
+                    attach_error(out, None, model, token=token)
+                if event.type in ("done", "error"):
+                    if event.type == "done":
+                        allow_drain()
+                    events.close()  # Release the response before publishing the terminal event.
+                yield event
     except Exception as error:
-        if events is not None:
-            events.close()
         kind, message = classify_error(error, token)
         if ctx.web_tools and is_web_unsupported(error, "search"):
             kind = "search_unsupported"
@@ -94,6 +90,3 @@ def _events(model: Model, ctx: Context, opts: StreamOptions, out: AssistantMessa
         out.error_message = message
         attach_error(out, error, model, token=token)
         yield StreamEvent("error", out)
-    finally:
-        if events is not None:
-            events.close()

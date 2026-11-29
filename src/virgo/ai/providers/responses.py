@@ -170,6 +170,14 @@ _RETRYABLE_ERROR_TYPES = frozenset({
 })
 
 
+def _offset_citation(annotation: dict, offset: int) -> dict:
+    citation = copy.deepcopy(annotation)
+    for key in ("start_index", "end_index"):
+        if isinstance(citation.get(key), int):
+            citation[key] += offset
+    return citation
+
+
 def parse_events(events: Iterable, model: Model, out: AssistantMessage, opts: StreamOptions, *, web_search: bool = False):
     """Convert SDK objects or decoded SSE dictionaries into Virgo stream events."""
     yield StreamEvent("start", out)
@@ -188,11 +196,7 @@ def parse_events(events: Iterable, model: Model, out: AssistantMessage, opts: St
         text, citations = "", []
         for part in parts:
             for annotation in part.get("annotations") or []:
-                citation = copy.deepcopy(annotation)
-                for key in ("start_index", "end_index"):
-                    if isinstance(citation.get(key), int):
-                        citation[key] += len(text)
-                citations.append(citation)
+                citations.append(_offset_citation(annotation, len(text)))
             text += part.get("text") or part.get("refusal") or ""
         block.text = text
         if any("annotations" in part for part in parts):
@@ -244,11 +248,9 @@ def parse_events(events: Iterable, model: Model, out: AssistantMessage, opts: St
             return
         slots[index] = len(out.content)
         out.content.append(block)
-        if event_kind:
-            yield StreamEvent(event_kind, out, slots[index])
+        yield StreamEvent(event_kind, out, slots[index])
 
     def finish(index: int, item: dict):
-        nonlocal refusal
         yield from start(index, item)
         if index not in slots or index in finished:
             # Final response may contain the encryption omitted from item.done.
@@ -319,12 +321,8 @@ def parse_events(events: Iterable, model: Model, out: AssistantMessage, opts: St
             yield from start(index, {"type": "message"})
             annotation = event.get("annotation")
             if isinstance(annotation, dict):
-                citation = copy.deepcopy(annotation)
                 offset = text_offsets.get((index, event.get("content_index", 0)), 0)
-                for key in ("start_index", "end_index"):
-                    if isinstance(citation.get(key), int):
-                        citation[key] += offset
-                out.content[slots[index]].citations.append(citation)
+                out.content[slots[index]].citations.append(_offset_citation(annotation, offset))
         elif kind in ("response.reasoning_summary_text.delta", "response.reasoning_text.delta"):
             yield from start(index, {"type": "reasoning"})
             ci = slots[index]

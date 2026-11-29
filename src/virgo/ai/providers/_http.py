@@ -10,9 +10,10 @@ import sys
 import threading
 from collections.abc import Iterator
 from concurrent.futures import Future
-from contextlib import AsyncExitStack, closing
+from contextlib import AsyncExitStack, closing, contextmanager
 from contextvars import ContextVar
 from http.cookiejar import CookieJar
+from itertools import chain
 from typing import TYPE_CHECKING
 
 from ..stream import EventStream, StreamEvent, aborted_event
@@ -261,7 +262,7 @@ class AsyncSDKBridge:
 
 
 class _SDKRequest:
-    # Reserve the last slot for the task's completion, even under backpressure.
+    # The sole producer enforces this limit. Completion can always enqueue EOF.
     capacity = 64
     end = object()
     drain_timeout = 0.2
@@ -275,7 +276,7 @@ class _SDKRequest:
         self._drain_timer = None
         self.open_stream = open_stream
         self.on_dispatch = on_dispatch
-        self.items = queue.Queue(self.capacity + 1)
+        self.items = queue.SimpleQueue()
         self.room = asyncio.Event()
         self.finished = threading.Event()
         self.handshake = _HandshakeGuard()
@@ -458,59 +459,28 @@ def _response_error(response: httpx.Response) -> ProviderError:
 
 def _parse_events(lines) -> Iterator[dict]:
     data: list[str] = []
-
-    def decode():
+    for line in chain(lines, ("",)):  # EOF also terminates a pending multiline event.
+        if line.startswith("data:"):
+            data.append(line[5:].lstrip(" "))
+        if line or not data:
+            continue
         payload = "\n".join(data)
         data.clear()
         if not payload or payload == "[DONE]":
-            return None
+            continue
         try:
             event = json.loads(payload)
         except ValueError as error:
             raise ProviderError("The provider returned an invalid streaming event.") from error
         if not isinstance(event, dict):
             raise ProviderError("The provider returned an invalid streaming event.")
-        return event
-
-    for line in lines:
-        if line.startswith("data:"):
-            data.append(line[5:].lstrip(" "))
-        elif not line and data:
-            event = decode()
-            if event is not None:
-                yield event
-    if data:
-        event = decode()
-        if event is not None:
-            yield event
+        yield event
 
 
-class _JsonEvents:
-    def __init__(self, request: _SDKRequest, iterator: Iterator[dict]):
-        self._request = request
-        self._iterator = iterator
-
-    def __iter__(self):
-        return self
-
-    def __next__(self) -> dict:
-        return next(self._iterator)
-
-    def close(self, *, drain: bool = False) -> None:
-        if drain:
-            self._request.allow_drain()
-        self._iterator.close()
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_exc) -> None:
-        self.close()
-
-
+@contextmanager
 def json_events(url: str, headers: dict, body: dict, signal=None, *, io_bridge=None,
-                codex_session: str | None = None, on_dispatch=None) -> _JsonEvents:
-    """Keep the TLS read and response close on the same I/O task, including early SSE termination."""
+                codex_session: str | None = None, on_dispatch=None):
+    """Yield the SSE iterator and a callback permitting a brief drain after successful completion."""
     async def open_stream(request, resources):
         request.check_signal()
         client = bridge.http_client()
@@ -555,4 +525,5 @@ def json_events(url: str, headers: dict, body: dict, signal=None, *, io_bridge=N
             if io_bridge is None:
                 bridge.close()
 
-    return _JsonEvents(request, iterate())
+    with closing(iterate()) as events:
+        yield events, request.allow_drain
