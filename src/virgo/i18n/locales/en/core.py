@@ -9,6 +9,9 @@ MESSAGES = {
     "Make the required tool call or finish the answer concisely without repeating earlier text or reasoning.",
     "core.agent.length_continue_empty": "You reached the output token limit before giving a visible answer. "
     "Go directly to the required tool call or give a concise answer without repeating your reasoning.",
+    "core.agent.length_smaller_step": "The recovery attempt also ended before producing text or a tool call. "
+    "Pick one smaller step you can check with an available tool, then wait for its result. "
+    "If a tool would not help, give the partial answer or name the missing information in one sentence.",
     "core.agent.operation_aborted": "Operation aborted.",
     "core.agent.permission_failed": "Execution permission check failed: {error}",
     "core.agent.result_hook_failed": "Tool result hook failed: {error}",
