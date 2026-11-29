@@ -260,40 +260,9 @@ def test_codex_reuses_connection_and_closes_client_on_bridge_shutdown(monkeypatc
     assert clients[0].is_closed
 
 
-def test_codex_reuses_connection_across_chunked_sse_tail_delay(monkeypatch):
-    bypass_proxies(monkeypatch)
-    peers = []
-
-    class Handler(BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
-
-        def do_POST(self):
-            self.rfile.read(int(self.headers["Content-Length"]))
-            peers.append(self.client_address)
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Transfer-Encoding", "chunked")
-            self.end_headers()
-
-            def write_chunk(chunk: bytes) -> None:
-                self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
-                self.wfile.flush()
-
-            write_chunk(b'data: {"type":"response.output_text.delta","output_index":0,"delta":"ok"}\n\n')
-            write_chunk(
-                b'data: {"type":"response.completed","response":{"status":"completed","output":'
-                b'[{"type":"message","id":"m1","content":[{"type":"output_text","text":"ok"}]}]}}\n\n'
-            )
-            # Real SSE edges often deliver [DONE] and the chunked EOF marker in a separate packet.
-            time.sleep(0.01)
-            write_chunk(b"data: [DONE]\n\n")
-            self.wfile.write(b"0\r\n\r\n")
-            self.wfile.flush()
-
-        def log_message(self, *_args):
-            pass
-
-    with serve(Handler) as url, closing(AsyncSDKBridge()) as bridge:
+def test_codex_reuses_connection_across_chunked_sse_tail_delay(chunked_tail_server):
+    url, peers = chunked_tail_server
+    with closing(AsyncSDKBridge()) as bridge:
         opts = StreamOptions(prompt_cache_key="chunked", io_bridge=bridge)
         for _ in range(4):
             result = codex.stream(_model({"url": url}), Context("", []), opts).result()

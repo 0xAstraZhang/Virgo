@@ -9,7 +9,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import threading
 
 from ..observed_usage import chat_usage
 from ..stream import EventStream, StreamEvent
@@ -36,11 +35,7 @@ _OVERFLOW = re.compile(
     r"context.length|maximum context|too many tokens|context_length_exceeded|prompt is too long", re.I
 )
 
-_clients: dict = {}
-_clients_lock = threading.Lock()
-
-
-def _client(model: Model, bridge=None):
+def _client(model: Model, bridge):
     import openai
 
     env = model.api_key_env or ("OPENAI_API_KEY" if model.provider == "openai" else None)
@@ -53,12 +48,7 @@ def _client(model: Model, bridge=None):
         kwargs["default_headers"] = headers
     if base:
         kwargs["base_url"] = base
-    if bridge is not None:
-        return bridge.client(("openai", *ck), openai, openai.AsyncOpenAI, kwargs)
-    with _clients_lock:
-        if ck not in _clients:
-            _clients[ck] = openai.OpenAI(**kwargs)
-        return _clients[ck]
+    return bridge.client(("openai", *ck), openai, openai.AsyncOpenAI, kwargs)
 
 
 def convert_messages(system: str, messages: list, send_reasoning: bool = False) -> list[dict]:

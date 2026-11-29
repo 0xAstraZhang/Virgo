@@ -206,22 +206,23 @@ class AsyncSDKBridge:
         request.task = asyncio.create_task(request.produce())
         request.task.add_done_callback(request.complete)
 
-    def stop_request(self, request, *, drain_timeout: float = 0.0):
+    def call_on_loop(self, callback, *args):
         with self._lock:
-            if not self._closed and not request.finished.is_set():
-                loop = self._ready.result()
-                if drain_timeout > 0 and not cancelled(request.signal):
-                    request.draining.set()
-                    loop.call_soon_threadsafe(self._schedule_drain, request, drain_timeout)
-                else:
-                    loop.call_soon_threadsafe(request.cancel)
-        if drain_timeout > 0:
+            if not self._closed:
+                self._ready.result().call_soon_threadsafe(callback, *args)
+
+    def stop_request(self, request, *, drain_timeout: float = 0.0):
+        if request.finished.is_set():
+            return
+        if drain_timeout > 0 and not cancelled(request.signal):
+            request.draining.set()
+            self.call_on_loop(self._schedule_drain, request, drain_timeout)
             while not request.finished.wait(0.02):
                 if cancelled(request.signal):
-                    with self._lock:
-                        if not self._closed and not request.finished.is_set():
-                            self._ready.result().call_soon_threadsafe(request.cancel)
+                    self.call_on_loop(request.cancel)
                     break
+        else:
+            self.call_on_loop(request.cancel)
         request.finished.wait()
 
     def _schedule_drain(self, request, timeout: float):
@@ -275,6 +276,7 @@ class _SDKRequest:
         self.open_stream = open_stream
         self.on_dispatch = on_dispatch
         self.items = queue.Queue(self.capacity + 1)
+        self.room = asyncio.Event()
         self.finished = threading.Event()
         self.handshake = _HandshakeGuard()
         self.generators = []
@@ -321,7 +323,11 @@ class _SDKRequest:
                         self.check_signal()
                         if self.draining.is_set():
                             break
-                        await asyncio.sleep(0.01)
+                        # Threading.Event cancellation must also be noticed when the
+                        # synchronous consumer is paused and cannot free a slot.
+                        with anyio.move_on_after(0.01):
+                            await self.room.wait()
+                        self.room.clear()
                     if not self.draining.is_set():
                         self.items.put_nowait(item)
                 # SDK decoders can break on [DONE] before HTTP/1.1 chunked EOF arrives.
@@ -361,6 +367,8 @@ class _SDKRequest:
                     if self.error is not None:
                         raise self.error
                     return
+                if self.items.qsize() == self.capacity // 2:
+                    self.bridge.call_on_loop(self.room.set)
                 yield item
         finally:
             self.bridge.stop_request(self, drain_timeout=self._drain_timeout)

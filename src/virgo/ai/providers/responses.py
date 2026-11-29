@@ -117,27 +117,22 @@ def convert_tools(tools: list) -> list[dict]:
     ]
 
 
+def common_params(model: Model, ctx: Context, opts: StreamOptions) -> dict:
+    params = {"model": model.id, "input": convert_messages(ctx.messages, api=model.api), "stream": True, "store": False}
+    if ctx.tools or ctx.web_tools:
+        params["tools"] = [*convert_tools(ctx.tools or []), *declarations(ctx)]
+    if model.reasoning and opts.effort:
+        params["reasoning"] = {"effort": responses_effort(model, opts.effort), "summary": "auto"}
+    return params
+
+
 def build_params(model: Model, ctx: Context, opts: StreamOptions) -> dict:
-    params = {
-        "model": model.id,
-        "input": convert_messages(ctx.messages, api=model.api),
-        "stream": True,
-        "store": False,
-        "max_output_tokens": max(16, opts.max_tokens or model.max_tokens),
-    }
+    params = common_params(model, ctx, opts)
+    params["max_output_tokens"] = max(16, opts.max_tokens or model.max_tokens)
     if ctx.system:
         params["instructions"] = ctx.system
-    if ctx.tools:
-        params["tools"] = convert_tools(ctx.tools)
-    for declaration in declarations(ctx):
-        params.setdefault("tools", []).append(declaration)
     if model.reasoning:
         params["include"] = ["reasoning.encrypted_content"]
-        if opts.effort:
-            params["reasoning"] = {
-                "effort": responses_effort(model, opts.effort),
-                "summary": "auto",
-            }
     return params
 
 

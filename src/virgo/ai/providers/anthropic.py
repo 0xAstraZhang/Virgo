@@ -13,7 +13,6 @@ import copy
 import json
 import os
 import re
-import threading
 
 from ..observed_usage import anthropic_usage
 from ..stream import EventStream, StreamEvent
@@ -59,10 +58,6 @@ _STOP = {
 }
 _OVERFLOW = re.compile(r"prompt is too long|too many tokens|context (window|length)|exceed\w* the", re.I)
 
-_clients: dict = {}
-_clients_lock = threading.Lock()
-
-
 def _api_key(model: Model) -> str | None:
     env = model.api_key_env or ("ANTHROPIC_API_KEY" if model.provider == "anthropic" else None)
     return model.options.get("apiKey") or (os.environ.get(env) if env else None) or None
@@ -72,7 +67,7 @@ def _is_oauth(model: Model) -> bool:
     return model.options.get("authType") == "oauth" or "sk-ant-oat" in (_api_key(model) or "")
 
 
-def _client(model: Model, bridge=None):
+def _client(model: Model, bridge):
     import anthropic
 
     key = _api_key(model)
@@ -96,12 +91,7 @@ def _client(model: Model, bridge=None):
         kwargs["default_headers"] = headers
     if base:
         kwargs["base_url"] = base
-    if bridge is not None:
-        return bridge.client(("anthropic", *cache_key), anthropic, anthropic.AsyncAnthropic, kwargs)
-    with _clients_lock:
-        if cache_key not in _clients:
-            _clients[cache_key] = anthropic.Anthropic(**kwargs)
-        return _clients[cache_key]
+    return bridge.client(("anthropic", *cache_key), anthropic, anthropic.AsyncAnthropic, kwargs)
 
 
 # ---------------------------------------------------------------------------

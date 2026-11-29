@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import time
+from http.server import BaseHTTPRequestHandler
+
 import pytest
 
-from virgo.ai.providers import anthropic, openai
 from virgo.ai.types import (
     AssistantMessage,
     ImageContent,
@@ -12,7 +14,7 @@ from virgo.ai.types import (
     UserMessage,
 )
 
-from tests.support.http import bypass_proxies, fake_api
+from tests.support.http import bypass_proxies, fake_api, serve, sse
 
 
 @pytest.fixture(params=["mixed", "image-only", "interleaved", "text", "empty", "non-vision"])
@@ -41,17 +43,50 @@ def responses_read(request, pixel_png):
     return history, request.param != "non-vision", {"type": "function_call_output", "call_id": "call_1", "output": output}
 
 
-def _clear_sdk_clients() -> None:
-    # SDK clients are cached per endpoint; a later test may get the same ephemeral port.
-    anthropic._clients.clear()
-    openai._clients.clear()
-
-
 @pytest.fixture
 def server(monkeypatch):
     """A loopback provider API; see ``tests.support.http.fake_api`` for the state a test scripts."""
     bypass_proxies(monkeypatch)
-    _clear_sdk_clients()
     with fake_api() as state:
         yield state
-    _clear_sdk_clients()
+
+
+@pytest.fixture
+def chunked_tail_server(monkeypatch):
+    """Keep HTTP/1.1 alive and deliver the SSE trailer after the terminal event."""
+    bypass_proxies(monkeypatch)
+    peers = []
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            peers.append(self.client_address)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+
+            def chunk(data):
+                self.wfile.write(f"{len(data):x}\r\n".encode() + data + b"\r\n")
+                self.wfile.flush()
+
+            named = self.path == "/responses"
+            message = {"type": "message", "id": "m1", "role": "assistant", "status": "completed",
+                       "content": [{"type": "output_text", "text": "ok", "annotations": []}]}
+            for event in (
+                {"type": "response.output_text.delta", "output_index": 0, "delta": "ok"},
+                {"type": "response.completed", "response": {"id": "r1", "status": "completed", "output": [message]}},
+            ):
+                chunk(sse([event], named=named, done=False))
+            time.sleep(0.01)
+            chunk(b"data: [DONE]\n\n")
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+
+        def log_message(self, *_args):
+            pass
+
+    with serve(Handler) as url:
+        yield url, peers
