@@ -58,6 +58,25 @@ def kill_tree(proc) -> None:
             pass
 
 
+def wait_for_command(proc, signal: threading.Event, timeout: float | None) -> str:
+    deadline = None if timeout is None else time.monotonic() + timeout
+    status = "ok"
+    while proc.poll() is None:
+        remaining = 0.05 if deadline is None else deadline - time.monotonic()
+        cancelled = signal.is_set()
+        if cancelled or remaining <= 0:
+            status = "aborted" if cancelled else "timeout"
+            kill_tree(proc)
+            break
+        try:
+            proc.wait(timeout=min(remaining, 0.05))
+        except subprocess.TimeoutExpired:
+            continue
+        return "ok"
+    proc.wait(timeout=5)
+    return status
+
+
 def run_command(
     command: str, cwd: Path, timeout: float, signal: threading.Event, *, interpreter, execution_context,
     preview_bytes: int = MAX_BYTES,
@@ -77,20 +96,8 @@ def run_command(
             output_file.close()
             record.unlink(missing_ok=True)
             raise
-        deadline = time.monotonic() + timeout
-        status = "ok"
         try:
-            while proc.poll() is None:
-                if signal.is_set():
-                    status = "aborted"
-                    kill_tree(proc)
-                    break
-                if time.monotonic() > deadline:
-                    status = "timeout"
-                    kill_tree(proc)
-                    break
-                time.sleep(0.05)
-            proc.wait(timeout=5)
+            status = wait_for_command(proc, signal, timeout)
         finally:
             try:
                 if proc.poll() is None:

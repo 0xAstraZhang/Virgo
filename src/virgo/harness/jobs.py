@@ -24,7 +24,7 @@ from pathlib import Path
 from ..agent.types import AgentEvent, ToolResult
 from ..diagnostics import capture_error, error_summary, safe_text
 from ..execution import ExecutionCancelled, ExecutionFailed, ExecutionUnavailable, cleanup_process
-from ..tools.bash import kill_tree, spawn
+from ..tools.bash import kill_tree, spawn, wait_for_command
 from ..tools.output import open_output, read_output, save_output
 from ..tools.shell import Shell, sandbox_failure_details
 from .contracts import JobHost
@@ -326,14 +326,7 @@ class JobManager:
             timed_out = False
             watch_failed = False
             try:
-                deadline = time.monotonic() + timeout if timeout else None
-                while proc.poll() is None:
-                    if job.signal.is_set() or (deadline and time.monotonic() > deadline):
-                        timed_out = not job.signal.is_set()
-                        kill_tree(proc)
-                        break
-                    time.sleep(0.1)
-                proc.wait(timeout=5)
+                timed_out = wait_for_command(proc, job.signal, timeout or None) == "timeout"
                 job.exit_code = proc.returncode
                 status = (
                     "killed"
