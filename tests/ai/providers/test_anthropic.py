@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from virgo.ai import resolve_model
+from virgo.ai import output_limit_metadata, resolve_model
 from virgo.ai.providers import anthropic as anth
 from virgo.ai.transform import normalize
 from virgo.ai.types import (
@@ -20,6 +20,14 @@ from virgo.ai.types import (
     ToolSpec,
     UserMessage,
 )
+
+
+@pytest.mark.parametrize("requested,expected", [(None, 128000), (777, 777)])
+def test_request_uses_model_maximum_unless_overridden(requested, expected):
+    model = resolve_model("anthropic/claude-opus-5-5")
+    params = anth.build_params(model, Context("", [], []), StreamOptions(max_tokens=requested))
+    assert params["max_tokens"] == expected
+    assert output_limit_metadata(model, requested)["max_tokens"] == expected
 
 
 def test_anthropic_request_shape():

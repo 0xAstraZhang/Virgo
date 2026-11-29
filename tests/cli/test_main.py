@@ -11,6 +11,7 @@ import sys
 import sysconfig
 import time
 from contextlib import suppress
+from http.server import BaseHTTPRequestHandler
 from importlib import import_module
 from importlib.metadata import version
 from pathlib import Path
@@ -22,11 +23,12 @@ import pytest
 from virgo.ai import resolve_model
 from virgo.ai.catalog import CatalogError, CatalogModel
 from virgo.ai.model_metadata import cache_path, write_metadata
-from virgo.ai.providers import faux
+from virgo.ai.providers import faux, openai
 from virgo.ai.types import AssistantMessage, TextContent, Usage
 from virgo.harness import preferences
 
 from tests.support.harness import TORN_MESSAGE, install_responses, wait_until, write_legacy_session
+from tests.support.http import serve, sse
 from tests.support.persistence import diagnostic_records
 
 COMMAND = Path(sysconfig.get_path("scripts")) / ("virgo.exe" if os.name == "nt" else "virgo")
@@ -409,17 +411,82 @@ def test_print_reports_incomplete_response_after_length_continuations(project, m
         assert events[-1]["type"] == "run_telemetry"
 
 
+@pytest.mark.parametrize("mode", ["--print", "--ui=plain"])
+@pytest.mark.parametrize("scenario", ["cold", "stale", "explicit_budget", "unavailable", "missing_output"])
+def test_first_request_uses_server_capacity(project, monkeypatch, mode, scenario):
+    cli = import_module("virgo.cli.main")
+    calls = []
+    capacities = []
+
+    class Provider(BaseHTTPRequestHandler):
+        def do_GET(self):
+            calls.append(self.path)
+            self.send_response(503 if scenario == "unavailable" else 200)
+            self.end_headers()
+            row = {"id": "active", "context_window": 1048576}
+            if scenario != "missing_output":
+                row["max_output_tokens"] = 393216
+            self.wfile.write(json.dumps({"data": [row]}).encode())
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            calls.append((self.path, body["max_tokens"]))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(sse([{"id": "chat-test", "object": "chat.completion.chunk", "created": 1,
+                                   "model": "active", "choices": [{"index": 0, "delta": {"content": "ok"},
+                                                                  "finish_reason": "stop"}]}]))
+
+        def log_message(self, *args):
+            pass
+
+    build = openai.build_params
+
+    def capture(model, context, options):
+        capacities.append(model.context_window)
+        return build(model, context, options)
+
+    monkeypatch.setattr(openai, "build_params", capture)
+
+    def run_repl(session, ui, broker, initial):
+        try:
+            session.prompt(initial)
+        finally:
+            session.shutdown()
+
+    monkeypatch.setattr("virgo.cli.repl.run_repl", run_repl)
+    monkeypatch.setattr(sys, "stdin", io.StringIO())
+    with serve(Provider) as url:
+        home = Path(os.environ["VIRGO_HOME"])
+        providers = {"local": {"api": "openai", "baseUrl": url, "apiKey": "fixture"}}
+        model = resolve_model("local/active", providers)
+        if scenario != "cold":
+            write_metadata(cache_path(home, model), [
+                CatalogModel(model.id, {"context_window": 234567, "max_tokens": 88000})
+            ])
+        settings = {"providers": providers}
+        if scenario == "explicit_budget":
+            settings["maxTokens"] = 700
+        (home / "settings.json").write_text(json.dumps(settings))
+        assert cli.main([mode, "--no-session", "--no-extensions", "--permission", "no-limit",
+                         "-C", str(project), "-m", "local/active", "hello"]) == 0
+
+    expected_budget = {"explicit_budget": 700, "unavailable": 88000, "missing_output": 88000}.get(scenario, 393216)
+    assert calls == ["/models", ("/chat/completions", expected_budget)]
+    assert capacities == [234567 if scenario == "unavailable" else 1048576]
+
+
 @pytest.mark.parametrize(("flag", "fmt"), [("-p", "text"), ("--print", "json")])
-def test_print_uses_cached_model_catalog_without_refresh(flag, fmt, project, monkeypatch, capsys):
+def test_print_uses_cache_without_querying_an_unconnected_or_unrelated_provider(flag, fmt, project, monkeypatch, capsys):
     cli = import_module("virgo.cli.main")
     model = resolve_model("deepseek/deepseek-flash")
     home = cli.Paths(project).user
     write_metadata(cache_path(home, model), [CatalogModel(model.id, {"context_window": 234567})])
     monkeypatch.setenv("OPENAI_API_KEY", "unrelated-test-key")
     monkeypatch.setattr(sys, "stdin", io.StringIO())
-    refresh = Mock(wraps=preferences.start_model_refresh)
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
     fetch = Mock(side_effect=CatalogError("Model directory returned HTTP 401.", 401))
-    monkeypatch.setattr(preferences, "start_model_refresh", refresh)
     monkeypatch.setattr(preferences, "fetch_model_catalog", fetch)
 
     assert cli.main([flag, "--format", fmt, "-C", str(project), "-m", model.spec,
@@ -428,7 +495,6 @@ def test_print_uses_cached_model_catalog_without_refresh(flag, fmt, project, mon
     assert "234,567" in output.out
     assert output.err == ""
     assert diagnostic_records(home / "logs" / "diagnostics.sqlite3") == []
-    refresh.assert_not_called()
     fetch.assert_not_called()
 
 
@@ -613,7 +679,6 @@ def test_fullscreen_route_and_resume_picker(monkeypatch, ui, session_args, expec
 
     assert cli.main(["--ui", ui, "initial prompt", *session_args]) == 17
     assert calls["kwargs"]["session"] == expected_session
-    assert calls["kwargs"]["refresh_models"] is True
     assert calls["run"] == (session, calls["kwargs"]["ui"], "initial prompt", pick_session)
 
 

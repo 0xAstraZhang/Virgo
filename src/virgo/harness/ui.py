@@ -86,6 +86,7 @@ class UI:
 
     interactive = False
     supports_preferences = False
+    prefetch_model_choices = True
     supports_confirm = False
     supports_confirm_once = False
 

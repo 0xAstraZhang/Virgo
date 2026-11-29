@@ -133,6 +133,30 @@ def test_retired_google_account_provider_has_a_clear_error():
         resolve_model("google-gemini-cli/gemini-2.5-pro")
 
 
+@pytest.mark.parametrize("spec, maximum", [
+    ("deepseek/deepseek-flash", 393_216),
+    ("deepseek/deepseek-v4-pro", 393_216),
+    ("deepseek/deepseek-v4-flash", 393_216),
+    ("glm/glm-5.3", 131_072),
+    ("kimi/kimi-k3.1-pro", 1_048_576),
+])
+def test_builtin_output_budget_without_directory(spec, maximum):
+    model = resolve_model(spec)
+    params = openai.build_params(model, Context("", []), StreamOptions())
+    assert params["max_tokens"] == maximum
+
+
+@pytest.mark.parametrize("alias", ["deepseek-v4-flash", "deepseek-v4-flash-vision-exp"])
+def test_deepseek_flash_alias_uses_canonical_directory_capacity(make_session, alias):
+    session = make_session(refresh_models=False)
+    session.remember_model_metadata(session.resolve("deepseek/_catalog"), [
+        CatalogModel("deepseek-flash", {"context_window": 900000, "max_tokens": 200000}),
+    ])
+    session.set_model(f"deepseek/{alias}")
+    params = openai.build_params(session.model, Context("", []), StreamOptions(effort="max"))
+    assert (params["model"], params["max_tokens"], session.model.context_window) == (alias, 200000, 900000)
+
+
 def test_deepseek_preset_knows_the_default_when_medium_is_omitted():
     model = resolve_model("deepseek/deepseek-flash")
     assert model.supported_reasoning_levels == ("low", "high", "max")

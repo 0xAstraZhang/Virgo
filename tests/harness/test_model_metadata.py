@@ -1,6 +1,8 @@
 """Startup metadata, cache invalidation and offline choices through real HTTP."""
 
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -80,3 +82,52 @@ def test_startup_catalog_cache_and_restart(tmp_path, monkeypatch, mode):
         finally:
             catalog["gate"].set()
             restarted.shutdown()
+
+
+def test_status_shows_available_capacity_while_directory_is_pending(tmp_path, monkeypatch):
+    with model_catalog(monkeypatch) as catalog:
+        ui = PickerUI()
+        session = catalog_session(tmp_path, catalog, ui)
+        try:
+            wait_until(lambda: "/v1/models" in catalog["requests"])
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                try:
+                    pool.submit(session.prompt, "/status").result(timeout=2)
+                    assert "500,000" in ui.lines[-1]
+                finally:
+                    catalog["gate"].set()
+            assert session.models.refresh_done.wait(3)
+            session.prompt("/status")
+            assert "600,000" in ui.lines[-1]
+        finally:
+            catalog["gate"].set()
+            session.shutdown()
+
+
+def test_abort_while_waiting_for_directory_sends_no_prompt(tmp_path, monkeypatch):
+    with model_catalog(monkeypatch) as catalog:
+        session = catalog_session(tmp_path, catalog, PickerUI())
+        admitted = threading.Event()
+        waiting = threading.Event()
+        wait_for_catalog = session.models.wait_for_catalog
+
+        def wait(model):
+            waiting.set()
+            return wait_for_catalog(model)
+
+        monkeypatch.setattr(session.models, "wait_for_catalog", wait)
+        monkeypatch.setattr(session.main.agent, "prompt", lambda prompts: admitted.set())
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                run = pool.submit(session.prompt, "cancel me")
+                try:
+                    assert waiting.wait(2)
+                    session.abort()
+                    run.result(timeout=2)
+                    assert not admitted.is_set()
+                finally:
+                    catalog["gate"].set()
+            session.prompt("next prompt")
+            assert admitted.is_set()
+        finally:
+            session.shutdown()

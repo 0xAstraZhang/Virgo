@@ -50,6 +50,10 @@ AUTH_PRESETS = {
     },
 }
 
+# Official API aliases are accepted on requests but may be absent from /models.
+# https://api-docs.deepseek.com/quick_start/pricing/
+DEEPSEEK_FLASH_ALIASES = ("deepseek-v4-flash", "deepseek-v4-flash-vision-exp")
+
 API_PRESETS = {
     "deepseek": {
         "name": "DeepSeek",
@@ -61,10 +65,12 @@ API_PRESETS = {
             "sendReasoning": True,
             "reasoningEffortMap": {"low": "low", "medium": None, "high": "high", "xhigh": None, "max": "max"},
             "models": {
-                "deepseek-flash": {
-                    "contextWindow": 1_000_000, "maxTokens": 32_768, "reasoning": True,
+                model_id: {
+                    "contextWindow": 1_048_576, "maxTokens": 393_216, "reasoning": True,
+                    "vision": model_id != "deepseek-v4-pro",
                     "supportedReasoningLevels": ("low", "high", "max"), "defaultReasoningLevel": "high",
                 }
+                for model_id in ("deepseek-flash", "deepseek-v4-pro", *DEEPSEEK_FLASH_ALIASES)
             },
         },
     },
@@ -80,7 +86,7 @@ API_PRESETS = {
             "models": {
                 "glm-5.3": {
                     "contextWindow": 1_000_000,
-                    "maxTokens": 32_768,
+                    "maxTokens": 131_072,
                     "reasoning": True,
                     "vision": False,
                 }
@@ -96,7 +102,7 @@ API_PRESETS = {
             "apiKeyEnv": "MOONSHOT_API_KEY",
             "sendReasoning": True,
             "reasoningEffortMap": {"low": "low", "medium": None, "high": "high", "xhigh": None, "max": "max"},
-            "models": {"kimi-k3.1-pro": {"contextWindow": 1_048_576, "maxTokens": 32_768, "reasoning": True}},
+            "models": {"kimi-k3.1-pro": {"contextWindow": 1_048_576, "maxTokens": 1_048_576, "reasoning": True}},
         },
     },
 }

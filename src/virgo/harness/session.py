@@ -1103,10 +1103,12 @@ class AgentSession:
 
     def run(self, prompts: list, *, prepare=None) -> None:
         with self._lock:
+            rt = self.main
+            if not self.models.wait_for_catalog(lambda: self.model) or rt is not self.main:
+                return
             self.assert_state_change_allowed()
             if self._shutdown_started:
                 return
-            rt = self.main
             if prepare is not None:
                 # A command can bind its selected input atomically to admission.
                 # Prepared runs are never queued or replayed after a save failure.
@@ -1228,6 +1230,8 @@ class AgentSession:
         if runtime.session is not self:
             raise ValueError("Cannot abort a runtime owned by another session")
         with self._lock:
+            if runtime is self.main:
+                self.models.cancel_catalog_wait()
             runtime.agent.abort()
             for child in tuple(self._child_runtimes.values()):
                 parent = child.parent
@@ -1239,6 +1243,8 @@ class AgentSession:
         self.bus.emit("runtime_abort", runtime)
 
     def compact(self, focus: str | None = None) -> dict | None:
+        if not self.models.wait_for_catalog(lambda: self.model):
+            return None
         return self.main.compact(focus=focus, reason="manual")
 
     def context_tokens(self) -> int:
