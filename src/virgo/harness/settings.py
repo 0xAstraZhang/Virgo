@@ -13,6 +13,8 @@ from typing import Any
 from ..execution import default_execution_mode
 from ..execution_policy import DEFAULT_MODES, normalize_approval_policy
 from ..file_access import same_directory
+from ..i18n import DEFAULT_LANGUAGE
+from ..paths import Paths, read_settings, startup_language
 
 PLUGIN_IDS = (
     "diagnostic_get", "skills", "ask_user", "subagent", "background", "web",
@@ -25,7 +27,7 @@ RETIRED_PLUGINS = frozenset({"plan", "code_review"})
 UNTRUSTED_PROJECT_KEYS = ("hooks", "mcpServers", "providers", "extensions", "shell", "search", "fetch")
 
 DEFAULTS: dict[str, Any] = {
-    "language": "en",
+    "language": DEFAULT_LANGUAGE,
     "execution": {"mode": "workspace-edit"},
     "model": "anthropic/claude-opus-5-5",
     "effort": None,
@@ -75,37 +77,6 @@ def _remove_provider_keys(data: dict, provider: str, keys: tuple[str, ...], *, p
         del providers[provider]
         if prune_root and not providers:
             del data["providers"]
-
-
-class Paths:
-    """Where Virgo keeps things. ``VIRGO_HOME`` overrides the user directory (default ~/.virgo)."""
-
-    def __init__(self, cwd: Path, home: Path | None = None, state: Path | None = None):
-        self.cwd = Path(cwd).resolve()
-        self.user = Path(home or os.environ.get("VIRGO_HOME") or Path.home() / ".virgo")
-        self.state = Path(state).resolve() if state is not None else self.user
-        self.project = self.cwd / ".virgo"
-
-    def both(self, *parts: str) -> list[Path]:
-        """User-level then project-level location of the same resource."""
-        return [self.user.joinpath(*parts), self.project.joinpath(*parts)]
-
-    @property
-    def sessions(self) -> Path:
-        slug = str(self.cwd).strip("/\\").replace("/", "-").replace("\\", "-").replace(":", "") or "root"
-        return self.state / "sessions" / slug
-
-
-def _read_json(path: Path) -> dict | None:
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return None
-    except json.JSONDecodeError as e:
-        raise ValueError(f"invalid JSON in {path}: {e}") from e
-    if not isinstance(data, dict):
-        raise ValueError(f"settings in {path} must be a JSON object")
-    return data
 
 
 def _reject_retired_execution(layer: dict) -> None:
@@ -264,22 +235,15 @@ class Settings:
         self.migration_warnings: list[str] = []
         self.project_extensions_trusted = False
 
-    @staticmethod
-    def startup_language(paths: Paths) -> str:
-        """Read the CLI language before startup arguments can supply execution settings."""
-        for path in reversed(paths.both("settings.json")):
-            layer = _read_json(path) or {}
-            if "language" in layer:
-                return DEFAULTS["language"] if layer["language"] is None else layer["language"]
-        return DEFAULTS["language"]
+    startup_language = staticmethod(startup_language)
 
     @classmethod
     def load(cls, paths: Paths, overrides: dict | None = None, *,
              trust_project_extensions: bool = False) -> Settings:
         notices: list[str] = []
-        user = _read_json(paths.user / "settings.json") or {}
+        user = read_settings(paths.user / "settings.json") or {}
         shared_settings = same_directory(paths.project, paths.user)
-        project = {} if shared_settings else (_read_json(paths.project / "settings.json") or {})
+        project = {} if shared_settings else (read_settings(paths.project / "settings.json") or {})
         trusted = _trusted_projects(user)
         project_trusted = bool(trust_project_extensions or (paths.cwd in trusted))
         for key in ("sandbox", "execution", "permissions"):
@@ -383,7 +347,7 @@ class Settings:
         normalized = _normalize_layer(patch.values, notices)
         candidate = deep_merge(self.data, normalized)
         path = self.paths.user / "settings.json"
-        saved = _read_json(path)
+        saved = read_settings(path)
         if saved is None:
             saved = {"execution": {"mode": default_execution_mode()}}
         data = deep_merge(saved, patch.values)
@@ -411,7 +375,7 @@ class Settings:
     def _provider_overrides(self, provider: str) -> dict:
         effective = {}
         if self.project_extensions_trusted and not same_directory(self.paths.project, self.paths.user):
-            project = _read_json(self.paths.project / "settings.json") or {}
+            project = read_settings(self.paths.project / "settings.json") or {}
             project_providers = project.get("providers")
             if isinstance(project_providers, dict):
                 effective = deep_merge(effective, project_providers.get(provider, {}))

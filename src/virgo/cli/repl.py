@@ -11,7 +11,6 @@ from .. import __version__
 from ..harness.preferences import effort_label
 from ..harness.session import AgentSession
 from .console import ConsoleBroker, TerminalUI
-from .i18n import tr
 
 EXIT = {"/exit", "/quit", "exit", "quit", ":q"}
 
@@ -65,8 +64,7 @@ def run_repl(
 ) -> None:
     _setup_readline(session.paths.user / "history", session)
     ui.print(
-        tr(
-            session,
+        session.t(
             "ui.repl.welcome",
             version=__version__,
             model=session.model.spec,
@@ -77,14 +75,21 @@ def run_repl(
         "dim",
     )
     if session.main.messages:
-        ui.print(tr(session, "ui.repl.resumed", count=len(session.main.messages)), "dim")
-    worker: list[threading.Thread | None] = [None]
+        ui.print(session.t("ui.repl.resumed", count=len(session.main.messages)), "dim")
+    worker: threading.Thread | None = None
     deferred: list[str] = []
 
     def busy() -> bool:
-        return worker[0] is not None and worker[0].is_alive()
+        return worker is not None and worker.is_alive()
+
+    def ready_for_line() -> None:
+        if busy():
+            broker.resume_reading()
+        else:
+            ui.prompt()
 
     def start(fn) -> None:
+        nonlocal worker
         session.reset_cancel_signal()
 
         def wrap():
@@ -95,8 +100,8 @@ def run_repl(
             finally:
                 broker.push("done")
 
-        worker[0] = threading.Thread(target=wrap, daemon=True, name="virgo-run")
-        worker[0].start()
+        worker = threading.Thread(target=wrap, daemon=True, name="virgo-run")
+        worker.start()
 
     broker.start_reader()
     if initial:
@@ -115,27 +120,24 @@ def run_repl(
             if busy():
                 session.abort()
                 broker.cancel_pending()
-                ui.print(tr(session, "ui.repl.interrupting"), "warn")
+                ui.print(session.t("ui.repl.interrupting"), "warn")
                 continue
             if time.time() - last_interrupt < 2:
                 break
             last_interrupt = time.time()
-            ui.print(tr(session, "ui.repl.exit"), "dim")
+            ui.print(session.t("ui.repl.exit"), "dim")
             ui.prompt()
             continue
         kind = item[0]
         if kind == "eof":
             if busy():
                 session.abort()
-                worker[0].join(timeout=5)
+                worker.join(timeout=5)
             break
         if kind == "line":
             line = item[1].strip()
             if not line:
-                if not busy():
-                    ui.prompt()
-                else:
-                    broker.resume_reading()
+                ready_for_line()
                 continue
             action, cmd = classify_input(session, line, busy=busy())
             if action == "exit":
@@ -147,25 +149,16 @@ def run_repl(
                     session.run_concurrent_command(cmd, line.partition(" ")[2])
                 except Exception as e:  # noqa: BLE001 - a failing command must not end the REPL
                     session.report_error(e, phase="cli.command", context={"command": cmd.name})
-                if not busy():
-                    ui.prompt()
+                ready_for_line()
+                continue
+            if action in ("steer", "defer_command", "defer_prompt"):
+                if action == "steer":
+                    notice = "ui.repl.steered"
                 else:
-                    broker.resume_reading()
-                continue
-            if action == "defer_command":
-                deferred.append(line)
-                ui.print(tr(session, "ui.repl.queued_command"), "dim")
-                broker.resume_reading()
-                continue
-            if action == "steer":
-                ui.print(tr(session, "ui.repl.steered"), "dim")
-                broker.resume_reading()
-                continue
-            if action == "defer_prompt":
-                # The worker is running a command, or the agent is already past its last queue
-                # check: nothing would drain a steering message, so send it as the next prompt.
-                deferred.append(line)
-                ui.print(tr(session, "ui.repl.queued_prompt"), "dim")
+                    # A command or a finishing agent can no longer drain the steering queue.
+                    deferred.append(line)
+                    notice = "ui.repl.queued_command" if action == "defer_command" else "ui.repl.queued_prompt"
+                ui.print(session.t(notice), "dim")
                 broker.resume_reading()
                 continue
             start(lambda line=line: session.prompt(line))
@@ -181,6 +174,6 @@ def run_repl(
                 start(session.run_pending)
             else:
                 ui.prompt()
-    ui.print(tr(session, "ui.repl.bye"), "dim")
+    ui.print(session.t("ui.repl.bye"), "dim")
     broker.close()
     session.shutdown()
