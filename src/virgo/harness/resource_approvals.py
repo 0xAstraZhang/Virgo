@@ -447,9 +447,10 @@ class SandboxExecutionProvider(ResourceApprovals, HostExecutionProvider):
             *(default_private_paths(user_dir, home=inferred_home) if inferred_home is not None else ()),
         )
         # Keep user_dir always private; exclude other default home paths only if workspace is inside one.
+        ancestors = execution_policy.lexical_ancestors(workspace)
         private = tuple(dict.fromkeys(
             p for p in raw_private
-            if p in (user_dir, state_dir) or not workspace.is_relative_to(p)
+            if p in (user_dir, state_dir) or p not in ancestors
         ))
         resolved_mode = mode.resolve(workspace)
         deny_rules = default_deny_rules(workspace, private)

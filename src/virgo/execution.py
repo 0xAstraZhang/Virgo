@@ -19,6 +19,7 @@ from .execution_policy import (
     ExecutionMode,
     PermissionPolicy,
     PermissionSnapshot,
+    lexical_ancestors,
 )
 from .execution_types import (
     ExecutionCancelled,
@@ -115,17 +116,35 @@ class SandboxExecutor:
         ))
 
 
+class _BrokerFiles:
+    workspace: Path
+    resources: ExecutionMode
+
+    @property
+    def policy(self) -> PermissionPolicy:
+        return self.resources.policy
+
+    def read_bytes(self, path: Path, *, max_bytes: int | None = None) -> bytes | None:
+        return read_bytes(path, self.policy, max_bytes=max_bytes)
+
+    def open_mutation(self, path: Path, *, create: bool, max_read_bytes: int | None = None):
+        return open_mutation(path, self.policy, create=create, max_read_bytes=max_read_bytes)
+
+    def walk_files(self, path: Path, ignore: set[str], *, max_depth: int | None = None,
+                   max_files: int | None = None, respect_gitignore: bool = False):
+        return walk_files(
+            path, self.policy, ignore, max_depth=max_depth,
+            max_files=MAX_WALK_FILES if max_files is None else max_files,
+            respect_gitignore=respect_gitignore, gitignore_root=self.workspace,
+        )
+
 @dataclass(frozen=True)
-class HostContext:
+class HostContext(_BrokerFiles):
     workspace: Path
     provider: str = "host"
     executor: SandboxExecutor = field(default_factory=SandboxExecutor, compare=False, repr=False)
     resources: ExecutionMode = HOST_MODE
     outputs: OutputStore = field(default_factory=private_output_store, compare=False, repr=False)
-
-    @property
-    def policy(self) -> PermissionPolicy:
-        return self.resources.policy
 
     @classmethod
     def unrestricted(cls, workspace: Path, executor: SandboxExecutor | None = None,
@@ -142,20 +161,6 @@ class HostContext:
     def check_write(self, path: Path) -> None:
         pass
 
-    def read_bytes(self, path: Path, *, max_bytes: int | None = None) -> bytes | None:
-        return read_bytes(path, self.policy, max_bytes=max_bytes)
-
-    def open_mutation(self, path: Path, *, create: bool, max_read_bytes: int | None = None):
-        return open_mutation(path, self.policy, create=create, max_read_bytes=max_read_bytes)
-
-    def walk_files(self, path: Path, ignore: set[str], *, max_depth: int | None = None,
-                   max_files: int | None = None, respect_gitignore: bool = False):
-        return walk_files(
-            path, self.policy, ignore, max_depth=max_depth,
-            max_files=MAX_WALK_FILES if max_files is None else max_files,
-            respect_gitignore=respect_gitignore, gitignore_root=self.workspace,
-        )
-
     def open_output(self, cwd: Path, prefix: str):
         return self.outputs.create(prefix)
 
@@ -170,7 +175,7 @@ class HostContext:
 
 
 @dataclass(frozen=True)
-class SandboxContext:
+class SandboxContext(_BrokerFiles):
     """Broker execution context enforcing PermissionPolicy for file tools and native Shell."""
 
     workspace: Path
@@ -182,15 +187,11 @@ class SandboxContext:
     outputs: OutputStore = field(default_factory=private_output_store, compare=False, repr=False)
 
     @property
-    def policy(self) -> PermissionPolicy:
-        return self.resources.policy
-
-    @property
     def revision(self) -> int:
         return self.permission_snapshot.revision if self.permission_snapshot is not None else 0
 
     def private_path(self, path: Path) -> bool:
-        return any(path.is_relative_to(root) for root in self.private_paths)
+        return not lexical_ancestors(path).isdisjoint(self.private_paths)
 
     def runtime_paths(self) -> tuple[Path, ...]:
         return tuple(dict.fromkeys(Path(value).resolve() for value in (sys.prefix, sys.base_prefix)))
@@ -200,20 +201,6 @@ class SandboxContext:
 
     def check_write(self, path: Path) -> None:
         check_write(path, self.policy)
-
-    def read_bytes(self, path: Path, *, max_bytes: int | None = None) -> bytes | None:
-        return read_bytes(path, self.policy, max_bytes=max_bytes)
-
-    def open_mutation(self, path: Path, *, create: bool, max_read_bytes: int | None = None):
-        return open_mutation(path, self.policy, create=create, max_read_bytes=max_read_bytes)
-
-    def walk_files(self, path: Path, ignore: set[str], *, max_depth: int | None = None,
-                   max_files: int | None = None, respect_gitignore: bool = False):
-        return walk_files(
-            path, self.policy, ignore, max_depth=max_depth,
-            max_files=MAX_WALK_FILES if max_files is None else max_files,
-            respect_gitignore=respect_gitignore, gitignore_root=self.workspace,
-        )
 
     def validate(self, cwd: Path) -> Path:
         cwd = Path(cwd).resolve()

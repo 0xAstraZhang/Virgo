@@ -18,7 +18,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..execution_policy import filter_sandbox_environment
+from ..execution_policy import filter_sandbox_environment, lexical_ancestors
 from ..execution_types import ExecutionCancelled as SandboxCancelled
 from ..execution_types import ExecutionFailed as SandboxProcessError
 from ..execution_types import ExecutionUnavailable as SandboxUnavailable
@@ -105,7 +105,7 @@ class NativePolicy:
         }
 
     def private_path(self, path: Path) -> bool:
-        return any(path.is_relative_to(root) for root in self.private_paths)
+        return not lexical_ancestors(path).isdisjoint(self.private_paths)
 
     def runtime_paths(self) -> tuple[Path, ...]:
         return _RUNTIME_ROOTS

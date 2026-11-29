@@ -9,6 +9,7 @@ import os
 import re
 import sys
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
@@ -171,6 +172,12 @@ def _normalize_path(path: Path) -> Path:
     return Path(text)
 
 
+@lru_cache(maxsize=256)
+def lexical_ancestors(path: Path) -> frozenset[Path]:
+    """A path and its lexical parents. No filesystem state is cached."""
+    return frozenset((path, *path.parents))
+
+
 def lexical_path(value: str | Path, cwd: Path, *, home: Path | None = None) -> Path:
     """Expand current-user ``~`` and normalize spelling without following symlinks."""
     text = str(value)
@@ -208,7 +215,7 @@ class PathRule:
             raise ValueError("Path rules require read/write access and allow/deny effect")
 
     def covers(self, target: Path, access: Access) -> bool:
-        if not target.is_relative_to(self.path):
+        if self.path not in lexical_ancestors(target):
             return False
         # Writable grants include reads. Denying reads also denies mutations;
         # denying writes leaves independently authorized reads available.
@@ -237,47 +244,34 @@ class PermissionPolicy:
             replace(rule, path=lexical_path(rule.path, workspace)) for rule in self.filesystem
         ))
 
-    def hard_denied(self, target: Path) -> bool:
-        """Return True if ``target`` falls under an unoverridable read-deny (private credential) rule."""
+    def _decision(self, target: Path, access: Access) -> Effect | None:
+        """Compare immutable lexical rules. Callers resolve live filesystem paths separately."""
         if self.unrestricted:
-            return False
-        normalized = _normalize_path(target)
-        return any(
-            rule.effect == "deny" and rule.access == "read" and rule.covers(normalized, "read")
-            for rule in self.filesystem
-        )
+            return "allow"
+        ancestors = lexical_ancestors(_normalize_path(target))
+        decision, depth = None, -1
+        for rule in self.filesystem:
+            if rule.path not in ancestors:
+                continue
+            if rule.access == "read" and rule.effect == "deny":
+                return "deny"
+            if access == "read":
+                if rule.effect == "allow":
+                    decision = "allow"
+            elif rule.access == "write":
+                level = len(rule.path.parts)
+                if level > depth or (level == depth and rule.effect == "deny"):
+                    decision, depth = rule.effect, level
+        return decision
 
-    def _matching_write_rules(self, normalized: Path) -> list[PathRule]:
-        return [rule for rule in self.filesystem if rule.covers(normalized, "write")]
+    def hard_denied(self, target: Path) -> bool:
+        return self.denied(target, "read")
 
     def denied(self, target: Path, access: Access) -> bool:
-        if self.unrestricted:
-            return False
-        normalized = _normalize_path(target)
-        if self.hard_denied(normalized):
-            return True
-        if access == "read":
-            return False
-        matches = self._matching_write_rules(normalized)
-        if not matches:
-            return False
-        max_depth = max(len(rule.path.parts) for rule in matches)
-        return any(rule.effect == "deny" and len(rule.path.parts) == max_depth for rule in matches)
+        return self._decision(target, access) == "deny"
 
     def allows(self, target: Path, access: Access) -> bool:
-        if self.unrestricted:
-            return True
-        normalized = _normalize_path(target)
-        if self.hard_denied(normalized):
-            return False
-        if access == "read":
-            return any(rule.effect == "allow" and rule.covers(normalized, "read") for rule in self.filesystem)
-        matches = self._matching_write_rules(normalized)
-        if not matches:
-            return False
-        max_depth = max(len(rule.path.parts) for rule in matches)
-        top = [rule for rule in matches if len(rule.path.parts) == max_depth]
-        return any(rule.effect == "allow" for rule in top) and not any(rule.effect == "deny" for rule in top)
+        return self._decision(target, access) == "allow"
 
     def allow_roots(self, access: Access) -> tuple[Path, ...]:
         return tuple(dict.fromkeys(rule.path for rule in self.filesystem
@@ -370,12 +364,12 @@ def default_deny_rules(workspace: Path, private_paths: tuple[Path, ...]) -> tupl
     # Protect project .virgo with confirm-on-write (write-deny, overridable by explicit user approval).
     for name in PROTECTED_NAMES:
         target = workspace / name
-        if not any(target.is_relative_to(root) for root in private_paths):
+        if lexical_ancestors(target).isdisjoint(private_paths):
             rules.append(PathRule(target, "write", "deny"))
         if target.is_symlink():
             try:
                 resolved = target.resolve(strict=True)
-                if resolved != target and not any(resolved.is_relative_to(root) for root in private_paths):
+                if resolved != target and lexical_ancestors(resolved).isdisjoint(private_paths):
                     rules.append(PathRule(resolved, "write", "deny"))
             except OSError:
                 pass
