@@ -16,7 +16,7 @@ from pathlib import Path
 from ..agent.types import AgentTool, ToolContext, ToolResult, image_result
 from ..execution import FileAccessDenied, HostContext
 from ..file_access import IGNORE_DIRS, MAX_WALK_FILES, resolve_read_path, resolve_write_path
-from .output import MAX_BYTES, MAX_LINES, search_excerpt
+from .output import MAX_BYTES, MAX_LINES, file_line_window, search_excerpt
 
 BOM = "\ufeff"
 MAX_GREP_FILE_BYTES = 5 * 1024 * 1024
@@ -77,20 +77,20 @@ def _read(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
         return ToolResult.error(ctx.t("tools.fs.is_directory", path=args["path"]))
     if b"\x00" in raw[:8192]:
         return ToolResult.error(ctx.t("tools.fs.binary", path=args["path"]))
-    lines = raw.decode("utf-8", errors="replace").splitlines(keepends=True)
-    total = len(lines)
     offset = max(1, int(args.get("offset") or 1))
+    total, lines = file_line_window(raw, offset)
     limit = int(args.get("limit") or MAX_LINES)
     if offset > max(total, 1):
         return ToolResult.error(ctx.t("tools.fs.offset", offset=offset, total=total))
-    footer_bytes = (
-        len(ctx.t("tools.fs.page", offset=offset, end=total, total=total, next_offset=total + 1).encode("utf-8"))
-        if offset <= total
-        else 0
-    )
+
+    def footer(end: int) -> str:
+        return ctx.t("tools.fs.page", offset=offset, end=end, total=total, next_offset=end + 1)
+
+    footer_bytes = len(footer(total).encode("utf-8")) if total else 0
     chunk, size = [], 0
-    for idx, line in enumerate(lines[offset - 1 : offset - 1 + min(limit, MAX_LINES)]):
-        lineno = offset + idx
+    # Preserve slice semantics for programmatic callers that pass a negative limit.
+    page = range(total)[offset - 1:offset - 1 + min(limit, MAX_LINES)]
+    for lineno, line in enumerate(lines[:len(page)], offset):
         formatted = f"{lineno}|{line}"
         line_bytes = len(formatted.encode("utf-8"))
         reserve = footer_bytes if lineno < total else 0
@@ -98,15 +98,12 @@ def _read(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
             break
         size += line_bytes
         chunk.append(formatted)
-    if not chunk and lines:
-        n = offset
-        return ToolResult.error(
-            ctx.t("tools.fs.long_line", line=n, max_kb=MAX_BYTES // 1024, path=args["path"])
-        )
+    if not chunk and total:
+        return ToolResult.error(ctx.t("tools.fs.long_line", line=offset, max_kb=MAX_BYTES // 1024, path=args["path"]))
     text = "".join(chunk)
     end = offset + len(chunk) - 1
     if end < total:
-        text += ctx.t("tools.fs.page", offset=offset, end=end, total=total, next_offset=end + 1)
+        text += footer(end)
     return ToolResult.text(
         text or ctx.t("tools.fs.empty"), details={"path": str(p), "lines": [offset, end], "total": total}
     )

@@ -5,6 +5,7 @@ Children receive a pipe, never the private spool descriptor or filesystem path.
 
 from __future__ import annotations
 
+import codecs
 import re
 from collections import deque
 from dataclasses import dataclass
@@ -68,25 +69,49 @@ def truncate_tail(text: str, max_lines: int = MAX_LINES, max_bytes: int = MAX_BY
     return _preview(text, max_lines, max_bytes, tail=True)
 
 
-_TEXT_BLOCK = 64 * 1024
+_BLOCK_SIZE = 64 * 1024
 _LINE_BREAKS = "\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029"
 
 
-def _blocks(text: str):
-    for start in range(0, len(text), _TEXT_BLOCK):
-        yield text[start:start + _TEXT_BLOCK]
+def _blocks(data):
+    for start in range(0, len(data), _BLOCK_SIZE):
+        yield data[start:start + _BLOCK_SIZE]
 
 
-def _line_count(text: str) -> int:
-    count = 0
+def _line_window(blocks, start_line: int, width: int) -> tuple[int, str]:
+    """Count splitlines across chunks and retain at most width characters from start_line."""
+    total = 0
     previous = ""
-    for block in _blocks(text):
-        # splitlines counts a partial line at both sides of a block boundary.
+    window = []
+    for block in blocks:
+        # A continued line or a split CRLF belongs to the previous block's last row.
+        first = total + 1
         if previous and (previous not in _LINE_BREAKS or previous == "\r" and block.startswith("\n")):
-            count -= 1
-        count += len(block.splitlines())
+            first -= 1
+        # Most logs use LF or CRLF. Count those without allocating skipped rows.
+        if any(char in block for char in _LINE_BREAKS[2:]):
+            count = len(block.splitlines())
+        else:
+            count = block.count("\n") + (block[-1] not in "\r\n")
+            if "\r" in block:
+                count += block.count("\r") - block.count("\r\n")
+        total = first + count - 1
+        if width and start_line <= total:
+            section = block if start_line <= first else "".join(block.splitlines(keepends=True)[start_line - first:])
+            window.append(section[:width])
+            width -= len(window[-1])
         previous = block[-1]
-    return count
+    return total, "".join(window)
+
+
+def file_line_window(raw: bytes, offset: int) -> tuple[int, list[str]]:
+    """Number rows from one byte snapshot, keeping a bounded page of decoded text."""
+    if len(raw) <= _BLOCK_SIZE:
+        lines = raw.decode("utf-8", errors="replace").splitlines(keepends=True)
+        return len(lines), lines[offset - 1:]
+    blocks = codecs.iterdecode(_blocks(raw), "utf-8", errors="replace")
+    total, page = _line_window(blocks, offset, MAX_BYTES + 1)
+    return total, page.splitlines(keepends=True)
 
 
 def save_output(text: str, cwd: Path, prefix: str, *, execution_context=None) -> OutputRecord:
@@ -120,7 +145,7 @@ def budget(text: str, cwd: Path, prefix: str, keep: str = "head", *, t=None, exe
         return text
     record = save_output(text, cwd, prefix, execution_context=execution_context)
     t = t or Translator()
-    total = _line_count(text)
+    total, _ = _line_window(_blocks(text), 1, 0)
     where = t("tools.output.last" if keep == "tail" else "tools.output.first")
 
     def render(shown: str, count: int) -> str:
