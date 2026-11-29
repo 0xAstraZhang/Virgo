@@ -435,19 +435,21 @@ class SandboxExecutionProvider(ResourceApprovals, HostExecutionProvider):
             precheck_windows_sandbox()
         workspace = Path(runtime.accounting_store.cwd).resolve()
         user_dir = self.session.paths.user.resolve()
+        state_dir = self.session.paths.state.resolve()
         # Ensure the private state directory exists when nested inside workspace
         # (e.g. workspace == $HOME on POSIX) so Linux bwrap can mask it cleanly.
         if user_dir.is_relative_to(workspace):
             user_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         inferred_home = user_dir.parent if user_dir.name == ".virgo" else None
         raw_private = (
+            state_dir,
             *default_private_paths(user_dir),
             *(default_private_paths(user_dir, home=inferred_home) if inferred_home is not None else ()),
         )
         # Keep user_dir always private; exclude other default home paths only if workspace is inside one.
         private = tuple(dict.fromkeys(
             p for p in raw_private
-            if p == user_dir or not workspace.is_relative_to(p)
+            if p in (user_dir, state_dir) or not workspace.is_relative_to(p)
         ))
         resolved_mode = mode.resolve(workspace)
         deny_rules = default_deny_rules(workspace, private)

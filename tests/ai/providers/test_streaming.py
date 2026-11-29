@@ -84,11 +84,15 @@ def test_sdk_request_build_error_does_not_count_a_model_dispatch(server, monkeyp
 
     monkeypatch.setattr(AsyncOpenAI, "_build_request", reject_before_http)
     observed = []
+    attempts = []
     msg = ai.stream(model, Context("", [UserMessage("x")]),
-                    StreamOptions(request_observer=observed.append)).result()
+                    StreamOptions(request_observer=observed.append, attempt_observer=attempts.append)).result()
     assert msg.stop_reason == "error"
     assert not server["requests"]
     assert observed == []
+    assert [event["phase"] for event in attempts] == ["attempt_start", "attempt_end"]
+    assert attempts[0]["id"] == attempts[1]["id"]
+    assert attempts[1]["stop_reason"] == "error"
 
 
 @pytest.mark.parametrize("provider", ["anthropic", "openai"])

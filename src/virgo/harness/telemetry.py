@@ -9,6 +9,11 @@ from dataclasses import asdict
 
 from ..diagnostics import safe_text, sanitize
 
+_MODEL_EVENTS = {
+    "attempt_start": "model_attempt_start", "start": "model_call_start",
+    "end": "model_call_end", "attempt_end": "model_attempt_end",
+}
+
 
 def record_call(store, model, message, *, purpose, started, effort=None, agent="main", tool_call_id=None,
                 duration=None, request_metadata=None):
@@ -41,6 +46,7 @@ class RunTelemetry:
 
     def __init__(self):
         self.run_id = uuid.uuid4().hex
+        self.emit = None
         self._lock = threading.Lock()
         self._calls = {}
         self._tool_calls = 0
@@ -48,16 +54,24 @@ class RunTelemetry:
         self._tool_executions = 0
         self._unknown_tools = 0
 
-    def observer(self, purpose, agent):
+    def observer(self, purpose, agent, *, model_call_id, attempt):
+        context = {"purpose": purpose, "agent": agent, "model_call_id": model_call_id, "attempt": attempt}
+
         def observe(event):
             data = dict(event)
             phase = data.pop("phase")
             with self._lock:
                 if phase == "start":
-                    self._calls[data["id"]] = {**data, "purpose": purpose, "agent": agent}
-                else:
+                    self._calls[data["id"]] = {**data, **context}
+                elif phase == "end":
                     self._calls[data["id"]].update(data)
+                if self.emit is not None:
+                    self.emit({"type": _MODEL_EVENTS[phase], **data, **context})
         return observe
+
+    def compaction(self, mode, agent, reason):
+        if self.emit is not None:
+            self.emit({"type": "compaction", "mode": mode, "agent": agent, "reason": reason})
 
     def tool_event(self, event):
         with self._lock:
@@ -80,7 +94,7 @@ class RunTelemetry:
     def snapshot(self, *, complete, setup_s, execution_s):
         with self._lock:
             calls = [dict(call) for call in self._calls.values()]
-            complete = (complete and all("stop_reason" in call for call in calls)
+            complete = (complete and all(call.get("stop_reason") not in (None, "incomplete") for call in calls)
                         and self._tool_calls == self._tool_results)
             return {
                 "type": "run_telemetry", "schema_version": 1, "run_id": self.run_id,

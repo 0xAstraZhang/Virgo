@@ -171,14 +171,14 @@ def _fullscreen_available() -> bool:
     )
 
 
-def _startup_error(error: Exception, cwd: str, *, t: Translator | None = None) -> None:
+def _startup_error(error: Exception, cwd: str, *, t: Translator | None = None, eval_artifacts=None) -> None:
     """Initialization can fail before an AgentSession owns a diagnostic sink."""
     details = getattr(error, "_virgo_error_details", None)
     if not isinstance(details, dict):
         details = capture_error(error, phase="cli.startup", context={"cwd": cwd})
     try:
         if not details.get("log_path") and not details.get("logging_error"):
-            with DiagnosticLog(Paths(Path(cwd)).user / "logs") as log:
+            with DiagnosticLog(Paths(Path(cwd), state=eval_artifacts).state / "logs") as log:
                 details = log.record(details)
         print(f"virgo: {error_summary(details, t=t)}", file=sys.stderr)
     except Exception as reporting_error:
@@ -199,8 +199,12 @@ def main(argv: list[str] | None = None) -> int:
     bootstrap = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     bootstrap.add_argument("--language")
     bootstrap.add_argument("-C", "--cwd")
+    bootstrap.add_argument("-p", "--print", action="store_true")
+    bootstrap.add_argument("--format")
     early, _ = bootstrap.parse_known_args(argv)
     cwd = early.cwd if early.cwd is not None else "."
+    artifact_env = os.environ.get("VIRGO_EVAL_ARTIFACTS") if early.print and early.format == "json" else None
+    eval_artifacts = Path(artifact_env) if artifact_env else None
     use_home_workspace = False
     try:
         if early.cwd is None and sys.platform == "win32":
@@ -214,7 +218,7 @@ def main(argv: list[str] | None = None) -> int:
         language = early.language or Settings.startup_language(Paths(Path(cwd)))
         t = Translator(language)
     except (OSError, ValueError) as error:
-        _startup_error(error, cwd)
+        _startup_error(error, cwd, eval_artifacts=eval_artifacts)
         return 2
     parser = build_parser(t.language)
     parser.set_defaults(cwd=cwd)
@@ -242,7 +246,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             Path(cwd).mkdir(exist_ok=True)
         except OSError as error:
-            _startup_error(error, cwd, t=t)
+            _startup_error(error, cwd, t=t, eval_artifacts=eval_artifacts)
             return 2
     pick_session = False
     if args.no_session:
@@ -255,7 +259,7 @@ def main(argv: list[str] | None = None) -> int:
         elif fullscreen:
             pick_session = True
         else:
-            picked = _pick_session(Paths(Path(args.cwd)).sessions, t)
+            picked = _pick_session(Paths(Path(args.cwd), state=eval_artifacts).sessions, t)
             if picked is None:
                 return 1
             session_arg = picked
@@ -271,7 +275,9 @@ def main(argv: list[str] | None = None) -> int:
     setup_started = time.monotonic()
     try:
         if args.print:
-            ui = PrintUI(json_mode=args.format == "json")
+            ui = PrintUI(json_mode=args.format == "json", run_id=run_telemetry.run_id if run_telemetry else None)
+            if run_telemetry is not None:
+                run_telemetry.emit = ui.telemetry_event
         elif fullscreen:
             from .tui.bridge import FullscreenUI
 
@@ -290,11 +296,12 @@ def main(argv: list[str] | None = None) -> int:
             trust_project_extensions=args.trust_project_extensions,
             refresh_models=not args.print,
             run_telemetry=run_telemetry,
+            eval_artifacts=eval_artifacts,
         )
     except KeyboardInterrupt:
         return 130
     except Exception as error:
-        _startup_error(error, args.cwd, t=t)
+        _startup_error(error, args.cwd, t=t, eval_artifacts=eval_artifacts)
         return 2 if isinstance(error, (ValueError, OSError)) else 1
 
     if not args.print:

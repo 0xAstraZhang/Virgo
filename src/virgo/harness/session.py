@@ -84,6 +84,7 @@ class AgentSession:
         refresh_models: bool = True,
         shell_catalog: tuple[Shell, ...] | None = None,
         run_telemetry=None,
+        eval_artifacts: Path | None = None,
     ):
         self.session_options = {
             "model": model,
@@ -94,11 +95,16 @@ class AgentSession:
             "home": home,
             "refresh_models": False,
         }
-        self.paths = Paths(Path(cwd), Path(home) if home else None)
+        self.paths = Paths(Path(cwd), Path(home) if home else None, eval_artifacts)
+        self.retain_eval_outputs = eval_artifacts is not None
+        if self.retain_eval_outputs and self.paths.cwd.is_relative_to(self.paths.state):
+            raise ValueError("Evaluation artifact directory must not contain the workspace")
+        if self.retain_eval_outputs:
+            self.paths.state.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.cwd = self.paths.cwd
         self.ui = ui or UI()
         self.run_telemetry = run_telemetry
-        self.diagnostics = DiagnosticLog(self.paths.user / "logs")
+        self.diagnostics = DiagnosticLog(self.paths.state / "logs")
         self._diagnostic_lock = threading.RLock()
         self._notified_errors: set[str] = set()
         self.settings = Settings.load(
@@ -195,7 +201,8 @@ class AgentSession:
             if context.get("session_id") == self.store.id and context.get("agent") in (None, "main"):
                 self.main.recovery.safely("queue", record)
         self.bus.emit("session_start", self)
-        OutputStore.prune_expired(self.paths.user / "outputs")
+        if not self.retain_eval_outputs:
+            OutputStore.prune_expired(self.paths.state / "outputs")
         if ResourceRules.purge_legacy(self.paths.user):
             self.ui.print(
                 "Removed legacy saved resource grants (resource-grants.sqlite3); "
@@ -453,7 +460,9 @@ class AgentSession:
             "model": model.spec, "api": model.api, "model_call_id": uuid.uuid4().hex, "attempt": 1,
         }
         try:
-            observation = ({"request_observer": self.run_telemetry.observer(purpose, agent)}
+            observation = ({"attempt_observer": self.run_telemetry.observer(
+                purpose, agent, model_call_id=diagnostic_context["model_call_id"], attempt=1,
+            )}
                            if self.run_telemetry is not None else {})
             message = ai.complete(model, system, prompt, max_tokens=max_tokens, effort=effort, signal=signal,
                                   **observation)
@@ -488,8 +497,8 @@ class AgentSession:
             session_id = store.id if store is not None else "ephemeral"
             existing = self._output_stores.get(session_id)
             if existing is None:
-                persist = store is not None and store.path is not None
-                existing = OutputStore.for_session(self.paths.user, session_id, persist=persist)
+                persist = self.retain_eval_outputs or (store is not None and store.path is not None)
+                existing = OutputStore.for_session(self.paths.state, session_id, persist=persist)
                 self._output_stores[session_id] = existing
             return existing
 
@@ -501,7 +510,7 @@ class AgentSession:
             existing = self._subagent_stores.get(session_id)
             if existing is None:
                 persist = target is not None and target.path is not None
-                existing = SubagentStore.for_session(self.paths.user, session_id, persist=persist)
+                existing = SubagentStore.for_session(self.paths.state, session_id, persist=persist)
                 self._subagent_stores[session_id] = existing
             return existing
 
@@ -670,12 +679,12 @@ class AgentSession:
                 if output_store is not None:
                     output_store.delete_all()
                 else:
-                    OutputStore.delete_session(self.paths.user, store.id)
+                    OutputStore.delete_session(self.paths.state, store.id)
                 subagent_store = self._subagent_stores.pop(store.id, None)
                 if subagent_store is not None:
                     subagent_store.delete_all()
                 else:
-                    SubagentStore.delete_session(self.paths.user, store.id)
+                    SubagentStore.delete_session(self.paths.state, store.id)
             if current:
                 self._activate_store(replacement, runtime=runtime)
 
@@ -1289,7 +1298,7 @@ class AgentSession:
             try:
                 if store.path is None:
                     output_store = self._output_stores.pop(store.id, None)
-                    if output_store is not None:
+                    if output_store is not None and not self.retain_eval_outputs:
                         output_store.delete_all()
                     subagent_store = self._subagent_stores.pop(store.id, None)
                     if subagent_store is not None:

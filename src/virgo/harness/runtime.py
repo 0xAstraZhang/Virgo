@@ -218,6 +218,8 @@ class Runtime:
                 reason=reason,
             )
         self.compacted_at = len(self.messages)
+        if self.session.run_telemetry is not None:
+            self.session.run_telemetry.compaction("prune", self.name, reason)
         return {
             "mode": "prune",
             "tokens_before": tokens_before,
@@ -260,6 +262,8 @@ class Runtime:
         self.rebuild_system()
         self.recovery.after_compaction()
         self.session.bus.emit("compact", self, summary)
+        if self.session.run_telemetry is not None:
+            self.session.run_telemetry.compaction("summary", self.name, reason)
         return {
             "mode": "summary",
             "strategy": strategy,
@@ -615,7 +619,9 @@ class Runtime:
                 signal=signal, max_tokens=s.settings.get("maxTokens"), effort=self.effort_for(model),
                 prompt_cache_key=self.diagnostic_id, io_bridge=s.io_bridge,
                 before_dispatch=self._record_request_header if self.role == "main" and self.store is not None else None,
-                request_observer=s.run_telemetry.observer("agent", self.name) if s.run_telemetry is not None else None,
+                attempt_observer=s.run_telemetry.observer(
+                    "agent", self.name, model_call_id=self._model_call_id, attempt=self._attempt_number + 1,
+                ) if s.run_telemetry is not None else None,
             )
             if not self.can_run() or signal.is_set():
                 yield aborted_event(AssistantMessage())
