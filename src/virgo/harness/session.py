@@ -869,7 +869,6 @@ class AgentSession:
 
     def status_snapshot(self) -> dict:
         with self._lock:
-            self.models.wait_for_catalog(lambda: self.model)
             runtime = self.main
             provider = self.services["execution"]
             return {
