@@ -15,7 +15,7 @@ from pathlib import Path
 from ..agent.types import AgentTool, ToolContext, ToolResult, image_result
 from ..execution import FileAccessDenied, HostContext
 from ..file_access import IGNORE_DIRS, MAX_WALK_FILES, resolve_read_path, resolve_write_path
-from .output import MAX_BYTES, MAX_LINES
+from .output import MAX_BYTES, MAX_LINES, search_excerpt
 
 BOM = "\ufeff"
 MAX_GREP_FILE_BYTES = 5 * 1024 * 1024
@@ -325,19 +325,25 @@ def _edit(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
         crlf = "\r\n" in raw
         content = raw.replace("\r\n", "\n")
         spans: list[tuple[int, int, str]] = []
+        fallback_notes = []
         for n, e in enumerate(args["edits"], 1):
             old = (e.get("old_text") or "").replace("\r\n", "\n")
             new = (e.get("new_text") or "").replace("\r\n", "\n")
             if not old:
                 return ToolResult.error(ctx.t("tools.fs.edit_empty", index=n))
-            found, _how = _locate(content, old)
+            found, how = _locate(content, old)
             if not found:
                 return ToolResult.error(ctx.t("tools.fs.edit_missing", index=n, path=args["path"]))
             if len(found) > 1:
                 return ToolResult.error(
                     ctx.t("tools.fs.edit_ambiguous", index=n, count=len(found), path=args["path"])
                 )
-            spans.append((found[0][0], found[0][1], new))
+            start, end = found[0]
+            if how != "exact":
+                first = content.count("\n", 0, start) + 1
+                last = first + content.count("\n", start, end - 1)
+                fallback_notes.append(ctx.t("tools.fs.edit_match_" + how, index=n, first=first, last=last))
+            spans.append((start, end, new))
         spans.sort()
         for (_, e1, _), (s2, _, _) in zip(spans, spans[1:], strict=False):
             if s2 < e1:
@@ -368,7 +374,7 @@ def _edit(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
             path=_display(p, ctx.cwd),
             count=len(spans),
             replacements=ctx.t("tools.fs.replacements" if len(spans) > 1 else "tools.fs.replacement"),
-        ),
+        ) + "".join("\n" + note for note in fallback_notes),
         details={"path": str(p), "diff": diff[:20000]},
     )
 
@@ -377,9 +383,9 @@ EDIT = AgentTool(
     name="edit",
     label="Edit",
     description=(
-        "Replace exact text in a file. Each edit's old_text must match exactly one place in the current file "
-        "(include enough context to be unique); edits must not overlap. Several edits to one file can be sent "
-        "in a single call."
+        "Replace unique, non-overlapping spans in one file. Matches exact text first, then normalizes "
+        "selected punctuation and spaces, then ignores trailing whitespace on whole lines. "
+        "Fallback matches report the original line range."
     ),
     parameters={
         "type": "object",
@@ -537,6 +543,8 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
         return ToolResult.error(str(error))
     access.check_read(base)
     base_is_dir = base.is_dir()
+    if not base_is_dir and not base.exists():
+        return ToolResult.error(ctx.t("tools.fs.file_missing", path=args.get("path") or "."))
     include_ignored = bool(args.get("include_ignored"))
     ignore_dirs = {".git"} if include_ignored else IGNORE_DIRS
     files = [base] if base.is_file() else (
@@ -564,7 +572,9 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
                 continue
         except FileAccessDenied:
             raise
-        except OSError:
+        except OSError as error:
+            if not base_is_dir:
+                return ToolResult.error(str(error))
             continue
         if b"\x00" in raw[:8192]:
             continue
@@ -585,20 +595,23 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
                 matches += count
                 out.append(f"{_display(f, ctx.cwd)}:{count}")
             continue
-        shown: set[int] = set()
+        last_shown = -1
+        after_until = -1
         for i, line in enumerate(lines):
-            if not rx.search(line):
+            match = rx.search(line)
+            if match is None:
+                if i <= after_until:
+                    out.append(f"{_display(f, ctx.cwd)}-{i + 1}-{search_excerpt(line)}")
+                    last_shown = i
                 continue
             matches += 1
             if matches > limit:
                 break
-            for j in range(max(0, i - ctxn), min(len(lines), i + ctxn + 1)):
-                if j in shown:
-                    continue
-                shown.add(j)
-                sep = ":" if j == i else "-"
-                text = lines[j] if len(lines[j]) <= 500 else lines[j][:500] + "…"
-                out.append(f"{_display(f, ctx.cwd)}{sep}{j + 1}{sep}{text}")
+            for j in range(max(last_shown + 1, i - ctxn), i):
+                out.append(f"{_display(f, ctx.cwd)}-{j + 1}-{search_excerpt(lines[j])}")
+            out.append(f"{_display(f, ctx.cwd)}:{i + 1}:{search_excerpt(line, match)}")
+            last_shown = i
+            after_until = i + ctxn
         if matches > limit:
             break
     if not out:
@@ -641,7 +654,10 @@ GREP = AgentTool(
             },
             "ignore_case": {"type": "boolean"},
             "context": {"type": "integer", "minimum": 0, "description": "Lines of context around matches"},
-            "limit": {"type": "integer", "minimum": 1},
+            "limit": {
+                "type": "integer", "minimum": 1,
+                "description": "Maximum matching lines in content mode or matching files in files/count mode (default 100).",
+            },
             "include_ignored": {
                 "type": "boolean",
                 "description": "Include files ignored by .gitignore and default skip directories (still skips .git)",

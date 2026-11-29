@@ -22,6 +22,30 @@ def ctx(cwd: Path) -> ToolContext:
     return ToolContext("c1", cwd, threading.Event())
 
 
+def test_grep_distinguishes_missing_target_from_no_matches(project):
+    (project / "empty").touch()
+    missing = GREP.execute({"path": "typo", "pattern": "absent"}, ctx(project))
+    empty = GREP.execute({"path": "empty", "pattern": "absent"}, ctx(project))
+    assert missing.is_error and "typo" in missing.as_text()
+    assert not empty.is_error and "no matches" in empty.as_text()
+
+
+def test_grep_keeps_matching_text_when_adjacent_hits_share_context(project):
+    (project / "wide").write_text("before\nFOUND1\n" + "界" * 800 + "FOUND2\nafter")
+    result = GREP.execute({"path": "wide", "pattern": "FOUND.", "context": 1}, ctx(project))
+    lines = result.as_text().splitlines()
+    assert len(lines) == 4
+    assert lines[2].startswith("wide:3:…") and lines[2].endswith("FOUND2")
+    assert len(lines[2]) < 520
+
+
+def test_edit_identifies_fallback_span_in_original_file(project):
+    (project / "file").write_text('before\n“one”\ntwo\nafter\n')
+    result = edit(project, "file", ("before", "first\nsecond"), ('"one"\ntwo', "changed"))
+    assert (project / "file").read_text() == "first\nsecond\nchanged\nafter\n"
+    assert "normalized" in result.as_text() and "2-3" in result.as_text()
+
+
 def edit(cwd, path, *pairs):
     args = _prepare_edit({"path": path, "edits": [{"old_text": o, "new_text": n} for o, n in pairs]})
     return EDIT.execute(args, ctx(cwd))

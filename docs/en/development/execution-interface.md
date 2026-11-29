@@ -35,4 +35,8 @@ Foreground shell calls take an optional `preview_kib` (1–50 KiB). A shortened 
 
 A partial byte page starts with a header giving the zero-based range `[offset, end_offset)`, total bytes and `next_offset`. Pass the returned cursor as the next `offset` to account for UTF-8 alignment. For example, reading four bytes of `AB界CD` yields `AB` and `next_offset=2`. A null cursor marks the end. A complete output read from the beginning contains only the body.
 
+File and saved-output searches show an excerpt around the first match on a long line. In file grep, `limit` counts matching lines in content mode and matching files in files/count mode (default 100). A missing search target returns an error. File edits report the original line range when punctuation or whitespace normalization was needed.
+
+Saved-output pattern search pauses at a line longer than 1 MiB. The result identifies the unsearched byte range for byte paging and gives the next line offset when more lines follow.
+
 See also: [Architecture overview](architecture.md) · [Permissions & approvals](../guides/permissions.md) · [Execution acceptance](execution-acceptance.md) · [ADR 002](../decisions/002-execution-boundaries-and-broker-tools.md)
