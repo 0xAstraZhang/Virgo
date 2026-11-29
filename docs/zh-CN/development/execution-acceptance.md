@@ -2,7 +2,7 @@
 
 [文档中心](../README.md) · [项目首页](../../../README.zh-CN.md) · [English](../../en/development/execution-acceptance.md)
 
-运行 `uv sync --locked --dev` 安装锁定的依赖。每个一级支持平台（Linux、macOS、原生 Windows 与 Windows + WSL2）均须针对同一候选提交执行原生隔离套件（零失败、零错误、零跳过）并通过真实规模性能预算。
+运行 `uv sync --locked --dev` 安装锁定的依赖。Linux、macOS 和原生 Windows 均须针对同一候选提交执行原生隔离套件（零失败、零错误、零跳过）并通过真实规模性能预算。
 
 ## 原生隔离验收套件
 
@@ -64,7 +64,7 @@ uv run --no-sync pytest -q `
 
 ### Windows + WSL2（Ubuntu）
 
-从位于 WSL2 Linux 文件系统内（而非 `/mnt/c`）的仓库根目录执行验收脚本：
+Linux CI 验证 WSL2 共用的 `bubblewrap` 后端。如需验证某个 WSL2 环境，可在其 Linux 文件系统内的仓库根目录运行以下脚本。
 
 ```sh
 ./ci/wsl2_acceptance.sh
@@ -92,6 +92,6 @@ uv run --no-sync python ci/measure_permission_modes.py \
   --realistic-files 1000 --check-budgets --output budget.json
 ```
 
-原生进程与网络隔离边界由 `pr-platform-comparison.yml` 中的必过原生任务、`windows-sandbox.yml` 的额外宿主/账户覆盖和 `ci/wsl2_acceptance.sh` 验证；`native-sandbox.yml` 提供手动 Linux/macOS 验收入口。重构期间删除测试时，须在提交信息与 PR 描述中列出每项被删除测试及其替代覆盖。
+原生进程与网络隔离边界由 `pr-platform-comparison.yml` 中的必过原生任务和 `windows-sandbox.yml` 的额外宿主/账户任务验证。`native-sandbox.yml` 与 `ci/wsl2_acceptance.sh` 分别提供 Linux/macOS 和 WSL2 的手动验收入口。重构期间删除测试时，须在提交信息与 PR 描述中列出每项被删除测试及其替代覆盖。
 
 另见：[执行边界与沙箱](../guides/sandbox.md) · [原生 Windows 沙箱](../guides/windows-sandbox.md) · [WSL2 使用指南](../guides/wsl2.md) · [执行接口](execution-interface.md)

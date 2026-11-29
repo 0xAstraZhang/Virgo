@@ -4,7 +4,7 @@
 - Lint changed Python files with `uv run --no-sync ruff check <paths>`.
 - Run affected existing tests with `uv run --no-sync pytest -q <paths>`. Prefer assembled-session or real-process acceptance for execution changes.
 - Run comparative live model evaluations with `openai-codex/gpt-6.2-sol` at `xhigh` in both arms, including compaction and fallback model calls. Freeze both revisions, the fixtures and the acceptance criteria, and verify the model and effort at the provider boundary.
-- Native acceptance must run on real Linux, macOS, WSL2, and native Windows hosts with `VIRGO_REQUIRE_SANDBOX_TESTS=1`; see [execution-acceptance.md](docs/en/development/execution-acceptance.md). A skipped suite or a policy-generation check does not establish isolation.
+- Run required native acceptance on real Linux, macOS, and native Windows hosts with `VIRGO_REQUIRE_SANDBOX_TESTS=1`. Linux covers the shared WSL2 backend. A separate WSL2 host check is optional. See [execution-acceptance.md](docs/en/development/execution-acceptance.md). A skipped suite or a policy-generation check does not establish isolation.
 - Preserve startup acknowledgement, cancellation, process-tree cleanup, and fail-closed behavior when changing execution. Never replay a possibly started payload automatically.
 - When retiring tests during a breaking refactor, explicitly list every deleted test and its replacement coverage in the commit message and PR description.
 
@@ -24,7 +24,7 @@ Virgo's sandbox is a **guardrail, not a fortress**: it bounds occasional mistake
 
 1. **What mistake does this prevent?** Can you give a concrete example of an accidental error a benign model would realistically make? If a check only matters against deliberate evasion, it is out of scope (R1).
 2. **Where does it sit on the risk hierarchy?** Prioritize (1) irreversible/remote mutations (force push, deploy, cloud/DB delete, `curl | sh`), (2) credential leaks, (3) control metadata & shell config rewrites (e.g. `.virgo`, `~/.zshrc`; workspace `.git` and `AGENTS.md` stay writable in Workspace-Edit), (4) writes outside the workspace, (5) reads outside the workspace (R2).
-3. **Does it cause false positives or measurable slowdown?** Verify cold start (`<= 5s` across Tier 1 platforms: Linux, macOS, WSL2, and native Windows) and O(1) per-tool-call overhead against realistic repository sizes; excessive friction pushes users to No-Limit (R3).
+3. **Does it cause false positives or measurable slowdown?** Verify cold start (`<= 5s` on Linux, macOS, and native Windows) and O(1) per-tool-call overhead against realistic repository sizes; excessive friction pushes users to No-Limit (R3).
 4. **Does it add OS sandboxing around Virgo's own code or trusted user integrations?** Only Shell and model-spawned arbitrary commands belong in the OS sandbox; Broker file tools enforce `PermissionPolicy` directly, and extensions/hooks/MCP servers run on Host with trust-at-install/config-fingerprint approvals (R4).
 5. **Can untrusted project configuration execute code or override/clear user settings?** Project hooks, `mcpServers`, `.virgo/mcp.json`, extensions, and `providers` require explicit user trust and must never clear or hijack user-level settings (R5).
 6. **Is failure visible, actionable, and free of automatic replay?** Unavailable guardrails must fail closed with clear guidance or an explicit one-shot user choice, never silently fall back to Host or replay a possibly started command (R6).

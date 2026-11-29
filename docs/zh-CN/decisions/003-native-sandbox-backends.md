@@ -25,7 +25,7 @@ Virgo 在四个**一级支持**平台上均选用最简可靠的原生机制，�
   - Linux `bubblewrap` 隔离 `/run`（D-Bus、systemd、`$XDG_RUNTIME_DIR` 会话服务与 `/run/docker.sock` 等不可达）；macOS Seatbelt 默认拒绝宿主机 Mach/XPC 服务（Spotlight `mdls`/`mdfind`、Keychain、剪贴板、`open` 等不可用）。这些后端边界通过 `<execution_boundary>` 如实告知模型，而不是为个别桌面工具开放宽泛宿主 IPC 或在热路径抓取系统日志。
   - Linux bind 挂载与 Windows NTFS/ReFS ACL 无法在可写工作区的 Shell 内阻止新建原本不存在的 `.virgo`（由 Broker 文件工具与不可信项目配置剥离兜底）。
   - macOS 下显式调用 `setsid()` 脱离进程组的后代进程不会被自动回收，与 POSIX Host 行为一致。
-- **真实主机验收为前提**：每个一级后端都必须在真实主机上以 `VIRGO_REQUIRE_SANDBOX_TESTS=1` 零跳过通过原生验收套件（见[原生执行与性能验收](../development/execution-acceptance.md)）。
+- **真实主机验收为前提**：Linux、macOS 和原生 Windows 必须在对应主机上以 `VIRGO_REQUIRE_SANDBOX_TESTS=1` 零跳过通过原生验收。WSL2 与 Linux 共用后端验收套件，单独运行 WSL2 验收为可选项，可用于验证具体宿主环境（见[原生执行与性能验收](../development/execution-acceptance.md)）。
 
 ## 相关文档
 

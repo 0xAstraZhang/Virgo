@@ -25,7 +25,7 @@ Virgo maintains four **Tier 1** environments using each platform's simplest reli
   - Linux `bubblewrap` isolates `/run` (making host D-Bus, systemd, `$XDG_RUNTIME_DIR` session services, and sockets such as `/run/docker.sock` unreachable); macOS Seatbelt denies host Mach/XPC services by default (blocking Spotlight `mdls`/`mdfind`, Keychain, pasteboard, `open`, etc.). Virgo states these backend limits honestly in `<execution_boundary>` rather than opening broad host IPC or scraping OS logs on the shell hot path.
   - Linux bind mounts and Windows NTFS/ReFS ACLs cannot deny creation of a previously absent `.virgo` inside a writable workspace from Shell (Broker file tools and untrusted project-config stripping still protect it).
   - macOS descendants that explicitly call `setsid()` escape process-group reaping, matching POSIX Host behavior.
-- **Real-host acceptance required**: Every Tier 1 backend must pass native acceptance suites with `VIRGO_REQUIRE_SANDBOX_TESTS=1` and zero skips (see [Native execution & performance acceptance](../development/execution-acceptance.md)).
+- **Real-host acceptance required**: Linux, macOS, and native Windows must pass with `VIRGO_REQUIRE_SANDBOX_TESTS=1` and zero skips. WSL2 shares the Linux backend suite. A separate WSL2 run is optional and supplies evidence about that host (see [Native execution & performance acceptance](../development/execution-acceptance.md)).
 
 ## Related
 

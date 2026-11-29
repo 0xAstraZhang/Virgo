@@ -2,7 +2,7 @@
 
 [Documentation](../README.md) · [Project home](../../../README.md) · [简体中文](../../zh-CN/development/execution-acceptance.md)
 
-Install locked dependencies with `uv sync --locked --dev`. Each Tier 1 platform (Linux, macOS, native Windows, and Windows + WSL2) must execute its native isolation suite with zero failures, errors, or skips, and pass realistic-scale performance budgets for the same candidate commit.
+Install locked dependencies with `uv sync --locked --dev`. Linux, macOS, and native Windows must each execute its native isolation suite with zero failures, errors, or skips, and pass realistic-scale performance budgets for the same candidate commit.
 
 ## Native isolation suites
 
@@ -64,7 +64,7 @@ Record the OS build and account class (pure Standard User vs UAC-filtered unelev
 
 ### Windows + WSL2 (Ubuntu)
 
-Run the bundled acceptance script from a checkout inside the WSL2 Linux filesystem (not `/mnt/c`):
+Linux CI covers the shared `bubblewrap` backend. To verify a particular WSL2 installation, optionally run the bundled script from a checkout in its Linux filesystem.
 
 ```sh
 ./ci/wsl2_acceptance.sh
@@ -92,6 +92,6 @@ uv run --no-sync python ci/measure_permission_modes.py \
   --realistic-files 1000 --check-budgets --output budget.json
 ```
 
-Native process and network boundaries are enforced by the required native jobs in `pr-platform-comparison.yml`, the additional host/account coverage in `windows-sandbox.yml`, and `ci/wsl2_acceptance.sh`; `native-sandbox.yml` is available for manual Linux/macOS acceptance. When retiring tests during a refactor, declare every removed test and its replacement coverage in the commit message and PR description.
+Native process and network boundaries are enforced by the required native jobs in `pr-platform-comparison.yml` and the additional host/account coverage in `windows-sandbox.yml`. Manual checks are available through `native-sandbox.yml` for Linux/macOS and `ci/wsl2_acceptance.sh` for WSL2. When retiring tests during a refactor, declare every removed test and its replacement coverage in the commit message and PR description.
 
 See also: [Execution boundaries](../guides/sandbox.md) · [Native Windows sandbox](../guides/windows-sandbox.md) · [WSL2 setup](../guides/wsl2.md) · [Execution interface](execution-interface.md)
