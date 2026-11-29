@@ -13,16 +13,16 @@ explicit telemetry opt-in must not re-enable that unrelated CI startup path.
 """
 from __future__ import annotations
 
-import json
 import os
 import shutil
-import subprocess
-import sys
 import tempfile
 import textwrap
 from pathlib import Path
 
-RUNNER = Path(__file__).resolve().parents[1] / "compare_tests.py"
+if __package__:
+    from .cli import suite
+else:
+    from cli import suite
 
 
 def main():
@@ -96,12 +96,7 @@ def main():
         def run(name, expected):
             cache_path.unlink(missing_ok=True)
             output = root / "reports" / name
-            result = subprocess.run([
-                sys.executable, str(RUNNER), "run", "--project", str(project),
-                "--output", str(output), "--platform", "local", "--sha", name,
-            ], env=env, capture_output=True, text=True, timeout=120)
-            assert result.returncode == expected, result.stdout + result.stderr
-            report = json.loads((output / "results.json").read_text(encoding="utf-8"))
+            report = suite(project, output, name, expected=expected, env=env, timeout=120)
             assert report["exit_code"] == expected
             if cache_path.exists() and os.name != "nt":
                 assert not Path(cache_path.read_text(encoding="utf-8")).exists()

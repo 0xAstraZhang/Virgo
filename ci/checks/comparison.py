@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
-import subprocess
-import sys
 import tempfile
 from pathlib import Path
 
-RUNNER = Path(__file__).resolve().parents[1] / "compare_tests.py"
+if __package__:
+    from .cli import cli, suite
+else:
+    from cli import cli, suite
 
 
 def main():
@@ -17,26 +18,19 @@ def main():
         project = root / "head"
         project.mkdir()
 
-        def run(source, *, extra=None, extra_name="test_other.py"):
+        def run(source, *, expected=0, extra=None, extra_name="test_other.py"):
             (project / "test_cases.py").write_text(source, encoding="utf-8")
             for name in ("test_other.py", "other_test.py"):
                 (project / name).unlink(missing_ok=True)
             if extra is not None:
                 (project / extra_name).write_text(extra, encoding="utf-8")
-            subprocess.run([
-                sys.executable, str(RUNNER), "run", "--project", str(project),
-                "--output", str(root / "reports" / "local"), "--platform", "local",
-                "--sha", "head",
-            ], check=False, stdout=subprocess.DEVNULL)
+            suite(project, root / "reports" / "local", "head", expected=expected)
 
         def summarize(expected, *options, reports_dir=None):
             for suffix in (".md", ".json"):
                 (root / "summary").with_suffix(suffix).unlink(missing_ok=True)
-            result = subprocess.run([
-                sys.executable, str(RUNNER), "summarize",
-                "--reports", str(reports_dir or (root / "reports")),
-                "--output", str(root / "summary"), "--platforms", "local", *options,
-            ], check=False, stdout=subprocess.DEVNULL)
+            result = cli("summarize", "--reports", reports_dir or root / "reports",
+                         "--output", root / "summary", "--platforms", "local", *options)
             assert (root / "summary.md").exists(), "Missing readable failure summary"
             assert result.returncode == expected, (root / "summary.md").read_text()
             return json.loads((root / "summary.json").read_text())["platforms"].get("local", {})
@@ -48,7 +42,7 @@ def main():
         assert report["counts"] == {"passed": 1}
 
         # Failing test fails the gate and is reported by classname::name.
-        run("def test_ok(): pass\ndef test_failure(): assert False\n")
+        run("def test_ok(): pass\ndef test_failure(): assert False\n", expected=1)
         report = summarize(1)
         assert report["failures"] == ["test_cases::test_failure"]
 
@@ -73,7 +67,7 @@ def main():
         assert report["counts"] == {"passed": 1, "skipped": 1}
 
         # Collection failure and missing reports both fail the gate.
-        run("raise RuntimeError('collection failed')\n")
+        run("raise RuntimeError('collection failed')\n", expected=2)
         assert summarize(1)["problems"]
         report_path = root / "reports" / "local" / "results.json"
         report_path.unlink()

@@ -1,11 +1,11 @@
 """CLI acceptance: partition loss/duplicates, swallowed failures, collection errors, diagnostics."""
-import json
-import subprocess
-import sys
 import tempfile
 from pathlib import Path
 
-RUNNER = Path(__file__).resolve().parents[1] / "compare_tests.py"
+if __package__:
+    from .cli import suite as run_suite
+else:
+    from cli import suite as run_suite
 
 
 def main():
@@ -19,13 +19,7 @@ def main():
 
         def run(mode, expected, *, suite="all", paths=()):
             output = root / mode
-            result = subprocess.run([
-                sys.executable, str(RUNNER), "run", "--project", str(root),
-                "--output", str(output), "--platform", "local", "--sha", "test",
-                "--execution", mode, "--suite", suite, *paths,
-            ], capture_output=True, text=True)
-            assert result.returncode == expected, result.stdout + result.stderr
-            return json.loads((output / "results.json").read_text())
+            return run_suite(root, output, "test", "--execution", mode, "--suite", suite, *paths, expected=expected)
 
         before = run("serial", 0)
         after = run("parallel", 0)

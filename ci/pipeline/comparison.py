@@ -99,45 +99,42 @@ def summarize(args):
         "| Platform | Passed | Failed | Errors | Skipped | Seconds |",
         "| --- | ---: | ---: | ---: | ---: | ---: |",
     ]
-    for operating_system in ([] if skipped else args.platforms):
-        report = reports.get(operating_system)
-        if report:
-            counts = report["counts"]
-            values = [counts.get(s, 0) for s in ("passed", "failed", "error", "skipped")]
-            markdown.append(f"| {operating_system} | " + " | ".join(map(str, values)) + f" | {report['duration']} |")
-        else:
-            markdown.append(f"| {operating_system} | missing | — | — | — | — |")
-
     failed = bool(problems)
+    sections = []
     for operating_system in ([] if skipped else args.platforms):
         report = reports.get(operating_system)
         result = {"failures": [], "problems": list(report_problems[operating_system])}
         combined["platforms"][operating_system] = result
-        if not report:
-            result["problems"].append("Missing test report")
-        else:
+        if report:
+            counts = report["counts"]
+            values = [counts.get(key, 0) for key in ("passed", "failed", "error", "skipped")]
+            markdown.append(f"| {operating_system} | " + " | ".join(map(str, values)) + f" | {report['duration']} |")
+            result["counts"] = counts
+            result["collection_skips"] = report["collection_skips"]
+            result["failures"] = sorted(name for name, case in report["tests"].items() if case["status"] in BAD)
             result["problems"].extend(report["problems"])
             if target and report["sha"] != target["head_sha"]:
                 result["problems"].append("Tested SHA does not match resolved target")
-            result["failures"] = sorted(name for name, case in report["tests"].items() if case["status"] in BAD)
-            result["counts"] = report["counts"]
-            result["collection_skips"] = report["collection_skips"]
+        else:
+            markdown.append(f"| {operating_system} | missing | — | — | — | — |")
+            result["problems"].append("Missing test report")
         result["problems"].sort()
         failed |= bool(result["problems"] or result["failures"])
-        markdown += ["", f"## {operating_system}", ""]
+        sections += ["", f"## {operating_system}", ""]
         for key, title in (
             ("problems", "Incomplete or ambiguous results"),
             ("failures", "Failed tests"),
         ):
-            markdown += [f"### {title}: {len(result[key])}", ""]
-            markdown += [f"- `{name}`" for name in result[key]] or ["None."]
-            markdown.append("")
+            sections += [f"### {title}: {len(result[key])}", ""]
+            sections += [f"- `{name}`" for name in result[key]] or ["None."]
+            sections.append("")
         if report:
-            markdown += [
+            sections += [
                 f"Module-level collection skips: {', '.join(report['collection_skips']) or 'none'}",
                 "",
             ]
 
+    markdown.extend(sections)
     combined["needs_attention"] = failed
     if problems:
         markdown += ["## Workflow / report problems", "", *(f"- {problem}" for problem in problems), ""]
