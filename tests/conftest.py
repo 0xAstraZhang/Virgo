@@ -173,7 +173,7 @@ def trash(tmp_path, monkeypatch):
         source.rename(destination)
         moved.append((source, destination))
 
-    monkeypatch.setattr("virgo.harness.store.send2trash", move)
+    monkeypatch.setattr("send2trash.send2trash", move)
     return moved
 
 

@@ -58,6 +58,8 @@ def test_offline_session_runs_without_loading_http_transport(project):
 
         session = AgentSession(model="faux/offline", session=None, refresh_models=False)
         try:
+            assert "virgo.ai.providers._http" not in sys.modules
+            assert "send2trash" not in sys.modules
             session.prompt("hello")
             assert session.main.messages[-1].text() == "(faux) You said: hello"
             assert "httpx" not in sys.modules

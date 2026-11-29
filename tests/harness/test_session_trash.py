@@ -65,7 +65,7 @@ def test_trash_failure_keeps_active_session_and_all_cached_stores(make_session, 
     def fail(_path):
         raise PermissionError("Trash is unavailable")
 
-    monkeypatch.setattr("virgo.harness.store.send2trash", fail)
+    monkeypatch.setattr("send2trash.send2trash", fail)
     with pytest.raises(PermissionError, match="Trash is unavailable"):
         session.trash_session(path)
 

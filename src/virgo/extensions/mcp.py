@@ -24,7 +24,6 @@ exposed dynamically whenever servers are configured.
 
 from __future__ import annotations
 
-import asyncio
 import fnmatch
 import hashlib
 import json
@@ -46,7 +45,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, unquote_plus, urlsplit
 
-from virgo import __version__, diagnostics
+import virgo
+from virgo import diagnostics
 from virgo.agent import AgentTool, ToolResult
 from virgo.ai.types import ImageContent, TextContent
 from virgo.ai.validate import valid_schema
@@ -455,6 +455,8 @@ class _StdioTransport:
     @asynccontextmanager
     async def _streams(self, disconnected):
         """Bounded newline JSON-RPC framing bridged over SandboxExecutor pipes."""
+        import asyncio
+
         sdk = _sdk()
         received, read = sdk.anyio.create_memory_object_stream(0)
         write, outgoing = sdk.anyio.create_memory_object_stream(0)
@@ -621,6 +623,8 @@ class _Connection:
         self._stop = None
 
     def _run(self):
+        import asyncio
+
         try:
             with asyncio.Runner(loop_factory=asyncio.new_event_loop) as runner:
                 runner.run(self._serve())
@@ -636,6 +640,8 @@ class _Connection:
                 self._owner.cancel()
 
     async def _serve(self) -> None:
+        import asyncio
+
         try:
             self._loop = asyncio.get_running_loop()
             self._owner = asyncio.current_task()
@@ -643,12 +649,13 @@ class _Connection:
             if self._cancelled():
                 return
             sdk = _sdk()
+            client_info = sdk.implementation(name="virgo", version=virgo.__version__)
             if self._stdio:
                 transport = self._stdio.open(self.name, self._cancel, self._disconnected)
             else:
                 transport = _url_transport(self.config, self._secrets, self._disconnected)
             async with transport as session_args:
-                session = sdk.client_session(**session_args, client_info=sdk.implementation(name="virgo", version=__version__))
+                session = sdk.client_session(**session_args, client_info=client_info)
                 async with session:
                     await session.initialize()
                     self.tools = await self._list_tools(session)
@@ -765,6 +772,8 @@ class _Connection:
         )
 
     def call(self, tool: str, arguments: dict, signal) -> types.CallToolResult:
+        import asyncio
+
         if signal is not None and signal.is_set():
             raise MCPCallCancelled(f"{self.name}: cancelled {tool}")
         with self._lock:

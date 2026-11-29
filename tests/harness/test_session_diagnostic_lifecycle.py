@@ -41,7 +41,7 @@ def test_failed_trash_keeps_owner_without_registering_unactivated_replacement(ma
     def fail(_path):
         raise PermissionError("trash unavailable")
 
-    monkeypatch.setattr("virgo.harness.store.send2trash", fail)
+    monkeypatch.setattr("send2trash.send2trash", fail)
     with pytest.raises(PermissionError, match="trash unavailable"):
         session.trash_session(owner.path)
 

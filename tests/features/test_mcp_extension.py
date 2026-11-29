@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import queue
@@ -931,7 +932,7 @@ def test_mcp_transport_config_fails_before_allocation(entry, field, project, mon
 
     monkeypatch.setattr(os, "pipe", unexpected)
     monkeypatch.setattr(threading.Thread, "start", unexpected)
-    monkeypatch.setattr(mcp_ext.asyncio, "new_event_loop", unexpected)
+    monkeypatch.setattr(asyncio, "new_event_loop", unexpected)
     with pytest.raises(mcp_ext.MCPConnectionError, match=field):
         mcp_ext._Connection("invalid", entry, ctx)
 
@@ -968,20 +969,20 @@ def test_mcp_url_session_lifecycle(mcp_peer, transport, make_session, monkeypatc
     if transport == "streamable-http":
         del config["type"]
     pending = []
-    new_loop = mcp_ext.asyncio.new_event_loop
+    new_loop = asyncio.new_event_loop
 
     def tracked_loop():
         loop = new_loop()
         close = loop.close
 
         def tracked_close():
-            pending.extend(mcp_ext.asyncio.all_tasks(loop))
+            pending.extend(asyncio.all_tasks(loop))
             close()
 
         loop.close = tracked_close
         return loop
 
-    monkeypatch.setattr(mcp_ext.asyncio, "new_event_loop", tracked_loop)
+    monkeypatch.setattr(asyncio, "new_event_loop", tracked_loop)
     session = make_session(settings={"mcpServers": {"remote": config}})
     tool = _remote_tool(session)
     result = tool.execute({}, ToolContext("c", session.cwd, threading.Event()))

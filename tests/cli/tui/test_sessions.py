@@ -394,7 +394,7 @@ async def test_ctrl_x_failure_preserves_current_session_and_selection(ui, make_s
     def fail(path):
         raise PermissionError("Trash unavailable")
 
-    monkeypatch.setattr("virgo.harness.store.send2trash", fail)
+    monkeypatch.setattr("send2trash.send2trash", fail)
     monkeypatch.setattr(app, "notify", lambda message, **kwargs: notices.append(message))
     async with app.run_test(size=(80, 24)) as pilot:
         await pilot.press("ctrl+r", "ctrl+x")

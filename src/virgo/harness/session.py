@@ -18,12 +18,12 @@ import uuid
 from collections import deque
 from pathlib import Path
 from stat import S_ISREG
+from typing import TYPE_CHECKING
 
 from .. import ai
 from ..agent import AgentTool, Block, ToolCallEvent, ToolContext, ToolResult
 from ..ai.auth import AuthStore
 from ..ai.models import base_url
-from ..ai.providers._http import AsyncSDKBridge
 from ..ai.types import (
     TextContent,
     Usage,
@@ -64,6 +64,9 @@ from .subagents import SubagentStore
 from .telemetry import record_call
 from .tool_registry import ToolRegistry
 from .ui import UI
+
+if TYPE_CHECKING:
+    from ..ai.providers._http import AsyncSDKBridge
 
 _DEFAULT_EFFORT = object()
 
@@ -1271,6 +1274,8 @@ class AgentSession:
     def io_bridge(self) -> AsyncSDKBridge:
         with self._lock:
             if self._io_bridge is None:
+                from ..ai.providers._http import AsyncSDKBridge
+
                 self._io_bridge = AsyncSDKBridge()
                 if self._shutdown_started:
                     self._io_bridge.close()

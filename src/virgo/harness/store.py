@@ -28,8 +28,6 @@ from functools import lru_cache
 from pathlib import Path
 from typing import BinaryIO
 
-from send2trash import send2trash
-
 from ..ai.types import (
     Message,
     message_from_dict,
@@ -520,6 +518,8 @@ class SessionStore:
             except FileNotFoundError:
                 pass  # A new, empty session may not have been written yet.
             else:
+                from send2trash import send2trash
+
                 _register_workspace(self.path.parent, self.cwd)
                 send2trash(str(self.path))
             self.path = None
