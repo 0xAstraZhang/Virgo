@@ -28,7 +28,7 @@ from ..i18n import tr
 from .activity import RunActivity
 from .bridge import FullscreenUI, InputRequest
 from .choices import ChoiceList, CommandChoice, MarkedChoiceList, PromptPanel
-from .controller import RunController
+from .controller import RunController, saved_workspace
 from .conversation import ConversationState
 from .dialogs import ApprovalPicker, SessionPicker
 from .editor import ChatEditor, InputHistory
@@ -492,12 +492,9 @@ class VirgoApp(SelectionCopyMixin, App[int]):
             def construct() -> AgentSession | None:
                 cwd = previous.cwd
                 if path != "new":
-                    store = SessionStore.load(path)
-                    cwd = store.cwd
-                    if not cwd.is_dir():
-                        previous.ui.warn(tr(previous, "ui.session.missing_workspace", path=cwd))
+                    cwd = saved_workspace(path, previous)
+                    if cwd is None:
                         return None
-                    store.build_context()
                 storage = None if path == "new" and previous.store.path is None else path
                 return AgentSession(cwd, ui=ui, session=storage, **previous.clone_options(cwd))
 

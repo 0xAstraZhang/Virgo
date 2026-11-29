@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+from unittest.mock import Mock
 
 import pytest
 from textual.widgets import OptionList
@@ -29,13 +30,23 @@ def saved_session(cwd):
     return store.path
 
 
-def test_switch_workspace_reloads_configuration_tools_and_services(ui, make_session, tmp_path):
+def test_switch_workspace_reloads_configuration_tools_and_services(ui, make_session, tmp_path, monkeypatch):
     target = tmp_path / "another-project"
     path = saved_session(target)
     (target / "AGENTS.md").write_text("Use the other workspace's instructions.")
     (target / ".virgo").mkdir()
     (target / ".virgo" / "settings.json").write_text(json.dumps({"effort": "high"}))
     previous = make_session(faux.reply("continued"), ui=ui, persist=True, extensions=False)
+    # The picker has validated this journal. Another writer may append after selection.
+    assert SessionStore.list(path.parent)[0]["path"] == path
+    writer = SessionStore.load(path)
+    clone_options = previous.clone_options
+
+    def append_between_selection_and_resume(cwd):
+        writer.append_message(UserMessage("concurrent update"))
+        return clone_options(cwd)
+
+    monkeypatch.setattr(previous, "clone_options", append_between_selection_and_resume)
     original_context = previous.main.execution_context
     controller = RunController(previous, ui)
     controller.start()
@@ -51,7 +62,7 @@ def test_switch_workspace_reloads_configuration_tools_and_services(ui, make_sess
         assert current.approval_policy == "ask"
         assert current.main.execution_context is not original_context
         assert [m.text() for m in current.main.messages if isinstance(m, UserMessage)] == [
-            "saved question", "continue here"
+            "saved question", "concurrent update", "continue here"
         ]
         assert current.main.agent.last_text == "continued"
         changed = next(i for i, event in enumerate(updates) if event.kind == "session_changed")
@@ -102,12 +113,19 @@ def test_missing_workspace_warns_without_activating_or_sending_initial(ui, make_
     assert controller.can_switch and not controller.busy
 
 
-@pytest.mark.parametrize("failure", ["missing-file", "invalid-settings"])
-def test_invalid_target_retains_previous_session_and_does_not_send_initial(start_controller, tmp_path, failure):
+@pytest.mark.parametrize("failure", ["missing-file", "invalid-settings", "corrupt-history"])
+def test_invalid_target_retains_previous_session_and_does_not_send_initial(start_controller, tmp_path, monkeypatch, failure):
     target = tmp_path / "target"
     path = saved_session(target)
+    candidate = Mock(wraps=controller_module.AgentSession)
+    monkeypatch.setattr(controller_module, "AgentSession", candidate)
     if failure == "missing-file":
         path.unlink()
+    elif failure == "corrupt-history":
+        # A valid picker row cannot vouch for different bytes at selection time.
+        assert SessionStore.list(path.parent)[0]["path"] == path
+        writer = SessionStore.load(path)
+        writer.append("compaction", mode="summary", summary={})
     else:
         (target / ".virgo").mkdir()
         (target / ".virgo" / "settings.json").write_text("{")
@@ -117,6 +135,8 @@ def test_invalid_target_retains_previous_session_and_does_not_send_initial(start
     assert controller.session is previous and not previous._shutdown_started
     assert not faux.CALLS["test"]
     assert any(event.kind == "print" and event.payload[1] == "error" for event in updates)
+    if failure in ("missing-file", "corrupt-history"):
+        candidate.assert_not_called()
 
 
 @pytest.mark.parametrize("pause_stage", ["construction", "old-shutdown"])

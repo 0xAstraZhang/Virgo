@@ -261,19 +261,8 @@ def _catalog_row(path: Path) -> _CatalogRow:
 
 
 def _session_info(path: Path) -> dict | None:
-    """Reuse validated metadata for identical bytes, under the regular session read lock."""
     try:
-        with _locked_file(path, "rb") as handle:
-            stat = os.fstat(handle.fileno())
-            # Session bytes may change even when size and modification time are preserved.
-            digest = hashlib.file_digest(handle, "sha256").digest()
-            version = (digest, stat.st_mtime_ns, getattr(stat, "st_birthtime", None), _local_zone())
-            row = _catalog_row(path.absolute())
-            cached = row.cached
-            if cached is None or cached[0] != version:
-                handle.seek(0)
-                cached = row.cached = (version, SessionStore._read(path, handle)._catalog_item())
-            return {**cached[1], "path": path}
+        return SessionStore.catalog_item(path)
     except (OSError, ValueError):
         return None
 
@@ -398,6 +387,21 @@ class SessionStore:
             except OSError as error:
                 raise _invalid_session(path, line, f"could not repair the trailing record: {error}") from error
         return store, tail
+
+    @classmethod
+    def catalog_item(cls, path: Path) -> dict:
+        """Return validated catalog metadata or raise when the selected journal cannot be read."""
+        with _locked_file(path, "rb") as handle:
+            stat = os.fstat(handle.fileno())
+            # Session bytes may change even when size and modification time are preserved.
+            digest = hashlib.file_digest(handle, "sha256").digest()
+            version = (digest, stat.st_mtime_ns, getattr(stat, "st_birthtime", None), _local_zone())
+            row = _catalog_row(path.absolute())
+            cached = row.cached
+            if cached is None or cached[0] != version:
+                handle.seek(0)
+                cached = row.cached = (version, cls._read(path, handle)._catalog_item())
+            return {**cached[1], "path": path}
 
     @staticmethod
     def list(sessions_dir: Path) -> list[dict]:
