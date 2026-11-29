@@ -18,6 +18,7 @@ from ..file_access import IGNORE_DIRS, MAX_WALK_FILES, resolve_read_path, resolv
 from .output import MAX_BYTES, MAX_LINES
 
 BOM = "\ufeff"
+MAX_GREP_FILE_BYTES = 5 * 1024 * 1024
 MAX_EDIT_BYTES = 20 * 1024 * 1024
 IMAGE_TYPES = {
     ".png": "image/png",
@@ -498,7 +499,7 @@ GLOB = AgentTool(
     name="glob",
     label="Glob",
     description="Find files by glob pattern (e.g. '**/*.py', 'src/**/test_*.ts'), newest first. "
-    "Respects .gitignore and skips .git, node_modules, virtualenvs and caches unless include_ignored is true.",
+    "Returns up to 200 paths. Respects .gitignore by default and always skips .git.",
     parameters={
         "type": "object",
         "properties": {
@@ -550,14 +551,16 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
     out: list[str] = []
     matches = 0
     file_hits = 0
+    skipped_large = 0
     for f in files:
         if gl:
             rel = f.relative_to(base).as_posix() if base_is_dir else f.name
             if not glob_match(rel, gl):
                 continue
         try:
-            raw = access.read_bytes(f, max_bytes=5 * 1024 * 1024)
-            if raw is None or len(raw) > 5 * 1024 * 1024:
+            raw = access.read_bytes(f, max_bytes=MAX_GREP_FILE_BYTES)
+            if raw is None or len(raw) > MAX_GREP_FILE_BYTES:
+                skipped_large += 1
                 continue
         except FileAccessDenied:
             raise
@@ -599,24 +602,27 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
         if matches > limit:
             break
     if not out:
-        return ToolResult.text(ctx.t("tools.fs.no_matches"))
+        out.append(ctx.t("tools.fs.no_matches"))
     if mode in {"files", "count"}:
         if file_hits > limit:
             out.append(ctx.t("tools.fs.file_limit", limit=limit))
         details = {"files": min(file_hits, limit), "mode": mode}
         if mode == "count":
             details["matches"] = matches
-        return ToolResult.text("\n".join(out), details=details)
-    if matches > limit:
-        out.append(ctx.t("tools.fs.match_limit", limit=limit))
-    return ToolResult.text("\n".join(out), details={"matches": min(matches, limit), "mode": "content"})
+    else:
+        if matches > limit:
+            out.append(ctx.t("tools.fs.match_limit", limit=limit))
+        details = {"matches": min(matches, limit), "mode": "content"}
+    if skipped_large:
+        out.append(ctx.t("tools.fs.grep_skipped_large", count=skipped_large, mib=MAX_GREP_FILE_BYTES // (1024 * 1024)))
+    return ToolResult.text("\n".join(out), details=details)
 
 
 GREP = AgentTool(
     name="grep",
     label="Grep",
     description="Search file contents with a Python regular expression (or literal string when fixed_strings=true). "
-    "Respects .gitignore by default. Output depends on mode: 'content' ('path:line:text', default), "
+    "Skips binary files and files over 5 MiB. Directory searches respect .gitignore by default. Output depends on mode: 'content' ('path:line:text', default), "
     "'files' (matching paths), or 'count' ('path:count').",
     parameters={
         "type": "object",

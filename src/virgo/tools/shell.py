@@ -14,7 +14,7 @@ from ..agent.types import AgentTool, ToolResult
 from ..execution_types import ExecutionCancelled, ExecutionFailed, ExecutionUnavailable
 from ..i18n import Translator
 from . import bash as _bash
-from .output import MAX_BYTES, MAX_LINES
+from .output import MAX_LINES
 from .shell_env import (
     SHELL_TOOLS,
     SUPPORTED,
@@ -543,11 +543,12 @@ def make_shell_tool(shell: Shell, jobs=None, *, execution=None, on_unavailable=N
                 ctx.t("tools.shell.job_started", id=job.id, kind=shell.kind, version=shell.version),
                 details={"job_id": job.id, "boundary": dict(job.boundary or {})},
             )
+        preview_bytes = args.get("preview_kib", _bash.DEFAULT_PREVIEW_KIB) * 1024
         out, code, status = _bash.run_command(
-            args["command"], ctx.cwd, timeout, ctx.signal, interpreter=shell,
+            args["command"], ctx.cwd, timeout, ctx.signal, interpreter=shell, preview_bytes=preview_bytes,
             **({"execution_context": policy} if policy is not None else {}),
         )
-        result = _bash.format_output(out, code, status, ctx.cwd, timeout, prefix=shell.tool_name, t=ctx.t)
+        result = _bash.format_output(out, code, status, ctx.cwd, timeout, preview_bytes=preview_bytes, t=ctx.t)
         result.details.update(shell=shell.kind, executable=shell.executable, version=shell.version)
         if out.boundary is not None:
             result.details["boundary"] = dict(out.boundary)
@@ -581,7 +582,7 @@ def make_shell_tool(shell: Shell, jobs=None, *, execution=None, on_unavailable=N
             "environment": shell.environment(t),
             "errors": t(error_key),
             "max_lines": MAX_LINES,
-            "max_kb": MAX_BYTES // 1024,
+            "max_kb": _bash.DEFAULT_PREVIEW_KIB,
             "background": t("tools.shell.background") if jobs is not None else "",
         }
 

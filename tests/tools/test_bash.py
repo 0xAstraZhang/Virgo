@@ -30,12 +30,10 @@ from tests.support.http import serve
 
 @pytest.mark.parametrize("kind", ["bash", "zsh", "powershell"])
 @pytest.mark.parametrize(("language", "guidance"), [
-    ("en", ("When available, prefer", "read, write, edit, glob, grep",
-            "over shell commands or inline scripts", "reading, searching, or editing files")),
-    ("zh_CN", ("优先使用可用的专用文件工具", "read、write、edit、glob、grep",
-               "避免为此运行 Shell 命令或内联脚本", "读取、搜索或编辑文件")),
+    ("en", ("pipelines", "scripts", "fresh non-interactive process", "output_id", "read_output")),
+    ("zh_CN", ("管道", "脚本", "新的非交互进程", "output_id", "read_output")),
 ])
-def test_shell_description_prefers_available_file_tools(kind, language, guidance):
+def test_shell_description_exposes_capabilities_and_result_boundary(kind, language, guidance):
     tool = make_shell_tool(Shell(kind, kind, ""))
     description = tool.spec(Translator(language)).description
     if language == "en":

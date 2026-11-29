@@ -10,6 +10,7 @@ from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..ai.types import TextContent
 from ..i18n import Translator
 from ..output_store import OutputRecord, private_output_store
 
@@ -295,8 +296,7 @@ def _search_output(
     if truncated:
         next_line = max(start_line, stop_line + 1)
         notice = ctx.t("tools.read_output.search_more", count=matches, line=stop_line, next_line=next_line)
-        if out_bytes + 1 + len(_encode(notice)) <= byte_limit:
-            out.append(notice)
+        out.append(notice)
     else:
         next_line = None
     return ToolResult.text(
@@ -625,28 +625,25 @@ def make_read_output_tool(resolve_context):
                     ctx=context,
                 )
 
-            if tail:
-                data, total, start = access.outputs.read(record, limit=byte_limit, tail=True, align_utf8=True)
-                return ToolResult.text(
-                    data.decode("utf-8", errors="replace"),
-                    details={
-                        "output_id": record.id,
-                        "offset": start,
-                        "next_offset": None,
-                        "total_bytes": total,
-                        "tail": True,
-                    },
-                )
-
             offset = 0 if raw_offset is None else int(raw_offset)
-            data, total, start = access.outputs.read(record, offset=offset, limit=byte_limit, align_utf8=True)
+            data, total, start = access.outputs.read(
+                record, offset=offset, limit=byte_limit, tail=tail, align_utf8=True
+            )
         except (FileAccessDenied, OSError, ValueError, TypeError) as error:
             return ToolResult.error(str(error))
         end = start + len(data)
-        return ToolResult.text(data.decode("utf-8", errors="replace"), details={
-            "output_id": record.id, "offset": start, "next_offset": end if end < total else None,
-            "total_bytes": total,
-        })
+        next_offset = end if end < total else None
+        details = {"output_id": record.id, "offset": start, "next_offset": next_offset, "total_bytes": total}
+        if tail:
+            details["tail"] = True
+        result = ToolResult.text(data.decode("utf-8", errors="replace"), details=details)
+        if start or next_offset is not None:
+            cursor = "null" if next_offset is None else str(next_offset)
+            result.content.insert(0, TextContent(
+                f"[read_output output_id={record.id} offset={start} end_offset={end} "
+                f"total_bytes={total} next_offset={cursor}]"
+            ))
+        return result
 
     return AgentTool(
         name="read_output",
@@ -654,9 +651,10 @@ def make_read_output_tool(resolve_context):
         execution_scope="broker",
         side_effect="read",
         description=(
-            "Inspect a private command/tool output by output_id. Supports pattern search (pattern, "
-            "fixed_strings, ignore_case, context, max_matches), tail reading (tail=true, optionally with "
-            "line_limit), 1-based line paging (line_offset, line_limit), or 0-based byte paging (offset, limit)."
+            "Inspect a saved output_id from this session. Byte pages use offset (0-based) and limit. "
+            "A partial byte page starts with its actual range [offset, end_offset), total_bytes and "
+            "next_offset (null at EOF). Line pages use line_offset (1-based) and line_limit. "
+            "tail=true returns the last bytes or lines. pattern searches lines and accepts line_offset and max_matches."
         ),
         parameters={
             "type": "object",
@@ -674,7 +672,7 @@ def make_read_output_tool(resolve_context):
                     "type": "integer",
                     "minimum": 1,
                     "maximum": MAX_BYTES,
-                    "description": "Maximum number of bytes to read.",
+                    "description": "Byte budget for the body (default 50 KiB). A page can complete one UTF-8 character beyond a tiny limit.",
                 },
                 "tail": {
                     "type": "boolean",

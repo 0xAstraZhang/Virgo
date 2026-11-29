@@ -141,7 +141,7 @@ def test_web_guidance_injected_for_client_and_hosted_tools_and_omitted_when_off(
     assert not ctx_ds.web_tools
     assert {"web_search", "web_fetch"} <= {t.name for t in ctx_ds.tools}
     assert GUIDANCE in ctx_ds.system
-    assert "Prefer available web tools over shell commands" in ctx_ds.system
+    assert "source URLs and snippets" in ctx_ds.system
 
     # Only web_fetch enabled (client-side)
     s_fetch = make_session(settings={"search": {"mode": "off"}})

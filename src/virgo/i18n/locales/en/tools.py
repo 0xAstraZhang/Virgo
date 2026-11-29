@@ -83,6 +83,7 @@ MESSAGES = {
     "tools.fs.file_limit": "... stopped after {limit} files; refine the pattern or raise limit",
     "tools.fs.file_missing": "File not found: {path}",
     "tools.fs.image": "Image: {name}",
+    "tools.fs.grep_skipped_large": "[Files skipped for size (over {mib} MiB): {count}]",
     "tools.fs.invalid_mode": "Invalid grep mode: {mode}. Use 'content', 'files', or 'count'.",
     "tools.fs.is_directory": "{path} is a directory. Use glob to list files.",
     "tools.fs.large_image": "Image is larger than 5MB.",
@@ -100,13 +101,13 @@ MESSAGES = {
     "tools.fs.replacements": "replacements",
     "tools.fs.written": "{verb} {path} ({size} bytes).",
     "tools.glob.description": "Find files by glob pattern (e.g. '**/*.py', 'src/**/test_*.ts'), newest first. "
-    "Respects .gitignore and skips .git, node_modules, virtualenvs and caches unless include_ignored is true.",
+    "Returns up to 200 paths. Respects .gitignore by default and always skips .git.",
     "tools.glob.label": "Glob",
     "tools.glob.parameters.properties.include_ignored.description": "Include files ignored by .gitignore and "
     "default skip directories (still skips .git)",
     "tools.glob.parameters.properties.path.description": "Directory to search",
     "tools.grep.description": "Search file contents with a Python regular expression (or literal string when "
-    "fixed_strings=true). Respects .gitignore by default. Output depends on mode: 'content' "
+    "fixed_strings=true). Skips binary files and files over 5 MiB. Directory searches respect .gitignore by default. Output depends on mode: 'content' "
     "('path:line:text', default), 'files' (matching paths), or 'count' ('path:count').",
     "tools.grep.label": "Grep",
     "tools.grep.parameters.properties.context.description": "Lines of context around matches",
@@ -166,10 +167,10 @@ MESSAGES = {
     "tools.read_output.conflict_offset": "Byte offset cannot be combined with tail, line_offset, or line_limit.",
     "tools.read_output.conflict_pattern": "pattern cannot be combined with offset, tail, or line_limit (use line_offset and max_matches instead).",
     "tools.read_output.conflict_tail": "tail cannot be combined with line_offset.",
-    "tools.read_output.description": "Inspect a private command/tool output by output_id. Supports pattern "
-    "search (pattern, fixed_strings, ignore_case, context, max_matches), tail reading (tail=true, "
-    "optionally with line_limit), 1-based line paging (line_offset, line_limit), or 0-based byte paging "
-    "(offset, limit).",
+    "tools.read_output.description": "Inspect a saved output_id from this session. Byte pages use offset (0-based) "
+    "and limit. A partial byte page starts with its actual range [offset, end_offset), total_bytes and "
+    "next_offset (null at EOF). Line pages use line_offset (1-based) and line_limit. "
+    "tail=true returns the last bytes or lines. pattern searches lines and accepts line_offset and max_matches.",
     "tools.read_output.empty_pattern": "pattern must be a nonempty string.",
     "tools.read_output.label": "Read output",
     "tools.read_output.lines_more": "\n[Showing lines {start}-{end}. More lines follow; use line_offset={next_line} to continue.]",
@@ -177,7 +178,7 @@ MESSAGES = {
     "tools.read_output.parameters.properties.context.description": "Lines of context before and after each match.",
     "tools.read_output.parameters.properties.fixed_strings.description": "Treat pattern as a literal string instead of a regular expression.",
     "tools.read_output.parameters.properties.ignore_case.description": "Perform case-insensitive pattern matching.",
-    "tools.read_output.parameters.properties.limit.description": "Maximum number of bytes to read.",
+    "tools.read_output.parameters.properties.limit.description": "Byte budget for the body (default 50 KiB). A page can complete one UTF-8 character beyond a tiny limit.",
     "tools.read_output.parameters.properties.line_limit.description": "Maximum number of lines to return.",
     "tools.read_output.parameters.properties.line_offset.description": "1-based line number to start reading or searching from.",
     "tools.read_output.parameters.properties.max_matches.description": "Maximum number of matches to return when searching with pattern (default 100).",
@@ -230,10 +231,8 @@ MESSAGES = {
     "tools.search.timeout": "Web search timed out. Try again later.",
     "tools.search.timeout_config": "search.timeout must be a positive number of seconds.",
     "tools.shell.background": " background=true returns a job ID before the command finishes.",
-    "tools.shell.description": "Run {syntax} code in the working directory. "
-    "When available, prefer the dedicated file tools (read, write, edit, glob, grep) "
-    "over shell commands or inline scripts for reading, searching, or editing files.\n{environment}\n"
-    "{errors} Output is limited to the last {max_lines} lines / {max_kb}KB; longer "
+    "tools.shell.description": "Run {syntax} commands, pipelines, scripts and project CLIs in the working directory.\n{environment}\n"
+    "{errors} Foreground output defaults to the last {max_lines} lines / {max_kb} KiB. Longer "
     "output is saved with an output_id for read_output.{background}",
     "tools.shell.environment": "Command tool: {tool}\n"
     "Shell: {kind} {version}\n"
@@ -255,6 +254,7 @@ MESSAGES = {
     "/shell.",
     "tools.shell.parameters.properties.background.description": "Run in the background; job_output/job_kill "
     "manage the job.",
+    "tools.shell.parameters.properties.preview_kib.description": "Foreground output preview size in KiB. Longer output is available through read_output.",
     "tools.shell.parameters.properties.timeout.description": "Seconds (default 300, max 3600)",
     "tools.shell.powershell_version": "PowerShell requires Windows PowerShell 5.1 or PowerShell 7+.",
     "tools.shell.probe_failed_details": "Shell unavailable: {executable} ({reason}; exit_code={code}; "
