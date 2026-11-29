@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from .. import ai
+from ..ai.auth_presets import DEEPSEEK_FLASH_ALIASES
 from ..ai.model_metadata import cache_path, clean_metadata, read_catalog, write_metadata
 from ..ai.models import base_url
 
@@ -51,7 +53,31 @@ class ModelRegistry:
         self._revisions: dict[str, int] = {}
         self.stop_event = threading.Event()
         self.refresh_done = threading.Event()
+        self.pending_catalogs: set[str] = set()
+        self._catalog_ready = threading.Condition(lock)
+        self._wait_generation = 0
         self._metadata_pending = False
+
+    def finish_startup_catalog(self, provider: str) -> None:
+        with self._catalog_ready:
+            self.pending_catalogs.discard(provider)
+            self._catalog_ready.notify_all()
+
+    def cancel_catalog_wait(self) -> None:
+        with self._catalog_ready:
+            self._wait_generation += 1
+            self._catalog_ready.notify_all()
+
+    def wait_for_catalog(self, current: Callable[[], ai.Model]) -> bool:
+        # A model switch or directory publication can occur while the lock is released.
+        with self._catalog_ready:
+            generation = self._wait_generation
+            self._catalog_ready.wait_for(lambda: (
+                current().provider not in self.pending_catalogs
+                or generation != self._wait_generation
+                or self.stop_event.is_set()
+            ))
+            return generation == self._wait_generation and not self.stop_event.is_set()
 
     def resolve(self, spec: str) -> ai.Model:
         with self._lock:
@@ -66,7 +92,11 @@ class ModelRegistry:
                 candidate.provider, {item.id: item.metadata for item in self.cached_catalog(candidate)}
             )
             self._metadata_paths[candidate.provider] = path
-        if metadata := self.discovered_models.get(candidate.spec):
+        metadata = self.discovered_models.get(candidate.spec, {})
+        if candidate.provider == "deepseek" and candidate.id in DEEPSEEK_FLASH_ALIASES:
+            canonical = self.discovered_models.get("deepseek/deepseek-flash", {})
+            metadata = {**canonical, **metadata}
+        if metadata:
             provider, model_id = candidate.provider, candidate.id
             config = providers.get(provider, {})
             models = config.get("models") or {}
@@ -110,13 +140,21 @@ class ModelRegistry:
     def remember_metadata(self, connection: ai.Model, models: list, *, diagnostic_store=None) -> None:
         with self._lock:
             path = cache_path(self._user_dir, connection)
-            self._catalogs[path] = list(models)
+            # Directories may return model IDs without both capacity fields.
+            # Carry forward known limits only for IDs still listed on this endpoint.
+            previous = {item.id: item.metadata for item in self.cached_catalog(connection)}
+            snapshot = []
+            for item in models:
+                capacity = {key: value for key, value in previous.get(item.id, {}).items()
+                            if key in ("context_window", "max_tokens")}
+                snapshot.append(replace(item, metadata={**capacity, **item.metadata}))
+            self._catalogs[path] = snapshot
             provider = connection.provider
             self._revisions[provider] = self._revisions.get(provider, 0) + 1
-            self._replace_metadata(provider, {item.id: item.metadata for item in models})
+            self._replace_metadata(provider, {item.id: item.metadata for item in snapshot})
             self._metadata_paths[provider] = path
             try:
-                write_metadata(path, models)
+                write_metadata(path, snapshot)
             except OSError as error:
                 self._on_save_error(error, path, diagnostic_store)
             self._metadata_pending = True

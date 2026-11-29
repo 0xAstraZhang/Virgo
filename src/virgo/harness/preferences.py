@@ -37,9 +37,13 @@ def _catalog_connections(session: PreferenceHost, providers: set[str]) -> Iterat
             continue
 
 
-def _connected_remote_models(session: PreferenceHost) -> list[Model]:
+def _connected_remote_models(session: PreferenceHost, *, current_only: bool = False) -> list[Model]:
     credentials = session.auth.all()
-    providers = set(BUILTIN_PROVIDERS) | set(session.settings.get("providers", {})) | set(credentials)
+    providers = {session.model.provider}
+    if not current_only:
+        providers.update(BUILTIN_PROVIDERS)
+        providers.update(session.settings.get("providers", {}))
+        providers.update(credentials)
     return [
         model for model in _catalog_connections(session, providers)
         if model.api != "faux" and _model_available(model, credentials)
@@ -87,8 +91,9 @@ def model_choices(session: PreferenceHost) -> tuple[ModelChoice, ...]:
 
 
 def start_model_refresh(session: PreferenceHost) -> None:
-    """One bounded, background lookup per connected provider at process startup."""
-    connections = _connected_remote_models(session)
+    """Start the selected directory first. Interactive pickers also discover other providers."""
+    connections = _connected_remote_models(session, current_only=not session.ui.prefetch_model_choices)
+    connections.sort(key=lambda connection: connection.provider != session.model.provider)
     if not connections:
         session.models.refresh_done.set()
         return
@@ -96,11 +101,13 @@ def start_model_refresh(session: PreferenceHost) -> None:
     owner = session.store
     stop_event = session.models.stop_event
 
+    session.models.pending_catalogs.update(connection.provider for connection in connections)
+
     def refresh(connection):
         with slots:
-            if stop_event.is_set():
-                return
             try:
+                if stop_event.is_set():
+                    return
                 revision = session.models.catalog_revision(connection.provider)
                 models = fetch_model_catalog(connection, stop_event)
                 _publish_catalog(session, connection, models, owner, revision=revision)
@@ -116,6 +123,8 @@ def start_model_refresh(session: PreferenceHost) -> None:
                     session.report_error(error, phase="catalog.refresh", store=owner,
                                          context={"provider": connection.provider, "api": connection.api}, notify=False)
                     session.ui.print(session.t("harness.models.refresh_failed", provider=provider_name(connection.provider)), "warn")
+            finally:
+                session.models.finish_startup_catalog(connection.provider)
 
     def run():
         try:

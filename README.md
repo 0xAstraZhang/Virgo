@@ -42,6 +42,8 @@ uv run virgo
 
 In Virgo, enter `/login` to connect a supported account or configure an API. API key login reads the server's model list. It keeps your current model for that provider if listed, then prefers the provider preset, then the first model returned. Use `/model` to switch. Only **API → Custom** asks for a model ID when the server reports that it does not support `/models` (HTTP 404, 405, or 501).
 
+Interactive and print mode (`-p`) query the selected provider’s model directory before the first inference request. Virgo uses the reported context window and defaults the output budget to the model’s maximum on APIs that accept an output limit. An explicit `maxTokens` request setting overrides that default. If the directory is unavailable or omits a capacity, Virgo uses the last known value for that endpoint and model, then its local model configuration.
+
 Once connected, try asking Virgo to explain the project.
 
 ```text

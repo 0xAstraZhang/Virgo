@@ -178,7 +178,7 @@ def build_params(model: Model, ctx: Context, opts: StreamOptions) -> dict:
     oauth = _is_oauth(model)
     params: dict = {
         "model": model.id,
-        "max_tokens": opts.max_tokens or min(model.max_tokens, 64_000),
+        "max_tokens": opts.max_tokens or model.max_tokens,
         "messages": convert_messages(ctx.messages),
         "cache_control": {"type": "ephemeral"},
     }

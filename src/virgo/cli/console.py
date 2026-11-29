@@ -427,6 +427,8 @@ class TerminalUI(UI):
 class PrintUI(UI):
     """`-p` mode: nothing interactive; messages go to stderr, the answer to stdout."""
 
+    prefetch_model_choices = False
+
     def __init__(self, json_mode: bool = False, *, run_id: str | None = None):
         self.json_mode = json_mode
         self.command_output = False

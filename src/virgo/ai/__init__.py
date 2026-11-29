@@ -177,9 +177,7 @@ def completion_request_metadata(model: Model, effort: str | None, limit: int | N
 def output_limit_metadata(model: Model, limit: int | None) -> dict:
     supported = model.api != "openai-codex"
     actual_limit = limit or model.max_tokens
-    if model.api == "anthropic" and limit is None:
-        actual_limit = min(model.max_tokens, 64_000)
-    elif model.api == "openai-responses":
+    if model.api == "openai-responses":
         actual_limit = max(16, actual_limit)
     return {
         "requested_max_tokens": limit,
