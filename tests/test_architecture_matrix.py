@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import ast
 from collections import defaultdict
-from graphlib import TopologicalSorter
 from pathlib import Path
 
 import pytest
@@ -127,11 +126,41 @@ def package_edges(runtime_edges):
     return {(src, dst) for src, dst in pairs if src != dst}
 
 
-def _check_acyclic(edges):
-    graph = TopologicalSorter()
-    for src, dst in sorted(edges):
-        graph.add(src, dst)
-    graph.prepare()  # CycleError includes the import path forming the cycle.
+def _postorder(root, graph, seen):
+    stack = [(root, False)]
+    while stack:
+        node, finished = stack.pop()
+        if finished:
+            yield node
+        elif node not in seen:
+            seen.add(node)
+            stack.append((node, True))
+            stack.extend((child, False) for child in graph.get(node, ()))
+
+
+def _check_acyclic(edges, subject):
+    # Kosaraju's two traversals group every mutually reachable module.
+    forward, reverse = defaultdict(list), defaultdict(list)
+    for src, dst in edges:
+        forward[src].append(dst)
+        reverse[dst].append(src)
+    seen = set()
+    order = [node for root in forward for node in _postorder(root, forward, seen)]
+    seen.clear()
+    groups = []
+    for root in reversed(order):
+        group = tuple(sorted(_postorder(root, reverse, seen)))
+        if len(group) > 1:
+            groups.append(group)
+    assert not groups, f"{subject} cycles detected: {sorted(groups)}"
+
+
+def test_cycle_diagnostic_lists_all_groups_and_excludes_acyclic_neighbors():
+    edges = {("a", "b"), ("b", "a"), ("b", "e"), ("e", "a"),
+             ("c", "d"), ("d", "c"), ("b", "c"), ("a", "leaf")}
+    with pytest.raises(AssertionError) as failure:
+        test_module_runtime_graph_is_acyclic(edges)
+    assert "Module runtime cycles detected: [('a', 'b', 'e'), ('c', 'd')]" in str(failure.value)
 
 
 def test_every_package_has_assigned_layer(modules) -> None:
@@ -140,15 +169,15 @@ def test_every_package_has_assigned_layer(modules) -> None:
 
 
 def test_package_runtime_graph_is_acyclic(package_edges) -> None:
-    _check_acyclic(package_edges)
+    _check_acyclic(package_edges, "Package runtime")
 
 
 def test_module_runtime_graph_is_acyclic(runtime_edges) -> None:
-    _check_acyclic(runtime_edges)
+    _check_acyclic(runtime_edges, "Module runtime")
 
 
 def test_module_all_imports_graph_is_acyclic(edges) -> None:
-    _check_acyclic(edges)
+    _check_acyclic(edges, "Module all-import (including TYPE_CHECKING)")
 
 
 def test_package_layer_hierarchy_is_lower_triangular(package_edges) -> None:
