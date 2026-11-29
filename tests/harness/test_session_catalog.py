@@ -42,6 +42,11 @@ def test_global_catalog_sorts_updates_and_keeps_workspace_creation_order(tmp_pat
     assert [row["path"] for row in updated_items] == [paths[2], paths[0], paths[1]]
     assert updated_items[0]["workspace_created_at"] == items[0]["workspace_created_at"]
 
+    # Rewriting a file in place can preserve both its size and its modification time.
+    paths[2].write_bytes(paths[2].read_bytes().replace(b"third task", b"newer task"))
+    os.utime(paths[2], (400, 400))
+    assert SessionStore.list_all(root)[0]["title"] == "newer task"
+
 
 def test_new_store_registers_workspace_before_first_message_and_keeps_marker(tmp_path):
     directory = tmp_path / "sessions" / "project"

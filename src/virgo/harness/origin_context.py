@@ -18,6 +18,10 @@ class BranchSource:
         self.preset_revision = 0
         self.lock = threading.RLock()
 
+    def capture(self) -> None:
+        with self.lock:
+            self.anchor = self.store.resolve_anchor(self.anchor)
+
     def entries(self) -> list[dict]:
         with self.lock:
             self.anchor, items = self.store.branch_entries(self.anchor)

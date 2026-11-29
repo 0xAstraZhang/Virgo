@@ -565,8 +565,6 @@ class AgentSession:
                 parent_limit = parent.agent.cfg.max_turns
                 if parent_limit is not None:
                     kwargs["max_turns"] = min(parent_limit, kwargs.get("max_turns") or parent_limit)
-            if origin_parent is not None:
-                origin_parent.root.entries()
             kwargs.setdefault("accounting_store", kwargs.get("store") if role == "main" else origin_parent.root)
             try:
                 runtime = Runtime(self, name, role, **kwargs)

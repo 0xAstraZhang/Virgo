@@ -12,6 +12,7 @@ grant summary for the native process, or for file tools when no native policy ap
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import math
 import os
@@ -23,6 +24,7 @@ from collections.abc import Callable, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import BinaryIO
 
@@ -94,8 +96,10 @@ def _entry_for_disk(entry: dict) -> dict:
     return {**entry, "message": message}
 
 
-def _now() -> str:
-    return time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime())
+@lru_cache(maxsize=1)
+def _local_timestamp(second: int, timezone: tuple[str, ...]) -> str:
+    # Local time conversion may consult the OS on every call. Records have second precision.
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(second))
 
 
 def _created_at(header: dict, fallback: float) -> float:
@@ -244,15 +248,30 @@ def _read_records(handle: BinaryIO, path: Path) -> tuple[list[dict], _Incomplete
     return records, None
 
 
+@dataclass
+class _CatalogRow:
+    cached: tuple[tuple, dict] | None = None
+
+
+@lru_cache(maxsize=256)
+def _catalog_row(path: Path) -> _CatalogRow:
+    return _CatalogRow()
+
+
 def _session_info(path: Path) -> dict | None:
-    """Read one catalog row, tolerating a corrupt or concurrently removed file."""
+    """Reuse validated metadata for identical bytes, under the regular session read lock."""
     try:
-        store = SessionStore.load(path)
-        title, count = _title_and_count(store.entries)
-        return {
-            "path": path, "id": store.id, "cwd": store.cwd, "mtime": store.updated_at,
-            "created_at": store.created_at, "title": title or "(empty)", "messages": count,
-        }
+        with _locked_file(path, "rb") as handle:
+            stat = os.fstat(handle.fileno())
+            # Session bytes may change even when size and modification time are preserved.
+            digest = hashlib.file_digest(handle, "sha256").digest()
+            version = (digest, stat.st_mtime_ns, getattr(stat, "st_birthtime", None), time.tzname, os.getenv("TZ"))
+            row = _catalog_row(path.absolute())
+            cached = row.cached
+            if cached is None or cached[0] != version:
+                handle.seek(0)
+                cached = row.cached = (version, SessionStore._read(path, handle)._catalog_item())
+            return {**cached[1], "path": path}
     except (OSError, ValueError):
         return None
 
@@ -394,22 +413,18 @@ class SessionStore:
         items = [item for directory in Path(sessions_root).glob("*/") for item in cls.list(directory)]
         return sorted(items, key=lambda item: (-item["mtime"], str(item["path"])))
 
+    def _catalog_item(self) -> dict:
+        title, count = _title_and_count(self.entries)
+        return {
+            "path": self.path, "id": self.id, "cwd": self.cwd, "mtime": self.updated_at,
+            "created_at": self.created_at, "title": title or "(empty)", "messages": count,
+        }
+
     def describe(self) -> dict:
         """Catalog row for the active store, including an unsaved new session."""
-        # A readable prefix can still omit unsaved entries. Its catalog must
-        # describe the preserved logical history once persistence has failed.
         item = _session_info(self.path) if self.path is not None and self.save_error is None else None
         if item is None:
-            title, count = _title_and_count(self.entries)
-            item = {
-                "path": self.path,
-                "id": self.id,
-                "cwd": self.cwd,
-                "mtime": self.updated_at,
-                "created_at": self.created_at,
-                "title": title or "(empty)",
-                "messages": count,
-            }
+            item = self._catalog_item()
         item["workspace_created_at"] = (
             _workspace_created_at(self.path.parent) if self.path is not None else self.created_at
         )
@@ -467,40 +482,29 @@ class SessionStore:
         with self._lock:
             return copy.deepcopy(self.branch())
 
-    def branch_entries(self, anchor: str | None) -> tuple[str | None, list[dict]]:
-        """Resolve an anchored branch snapshot under the store lock."""
+    def resolve_anchor(self, anchor: str | None) -> str | None:
+        """Follow active descendants of the anchor, stopping at a fork."""
         with self._lock:
-            current = self.branch()
-            if anchor is None or any(e["id"] == anchor for e in current):
-                return self.leaf, copy.deepcopy(current)
-            path, node = [], anchor
-            while node is not None:
-                entry = self.by_id.get(node)
-                if entry is None:
-                    break
-                path.append(entry)
-                node = entry.get("parent_id")
-            return anchor, copy.deepcopy(list(reversed(path)))
+            if anchor is None or anchor == self.leaf:
+                return self.leaf
+            return self.leaf if any(e["id"] == anchor for e in self._ancestors(self.leaf)) else anchor
+
+    def branch_entries(self, anchor: str | None) -> tuple[str | None, list[dict]]:
+        """Resolve and copy an anchored branch as one snapshot."""
+        with self._lock:
+            leaf = self.resolve_anchor(anchor)
+            return leaf, copy.deepcopy(self._branch(leaf))
 
     def append_on_branch(self, anchor: str | None, type: str, **data) -> tuple[str | None, dict]:
         """Append to an anchored branch even when another branch is active."""
         try:
             with self._lock:
-                resolved_anchor, _ = self.branch_entries(anchor)
-                active = self.leaf
-                detached = resolved_anchor != active
-                self.leaf = resolved_anchor
-                try:
-                    if detached:
-                        data["active_leaf"] = active
-                    entry = self._append_locked(type, **data)
-                finally:
-                    new_anchor = self.leaf
-                    if detached:
-                        self.leaf = active
-                return new_anchor, entry
-        finally:
+                parent = self.resolve_anchor(anchor)
+                entry = self._append_locked(parent, type, data)
+                return entry["id"], entry
+        except SessionSaveError:
             self.notify_save_failure()
+            raise
 
     def trash(self) -> None:
         """Move the saved file to the system trash and stop writing to its path."""
@@ -535,7 +539,6 @@ class SessionStore:
         if self._tail is not None:
             raise ValueError(f"Resume {self.path} before appending to its incomplete trailing record")
         line = json.dumps(_entry_for_disk(obj), ensure_ascii=False, default=str).encode("utf-8") + b"\n"
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         _register_workspace(self.path.parent, self.cwd)
         with _locked_file(self.path, "a+b") as handle:
             if handle.seek(0, os.SEEK_END):
@@ -544,7 +547,7 @@ class SessionStore:
                     line = b"\n" + line
             else:
                 header = {"type": "session", "version": self.VERSION, "id": self.id,
-                          "cwd": str(self.cwd), "timestamp": _now()}
+                          "cwd": str(self.cwd), "timestamp": _local_timestamp(int(time.time()), time.tzname)}
                 line = json.dumps(header, ensure_ascii=False).encode("utf-8") + b"\n" + line
             handle.write(line)
 
@@ -557,57 +560,57 @@ class SessionStore:
                     pass  # Notification failure cannot erase the persistence fault.
 
     def append(self, type: str, **data) -> dict:
-        try:
-            with self._lock:
-                return self._append_locked(type, **data)
-        except SessionSaveError:
-            self.notify_save_failure()
-            raise
+        return self.append_on_branch(None, type, **data)[1]
 
-    def _append_locked(self, type: str, **data) -> dict:
-        """Caller holds _lock and must notify after releasing it on failure."""
-        with self._lock:
-            entry = {
-                "type": type,
-                "id": secrets.token_hex(4),
-                "parent_id": self.leaf,
-                "timestamp": _now(),
-                **data,
-            }
-            while entry["id"] in self.by_id:
-                entry["id"] = secrets.token_hex(4)
-            self.entries.append(entry)
-            self.by_id[entry["id"]] = entry
+    def _append_locked(self, parent: str | None, type: str, data: dict) -> dict:
+        detached = parent != self.leaf
+        if detached:
+            data["active_leaf"] = self.leaf
+        now = time.time()
+        entry = {
+            "type": type,
+            "id": secrets.token_hex(4),
+            "parent_id": parent,
+            "timestamp": _local_timestamp(int(now), time.tzname),
+            **data,
+        }
+        while entry["id"] in self.by_id:
+            entry["id"] = secrets.token_hex(4)
+        self.entries.append(entry)
+        self.by_id[entry["id"]] = entry
+        if not detached:
             self.leaf = entry["id"]
-            self.updated_at = time.time()
-            if self.save_error is not None:
-                raise SessionSaveError(self, entry, self.save_error.cause)
-            try:
-                self._write(entry)
-            except Exception as cause:
-                self.save_error = SessionSaveError(self, entry, cause)
-                # Cancellation only: never invoke UI, extensions or Session locks
-                # while a writer (including BranchSource) holds the store lock.
-                for signal in self.failure_signals:
-                    signal.set()
-                raise self.save_error from cause
-            self.last_saved_id = entry["id"]
-            return entry
+        self.updated_at = now
+        if self.save_error is not None:
+            raise SessionSaveError(self, entry, self.save_error.cause)
+        try:
+            self._write(entry)
+        except Exception as cause:
+            self.save_error = SessionSaveError(self, entry, cause)
+            # Cancellation only: never invoke UI, extensions or Session locks
+            # while a writer (including BranchSource) holds the store lock.
+            for signal in self.failure_signals:
+                signal.set()
+            raise self.save_error from cause
+        self.last_saved_id = entry["id"]
+        return entry
 
     def append_message(self, msg: Message) -> str:
         return self.append("message", message=message_to_dict(msg))["id"]
 
     # -- reading --------------------------------------------------------------
-    def branch(self) -> list[dict]:
-        path, cur = [], self.leaf
-        while cur is not None:
-            e = self.by_id.get(cur)
-            if e is None:
-                break
-            path.append(e)
-            cur = e.get("parent_id")
+    def _ancestors(self, leaf: str | None):
+        while leaf is not None and (entry := self.by_id.get(leaf)) is not None:
+            yield entry
+            leaf = entry.get("parent_id")
+
+    def _branch(self, leaf: str | None) -> list[dict]:
+        path = list(self._ancestors(leaf))
         path.reverse()
         return path
+
+    def branch(self) -> list[dict]:
+        return self._branch(self.leaf)
 
     def total_usage(self) -> dict[str, int]:
         """Main messages plus auxiliary calls on this branch, including pre-compaction history.
@@ -653,11 +656,21 @@ class SessionStore:
         ]
         return [m for m, _ in pairs], [i for _, i in pairs]
 
+    def recent_tool_results(self, name: str):
+        """Yield this tool's results newest first, including pre-compaction history."""
+        with self._lock:
+            leaf = self.leaf
+        for entry in self._ancestors(leaf):
+            if entry["type"] == "message":
+                message = entry["message"]
+                if message.get("role") == "toolResult" and message.get("tool_name") == name:
+                    yield message_from_dict(message)
+
     def custom(self, kind: str) -> list:
         return [e["data"] for e in self.branch() if e["type"] == "custom" and e.get("kind") == kind]
 
     def last_compaction(self, *, mode: str | None = "summary") -> dict | None:
-        for e in reversed(self.branch()):
+        for e in self._ancestors(self.leaf):
             if e["type"] == "compaction" and (mode is None or e.get("mode", "summary") == mode):
                 return e
         return None

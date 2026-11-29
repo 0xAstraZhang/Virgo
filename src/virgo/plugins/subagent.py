@@ -331,7 +331,7 @@ def setup(api: ExtensionAPI) -> None:
         if runtime is None:
             return ToolResult.error("Subagent requires the originating runtime context.")
         origin_parent = runtime.origin
-        origin_parent.root.entries()
+        origin_parent.root.capture()
         execution_context = runtime.execution_context
 
         if args.get("background"):

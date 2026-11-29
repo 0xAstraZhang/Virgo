@@ -128,8 +128,9 @@ def setup(api):
         with state_lock:
             states.pop(runtime, None)
             epoch_sections.pop(runtime, None)
-            messages = runtime.store.build_full_context()[0] if runtime.store is not None else runtime.messages
-            for message in reversed(messages):
+            history = (runtime.store.recent_tool_results("todo_write") if runtime.store is not None
+                       else reversed(runtime.messages))
+            for message in history:
                 if (value := saved_snapshot(message)) is not None:
                     states[runtime] = (message.tool_call_id, value)
                     break

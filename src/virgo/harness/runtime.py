@@ -105,7 +105,7 @@ class Runtime:
         self.parent = origin_parent.runtime if origin_parent is not None else None
         self.approval_policy = normalize_approval_policy(approval_policy) if approval_policy is not None else None
         if origin_parent is not None:
-            origin_parent.root.entries()  # Capture the task branch before a child can be queued or switched away.
+            origin_parent.root.capture()  # Capture the task branch before a child can be queued or switched away.
             self.accounting_store = origin_parent.root
         self.construction_context = RuntimeContext(role, self.cwd, store, self.accounting_store, origin_parent)
         self.ids: list = list(ids or [])
