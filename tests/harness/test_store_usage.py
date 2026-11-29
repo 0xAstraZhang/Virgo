@@ -84,3 +84,23 @@ def test_journal_timestamp_tracks_current_timezone(tmp_path, monkeypatch):
                 assert entry["timestamp"] == time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(second))
     finally:
         time.tzset()
+
+
+def test_late_branch_writes_stop_at_the_previous_active_leaf(tmp_path):
+    store = SessionStore.new(tmp_path, tmp_path)
+    base = store.append_message(UserMessage("Shared history"))
+    sibling = SessionStore.load(store.path)
+    original = store.append_message(UserMessage("Review this implementation"))
+    active = sibling.append_message(UserMessage("Continue on the other branch"))
+    store = SessionStore.load(store.path)
+    late, entry = store.append_on_branch(original, "custom", kind="model_call", data={})
+    assert entry["parent_id"] == original and entry["active_leaf"] == active
+
+    store = SessionStore.load(store.path)
+    latest = store.append_message(UserMessage("Foreground progress"))
+    store.by_id = index = CountingIndex(store.by_id)
+    second, entry = store.append_on_branch(late, "custom", kind="model_call", data={})
+    assert entry["parent_id"] == late and entry["active_leaf"] == store.leaf == latest
+    assert base not in index.looked_up
+    store.leaf = second
+    assert store.resolve_anchor(late) == second

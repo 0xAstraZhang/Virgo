@@ -489,7 +489,9 @@ class SessionStore:
         with self._lock:
             if anchor is None or anchor == self.leaf:
                 return self.leaf
-            return self.leaf if any(e["id"] == anchor for e in self._ancestors(self.leaf)) else anchor
+            # A detached entry's saved active leaf predates it, as do that leaf's ancestors.
+            stop = self.by_id.get(anchor, {}).get("active_leaf")
+            return self.leaf if any(e["id"] == anchor for e in self._ancestors(self.leaf, stop)) else anchor
 
     def branch_entries(self, anchor: str | None) -> tuple[str | None, list[dict]]:
         """Resolve and copy an anchored branch as one snapshot."""
@@ -603,8 +605,8 @@ class SessionStore:
         return self.append("message", message=message_to_dict(msg))["id"]
 
     # -- reading --------------------------------------------------------------
-    def _ancestors(self, leaf: str | None):
-        while leaf is not None and (entry := self.by_id.get(leaf)) is not None:
+    def _ancestors(self, leaf: str | None, stop: str | None = None):
+        while leaf is not None and leaf != stop and (entry := self.by_id.get(leaf)) is not None:
             yield entry
             leaf = entry.get("parent_id")
 
@@ -625,16 +627,15 @@ class SessionStore:
         """
         counted_leaf, counted = self._usage
         leaf = self.leaf
-        new, cur = [], leaf
-        while cur is not None and cur != counted_leaf:
-            entry = self.by_id.get(cur)
-            if entry is None:
-                break
-            new.append(entry)
-            cur = entry.get("parent_id")
-        # Without the counted leaf among the ancestors, `new` already holds the whole branch.
-        totals = dict(counted) if cur == counted_leaf else dict.fromkeys(_USAGE_KEYS, 0)
-        for entry in new:
+        if leaf == counted_leaf:
+            return dict(counted)
+        entries = self._ancestors(leaf, counted_leaf)
+        totals = dict.fromkeys(_USAGE_KEYS, 0)
+        if counted_leaf is not None:
+            entries = list(entries)
+            if entries and entries[-1].get("parent_id") == counted_leaf:
+                totals.update(counted)
+        for entry in entries:
             message = entry.get("message", {})
             if message.get("role") == "assistant":
                 usage = message.get("usage", {})
