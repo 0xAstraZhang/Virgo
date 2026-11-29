@@ -413,7 +413,7 @@ def test_print_reports_incomplete_response_after_length_continuations(project, m
 
 @pytest.mark.parametrize("mode", ["--print", "--ui=plain"])
 @pytest.mark.parametrize("scenario", ["cold", "stale", "explicit_budget", "unavailable", "missing_output"])
-def test_first_request_uses_server_capacity(project, monkeypatch, mode, scenario):
+def test_first_request_uses_server_capacity(project, monkeypatch, capsys, mode, scenario):
     cli = import_module("virgo.cli.main")
     calls = []
     capacities = []
@@ -469,12 +469,18 @@ def test_first_request_uses_server_capacity(project, monkeypatch, mode, scenario
         if scenario == "explicit_budget":
             settings["maxTokens"] = 700
         (home / "settings.json").write_text(json.dumps(settings))
-        assert cli.main([mode, "--no-session", "--no-extensions", "--permission", "no-limit",
+        output = ["--format", "json"] if mode == "--print" else []
+        assert cli.main([mode, *output, "--no-session", "--no-extensions", "--permission", "no-limit",
                          "-C", str(project), "-m", "local/active", "hello"]) == 0
 
     expected_budget = {"explicit_budget": 700, "unavailable": 88000, "missing_output": 88000}.get(scenario, 393216)
     assert calls == ["/models", ("/chat/completions", expected_budget)]
     assert capacities == [234567 if scenario == "unavailable" else 1048576]
+    if mode == "--print":
+        events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+        start, = (e for e in events if e["type"] == "model_call_start")
+        final, = events[-1]["model_calls"]
+        assert start["output_budget"] == final["output_budget"] == {"field": "max_tokens", "value": calls[1][1]}
 
 
 @pytest.mark.parametrize(("flag", "fmt"), [("-p", "text"), ("--print", "json")])

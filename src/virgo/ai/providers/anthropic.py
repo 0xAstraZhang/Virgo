@@ -245,7 +245,7 @@ def stream(model: Model, ctx: Context, opts: StreamOptions) -> EventStream:
     out = AssistantMessage(api="anthropic", provider=model.provider, model=model.id)
     return sdk_stream(
         out, opts, lambda bridge: _client(model, bridge),
-        lambda client: client.beta.messages.create(**build_params(model, ctx, opts), stream=True),
+        lambda client: client.beta.messages.create(**opts.request_params(build_params(model, ctx, opts)), stream=True),
         lambda items, request: _events(items, out),
         lambda error, request: _stream_error(error, request, model, ctx, out),
     )

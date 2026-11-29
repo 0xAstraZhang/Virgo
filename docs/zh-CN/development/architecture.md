@@ -77,4 +77,6 @@ Codex 账号适配器的请求共享会话 HTTP 连接池。只有在账号、�
 
 每条 JSON 记录携带进程级 `run_id`、递增序号 `seq` 和相对打印界面初始化时刻的单调时间 `elapsed_s`。每次模型尝试写入 `model_attempt_start`；已派发请求在派发和结束时分别写入 `model_call_start` 和 `model_call_end`，未派发的尝试以 `model_attempt_end` 结束。请求 ID 标识单次请求，`model_call_id` 和 `attempt` 关联同一次逻辑调用中的重试。已提交的裁剪和摘要压缩另写 `compaction` 事件。突然终止时，尝试或请求可能没有结束记录。时间间隔应在同一进程的时钟范围内计算。
 
+对已派发的 HTTP 请求，`model_call_start.output_budget` 记录最终请求参数中的输出额度字段名和整数值。请求省略额度时，`field` 与 `value` 均为 null。模拟调用的预算为 null。`run_telemetry.model_calls` 保留每次派发的同一项观测。
+
 评测程序可在 JSON 打印模式下设置 `VIRGO_EVAL_ARTIFACTS`，将会话、子 Agent 状态、截断输出和诊断 SQLite 文件写入评测产物目录。用户配置和凭据仍位于 `VIRGO_HOME`。`--no-session` 模式关闭后仍保留截断输出，由评测程序管理保留期限。受限执行模式将该目录视为私有状态。收集诊断证据时，将 SQLite 的 WAL 文件与数据库主文件一并保留。

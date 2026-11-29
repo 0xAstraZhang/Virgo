@@ -72,6 +72,27 @@ def test_anthropic_http_errors_are_classified(server, monkeypatch):
 OPENAI_CHUNK = {"id": "c1", "object": "chat.completion.chunk", "created": 1, "model": "gpt-5"}
 
 
+@pytest.mark.parametrize(("api", "field", "expected"), [
+    ("openai", "max_completion_tokens", 7),
+    ("openai-responses", "max_output_tokens", 16),
+    ("anthropic", "max_tokens", 7),
+    ("openai-codex", None, None),
+])
+def test_dispatched_budget_matches_provider_request(server, api, field, expected):
+    server["status"] = 400
+    server["body"] = b'{"error":{"message":"fixture"}}'
+    model = ai.Model(provider=api, id="fixture", api=api, base_url=server["url"],
+                     options={"apiKey": "test-key", "authMetadata": {"accountId": "fixture"}})
+    events = []
+    ai.stream(model, Context("", [UserMessage("fixture")]),
+              StreamOptions(max_tokens=7, request_observer=events.append)).result()
+    body = server["requests"][0]["json"]
+    wire = {k: v for k, v in body.items() if k in {"max_tokens", "max_completion_tokens", "max_output_tokens"}}
+    assert wire == ({field: expected} if field else {})
+    start, = (e for e in events if e["phase"] == "start")
+    assert start["output_budget"] == {"field": field, "value": expected}
+
+
 def test_sdk_request_build_error_does_not_count_a_model_dispatch(server, monkeypatch):
     from openai import AsyncOpenAI
 

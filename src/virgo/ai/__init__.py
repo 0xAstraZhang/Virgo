@@ -109,6 +109,7 @@ def stream(model: Model, context: Context, options: StreamOptions | None = None)
                 "billing": "account" if model.api == "openai-codex" or
                 model.options.get("authType") == "oauth" else "api",
                 "usage_source": "synthetic" if model.api == "faux" else "provider",
+                "output_budget": options.dispatch_budget,
             })
 
         if request_id is not None:
