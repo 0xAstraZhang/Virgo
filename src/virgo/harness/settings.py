@@ -48,13 +48,15 @@ DEFAULTS: dict[str, Any] = {
 }
 
 
-def deep_merge(base: dict, over: dict) -> dict:
+def deep_merge(base: dict, over: dict, *layers: dict) -> dict:
+    """Apply layers in precedence order, detaching nested values from their sources."""
     out = copy.deepcopy(base)
-    for k, v in (over or {}).items():
-        if isinstance(v, dict) and isinstance(out.get(k), dict):
-            out[k] = deep_merge(out[k], v)
-        else:
-            out[k] = copy.deepcopy(v)
+    for layer in (over, *layers):
+        for key, value in (layer or {}).items():
+            if isinstance(value, dict) and isinstance(out.get(key), dict):
+                out[key] = deep_merge(out[key], value)
+            else:
+                out[key] = copy.deepcopy(value)
     return out
 
 
@@ -271,20 +273,12 @@ class Settings:
         user = _normalize_layer(user, notices)
         project = _normalize_layer(project, notices)
         normalized_overrides = _normalize_layer(overrides or {}, notices)
-        explicit_mode = (
-            (isinstance(user.get("execution"), dict) and "mode" in user["execution"])
-            or (
-                isinstance(normalized_overrides.get("execution"), dict)
-                and "mode" in normalized_overrides["execution"]
-            )
-        )
-        default_mode = DEFAULTS["execution"]["mode"] if explicit_mode else default_execution_mode()
-        defaults = deep_merge(DEFAULTS, {"execution": {"mode": default_mode}})
-        data = deep_merge(defaults, user)
-        data = deep_merge(data, project)
-        if os.environ.get("VIRGO_MODEL"):
-            data = deep_merge(data, {"model": os.environ["VIRGO_MODEL"]})
-        data = deep_merge(data, normalized_overrides)
+        explicit_mode = any(isinstance(layer.get("execution"), dict) and "mode" in layer["execution"]
+                            for layer in (user, normalized_overrides))
+        platform_defaults = {} if explicit_mode else {"execution": {"mode": default_execution_mode()}}
+        env_model = os.environ.get("VIRGO_MODEL")
+        data = deep_merge(DEFAULTS, platform_defaults, user, project,
+                          {"model": env_model} if env_model else {}, normalized_overrides)
         _validate(data)
         settings = cls(data, paths)
 
@@ -295,7 +289,7 @@ class Settings:
                 if isinstance(value, dict):
                     record_sources(value, source, dotted)
 
-        record_sources(defaults, "default")
+        record_sources(DEFAULTS, "default")
         record_sources(user, "user")
         record_sources(project, "project")
         record_sources(normalized_overrides, "startup")
