@@ -155,16 +155,22 @@ _SCAN_CHUNK_BYTES = 64 * 1024
 _MAX_SCAN_LINE_BYTES = 1024 * 1024
 
 
-def search_excerpt(line: str, match: re.Match | None = None) -> str:
+def search_excerpt(line: str, match: re.Match | None = None, *, max_bytes: int | None = None) -> str:
     """Keep the first hit and nearby text visible within a bounded line excerpt."""
-    if len(line) <= _SEARCH_LINE_CHARS:
-        return line
-    start = 0
-    if match is not None:
-        padding = max(0, (_SEARCH_LINE_CHARS - (match.end() - match.start())) // 2)
-        start = min(len(line) - _SEARCH_LINE_CHARS, max(0, match.start() - padding))
-    end = start + _SEARCH_LINE_CHARS
-    return ("…" if start else "") + line[start:end] + ("…" if end < len(line) else "")
+    width = min(len(line), _SEARCH_LINE_CHARS)
+    hit_start, hit_end = match.span() if match is not None else (0, 0)
+    hit_width = min(hit_end - hit_start, width)
+    while True:
+        padding = (width - hit_width) // 2
+        start = min(len(line) - width, max(0, hit_start - padding))
+        end = start + width
+        text = ("…" if start else "") + line[start:end] + ("…" if end < len(line) else "")
+        if max_bytes is None or (size := len(_encode(text))) <= max_bytes:
+            return text
+        if width == hit_width:
+            # A tiny page can fit the hit even when its ellipses would crowd it out.
+            return _cut_bytes(line[hit_start:hit_start + hit_width], max_bytes, from_end=False)
+        width = max(hit_width, min(width - 1, width * max_bytes // size))
 
 
 def _limit_label(byte_limit: int) -> str:
@@ -276,7 +282,8 @@ def _search_output(
                     "truncated": True, "unsearched_bytes": [start, end], "next_line_offset": more,
                 })
             match = rx.search(line)
-            clipped = search_excerpt(line, match)
+            row_budget = max(0, body_budget - len(str(lineno)) - 1)
+            clipped = search_excerpt(line, match, max_bytes=row_budget) if match else search_excerpt(line)
             if match is not None:
                 if matches >= max_matches:
                     truncated = True

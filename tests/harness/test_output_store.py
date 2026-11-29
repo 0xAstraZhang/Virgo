@@ -101,10 +101,11 @@ def test_search_cursor_survives_a_tiny_preview(make_session, project):
         session.shutdown()
 
 
-def test_saved_search_keeps_distant_hit_visible(make_session, project):
+@pytest.mark.parametrize("limits", [{}, {"limit": 160}], ids=["default", "small-page"])
+def test_saved_search_keeps_distant_hit_visible(make_session, project, limits):
     session = make_session()
     record = save_output("界" * 900 + "NEEDLE\n", project, "fixture", execution_context=session.main.execution_context)
-    faux.script("test", faux.reply(tools=[("read_output", {"output_id": record.id, "pattern": "NEEDLE"})]),
+    faux.script("test", faux.reply(tools=[("read_output", {"output_id": record.id, "pattern": "NEEDLE", **limits})]),
                 faux.reply("done"))
     session.prompt("find the marker")
     body = convert_messages("", tool_results(session)[-1:])[0]["content"]
