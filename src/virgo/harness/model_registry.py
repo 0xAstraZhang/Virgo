@@ -13,6 +13,15 @@ from ..ai.auth_presets import DEEPSEEK_FLASH_ALIASES
 from ..ai.model_metadata import cache_path, clean_metadata, read_catalog, write_metadata
 from ..ai.models import base_url
 
+_MODEL_FIELDS = {
+    "context_window": "contextWindow",
+    "max_tokens": "maxTokens",
+    "reasoning": "reasoning",
+    "vision": "vision",
+    "supported_reasoning_levels": "supportedReasoningLevels",
+    "default_reasoning_level": "defaultReasoningLevel",
+}
+
 
 def small_model_effort_for(model: ai.Model) -> str | None:
     if not model.reasoning:
@@ -85,35 +94,17 @@ class ModelRegistry:
 
     def _resolve(self, spec: str) -> ai.Model:
         providers = self._settings.get("providers", {})
-        candidate = ai.resolve_model(spec, providers)
-        path = cache_path(self._user_dir, candidate)
-        if self._metadata_paths.get(candidate.provider) != path:
-            self._replace_metadata(
-                candidate.provider, {item.id: item.metadata for item in self.cached_catalog(candidate)}
-            )
-            self._metadata_paths[candidate.provider] = path
-        metadata = self.discovered_models.get(candidate.spec, {})
-        if candidate.provider == "deepseek" and candidate.id in DEEPSEEK_FLASH_ALIASES:
-            canonical = self.discovered_models.get("deepseek/deepseek-flash", {})
-            metadata = {**canonical, **metadata}
-        if metadata:
-            provider, model_id = candidate.provider, candidate.id
-            config = providers.get(provider, {})
-            models = config.get("models") or {}
-            names = {
-                "context_window": "contextWindow",
-                "max_tokens": "maxTokens",
-                "reasoning": "reasoning",
-                "vision": "vision",
-                "supported_reasoning_levels": "supportedReasoningLevels",
-                "default_reasoning_level": "defaultReasoningLevel",
-            }
-            live = {names[key]: value for key, value in metadata.items() if key in names}
-            providers = {
-                **providers,
-                provider: {**config, "models": {**models, model_id: {**live, **models.get(model_id, {})}}},
-            }
         model = ai.resolve_model(spec, providers)
+        path = cache_path(self._user_dir, model)
+        if self._metadata_paths.get(model.provider) != path:
+            self._replace_metadata(model.provider, {item.id: item.metadata for item in self.cached_catalog(model)})
+            self._metadata_paths[model.provider] = path
+        metadata = self.discovered_models.get(model.spec, {})
+        if model.provider == "deepseek" and model.id in DEEPSEEK_FLASH_ALIASES:
+            metadata = {**self.discovered_models.get("deepseek/deepseek-flash", {}), **metadata}
+        if metadata:
+            defaults = {name: metadata[key] for key, name in _MODEL_FIELDS.items() if key in metadata}
+            model = ai.resolve_model(spec, providers, catalog_defaults=defaults)
         model.auth_path = str(self._get_auth_path())
         if model.api == "anthropic":
             for key in ("fallbacks", "thinkingDisplay", "thinkingBinding"):

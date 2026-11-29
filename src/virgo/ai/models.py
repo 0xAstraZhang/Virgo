@@ -85,7 +85,7 @@ def _guess_provider(model_id: str) -> str:
     return "anthropic"
 
 
-def resolve_model(spec: str, providers: dict | None = None) -> Model:
+def resolve_model(spec: str, providers: dict | None = None, *, catalog_defaults: dict | None = None) -> Model:
     providers = providers or {}
     if "/" in spec:
         provider, model_id = spec.split("/", 1)
@@ -119,6 +119,8 @@ def resolve_model(spec: str, providers: dict | None = None) -> Model:
     meta.update(KNOWN_MODELS.get(model_id, {}))
     meta.update((builtin.get("models") or {}).get(model_id, {}))
     model_config = (configured.get("models") or {}).get(model_id, {})
+    if catalog_defaults:
+        model_config = {**catalog_defaults, **model_config}
     meta.update(model_config)
     levels = meta.get("supportedReasoningLevels")
     if levels is not None:
