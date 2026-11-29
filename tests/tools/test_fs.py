@@ -300,6 +300,18 @@ def test_glob_and_grep_respect_gitignore_and_include_ignored(project):
     assert direct == "debug.log:1:needle"
 
 
+@pytest.mark.parametrize("mode", ["content", "files", "count"])
+@pytest.mark.parametrize("pattern", ["present", "absent"])
+def test_grep_discloses_large_files_skipped(project, mode, pattern):
+    (project / "small.txt").write_text("present")
+    with (project / "large.log").open("wb") as stream:
+        stream.truncate(5 * 1024 * 1024 + 1)
+    result = GREP.execute({"pattern": pattern, "mode": mode}, ctx(project))
+    assert not result.is_error
+    assert "Files skipped for size (over 5 MiB): 1" in result.as_text()
+    assert ("small.txt" if pattern == "present" else "(no matches)") in result.as_text()
+
+
 def test_grep_modes_and_fixed_strings(project):
     (project / "a.py").write_text("foo(bar[0])\nfoo(bar[0]) + 1\nother\n")
     (project / "b.py").write_text("foo(bar[0])\n")

@@ -187,7 +187,7 @@ def test_noisy_daemon_job_output_preview_and_full_spool(make_session, engine):
     offset = 0
     while offset < len(payload):
         page = poll_tool(session, "read_output", output_id=preview.details["output_id"], offset=offset)
-        chunk = page.text().encode()
+        chunk = page.content[-1].text.encode()
         assert chunk and page.details["offset"] == offset and chunk == payload[offset:offset + len(chunk)]
         offset += len(chunk)
         assert page.details["next_offset"] == (offset if offset < len(payload) else None)
@@ -239,6 +239,20 @@ def test_short_job_result_keeps_text_without_spilling(make_session):
     assert model in preview.text()
 
 
+@pytest.mark.parametrize("preview_kib", [4, 4.0])
+def test_foreground_preview_can_be_sized_without_rerunning_the_command(make_session, preview_kib):
+    session = make_session()
+    command = python_command(selected(session), "print('KEY=42'); print('x' * 8192); print('DONE')")
+    preview = invoke(session, command, preview_kib=preview_kib)
+    assert not preview.is_error, preview.text()
+    assert len(preview.text().encode()) <= 4096 and preview.text().endswith("DONE")
+    assert "KEY=42" not in preview.text()
+    match = poll_tool(session, "read_output", output_id=preview.details["output_id"], pattern="^KEY")
+    assert match.text() == "1:KEY=42"
+    expanded = invoke(session, command, preview_kib=50)
+    assert expanded.text().startswith("KEY=42") and expanded.details["output_id"] is None
+
+
 @pytest.mark.parametrize("engine", ENGINES)
 def test_foreground_preview_and_read_output_keep_50_kib(make_session, engine):
     session = make_session()
@@ -249,7 +263,7 @@ def test_foreground_preview_and_read_output_keep_50_kib(make_session, engine):
     assert session.tool("read_output").parameters["properties"]["limit"]["maximum"] == 50 * 1024
     for args in ({}, {"limit": 50 * 1024}):
         page = poll_tool(session, "read_output", output_id=preview.details["output_id"], **args)
-        assert page.text() == "x" * (50 * 1024) and page.details["next_offset"] == 50 * 1024
+        assert page.content[-1].text == "x" * (50 * 1024) and page.details["next_offset"] == 50 * 1024
 
 
 CHILD_PROBE = """

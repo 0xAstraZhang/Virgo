@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import os
+import re
 import time
 
 import pytest
 
 from virgo.ai.providers import faux
+from virgo.ai.providers.openai import convert_messages
 from virgo.execution import HostContext
 from virgo.i18n import Translator
 from virgo.output_store import OutputStore
@@ -60,6 +62,45 @@ def test_budget_reports_truncation_only_when_text_is_cut(tmp_path):
         assert f"showing the {where} {len(body.splitlines())} of {MAX_LINES + 5} lines" in notice
 
 
+def test_byte_cursor_is_visible_in_provider_messages(make_session, project):
+    session = make_session(extensions=False, refresh_models=False)
+    payload = "AB界CD"
+    record = save_output(payload, project, "fixture", execution_context=session.main.execution_context)
+    offset, chunks = 0, []
+    try:
+        for expected_next in ("2", "6", "null"):
+            faux.script("test", faux.reply(tools=[
+                ("read_output", {"output_id": record.id, "offset": offset, "limit": 4}),
+            ]), faux.reply("done"))
+            session.prompt("inspect the fixture")
+            message = convert_messages("", tool_results(session)[-1:])[0]["content"]
+            header, separator, body = message.partition("\n")
+            cursor = re.search(r"\bnext_offset=(\d+|null)\b", header)
+            assert cursor, f"Missing model-visible continuation in {message!r}"
+            assert separator and cursor[1] == expected_next
+            assert f"output_id={record.id}" in header and "total_bytes=7" in header
+            chunks.append(body)
+            if cursor[1] != "null":
+                offset = int(cursor[1])
+        assert "".join(chunks) == payload
+    finally:
+        session.shutdown()
+
+
+def test_search_cursor_survives_a_tiny_preview(make_session, project):
+    session = make_session(extensions=False, refresh_models=False)
+    try:
+        record = save_output("hit\nhit\n", project, "fixture", execution_context=session.main.execution_context)
+        faux.script("test", faux.reply(tools=[
+            ("read_output", {"output_id": record.id, "pattern": "hit", "limit": 5}),
+        ]), faux.reply("done"))
+        session.prompt("search the fixture")
+        visible = convert_messages("", tool_results(session)[-1:])[0]["content"]
+        assert "1:hit" in visible and "line_offset=2" in visible
+    finally:
+        session.shutdown()
+
+
 def test_read_output_survives_session_resume(make_session, project):
     """Output spilled in a persisted session remains readable after session resume."""
     payload = "line-content-" + ("你好世界🚀" * 10000)
@@ -88,7 +129,7 @@ def test_read_output_survives_session_resume(make_session, project):
             resumed.prompt("read output page")
             res = tool_results(resumed)[-1]
             assert not res.is_error, res.text()
-            text = res.text()
+            text = res.content[-1].text
             assert "\ufffd" not in text, "UTF-8 boundary alignment must not split multibyte characters"
             collected.append(text)
             next_offset = res.details["next_offset"]
@@ -140,7 +181,7 @@ def test_truncated_command_persists_record_and_trash_cleans_up(make_session, pro
         )
         session.prompt("inspect saved output")
         page = tool_results(session)[-1]
-        assert not page.is_error and page.text() == "x" * 100
+        assert not page.is_error and page.content[-1].text == "x" * 100
 
         session.trash_session(session_path)
         assert not out_dir.exists()
@@ -276,7 +317,7 @@ def test_read_output_tail_bytes_aligns_utf8_and_validates_conflicts(make_session
 
         assert not tail_bytes.is_error
         assert "\ufffd" not in tail_bytes.text()
-        assert payload.endswith(tail_bytes.text()) and tail_bytes.details["tail"] is True
+        assert payload.endswith(tail_bytes.content[-1].text) and tail_bytes.details["tail"] is True
         assert bad_pat.is_error and "pattern" in bad_pat.text()
         assert bad_off.is_error and "offset" in bad_off.text()
         assert bad_tail.is_error and "tail" in bad_tail.text()

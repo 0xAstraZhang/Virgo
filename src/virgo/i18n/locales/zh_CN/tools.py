@@ -64,6 +64,7 @@ MESSAGES = {
     "tools.fs.file_limit": "… 达到 {limit} 个文件后停止；请缩小范围或提高 limit",
     "tools.fs.file_missing": "找不到文件: {path}",
     "tools.fs.image": "图片: {name}",
+    "tools.fs.grep_skipped_large": "[因超过 {mib} MiB 而跳过的文件数：{count}]",
     "tools.fs.invalid_mode": "无效的 grep 模式: {mode}。请使用 'content'、'files' 或 'count'。",
     "tools.fs.is_directory": "{path} 是目录。请用 glob 列出文件。",
     "tools.fs.large_image": "图片超过 5MB。",
@@ -79,12 +80,11 @@ MESSAGES = {
     "tools.fs.replacement": "替换",
     "tools.fs.replacements": "替换",
     "tools.fs.written": "{verb} {path}（{size} 字节）。",
-    "tools.glob.description": "按 glob 模式查找文件（如 '**/*.py'、'src/**/test_*.ts'），按最新修改时间排序。默认遵守 "
-    ".gitignore 并跳过 .git、node_modules、虚拟环境和缓存（除非 include_ignored=true）。",
+    "tools.glob.description": "按 glob 模式查找文件（如 '**/*.py'），按修改时间从新到旧返回最多 200 个路径。默认遵守 .gitignore，始终跳过 .git。",
     "tools.glob.label": "查找文件",
     "tools.glob.parameters.properties.include_ignored.description": "包含被 .gitignore 和默认忽略目录排除的文件（仍跳过 .git）",
     "tools.glob.parameters.properties.path.description": "搜索目录",
-    "tools.grep.description": "使用 Python 正则表达式（或在 fixed_strings=true 时按字面量字符串）搜索文件内容。默认遵守 "
+    "tools.grep.description": "使用 Python 正则表达式（或在 fixed_strings=true 时按字面量字符串）搜索文件内容。跳过二进制文件和超过 5 MiB 的文件，搜索目录时默认遵守 "
     ".gitignore。输出格式取决于 mode：'content'（'path:line:text'，默认）、'files'（匹配文件路径）或 'count'（'path:count'）。",
     "tools.grep.label": "搜索内容",
     "tools.grep.parameters.properties.context.description": "匹配行前后显示的上下文行数",
@@ -132,7 +132,10 @@ MESSAGES = {
     "tools.read_output.conflict_offset": "字节 offset 不能与 tail、line_offset 或 line_limit 同时使用。",
     "tools.read_output.conflict_pattern": "pattern 不能与 offset、tail 或 line_limit 同时使用（请改用 line_offset 和 max_matches）。",
     "tools.read_output.conflict_tail": "tail 不能与 line_offset 同时使用。",
-    "tools.read_output.description": "通过 output_id 查看私有的命令或工具完整输出。支持模式搜索（pattern、fixed_strings、ignore_case、context、max_matches）、尾部读取（tail=true，可配合 line_limit）、按行分页（1 起始的 line_offset、line_limit）或按字节分页（0 起始的 offset、limit）。",
+    "tools.read_output.description": "查看本会话 output_id 对应的已保存输出。按字节读取使用 offset（从 0 开始）和 limit。"
+    "部分字节页的首行给出实际范围 [offset, end_offset)、total_bytes 和 next_offset（到末尾为 null）。"
+    "按行读取使用 line_offset（从 1 开始）和 line_limit。tail=true 返回末尾的字节或行。"
+    "pattern 按行搜索，可配合 line_offset 和 max_matches。",
     "tools.read_output.empty_pattern": "pattern 必须为非空字符串。",
     "tools.read_output.label": "读取输出",
     "tools.read_output.lines_more": "\n[显示第 {start}–{end} 行。后续仍有内容，可用 line_offset={next_line} 继续读取。]",
@@ -140,7 +143,7 @@ MESSAGES = {
     "tools.read_output.parameters.properties.context.description": "每个匹配行前后显示的上下文行数。",
     "tools.read_output.parameters.properties.fixed_strings.description": "将 pattern 视为字面量字符串而非正则表达式。",
     "tools.read_output.parameters.properties.ignore_case.description": "执行不区分大小写的模式匹配。",
-    "tools.read_output.parameters.properties.limit.description": "最多读取的字节数。",
+    "tools.read_output.parameters.properties.limit.description": "正文字节预算（默认 50 KiB）。预算极小时仍可读完一个 UTF-8 字符。",
     "tools.read_output.parameters.properties.line_limit.description": "最多返回的行数。",
     "tools.read_output.parameters.properties.line_offset.description": "起始行号（从 1 开始），用于按行读取或继续搜索。",
     "tools.read_output.parameters.properties.max_matches.description": "使用 pattern 搜索时最多返回的匹配数（默认 100）。",
@@ -180,10 +183,8 @@ MESSAGES = {
     "tools.search.timeout": "联网搜索超时，请稍后重试。",
     "tools.search.timeout_config": "search.timeout 必须为正数，单位为秒。",
     "tools.shell.background": " background=true 会在命令完成前返回任务 ID。",
-    "tools.shell.description": "在工作目录中运行 {syntax} 代码。"
-    "读取、搜索或编辑文件时，优先使用可用的专用文件工具（read、write、edit、glob、grep），"
-    "避免为此运行 Shell 命令或内联脚本。\n{environment}\n"
-    "{errors} 输出最多保留末尾 {max_lines} 行 / {max_kb}KB；更长的输出会保存并返回 output_id，可用 read_output 读取。{background}",
+    "tools.shell.description": "在工作目录中运行 {syntax} 命令、管道、脚本和项目 CLI。\n{environment}\n"
+    "{errors} 前台输出默认展示末尾最多 {max_lines} 行 / {max_kb} KiB。更长的输出会保存并返回 output_id，可用 read_output 读取。{background}",
     "tools.shell.environment": "命令工具: {tool}\n"
     "Shell: {kind} {version}\n"
     "可执行文件: {executable}\n"
@@ -197,6 +198,7 @@ MESSAGES = {
     "tools.shell.label": "{syntax}",
     "tools.shell.none_available": "没有可用的受支持 Shell；请安装 PowerShell 7 或 Bash，然后使用 /shell。",
     "tools.shell.parameters.properties.background.description": "在后台运行；使用 job_output/job_kill 管理任务。",
+    "tools.shell.parameters.properties.preview_kib.description": "前台输出预览大小，单位为 KiB。较长的原文可通过 read_output 查阅。",
     "tools.shell.parameters.properties.timeout.description": "秒数（默认 300，最大 3600）",
     "tools.shell.powershell_version": "PowerShell 需要 Windows PowerShell 5.1 或 PowerShell 7 及以上版本。",
     "tools.shell.probe_failed_details": "Shell 不可用: "

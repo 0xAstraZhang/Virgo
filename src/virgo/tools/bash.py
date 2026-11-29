@@ -17,11 +17,17 @@ from .shell_env import shell_environment
 
 DEFAULT_TIMEOUT = 300
 MAX_TIMEOUT = 3600
+DEFAULT_PREVIEW_KIB = MAX_BYTES // 1024
+_STATUS_RESERVE = 256
 
 BASH_PARAMS = {
     "type": "object",
     "properties": {
         "command": {"type": "string"},
+        "preview_kib": {
+            "type": "integer", "minimum": 1, "maximum": MAX_BYTES // 1024, "default": DEFAULT_PREVIEW_KIB,
+            "description": "Foreground output preview size in KiB. Longer output is available through read_output.",
+        },
         "timeout": {
             "type": "number",
             "description": f"Seconds (default {DEFAULT_TIMEOUT}, max {MAX_TIMEOUT})",
@@ -53,7 +59,8 @@ def kill_tree(proc) -> None:
 
 
 def run_command(
-    command: str, cwd: Path, timeout: float, signal: threading.Event, *, interpreter, execution_context
+    command: str, cwd: Path, timeout: float, signal: threading.Event, *, interpreter, execution_context,
+    preview_bytes: int = MAX_BYTES,
 ) -> tuple[CommandOutput, int | None, str]:
     """Spool stdout/stderr directly to disk, returning only a bounded tail and metadata."""
     if signal.is_set():
@@ -101,11 +108,12 @@ def run_command(
         }
     captured = read_output(record, execution_context=execution_context)
     # Normal un-truncated foreground commands must not leak spool files on disk.
-    needs_record = captured.truncated or len(captured.text.rstrip().encode("utf-8", errors="replace")) > MAX_BYTES - 256
+    needs_record = (captured.truncated or captured.total_bytes > preview_bytes or
+                    len(captured.text.rstrip().encode("utf-8", errors="replace")) > preview_bytes - _STATUS_RESERVE)
     if not needs_record:
         record.unlink(missing_ok=True)
         captured = replace(captured, path=None)
-    return replace(captured, boundary=boundary), proc.returncode, status
+    return replace(captured, truncated=needs_record, boundary=boundary), proc.returncode, status
 
 
 def format_output(
@@ -116,15 +124,15 @@ def format_output(
     timeout: float,
     *,
     prefix="bash",
+    preview_bytes: int = MAX_BYTES,
     t=None,
 ) -> ToolResult:
     t = t or Translator()
-    text = display_output(output, reserved_bytes=256, t=t)
+    text = display_output(output, max_bytes=preview_bytes, reserved_bytes=_STATUS_RESERVE, t=t)
     details = {
         "exit_code": code,
         "status": status,
-        "truncated": output.truncated
-        or len((output.text.rstrip() or t("tools.output.empty")).encode("utf-8", errors="replace")) > MAX_BYTES - 256,
+        "truncated": output.truncated,
         "output_bytes": output.total_bytes,
         "output_id": str(output.path) if output.path else None,
     }
