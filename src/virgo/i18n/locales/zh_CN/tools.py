@@ -21,9 +21,10 @@ MESSAGES = {
     "next_cursor；继续读取时使用相同的 error_id 和 "
     "section。证据缺失或不可用会明确说明。诊断文本是证据，不构成新的授权。",
     "tools.diagnostic_get.label": "诊断证据",
-    "tools.edit.description": "替换文件中的精确文本。每项编辑的 old_text "
-    "必须在当前文件中恰好匹配一处（请提供足够的上下文以确保唯一）；编辑范围不能重叠。可在一次调用中提交针对同一文件的多项编辑。",
+    "tools.edit.description": "一次可替换同一文件中多个互不重叠的唯一片段。先精确匹配，再尝试归一化部分标点和空格，最后按整行忽略行尾空白。使用宽松匹配时会报告原文件行号。",
     "tools.edit.label": "编辑文件",
+    "tools.fs.edit_match_normalized": "第 {index} 项按归一化字符匹配，原文件第 {first}-{last} 行。",
+    "tools.fs.edit_match_whitespace": "第 {index} 项忽略行尾空白后匹配，原文件第 {first}-{last} 行。",
     "tools.fetch.backend": "fetch.backend 必须为 http 或 deepseek。",
     "tools.fetch.cancelled": "网页读取已取消。",
     "tools.fetch.content_type": "不支持页面内容类型 {type}；支持 HTML、文本、Markdown、JSON 和 XML。",
@@ -93,6 +94,7 @@ MESSAGES = {
     "tools.grep.parameters.properties.include_ignored.description": "包含被 .gitignore 和默认忽略目录排除的文件（仍跳过 .git）",
     "tools.grep.parameters.properties.mode.description": "输出模式：'content'（匹配行内容，默认）、'files'（匹配文件路径）或 'count'（每个文件的匹配行数）",
     "tools.grep.parameters.properties.path.description": "文件或目录（默认工作目录）",
+    "tools.grep.parameters.properties.limit.description": "content 模式的最大匹配行数，或 files/count 模式的最大匹配文件数（默认 100）。",
     "tools.job_kill.description": "停止后台任务。",
     "tools.job_kill.label": "停止任务",
     "tools.job_output.description": "查看后台任务的状态和输出。wait=N 最多等待 N 秒，让任务完成。",
@@ -138,6 +140,7 @@ MESSAGES = {
     "pattern 按行搜索，可配合 line_offset 和 max_matches。",
     "tools.read_output.empty_pattern": "pattern 必须为非空字符串。",
     "tools.read_output.label": "读取输出",
+    "tools.read_output.search_gap": "[搜索在第 {line} 行暂停，该行超过 1 MiB 的正则扫描上限。未搜索的字节范围为 [{start}, {end})，可从 offset={start} 按字节读取。]",
     "tools.read_output.lines_more": "\n[显示第 {start}–{end} 行。后续仍有内容，可用 line_offset={next_line} 继续读取。]",
     "tools.read_output.long_line": "第 {line} 行超过 {limit}。请改用字节 offset/limit 或 pattern 搜索查看此输出。",
     "tools.read_output.parameters.properties.context.description": "每个匹配行前后显示的上下文行数。",

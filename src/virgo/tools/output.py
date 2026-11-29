@@ -155,9 +155,22 @@ _SCAN_CHUNK_BYTES = 64 * 1024
 _MAX_SCAN_LINE_BYTES = 1024 * 1024
 
 
-def _clip_line(line: str) -> str:
-    stripped = line.rstrip("\r\n")
-    return stripped if len(stripped) <= _SEARCH_LINE_CHARS else stripped[:_SEARCH_LINE_CHARS] + "…"
+def search_excerpt(line: str, match: re.Match | None = None, *, max_bytes: int | None = None) -> str:
+    """Keep the first hit and nearby text visible within a bounded line excerpt."""
+    width = min(len(line), _SEARCH_LINE_CHARS)
+    hit_start, hit_end = match.span() if match is not None else (0, 0)
+    hit_width = min(hit_end - hit_start, width)
+    while True:
+        padding = (width - hit_width) // 2
+        start = min(len(line) - width, max(0, hit_start - padding))
+        end = start + width
+        text = ("…" if start else "") + line[start:end] + ("…" if end < len(line) else "")
+        if max_bytes is None or (size := len(_encode(text))) <= max_bytes:
+            return text
+        if width == hit_width:
+            # A tiny page can fit the hit even when its ellipses would crowd it out.
+            return _cut_bytes(line[hit_start:hit_start + hit_width], max_bytes, from_end=False)
+        width = max(hit_width, min(width - 1, width * max_bytes // size))
 
 
 def _limit_label(byte_limit: int) -> str:
@@ -168,20 +181,24 @@ def _limit_label(byte_limit: int) -> str:
     )
 
 
-def _iter_bounded_lines(stream, *, max_line_bytes: int = _MAX_SCAN_LINE_BYTES):
-    """Yield (1-based lineno, text) while capping per-line memory on wide lines."""
+def _iter_bounded_lines(stream):
+    """Yield whole lines or the byte range of a line too wide for regex search."""
     lineno = 0
+    end = 0
     while True:
-        raw = stream.readline(max_line_bytes)
+        start = end
+        raw = stream.readline(_MAX_SCAN_LINE_BYTES + 1)
         if not raw:
             break
         lineno += 1
-        if not raw.endswith(b"\n"):
-            while True:
-                extra = stream.readline(_SCAN_CHUNK_BYTES)
-                if not extra or extra.endswith(b"\n"):
-                    break
-        yield lineno, raw.decode("utf-8", errors="replace")
+        end += len(raw)
+        if len(raw) > _MAX_SCAN_LINE_BYTES:
+            while raw and not raw.endswith(b"\n"):
+                raw = stream.readline(_SCAN_CHUNK_BYTES)
+                end += len(raw)
+            yield lineno, None, start, end
+        else:
+            yield lineno, raw.decode("utf-8", errors="replace").rstrip("\r\n"), start, end
 
 
 def _search_output(
@@ -245,13 +262,29 @@ def _search_output(
         return True
 
     with store.open_read(record) as (raw_stream, total_bytes):
-        for lineno, raw_line in _iter_bounded_lines(raw_stream):
+        for lineno, line, start, end in _iter_bounded_lines(raw_stream):
             if lineno % 4096 == 0 and ctx.signal.is_set():
                 return ToolResult.error(ctx.t("tools.read_output.cancelled"), details={"cancelled": True})
             if lineno < start_line:
                 continue
-            clipped = _clip_line(raw_line)
-            if rx.search(raw_line.rstrip("\r\n")):
+            if line is None:
+                more = lineno + 1 if end < total_bytes else None
+                notice = ctx.t("tools.read_output.search_gap", line=lineno, start=start, end=end)
+                if more is not None:
+                    notice += f" line_offset={more}"
+                if out and out_bytes + 1 + len(_encode(notice)) > byte_limit:
+                    truncated = True
+                    stop_line = lineno - 1
+                    break
+                out.append(notice)
+                return ToolResult.text("\n".join(out), details={
+                    "output_id": record.id, "mode": "search", "matches": matches, "total_bytes": total_bytes,
+                    "truncated": True, "unsearched_bytes": [start, end], "next_line_offset": more,
+                })
+            match = rx.search(line)
+            row_budget = max(0, body_budget - len(str(lineno)) - 1)
+            clipped = search_excerpt(line, match, max_bytes=row_budget) if match else search_excerpt(line)
+            if match is not None:
                 if matches >= max_matches:
                     truncated = True
                     stop_line = lineno - 1

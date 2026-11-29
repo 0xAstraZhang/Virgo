@@ -35,4 +35,8 @@
 
 部分字节页的首行给出从 0 开始的实际范围 `[offset, end_offset)`、总字节数和 `next_offset`。下一页的 `offset` 取返回的游标，以匹配实际的 UTF-8 边界。例如，从 `AB界CD` 的开头读四个字节，返回正文 `AB` 和 `next_offset=2`。游标为 null 表示已到末尾。从头读完的完整输出只有正文。
 
+文件搜索和已保存输出的搜索会展示长行中首次命中位置附近的文本。`grep.limit` 在 content 模式按匹配行计数，在 files/count 模式按匹配文件计数，默认 100。目标路径不存在时返回错误。编辑文件时，若使用了字符归一化或忽略行尾空白，回执会给出匹配方式和原文件的行号范围。
+
+已保存输出的模式搜索在遇到超过 1 MiB 的行时暂停。回执给出尚未搜索的字节范围，可按字节读取；若后面还有内容，同时给出下一行的偏移量。
+
 另见：[架构概览](architecture.md) · [权限模式与审批](../guides/permissions.md) · [原生执行与性能验收](execution-acceptance.md) · [决策 002](../decisions/002-execution-boundaries-and-broker-tools.md)
