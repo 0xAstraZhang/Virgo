@@ -54,6 +54,9 @@ async def test_answer_preserves_whitespace_blocks_live_and_in_history(region):
             assert card.body.display
             assert card.body._markdown == expected
             assert len(card.body.query("MarkdownParagraph")) == 2
+            if replay:
+                # Only the trailing case has a visible paragraph before the search.
+                assert len(card.query("MarkdownParagraph")) == (3 if region == "trailing" else 2)
             assert all(not event.display for event in card.answer_events)
 
 

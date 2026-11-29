@@ -514,10 +514,11 @@ class AssistantView(Vertical):
         self.has_prompt = False
 
     def compose(self) -> ComposeResult:
-        # A replayed run is built before it is mounted; compose its events in
-        # one pass. Live runs are mounted empty and receive events afterwards.
+        # History is composed after replay. Its promoted text rows already
+        # render in the answer body. Live runs receive their events after mount.
+        promoted = set(self.answer_events)
         with self.thought_body:
-            yield from self.events
+            yield from (event for event in self.events if event not in promoted)
         yield self.body
         yield self.thought_header
         yield self.error
@@ -660,7 +661,6 @@ class Transcript(VerticalScroll, inherit_bindings=False):
         self._blocks: dict[int, EventView] = {}
         self._message_open = False
         self._streaming: EventView | None = None
-        self._run: AssistantView | None = None
         self._running = False
         # Top-level widgets built by history replay, mounted together at the end.
         self._staged: list[Widget] | None = None
@@ -779,13 +779,11 @@ class Transcript(VerticalScroll, inherit_bindings=False):
         return arrangement
 
     async def _assistant(self) -> AssistantView:
-        if self._run is None:
-            self._run = AssistantView(agent=self.target_agent, show_thinking=self.show_thinking)
-            self._run.translator = translator_for(self)
-            self.activity_card = self._run
-            await self._place(self._run)
-        self.activity_card = self._run
-        return self._run
+        if self.activity_card is None:
+            self.activity_card = AssistantView(agent=self.target_agent, show_thinking=self.show_thinking)
+            self.activity_card.translator = translator_for(self)
+            await self._place(self.activity_card)
+        return self.activity_card
 
     async def _place(self, widget: Widget, *, before: Widget | None = None) -> None:
         if self._staged is None:
@@ -804,7 +802,7 @@ class Transcript(VerticalScroll, inherit_bindings=False):
             self.activity_card.clear_event_activity()
         self._streaming = None
         self.show_activity(None)
-        self.activity_card = self._run = None
+        self.activity_card = None
         self._blocks.clear()
         self._current_calls.clear()
         self._message_open = False
@@ -1082,10 +1080,10 @@ class Transcript(VerticalScroll, inherit_bindings=False):
             for image in message.content:
                 if isinstance(image, ImageContent):
                     text += tr(self, "ui.event.image_line", type=image.mime_type)
-        if kind or (self._running and self._run and self._run.has_prompt):
+        pending = self.activity_card
+        if kind or (self._running and pending and pending.has_prompt):
             await self._append(self._event(kind or "user", text))
             return
-        pending = self._run
         if pending is not None and (pending.has_prompt or pending.events):
             self.finish_activity()
             pending = None
@@ -1152,8 +1150,8 @@ class Transcript(VerticalScroll, inherit_bindings=False):
                     not has_run_boundaries
                     and isinstance(message, UserMessage)
                     and message.kind == "notification"
-                    and self._run is not None
-                    and (self._run.answer_events or self._run.error.display)
+                    and self.activity_card is not None
+                    and (self.activity_card.answer_events or self.activity_card.error.display)
                 ):
                     # Older stores have no run markers. A notification after a
                     # terminal answer is the best available wake-up boundary.
@@ -1202,7 +1200,7 @@ class Transcript(VerticalScroll, inherit_bindings=False):
                 await self.add_notice(tr(self, "ui.event.compacted"), "dim")
 
     async def add_notice(self, text: str, style: str | None = None) -> None:
-        if self._run is not None:
+        if self.activity_card is not None:
             row = self._event("notice", text)
             row.output.add_class("notice")
             row.set_class(style == "error", "error")
