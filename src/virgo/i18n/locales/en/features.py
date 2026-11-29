@@ -56,7 +56,7 @@ MESSAGES = {
     "features.jobs.last_output": "Last output",
     "features.jobs.missing": "No job {id}. Known: {known}",
     "features.jobs.more": "\n"
-    "[{total} {unit} total — use job_output id={id} for the log path and bounded output]",
+    "[{total} {unit} total — job_output id={id} retrieves the job output]",
     "features.jobs.no_output": "(no output yet)",
     "features.jobs.no_shell": "No shell is available; use /shell to select one.",
     "features.jobs.none": "none",

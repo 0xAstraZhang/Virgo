@@ -49,7 +49,7 @@ MESSAGES = {
     "features.jobs.kind.powershell": "PowerShell",
     "features.jobs.last_output": "最新输出",
     "features.jobs.missing": "找不到任务 {id}。已知任务: {known}",
-    "features.jobs.more": "\n[共 {total} {unit} — 使用 job_output id={id} 获取日志路径和有限长度的输出]",
+    "features.jobs.more": "\n[共 {total} {unit}，可用 job_output id={id} 查看任务输出]",
     "features.jobs.no_output": "（尚无输出）",
     "features.jobs.no_shell": "没有可用的 Shell；请用 /shell 选择。",
     "features.jobs.none": "无",

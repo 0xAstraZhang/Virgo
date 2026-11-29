@@ -25,9 +25,11 @@ from ..agent.types import ToolResult
 from ..diagnostics import capture_error, error_summary, safe_text
 from ..execution import ExecutionCancelled, ExecutionFailed, ExecutionUnavailable, cleanup_process
 from ..tools.bash import kill_tree, spawn
-from ..tools.output import open_output, read_output
+from ..tools.output import open_output, read_output, save_output
 from ..tools.shell import Shell, sandbox_failure_details
 from .contracts import JobHost
+
+_NOTIFICATION_PREVIEW_CHARS = 1200
 
 
 @dataclass
@@ -427,6 +429,8 @@ class JobManager:
         return job
 
     def output(self, job: Job) -> str:
+        if job.kind == "agent":
+            return job.result
         if job.log is not None:
             try:
                 return read_output(job.log, execution_context=job.execution_context).text
@@ -454,21 +458,31 @@ class JobManager:
             job.ended = time.time()
         try:
             try:
-                if job.log is not None:
+                if job.log is not None and job.kind != "agent":
                     captured = read_output(job.log, max_bytes=4800, execution_context=job.execution_context)
                     out, total = captured.text.strip(), captured.total_bytes
                     unit = "bytes"
                 else:
                     out = job.result.strip()
                     total, unit = len(out), "chars"
+                    if total > _NOTIFICATION_PREVIEW_CHARS and job.execution_context is not None:
+                        # Job IDs are process-local. A resumed conversation can still read this record.
+                        try:
+                            job.log = save_output(job.result, job.cwd, job.id, execution_context=job.execution_context)
+                        except Exception as error:
+                            self._report(job, error, phase="background.output")
             except Exception as error:
                 if job.status != "killed":
                     job.status = "failed"
                 details = self._report(job, error, phase="background.output")
                 out = job.result or error_summary(details, t=self.session.t)
                 total, unit = len(out), "chars"
-            truncated = total > 1200
-            output = out[:1200] if job.kind == "agent" else out[-1200:]
+            truncated = total > _NOTIFICATION_PREVIEW_CHARS
+            if job.kind == "agent":
+                truncated = truncated and job.log is not None
+                output = out[:_NOTIFICATION_PREVIEW_CHARS] if truncated else out
+            else:
+                output = out[-_NOTIFICATION_PREVIEW_CHARS:]
             code = (
                 self.session.t("features.jobs.exit_code", code=job.exit_code)
                 if job.exit_code is not None
@@ -494,6 +508,8 @@ class JobManager:
                     unit=self.session.t("features.jobs.unit." + unit),
                     id=job.id,
                 )
+                if job.kind == "agent":
+                    text += f" [read_output output_id={job.log}]"
             hint = job.boundary.get("hint") if isinstance(job.boundary, dict) else None
             if isinstance(hint, dict) and isinstance(hint.get("message"), str) and hint["message"]:
                 text += "\n" + hint["message"]

@@ -124,7 +124,7 @@ def setup(api: ExtensionAPI) -> None:
                 job.result, ctx.cwd, job.id, keep="tail", max_bytes=body_bytes,
                 execution_context=api.services["execution"].for_context(ctx),
             )
-        if job.log is None and not captured.truncated:
+        if (job.log is None or job.kind == "agent") and not captured.truncated:
             displayed = captured.text or ctx.t("features.jobs.no_output")
         else:
             displayed = display_output(
