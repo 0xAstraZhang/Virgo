@@ -2,6 +2,7 @@
 
 import json
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import Mock
 
 import httpx
@@ -47,11 +48,44 @@ def http(monkeypatch):
 def fetch_tool(project):
     tool = web_fetch.make_web_fetch({}, resolve_backend=lambda _: "http", resolve_api_key=lambda _: None)
 
-    def execute(url="https://example.com/article", *, language="en"):
-        context = ToolContext("fetch", project, threading.Event(), translator=Translator(language))
+    def execute(url="https://example.com/article", *, language="en", signal=None):
+        context = ToolContext("fetch", project, signal or threading.Event(), translator=Translator(language))
         return tool.execute({"url": url}, context)
 
     return execute
+
+
+def test_cancel_while_dns_is_pending_skips_http(fetch_tool, monkeypatch):
+    signal, resolving, release, finished = (threading.Event() for _ in range(4))
+    original = web_fetch._http
+
+    def resolve(*args, **kwargs):
+        resolving.set()
+        assert release.wait(3)
+        return [(None, None, None, None, ("93.184.216.34", 443))]
+
+    def retrieve(*args):
+        try:
+            return original(*args)
+        finally:
+            finished.set()
+
+    send = Mock(side_effect=OSError("Unexpected HTTP connection"))
+    client = httpx.Client(transport=httpx.MockTransport(send))
+    monkeypatch.setattr(web_fetch.socket, "getaddrinfo", resolve)
+    monkeypatch.setattr(web_fetch, "_http", retrieve)
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: client)
+    with ThreadPoolExecutor() as pool:
+        result = pool.submit(fetch_tool, signal=signal)
+        try:
+            assert resolving.wait(2)
+            signal.set()
+            assert result.result(timeout=1).details == {"cancelled": True}
+        finally:
+            release.set()
+    assert finished.wait(1)
+    client.close()
+    send.assert_not_called()
 
 
 def fetch(s, monkeypatch, url="https://example.com/article"):
