@@ -4,6 +4,8 @@
 
 Execution is core infrastructure layered across `virgo._win32`, `virgo.execution_policy`, `virgo.execution_types`, `virgo.process`, the mutually independent leaves (`virgo.file_access`, `virgo.output_store`, `virgo.sandbox`), and the composition facade `virgo.execution`. The session selects **Read-Only**, **Workspace-Edit**, or **No-Limit** (`execution.mode`) and captures the originating task's immutable execution context (`HostContext` or `SandboxContext`). Child and deferred tasks retain that context instead of reading the active UI session.
 
+The Windows backend uses pywin32 for operating-system resource queries and handle lifetime. Virgo owns the grant and cleanup rules and preserves raw ACL entries when installing an inherited DACL.
+
 ## Policy and process launch
 
 - `virgo.execution_policy.PermissionPolicy` is the single deny-first policy data model shared by Broker file tools and native Shell sandboxes. Core policy definitions (`ExecutionMode`, `DEFAULT_MODES`, `HOST_MODE`, `PermissionSnapshot`, `PROTECTED_NAMES = (".virgo",)`, `PRIVATE_HOME_RELATIVES`, `default_private_paths`, `default_deny_rules`, `filter_sandbox_environment`) remain a pure leaf with no imports from `virgo.sandbox`, `virgo.execution`, or `virgo.harness`. Platform mode probing (`is_windows_sandbox_supported()`, `default_execution_mode()`) and `HostContext` / `SandboxContext` / `SandboxExecutor` composition live in `virgo.execution`. Hard `read`-denies on private credential paths are unoverridable (`hard_denied`), while confirmable `write`-denies on project `.virgo` can be overridden by explicit user grants (`policy.grant(...)`).

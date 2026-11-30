@@ -8,46 +8,20 @@ This module is imported only on Windows.
 """
 from __future__ import annotations
 
-import ctypes
 import errno
 import ntpath
 import os
 import re
-from ctypes import wintypes as w
 from pathlib import Path
 
-from .._win32 import (
-    BOOL,
-    DWORD,
-    UINT,
-    bind_api,
-)
-from .._win32 import (
-    is_reparse_point as _is_reparse_point,
-)
-from .._win32 import (
-    kernel32 as _kernel32,
-)
+import win32api
+import win32file
+
+from .._win32 import is_reparse_point as _is_reparse_point
+from .._win32 import win32_call
 
 DRIVE_FIXED = 3
 FILE_PERSISTENT_ACLS = 0x00000008
-
-_GetDriveTypeW = bind_api(_kernel32, "GetDriveTypeW", [w.LPCWSTR], UINT)
-_GetVolumeInformationW = bind_api(
-    _kernel32,
-    "GetVolumeInformationW",
-    [
-        w.LPCWSTR,
-        w.LPWSTR,
-        DWORD,
-        ctypes.POINTER(DWORD),
-        ctypes.POINTER(DWORD),
-        ctypes.POINTER(DWORD),
-        w.LPWSTR,
-        DWORD,
-    ],
-    BOOL,
-)
 
 _RESERVED_DEVICE_RE = re.compile(
     r"(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³])",
@@ -112,23 +86,11 @@ def verify_local_ntfs(
         raise OSError(errno.ELOOP, "Protected Windows sandbox path resolved outside its lexical path", normalized)
 
     drive_root = resolved.anchor
-    if _GetDriveTypeW(drive_root) != DRIVE_FIXED:
+    if win32file.GetDriveTypeW(drive_root) != DRIVE_FIXED:
         raise _invalid(resolved, "a fixed local volume is required")
 
-    fs_name = ctypes.create_unicode_buffer(64)
-    fs_flags = DWORD()
-    if not _GetVolumeInformationW(
-        drive_root,
-        None,
-        0,
-        None,
-        None,
-        ctypes.byref(fs_flags),
-        fs_name,
-        len(fs_name),
-    ):
-        raise ctypes.WinError(ctypes.get_last_error())
-    if not (fs_flags.value & FILE_PERSISTENT_ACLS):
+    _, _, _, flags, _ = win32_call(win32api.GetVolumeInformation, drive_root)
+    if not (flags & FILE_PERSISTENT_ACLS):
         raise _invalid(resolved, "a volume with persistent ACLs (NTFS or ReFS Dev Drive) is required")
 
     if expect_directory is True and not resolved.is_dir():

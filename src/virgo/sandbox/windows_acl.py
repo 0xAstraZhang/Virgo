@@ -25,14 +25,13 @@ import stat
 import struct
 import sys
 import threading
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from ctypes import wintypes as w
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from .._win32 import (
-    BOOL,
     DWORD,
     HANDLE,
     PSID,
@@ -69,7 +68,6 @@ __all__ = [
 ]
 
 PACL = ctypes.c_void_p
-PSECURITY_DESCRIPTOR = ctypes.c_void_p
 
 ALL_APPLICATION_PACKAGES_SID = "S-1-15-2-1"
 # Well-known binary SIDs (MS-DTYP 2.4.2.2):
@@ -139,7 +137,6 @@ MODIFY_NO_DELETE_CHILD_MASK = WRITE_NO_DELETE_MASK | DELETE  # 0x001301BF
 _ERROR_FILE_NOT_FOUND = 2
 _ERROR_PATH_NOT_FOUND = 3
 _FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
-_INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 _WAIT_OBJECT_0 = 0x00000000
 _WAIT_ABANDONED = 0x00000080
 _WAIT_TIMEOUT = 0x00000102
@@ -149,81 +146,19 @@ _MUTEX_INIT_LOCK = threading.Lock()
 _ACL_STATE_MUTEX_HANDLE: HANDLE | None = None
 
 if sys.platform == "win32":
-    from .._win32 import (
-        CloseHandle as _CloseHandle,
-    )
-    from .._win32 import (
-        GetCurrentProcess as _GetCurrentProcess,
-    )
-    from .._win32 import (
-        IsWow64Process2 as _IsWow64Process2,
-    )
-    from .._win32 import (
-        LocalFree as _LocalFree,
-    )
-    from .._win32 import (
-        kernel32 as _kernel32,
-    )
-    from .._win32 import (
-        system_dll as _system_dll,
-    )
+    import win32event
+    import win32file
+    import win32security
 
-    _CreateFileW = _api(
-        _kernel32,
-        "CreateFileW",
-        [w.LPCWSTR, DWORD, DWORD, ctypes.c_void_p, DWORD, DWORD, HANDLE],
-        HANDLE,
-    )
-    _CreateMutexW = _api(_kernel32, "CreateMutexW", [ctypes.c_void_p, BOOL, w.LPCWSTR], HANDLE)
-    _WaitForSingleObject = _api(_kernel32, "WaitForSingleObject", [HANDLE, DWORD], DWORD)
-    _ReleaseMutex = _api(_kernel32, "ReleaseMutex", [HANDLE])
+    from .._win32 import GetCurrentProcess as _GetCurrentProcess
+    from .._win32 import IsWow64Process2 as _IsWow64Process2
+    from .._win32 import system_dll, win32_call
 
-    _advapi32 = _system_dll("advapi32.dll")
-
-    _GetNamedSecurityInfoW = _api(
-        _advapi32,
-        "GetNamedSecurityInfoW",
-        [
-            w.LPCWSTR,
-            DWORD,
-            DWORD,
-            ctypes.POINTER(PSID),
-            ctypes.POINTER(PSID),
-            ctypes.POINTER(PACL),
-            ctypes.POINTER(PACL),
-            ctypes.POINTER(PSECURITY_DESCRIPTOR),
-        ],
-        DWORD,
-    )
+    # Install the exact packed ACL, including opaque ACE types and directory inheritance.
     _SetNamedSecurityInfoW = _api(
-        _advapi32,
-        "SetNamedSecurityInfoW",
-        [w.LPWSTR, DWORD, DWORD, PSID, PSID, PACL, PACL],
-        DWORD,
+        system_dll("advapi32.dll"), "SetNamedSecurityInfoW",
+        [w.LPWSTR, DWORD, DWORD, PSID, PSID, PACL, PACL], DWORD,
     )
-    _GetKernelObjectSecurity = _api(
-        _advapi32,
-        "GetKernelObjectSecurity",
-        [HANDLE, DWORD, ctypes.c_void_p, DWORD, ctypes.POINTER(DWORD)],
-        BOOL,
-    )
-    _GetSecurityDescriptorDacl = _api(
-        _advapi32,
-        "GetSecurityDescriptorDacl",
-        [ctypes.c_void_p, ctypes.POINTER(BOOL), ctypes.POINTER(PACL), ctypes.POINTER(BOOL)],
-        BOOL,
-    )
-    _GetSecurityDescriptorControl = _api(
-        _advapi32,
-        "GetSecurityDescriptorControl",
-        [PSECURITY_DESCRIPTOR, ctypes.POINTER(WORD), ctypes.POINTER(DWORD)],
-        BOOL,
-    )
-    _ConvertStringSidToSidW = _api(
-        _advapi32, "ConvertStringSidToSidW", [w.LPCWSTR, ctypes.POINTER(PSID)], BOOL
-    )
-    _GetLengthSid = _api(_advapi32, "GetLengthSid", [PSID], DWORD)
-    _IsValidSid = _api(_advapi32, "IsValidSid", [PSID], BOOL)
 
 
 def _get_state_mutex() -> HANDLE:
@@ -234,18 +169,15 @@ def _get_state_mutex() -> HANDLE:
         if not _ACL_STATE_MUTEX_HANDLE:
             # Default user DACL (lpMutexAttributes=None) in session-local Local\ namespace;
             # requires zero Administrator privileges and synchronizes concurrent Virgo processes.
-            handle = _CreateMutexW(None, False, _ACL_STATE_MUTEX_NAME)
-            if not handle:
-                raise ctypes.WinError(ctypes.get_last_error())
-            _ACL_STATE_MUTEX_HANDLE = handle
-        return _ACL_STATE_MUTEX_HANDLE
+            _ACL_STATE_MUTEX_HANDLE = win32_call(win32event.CreateMutex, None, False, _ACL_STATE_MUTEX_NAME)
+    return _ACL_STATE_MUTEX_HANDLE
 
 
 @contextmanager
 def acl_state_lock(timeout_ms: int = 30000):
     """Cross-process per-user mutex serializing shared DACL RMW and DOS drive allocation."""
     handle = _get_state_mutex()
-    status = _WaitForSingleObject(handle, timeout_ms)
+    status = win32_call(win32event.WaitForSingleObject, handle, timeout_ms)
     if status not in (_WAIT_OBJECT_0, _WAIT_ABANDONED):
         if status == _WAIT_TIMEOUT:
             raise TimeoutError("Timed out waiting for Windows sandbox state mutex")
@@ -253,7 +185,7 @@ def acl_state_lock(timeout_ms: int = 30000):
     try:
         yield
     finally:
-        _ReleaseMutex(handle)
+        win32event.ReleaseMutex(handle)
 
 
 def _normalize_win_path(path: str | Path) -> str:
@@ -266,18 +198,7 @@ def _normalize_win_path(path: str | Path) -> str:
 
 
 def _sid_str_to_bytes(sid_str: str) -> bytes:
-    sid_ptr = PSID()
-    if not _ConvertStringSidToSidW(sid_str, ctypes.byref(sid_ptr)):
-        raise ctypes.WinError(ctypes.get_last_error())
-    try:
-        if not _IsValidSid(sid_ptr):
-            raise ValueError(f"Invalid SID: {sid_str!r}")
-        length = _GetLengthSid(sid_ptr)
-        if not length:
-            raise ctypes.WinError(ctypes.get_last_error())
-        return ctypes.string_at(sid_ptr, length)
-    finally:
-        _LocalFree(sid_ptr)
+    return bytes(win32_call(win32security.ConvertStringSidToSid, sid_str))
 
 
 def _build_ace(ace_type: int, ace_flags: int, access_mask: int, sid_bytes: bytes) -> bytes:
@@ -357,28 +278,10 @@ def null_device_allows_appcontainer() -> bool:
     if sys.platform != "win32":
         return False
     try:
-        handle = _CreateFileW(r"\\?\GLOBALROOT\Device\Null", READ_CONTROL, 0x7, None, 3, 0, None)
-        if not handle or handle == _INVALID_HANDLE_VALUE:
-            return False
-        try:
-            needed = DWORD()
-            _GetKernelObjectSecurity(handle, DACL_SECURITY_INFORMATION, None, 0, ctypes.byref(needed))
-            if not needed.value:
-                return False
-            buf = ctypes.create_string_buffer(needed.value)
-            if not _GetKernelObjectSecurity(handle, DACL_SECURITY_INFORMATION, buf, len(buf), ctypes.byref(needed)):
-                return False
-            present = BOOL()
-            defaulted = BOOL()
-            dacl_ptr = PACL()
-            if not _GetSecurityDescriptorDacl(buf, ctypes.byref(present), ctypes.byref(dacl_ptr), ctypes.byref(defaulted)):
-                return False
-            if not present.value or not dacl_ptr.value:
-                return dacl_allows_aap_null_access([], is_null=True)
-            _, aces = _parse_acl_ptr(dacl_ptr.value, r"\Device\Null")
-        finally:
-            _CloseHandle(handle)
-        return dacl_allows_aap_null_access(aces, is_null=False)
+        with closing(_open_file(r"\\?\GLOBALROOT\Device\Null", READ_CONTROL)) as handle:
+            descriptor = win32_call(win32security.GetKernelObjectSecurity, handle, DACL_SECURITY_INFORMATION)
+            parsed = _parse_dacl(bytes(descriptor), r"\Device\Null")
+        return dacl_allows_aap_null_access(parsed.aces, is_null=parsed.is_null)
     except OSError:
         return False
 
@@ -410,16 +313,19 @@ def _canonical_order(aces: list[bytes]) -> list[bytes]:
 @dataclass
 class _ParsedDacl:
     revision: int
-    control: int
     protected: bool
     is_null: bool
     aces: list[bytes]
 
 
-def _parse_acl_ptr(dacl_ptr: int, label: str) -> tuple[int, list[bytes]]:
-    header = ctypes.string_at(dacl_ptr, 8)
-    acl_rev, _, acl_size, ace_count, _ = struct.unpack("<BBHHH", header)
-    raw = ctypes.string_at(dacl_ptr, acl_size)
+def _parse_dacl(descriptor: bytes, label: str) -> _ParsedDacl:
+    # Self-relative SECURITY_DESCRIPTOR: revision, control and four 32-bit offsets.
+    _, _, control, _, _, _, offset = struct.unpack_from("<BBHLLLL", descriptor)
+    protected = bool(control & SE_DACL_PROTECTED)
+    if not offset:
+        return _ParsedDacl(2, protected, True, [])
+    acl_rev, _, acl_size, ace_count, _ = struct.unpack_from("<BBHHH", descriptor, offset)
+    raw = descriptor[offset:offset + acl_size]
     aces: list[bytes] = []
     pos = 8
     for _ in range(ace_count):
@@ -430,37 +336,16 @@ def _parse_acl_ptr(dacl_ptr: int, label: str) -> tuple[int, list[bytes]]:
             raise OSError(f"Malformed ACE in DACL on {label}")
         aces.append(raw[pos : pos + ace_size])
         pos += ace_size
-    return acl_rev, aces
+    return _ParsedDacl(acl_rev, protected, False, aces)
 
 
 def _read_dacl(win_path: str) -> _ParsedDacl:
-    dacl_ptr = PACL()
-    sd_ptr = PSECURITY_DESCRIPTOR()
-    err = _GetNamedSecurityInfoW(
-        win_path,
-        SE_FILE_OBJECT,
-        DACL_SECURITY_INFORMATION,
-        None,
-        None,
-        ctypes.byref(dacl_ptr),
-        None,
-        ctypes.byref(sd_ptr),
-    )
-    if err != 0:
-        raise ctypes.WinError(err)
-    try:
-        control = WORD()
-        sd_rev = DWORD()
-        if not _GetSecurityDescriptorControl(sd_ptr, ctypes.byref(control), ctypes.byref(sd_rev)):
-            raise ctypes.WinError(ctypes.get_last_error())
-        protected = bool(control.value & SE_DACL_PROTECTED)
-        if not dacl_ptr.value:
-            return _ParsedDacl(2, int(control.value), protected, True, [])
-        acl_rev, aces = _parse_acl_ptr(dacl_ptr.value, win_path)
-        return _ParsedDacl(acl_rev, int(control.value), protected, False, aces)
-    finally:
-        if sd_ptr.value:
-            _LocalFree(sd_ptr)
+    descriptor = win32_call(win32security.GetNamedSecurityInfo, win_path, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION)
+    return _parse_dacl(bytes(descriptor), win_path)
+
+
+def _open_file(path: str, access: int, flags: int = 0):
+    return win32_call(win32file.CreateFile, path, access, 0x7, None, win32file.OPEN_EXISTING, flags, None)
 
 
 def _pack_acl(revision: int, aces: list[bytes]) -> ctypes.Array[ctypes.c_char]:
@@ -732,20 +617,11 @@ def has_aap_read_access(path: str | Path, *, require_execute: bool = True) -> bo
 
 def can_open_write_dac(path: str | Path) -> bool:
     """Read-only probe checking whether the current user can open ``path`` with WRITE_DAC."""
-    win_path = _normalize_win_path(path)
-    handle = _CreateFileW(
-        win_path,
-        WRITE_DAC,
-        0x7,  # FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
-        None,
-        3,  # OPEN_EXISTING
-        _FILE_FLAG_BACKUP_SEMANTICS,
-        None,
-    )
-    if not handle or handle == _INVALID_HANDLE_VALUE:
+    try:
+        _open_file(_normalize_win_path(path), WRITE_DAC, _FILE_FLAG_BACKUP_SEMANTICS).Close()
+        return True
+    except OSError:
         return False
-    _CloseHandle(handle)
-    return True
 
 
 def ancestor_lacks_aap(workspace: str | Path) -> bool:

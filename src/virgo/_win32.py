@@ -53,6 +53,15 @@ def is_reparse_point(path: str | os.PathLike[str], *, link_only: bool = False) -
 
 
 if sys.platform == "win32":
+    import pywintypes
+
+    def win32_call(function, *args):
+        """Use Windows OSError subclasses and winerror codes at the execution boundary."""
+        try:
+            return function(*args)
+        except pywintypes.error as error:
+            raise ctypes.WinError(error.winerror) from error
+
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     GetSystemDirectoryW = bind_api(kernel32, "GetSystemDirectoryW", [w.LPWSTR, DWORD], DWORD)
     GetWindowsDirectoryW = bind_api(kernel32, "GetWindowsDirectoryW", [w.LPWSTR, DWORD], DWORD)

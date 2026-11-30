@@ -140,10 +140,13 @@ if sys.platform == "win32":  # pragma: no cover - Windows-only Job Object proces
     import msvcrt
     from ctypes import wintypes as w
 
+    import win32job
+
     from ._win32 import (
         CloseHandle,
         GetCurrentProcess,
         bind_api,
+        win32_call,
     )
     from ._win32 import (
         check_win32 as _check,
@@ -155,38 +158,6 @@ if sys.platform == "win32":  # pragma: no cover - Windows-only Job Object proces
     SIZE_T = ctypes.c_size_t
     HANDLE = w.HANDLE
     _DRAIN_TIMEOUT = 5.0
-
-    class BasicLimits(ctypes.Structure):
-        _fields_ = [
-            ("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
-            ("LimitFlags", w.DWORD), ("MinimumWorkingSetSize", SIZE_T), ("MaximumWorkingSetSize", SIZE_T),
-            ("ActiveProcessLimit", w.DWORD), ("Affinity", SIZE_T), ("PriorityClass", w.DWORD),
-            ("SchedulingClass", w.DWORD),
-        ]
-
-    class IOCounters(ctypes.Structure):
-        _fields_ = [
-            (name, ctypes.c_uint64)
-            for name in (
-                "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
-                "ReadTransferCount", "WriteTransferCount", "OtherTransferCount",
-            )
-        ]
-
-    class ExtendedLimits(ctypes.Structure):
-        _fields_ = [
-            ("BasicLimitInformation", BasicLimits), ("IoInfo", IOCounters),
-            ("ProcessMemoryLimit", SIZE_T), ("JobMemoryLimit", SIZE_T),
-            ("PeakProcessMemoryUsed", SIZE_T), ("PeakJobMemoryUsed", SIZE_T),
-        ]
-
-    class BasicAccounting(ctypes.Structure):
-        _fields_ = [
-            ("TotalUserTime", ctypes.c_int64), ("TotalKernelTime", ctypes.c_int64),
-            ("ThisPeriodTotalUserTime", ctypes.c_int64), ("ThisPeriodTotalKernelTime", ctypes.c_int64),
-            ("TotalPageFaultCount", w.DWORD), ("TotalProcesses", w.DWORD),
-            ("ActiveProcesses", w.DWORD), ("TotalTerminatedProcesses", w.DWORD),
-        ]
 
     class StartupInfo(ctypes.Structure):
         _fields_ = [
@@ -208,11 +179,6 @@ if sys.platform == "win32":  # pragma: no cover - Windows-only Job Object proces
         return bind_api(kernel, name, args, result)
 
     CreateJob = _api("CreateJobObjectW", [ctypes.c_void_p, w.LPCWSTR], HANDLE)
-    SetJob = _api("SetInformationJobObject", [HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD])
-    QueryJob = _api(
-        "QueryInformationJobObject",
-        [HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD, ctypes.POINTER(w.DWORD)],
-    )
     TerminateJob = _api("TerminateJobObject", [HANDLE, w.UINT])
     DuplicateHandle = _api(
         "DuplicateHandle",
@@ -271,9 +237,10 @@ if sys.platform == "win32":  # pragma: no cover - Windows-only Job Object proces
                 with ExitStack() as resources, ExitStack() as ownership:
                     job = _check(CreateJob(None, None))
                     ownership.callback(CloseHandle, job)
-                    limits = ExtendedLimits()
-                    limits.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-                    _check(SetJob(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)))
+                    info_class = win32job.JobObjectExtendedLimitInformation
+                    limits = win32_call(win32job.QueryInformationJobObject, job, info_class)
+                    limits["BasicLimitInformation"]["LimitFlags"] |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                    win32_call(win32job.SetInformationJobObject, job, info_class, limits)
 
                     def stream_file(value, name, number, reading=False):
                         if value == subprocess.PIPE:
@@ -428,9 +395,8 @@ if sys.platform == "win32":  # pragma: no cover - Windows-only Job Object proces
         def _active_processes(self):
             if self._job is None:
                 return 0
-            accounting = BasicAccounting()
-            _check(QueryJob(self._job, 1, ctypes.byref(accounting), ctypes.sizeof(accounting), None))
-            return accounting.ActiveProcesses
+            info = win32_call(win32job.QueryInformationJobObject, self._job, win32job.JobObjectBasicAccountingInformation)
+            return info["ActiveProcesses"]
 
         def kill_tree(self):
             with self._lock:

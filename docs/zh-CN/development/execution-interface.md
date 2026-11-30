@@ -4,6 +4,8 @@
 
 执行层是分层组织的核心基础设施，由基础模块 `virgo._win32`、`virgo.execution_policy`、`virgo.execution_types`、`virgo.process`，彼此独立的执行叶子（`virgo.file_access`、`virgo.output_store`、`virgo.sandbox`）以及统一装配门面 `virgo.execution` 组成。会话负责选择 **Read-Only**、**Workspace-Edit** 或 **No-Limit**（`execution.mode`），并为发起任务捕获不可变的执行上下文（`HostContext` 或 `SandboxContext`）。子任务与延迟任务沿用该捕获上下文，而非读取当前活跃的 UI 会话状态。
 
+Windows 后端使用 pywin32 查询系统资源并管理句柄。Virgo 负责授权与清理规则，在写入可继承的 DACL 时保留原始 ACL 条目。
+
 ## 策略与进程启动
 
 - `virgo.execution_policy.PermissionPolicy` 是 Broker 文件工具与原生 Shell 沙箱共用的单一 deny-first 策略数据模型。核心策略定义（`ExecutionMode`、`DEFAULT_MODES`、`HOST_MODE`、`PermissionSnapshot`、`PROTECTED_NAMES = (".virgo",)`、`PRIVATE_HOME_RELATIVES`、`default_private_paths`、`default_deny_rules`、`filter_sandbox_environment`）作为纯叶子模块不导入 `virgo.sandbox`、`virgo.execution` 或 `virgo.harness`；平台默认模式探测（`is_windows_sandbox_supported()`、`default_execution_mode()`）与 `HostContext`/`SandboxContext`/`SandboxExecutor` 装配位于 `virgo.execution`。针对私有凭据路径的硬性读拒绝不可覆盖（`hard_denied`），而针对项目 `.virgo` 的可确认写拒绝可在用户明确授权后通过 `policy.grant(...)` 放行。

@@ -13,13 +13,18 @@ import sys
 import threading
 import time
 import uuid
-from contextlib import ExitStack
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
 if sys.platform == "win32":
     from ctypes import wintypes as w
+
+    import pywintypes
+    import win32api
+    import win32file
+    import win32security
 
 from virgo.ai.providers import faux
 from virgo.ai.types import ToolResultMessage, UserMessage
@@ -44,11 +49,12 @@ def native(make_session):
 def _is_dos_drive_mapped(drive: str | None) -> bool:
     if not drive:
         return False
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel.QueryDosDeviceW.argtypes = [w.LPCWSTR, w.LPWSTR, w.DWORD]
-    kernel.QueryDosDeviceW.restype = w.DWORD
-    buf = ctypes.create_unicode_buffer(4096)
-    return bool(kernel.QueryDosDeviceW(drive, buf, len(buf)))
+    try:
+        return bool(win32file.QueryDosDevice(drive))
+    except pywintypes.error as error:
+        if error.winerror != 2:
+            raise
+        return False
 
 
 def command(source: str) -> str:
@@ -70,81 +76,27 @@ def data(result):
 
 
 def dacl(path: Path) -> str:
+    info = win32security.DACL_SECURITY_INFORMATION
+    sd = win32security.GetNamedSecurityInfo(str(path), win32security.SE_FILE_OBJECT, info)
+    return win32security.ConvertSecurityDescriptorToStringSecurityDescriptor(sd, 1, info)
+
+
+def process_package_sid(pid: int) -> str:
+    """Read the process token directly; pywin32 has no TokenAppContainerSid decoder."""
     advapi = ctypes.WinDLL("advapi32", use_last_error=True)
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    advapi.GetNamedSecurityInfoW.argtypes = [
-        w.LPWSTR, w.DWORD, w.DWORD, ctypes.c_void_p,
-        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-        ctypes.POINTER(ctypes.c_void_p),
-    ]
-    advapi.GetNamedSecurityInfoW.restype = w.DWORD
-    advapi.ConvertSecurityDescriptorToStringSecurityDescriptorW.argtypes = [
-        ctypes.c_void_p, w.DWORD, w.DWORD, ctypes.POINTER(w.LPWSTR), ctypes.c_void_p,
-    ]
-    kernel.LocalFree.argtypes = [ctypes.c_void_p]
-    descriptor = ctypes.c_void_p()
-    status = advapi.GetNamedSecurityInfoW(
-        str(path), 1, 4, None, None, None, None, ctypes.byref(descriptor),
-    )
-    assert status == 0, status
-    text = w.LPWSTR()
-    try:
-        assert advapi.ConvertSecurityDescriptorToStringSecurityDescriptorW(
-            descriptor, 1, 4, ctypes.byref(text), None,
-        ), ctypes.get_last_error()
-        return text.value
-    finally:
-        if text:
-            kernel.LocalFree(text)
-        kernel.LocalFree(descriptor)
-
-
-def process_sids(pid: int, information: int) -> list[str]:
-    """Read the actual host or sandbox process token SIDs without broker internals."""
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
-    kernel.OpenProcess.argtypes, kernel.OpenProcess.restype = [w.DWORD, w.BOOL, w.DWORD], w.HANDLE
-    kernel.CloseHandle.argtypes = [w.HANDLE]
-    kernel.LocalFree.argtypes = [ctypes.c_void_p]
-    advapi.OpenProcessToken.argtypes = [w.HANDLE, w.DWORD, ctypes.POINTER(w.HANDLE)]
-    advapi.GetTokenInformation.argtypes = [
-        w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD, ctypes.POINTER(w.DWORD),
-    ]
-    advapi.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(w.LPWSTR)]
-
-    class Entry(ctypes.Structure):
-        _fields_ = [("sid", ctypes.c_void_p), ("attributes", w.DWORD)]
-
-    class Groups(ctypes.Structure):
-        _fields_ = [("count", w.DWORD), ("entries", Entry * 1)]
-
-    with ExitStack() as resources:
-        process = kernel.OpenProcess(0x1000, False, pid)
-        assert process, ctypes.get_last_error()
-        resources.callback(kernel.CloseHandle, process)
-        token = w.HANDLE()
-        assert advapi.OpenProcessToken(process, 8, ctypes.byref(token)), ctypes.get_last_error()
-        resources.callback(kernel.CloseHandle, token)
-        size = w.DWORD()
-        advapi.GetTokenInformation(token, information, None, 0, ctypes.byref(size))
-        assert size.value, ctypes.get_last_error()
-        buffer = ctypes.create_string_buffer(size.value)
-        assert advapi.GetTokenInformation(
-            token, information, buffer, len(buffer), ctypes.byref(size),
-        ), ctypes.get_last_error()
-        if information == 31:  # TOKEN_APPCONTAINER_INFORMATION contains one PSID.
-            sids = [ctypes.c_void_p.from_buffer(buffer).value]
-        else:
-            count = 1 if information == 1 else w.DWORD.from_buffer(buffer).value
-            entries = (Entry * count).from_buffer(buffer, 0 if information == 1 else Groups.entries.offset)
-            sids = [entry.sid for entry in entries]
-        result = []
-        for sid in sids:
-            text = w.LPWSTR()
-            assert advapi.ConvertSidToStringSidW(sid, ctypes.byref(text)), ctypes.get_last_error()
-            result.append(text.value)
-            kernel.LocalFree(text)
-        return result
+    query = advapi.GetTokenInformation
+    query.argtypes = [w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD, ctypes.POINTER(w.DWORD)]
+    with closing(win32api.OpenProcess(0x1000, False, pid)) as process:
+        with closing(win32security.OpenProcessToken(process, win32security.TOKEN_QUERY)) as token:
+            size = w.DWORD()
+            query(int(token), 31, None, 0, ctypes.byref(size))
+            assert size.value, ctypes.get_last_error()
+            data = ctypes.create_string_buffer(size.value)
+            assert query(int(token), 31, data, len(data), ctypes.byref(size)), ctypes.get_last_error()
+            sid = ctypes.c_void_p.from_buffer(data).value
+            assert sid and ctypes.addressof(data) <= sid < ctypes.addressof(data) + size.value
+            raw = data.raw[sid - ctypes.addressof(data):]
+            return win32security.ConvertSidToStringSid(win32security.SID(raw))
 
 
 STANDARD_APPCONTAINER_TOKEN_SOURCE = r"""
@@ -832,7 +784,7 @@ if {tool == "write"}:
         wait_until(lambda: (project / "mutation-ready").exists() or job.done.is_set(), timeout=25)
         assert (project / "mutation-ready").exists(), jobs.output(job)
         assert target.read_text() == "original\nbefore\n"
-        (package_sid,) = process_sids(job.proc.pid, 31)
+        package_sid = process_package_sid(job.proc.pid)
         metadata_dacl = dacl(project / ".virgo")
         arguments = (
             {"path": target.name, "content": "changed\n"}

@@ -139,37 +139,11 @@ class SecurityCapabilities(ctypes.Structure):
     ]
 
 
-class ServiceStatus(ctypes.Structure):
-    _fields_ = [
-        (name, DWORD)
-        for name in (
-            "ServiceType",
-            "CurrentState",
-            "ControlsAccepted",
-            "Win32ExitCode",
-            "ServiceSpecificExitCode",
-            "CheckPoint",
-            "WaitHint",
-            "ProcessId",
-            "ServiceFlags",
-        )
-    ]
-
-
 _ConvertSidToStringSidW = _api(
     _advapi32, "ConvertSidToStringSidW", [PSID, ctypes.POINTER(w.LPWSTR)]
 )
 _GetLengthSid = _api(_advapi32, "GetLengthSid", [PSID], DWORD)
 _FreeSid = _api(_advapi32, "FreeSid", [PSID], ctypes.c_void_p)
-_OpenSCManagerW = _api(_advapi32, "OpenSCManagerW", [w.LPCWSTR, w.LPCWSTR, DWORD], HANDLE)
-_OpenServiceW = _api(_advapi32, "OpenServiceW", [HANDLE, w.LPCWSTR, DWORD], HANDLE)
-_QueryServiceStatusEx = _api(
-    _advapi32,
-    "QueryServiceStatusEx",
-    [HANDLE, ctypes.c_int, ctypes.c_void_p, DWORD, ctypes.POINTER(DWORD)],
-)
-_CloseServiceHandle = _api(_advapi32, "CloseServiceHandle", [HANDLE])
-
 _CreateAppContainerProfile = _api(
     _userenv,
     "CreateAppContainerProfile",
@@ -343,28 +317,16 @@ def _create_profile(name: str, cap_bytes_list: Sequence[bytes]) -> tuple[str, by
         len(cap_bufs),
         ctypes.byref(sid_ptr),
     )
-    if hr >= 0:
-        try:
-            sid_str = _sid_string(sid_ptr)
-            sid_raw = _sid_bytes(sid_ptr)
-        finally:
-            if sid_ptr:
-                _FreeSid(sid_ptr)
-    elif (hr & 0xFFFFFFFF) == HRESULT_ALREADY_EXISTS:
-        derived = PSID()
-        _hresult(
-            _DeriveAppContainerSidFromAppContainerName(name, ctypes.byref(derived)),
-            "DeriveAppContainerSidFromAppContainerName",
-        )
-        try:
-            sid_str = _sid_string(derived)
-            sid_raw = _sid_bytes(derived)
-        finally:
-            if derived:
-                _FreeSid(derived)
+    if (hr & 0xFFFFFFFF) == HRESULT_ALREADY_EXISTS:
+        hr = _DeriveAppContainerSidFromAppContainerName(name, ctypes.byref(sid_ptr))
+        _hresult(hr, "DeriveAppContainerSidFromAppContainerName")
     else:
         _hresult(hr, "CreateAppContainerProfile")
-        raise AssertionError("unreachable")  # pragma: no cover
+    try:
+        sid_str, sid_raw = _sid_string(sid_ptr), _sid_bytes(sid_ptr)
+    finally:
+        if sid_ptr:
+            _FreeSid(sid_ptr)
 
     folder_ptr = w.LPWSTR()
     _hresult(
@@ -479,19 +441,16 @@ def backend() -> tuple[str, Path]:
 
 
 def _require_network_isolation() -> None:
+    import win32service
+
     with ExitStack() as resources:
-        manager = _check(_OpenSCManagerW(None, None, 0x1))
-        resources.callback(_CloseServiceHandle, manager)
+        manager = _win32.win32_call(win32service.OpenSCManager, None, None, win32service.SC_MANAGER_CONNECT)
+        resources.callback(win32service.CloseServiceHandle, manager)
         for name in ("BFE", "MpsSvc"):
-            service = _check(_OpenServiceW(manager, name, 0x4))
-            resources.callback(_CloseServiceHandle, service)
-            status, needed = ServiceStatus(), DWORD()
-            _check(
-                _QueryServiceStatusEx(
-                    service, 0, ctypes.byref(status), ctypes.sizeof(status), ctypes.byref(needed)
-                )
-            )
-            if status.CurrentState != 4:  # SERVICE_RUNNING
+            service = _win32.win32_call(win32service.OpenService, manager, name, win32service.SERVICE_QUERY_STATUS)
+            resources.callback(win32service.CloseServiceHandle, service)
+            status = _win32.win32_call(win32service.QueryServiceStatusEx, service)
+            if status["CurrentState"] != win32service.SERVICE_RUNNING:
                 raise SandboxUnavailable(
                     f"Windows network isolation requires the running {name} service",
                     reason="windows_network_isolation_unavailable",
