@@ -38,6 +38,7 @@ from .file_access import (
     check_read,
     check_write,
     open_mutation,
+    open_read,
     read_bytes,
     walk_files,
 )
@@ -126,6 +127,9 @@ class _BrokerFiles:
 
     def read_bytes(self, path: Path, *, max_bytes: int | None = None) -> bytes | None:
         return read_bytes(path, self.policy, max_bytes=max_bytes)
+
+    def open_read(self, path: Path):
+        return open_read(path, self.policy)
 
     def open_mutation(self, path: Path, *, create: bool, max_read_bytes: int | None = None):
         return open_mutation(path, self.policy, create=create, max_read_bytes=max_read_bytes)

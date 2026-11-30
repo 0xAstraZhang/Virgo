@@ -40,6 +40,7 @@ MESSAGES = {
     "normalizes selected punctuation and spaces, then ignores trailing whitespace on whole lines. "
     "Fallback matches report the original line range.",
     "tools.edit.label": "Edit",
+    "tools.edit.parameters.properties.edits.items.properties.new_text.description": "Replacement text. Pass an empty string to delete the match.",
     "tools.fetch.backend": "fetch.backend must be http or deepseek.",
     "tools.fetch.cancelled": "Web fetch cancelled.",
     "tools.fetch.content_type": "Unsupported page content type: {type}; HTML, text, Markdown, JSON and XML are supported.",
@@ -99,6 +100,8 @@ MESSAGES = {
     "tools.fs.offset": "offset {offset} is past the end of the file ({total} lines).",
     "tools.fs.overwrite": "Overwrote",
     "tools.fs.page": "\n[Showing lines {offset}-{end} of {total}. Use offset={next_offset} to continue.]",
+    "tools.fs.page_partial": "\n[Showing lines {offset}-{end}. Use offset={next_offset} to continue.]",
+    "tools.fs.scan_incomplete": "[Search incomplete after scanning {limit} files. Use a narrower path to continue.]",
     "tools.fs.regex": "Invalid regex: {error}",
     "tools.fs.replacement": "replacement",
     "tools.fs.replacements": "replacements",

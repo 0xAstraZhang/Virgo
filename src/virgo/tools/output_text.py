@@ -5,6 +5,7 @@ from __future__ import annotations
 import codecs
 import re
 from collections import deque
+from collections.abc import Iterable
 
 MAX_OUTPUT_CONTEXT = 20
 MAX_OUTPUT_MATCHES = 500
@@ -64,8 +65,8 @@ def _blocks(data):
         yield data[start:start + _BLOCK_SIZE]
 
 
-def _line_window(blocks, start_line: int, width: int) -> tuple[int, str]:
-    """Count splitlines across chunks and retain at most width characters from start_line."""
+def _line_window(blocks, start_line: int, width: int, *, limit: int | None = None) -> tuple[int | None, str]:
+    """Collect a bounded window. A partial scan returns an unknown total."""
     total = 0
     previous = ""
     window = []
@@ -87,16 +88,20 @@ def _line_window(blocks, start_line: int, width: int) -> tuple[int, str]:
             window.append(section[:width])
             width -= len(window[-1])
         previous = block[-1]
+        if limit is not None and (total >= start_line + limit or not width):
+            return None, "".join(window)
     return total, "".join(window)
 
 
-def file_line_window(raw: bytes, offset: int) -> tuple[int, list[str]]:
-    """Number rows from one byte snapshot, keeping a bounded page of decoded text."""
-    if len(raw) <= _BLOCK_SIZE:
-        lines = raw.decode("utf-8", errors="replace").splitlines(keepends=True)
-        return len(lines), lines[offset - 1:]
-    blocks = codecs.iterdecode(_blocks(raw), "utf-8", errors="replace")
-    total, page = _line_window(blocks, offset, MAX_BYTES + 1)
+def file_line_window(raw: bytes | Iterable[bytes], offset: int, limit: int | None = None) -> tuple[int | None, list[str]]:
+    """Read a line page from a snapshot or a stream of UTF-8 blocks."""
+    if isinstance(raw, bytes):
+        if len(raw) <= _BLOCK_SIZE:
+            lines = raw.decode("utf-8", errors="replace").splitlines(keepends=True)
+            return len(lines), lines[offset - 1:]
+        raw = _blocks(raw)
+    blocks = codecs.iterdecode(raw, "utf-8", errors="replace")
+    total, page = _line_window(blocks, offset, MAX_BYTES + 1, limit=limit)
     return total, page.splitlines(keepends=True)
 
 

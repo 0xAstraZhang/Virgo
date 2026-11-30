@@ -8,7 +8,8 @@ import fnmatch
 import re
 from contextlib import ExitStack
 from dataclasses import replace
-from functools import cache
+from functools import cache, partial
+from itertools import chain, islice, pairwise
 from pathlib import Path
 
 from ..agent.types import AgentTool, ToolContext, ToolResult, image_result
@@ -60,39 +61,46 @@ def _read(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
             if raw is None or len(raw) > limit:
                 return ToolResult.error(english("tools.fs.large_image"))
             return image_result(base64.b64encode(raw).decode(), mime, english("tools.fs.image", name=p.name))
-        raw = access.read_bytes(p)
+        offset = max(1, int(args.get("offset") or 1))
+        limit = min(int(args.get("limit") or MAX_LINES), MAX_LINES)
+        with access.open_read(p) as (stream, _):
+            first = stream.read(8192)
+            if b"\x00" in first:
+                return ToolResult.error(english("tools.fs.binary", path=args["path"]))
+            if len(first) < 8192:
+                total, lines = file_line_window(first, offset)
+            else:
+                blocks = chain((first,), iter(partial(stream.read, 64 * 1024), b""))
+                total, lines = file_line_window(blocks, offset, limit if limit > 0 else None)
     except FileNotFoundError:
         return ToolResult.error(english("tools.fs.file_missing", path=args["path"]))
     except IsADirectoryError:
         return ToolResult.error(english("tools.fs.is_directory", path=args["path"]))
-    if b"\x00" in raw[:8192]:
-        return ToolResult.error(english("tools.fs.binary", path=args["path"]))
-    offset = max(1, int(args.get("offset") or 1))
-    total, lines = file_line_window(raw, offset)
-    limit = int(args.get("limit") or MAX_LINES)
-    if offset > max(total, 1):
+    if total is not None and offset > max(total, 1):
         return ToolResult.error(english("tools.fs.offset", offset=offset, total=total))
 
     def footer(end: int) -> str:
-        return english("tools.fs.page", offset=offset, end=end, total=total, next_offset=end + 1)
+        key = "tools.fs.page_partial" if total is None else "tools.fs.page"
+        return english(key, offset=offset, end=end, total=total, next_offset=end + 1)
 
-    footer_bytes = len(footer(total).encode("utf-8")) if total else 0
+    footer_bytes = len(footer(offset + len(lines) - 1).encode("utf-8"))
     chunk, size = [], 0
     # Preserve slice semantics for programmatic callers that pass a negative limit.
-    page = range(total)[offset - 1:offset - 1 + min(limit, MAX_LINES)]
-    for lineno, line in enumerate(lines[:len(page)], offset):
+    if limit < 0:
+        limit = len(range(total)[offset - 1:offset - 1 + limit])
+    for lineno, line in enumerate(lines[:limit], offset):
         formatted = f"{lineno}|{line}"
         line_bytes = len(formatted.encode("utf-8"))
-        reserve = footer_bytes if lineno < total else 0
+        reserve = footer_bytes if total is None or lineno < total else 0
         if size + line_bytes + reserve > MAX_BYTES:
             break
         size += line_bytes
         chunk.append(formatted)
-    if not chunk and total:
+    if not chunk and total != 0:
         return ToolResult.error(english("tools.fs.long_line", line=offset, max_kb=MAX_BYTES // 1024, path=args["path"]))
     text = "".join(chunk)
     end = offset + len(chunk) - 1
-    if end < total:
+    if total is None or end < total:
         text += footer(end)
     return ToolResult.text(
         text or english("tools.fs.empty"), details={"path": str(p), "lines": [offset, end], "total": total}
@@ -237,21 +245,34 @@ def _prepare_edit(args: dict) -> dict:
             a["edits"] = json.loads(a["edits"])
         except json.JSONDecodeError:
             pass
-    old = a.pop("old_text", a.pop("oldText", None))
-    new = a.pop("new_text", a.pop("newText", None))
-    if old is not None and "edits" not in a:
-        a["edits"] = [{"old_text": old, "new_text": new or ""}]
+    aliases = {"oldText": "old_text", "newText": "new_text"}
+    top = {key: a.pop(key) for key in (*aliases, *aliases.values()) if key in a}
+    if top and "edits" not in a:
+        a["edits"] = [top]
     if isinstance(a.get("edits"), list):
-        a["edits"] = [
-            {
-                "old_text": e.get("old_text", e.get("oldText")),
-                "new_text": e.get("new_text", e.get("newText", "")),
-            }
-            if isinstance(e, dict)
-            else e
-            for e in a["edits"]
-        ]
+        def canonical(edit):
+            if not isinstance(edit, dict):
+                return edit
+            fields = dict(edit)
+            for alias, key in aliases.items():
+                if alias in fields:
+                    fields.setdefault(key, fields.pop(alias))
+            return fields
+
+        a["edits"] = [canonical(edit) for edit in a["edits"]]
     return a
+
+
+def _raw_offsets(raw: str, offsets):
+    """Map sorted LF-normalized boundaries back to offsets in the original file."""
+    crlfs = (m.start() for m in re.finditer("\r\n", raw))
+    cr = next(crlfs, None)
+    removed = 0
+    for offset in offsets:
+        while cr is not None and cr - removed < offset:
+            removed += 1
+            cr = next(crlfs, None)
+        yield offset + removed
 
 
 def _edit(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
@@ -273,17 +294,15 @@ def _edit(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
         except ValueError as error:
             return ToolResult.error(str(error))
         raw = stream.read().decode("utf-8")
-        # No newline translation: CRLF is preserved explicitly.
         bom = raw.startswith(BOM)
         if bom:
             raw = raw[1:]
-        crlf = "\r\n" in raw
         content = raw.replace("\r\n", "\n")
         spans: list[tuple[int, int, str]] = []
         fallback_notes = []
         for n, e in enumerate(args["edits"], 1):
             old = (e.get("old_text") or "").replace("\r\n", "\n")
-            new = (e.get("new_text") or "").replace("\r\n", "\n")
+            new = e["new_text"].replace("\r\n", "\n")
             if not old:
                 return ToolResult.error(english("tools.fs.edit_empty", index=n))
             found, how = _locate(content, old)
@@ -300,26 +319,36 @@ def _edit(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
                 fallback_notes.append(english("tools.fs.edit_match_" + how, index=n, first=first, last=last))
             spans.append((start, end, new))
         spans.sort()
+        if any(left[1] > right[0] for left, right in pairwise(spans)):
+            return ToolResult.error(english("tools.fs.edit_overlap"))
+        offsets = _raw_offsets(raw, (pos for start, end, _ in spans for pos in (start, end)))
         pieces = []
         previous_end = 0
         for start, end, replacement in spans:
-            if start < previous_end:
-                return ToolResult.error(english("tools.fs.edit_overlap"))
-            pieces.extend((content[previous_end:start], replacement))
-            previous_end = end
-        pieces.append(content[previous_end:])
+            raw_start, raw_end = next(offsets), next(offsets)
+            if replacement == content[start:end]:
+                replacement = raw[raw_start:raw_end]
+            elif "\n" in replacement:
+                # Use the first affected line's terminator, or the preceding one at EOF.
+                newline = raw.find("\n", raw_start)
+                if newline < 0:
+                    newline = raw.rfind("\n", 0, raw_start)
+                if newline > 0 and raw[newline - 1] == "\r":
+                    replacement = replacement.replace("\n", "\r\n")
+            pieces.extend((raw[previous_end:raw_start], replacement))
+            previous_end = raw_end
+        pieces.append(raw[previous_end:])
         updated = "".join(pieces)
-        if updated == content:
+        if updated == raw:
             return ToolResult.error(english("tools.fs.edit_unchanged"))
-        final = updated.replace("\n", "\r\n") if crlf else updated
-        final = (BOM if bom else "") + final
+        final = (BOM if bom else "") + updated
         stream.seek(0)
         stream.write(final.encode("utf-8", errors="replace"))
         stream.truncate()
         commit()
     diff = "".join(
         difflib.unified_diff(
-            content.splitlines(keepends=True),
+            raw.splitlines(keepends=True),
             updated.splitlines(keepends=True),
             "a/" + p.name,
             "b/" + p.name,
@@ -425,10 +454,13 @@ def _match_segments(path: str, segments: tuple[str, ...]) -> bool:
     return match(0, 0)
 
 
-def _walk(access, base: Path, args: dict):
+def _walk(access, base: Path, args: dict, notices: list[str]):
     include_ignored = bool(args.get("include_ignored"))
-    return access.walk_files(base, {".git"} if include_ignored else IGNORE_DIRS,
-                             max_files=MAX_WALK_FILES, respect_gitignore=not include_ignored)
+    entries = iter(access.walk_files(base, {".git"} if include_ignored else IGNORE_DIRS,
+                                     max_files=MAX_WALK_FILES + 1, respect_gitignore=not include_ignored))
+    yield from islice(entries, MAX_WALK_FILES)
+    if next(entries, None) is not None:
+        notices.append(english("tools.fs.scan_incomplete", limit=MAX_WALK_FILES))
 
 
 def _glob(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
@@ -441,9 +473,10 @@ def _glob(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
     if not base.is_dir():
         return ToolResult.error(english("tools.fs.not_directory", path=args.get("path")))
     segments = _collapse_glob(args["pattern"])
+    notices = []
     hits = [
         (path, info.st_mtime if info is not None else 0)
-        for path, info in _walk(access, base, args)
+        for path, info in _walk(access, base, args, notices)
         if _match_segments(path.relative_to(base).as_posix(), segments)
     ]
     hits.sort(key=lambda hit: hit[1], reverse=True)
@@ -451,10 +484,10 @@ def _glob(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
     cwd = Path(ctx.cwd).resolve()
     lines = [_display(path, cwd) for path, _ in hits[:limit]]
     if not lines:
-        return ToolResult.text(english("tools.fs.no_matches"))
+        lines.append(english("tools.fs.no_matches"))
     if len(hits) > limit:
         lines.append(english("tools.fs.more_matches", count=len(hits) - limit))
-    return ToolResult.text("\n".join(lines), details={"count": len(hits)})
+    return ToolResult.text("\n".join(notices + lines), details={"count": len(hits)})
 
 
 GLOB = AgentTool.builtin(
@@ -499,7 +532,8 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
     base_is_dir = base.is_dir()
     if not base_is_dir and not base.exists():
         return ToolResult.error(english("tools.fs.file_missing", path=args.get("path") or "."))
-    files = [base] if base.is_file() else (path for path, _ in _walk(access, base, args))
+    notices = []
+    files = [base] if base.is_file() else (path for path, _ in _walk(access, base, args, notices))
     cwd = Path(ctx.cwd).resolve()
     glob_segments = _collapse_glob(args["glob"]) if args.get("glob") else ()
     ctxn = int(args.get("context") or 0)
@@ -567,7 +601,7 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
         details = {"matches": min(matches, limit), "mode": "content"}
     if skipped_large:
         out.append(english("tools.fs.grep_skipped_large", count=skipped_large, mib=MAX_GREP_FILE_BYTES // (1024 * 1024)))
-    return ToolResult.text("\n".join(out), details=details)
+    return ToolResult.text("\n".join(notices + out), details=details)
 
 
 GREP = AgentTool.builtin(

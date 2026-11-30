@@ -100,9 +100,9 @@ def check_write(path: Path, policy: PermissionPolicy) -> None:
         )
 
 
-def read_bytes(path: Path, policy: PermissionPolicy, *,
-               max_bytes: int | None = None, tail: bool = False) -> bytes | tuple[bytes, int] | None:
-    """Read a regular file through a final-component O_NOFOLLOW open."""
+@contextmanager
+def open_read(path: Path, policy: PermissionPolicy):
+    """Open one policy-checked regular file and return its stream and initial size."""
     resolved = path.resolve()
     check_read(resolved, policy)
     flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
@@ -122,15 +122,21 @@ def read_bytes(path: Path, policy: PermissionPolicy, *,
             raise IsADirectoryError(errno.EISDIR, "Is a directory", str(resolved))
         if not stat.S_ISREG(info.st_mode):
             raise FileAccessDenied(f"Read requires a regular file: {resolved}", target=resolved)
-        if not tail and max_bytes is not None and info.st_size > max_bytes:
+        yield stream, info.st_size
+
+
+def read_bytes(path: Path, policy: PermissionPolicy, *,
+               max_bytes: int | None = None, tail: bool = False) -> bytes | tuple[bytes, int] | None:
+    with open_read(path, policy) as (stream, size):
+        if not tail and max_bytes is not None and size > max_bytes:
             return None
         if tail:
             if max_bytes is None:
                 data = stream.read()
             else:
-                stream.seek(max(0, info.st_size - max_bytes))
+                stream.seek(max(0, size - max_bytes))
                 data = stream.read(max_bytes)
-            return data, info.st_size
+            return data, size
         return stream.read() if max_bytes is None else stream.read(max_bytes + 1)
 
 

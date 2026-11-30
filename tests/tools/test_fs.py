@@ -90,6 +90,28 @@ def test_read_pages_large_files(project):
     assert READ.execute({"path": "missing.txt"}, ctx(project)).is_error
 
 
+def test_read_early_pages_stop_before_the_rest_of_the_file(project, monkeypatch):
+    from contextlib import contextmanager
+
+    path = project / "large.log"
+    path.write_bytes(b"x\n" * (4 * 1024 * 1024))
+    positions = []
+    fdopen = os.fdopen
+
+    @contextmanager
+    def measured_open(*args, **kwargs):
+        with fdopen(*args, **kwargs) as stream:
+            yield stream
+            positions.append(stream.tell())
+
+    monkeypatch.setattr(os, "fdopen", measured_open)
+    for offset in (1, 2):
+        page = READ.execute({"path": path.name, "offset": offset, "limit": 1}, ctx(project))
+        assert page.as_text().startswith(f"{offset}|x\n")
+        assert f"Use offset={offset + 1}" in page.as_text()
+    assert len(positions) == 2 and max(positions) < 256 * 1024
+
+
 def test_read_line_numbered_output_stays_within_byte_budget(project):
     from virgo.tools.output import MAX_BYTES
 
@@ -251,6 +273,41 @@ def test_edit_accepts_legacy_argument_shape(project):
     args = _prepare_edit({"path": "x.txt", "oldText": "foo", "newText": "bar"})
     assert not EDIT.execute(args, ctx(project)).is_error
     assert (project / "x.txt").read_text() == "bar\n"
+
+
+def test_edit_preserves_unmatched_bytes_in_mixed_newlines(project):
+    path = project / "mixed"
+    path.write_bytes("\ufeffstart\r\nkeep\n“old”\r\nLF\nend".encode())
+    result = edit(project, path.name, ("LF", "one\ntwo"), ('"old"', "a\nb"))
+    assert not result.is_error, result.as_text()
+    assert path.read_bytes() == "\ufeffstart\r\nkeep\na\r\nb\r\none\ntwo\nend".encode()
+
+
+@pytest.mark.parametrize("tool,options", [
+    (GLOB, {}), (GREP, {"mode": "content"}), (GREP, {"mode": "files"}), (GREP, {"mode": "count"}),
+], ids=["glob", "grep-content", "grep-files", "grep-count"])
+def test_directory_search_reports_incomplete_scan_only_with_unvisited_files(project, monkeypatch, tool, options):
+    monkeypatch.setattr("virgo.tools.fs.MAX_WALK_FILES", 2)
+    for name in ("a", "b"):
+        (project / name).write_text(name)
+
+    def search(pattern):
+        result = tool.execute({"pattern": pattern, **options}, ctx(project))
+        assert not result.is_error
+        return result.as_text()
+
+    (project / "node_modules").mkdir()
+    (project / "node_modules" / "z").write_text("z")
+    assert search("z") == "(no matches)"
+    (project / "z").write_text("z")
+    for pattern in ("a", "z"):
+        result = search(pattern)
+        assert "incomplete" in result.lower() and "path" in result.lower()
+        rows = result.splitlines()
+        if pattern == "z":
+            assert "(no matches)" in rows
+        else:
+            assert any(row == "a" or row.startswith("a:") for row in rows)
 
 
 def test_glob_and_grep(project):

@@ -98,6 +98,34 @@ def test_sandbox_file_tools_atomic_replace_preserves_hardlink_targets(broker_ses
     assert source.read_text() == "original\n"
 
 
+@pytest.mark.parametrize("arguments", [
+    {"edits": [{"old_text": "first", "new_text": "changed"}, {"old_text": "second"}]},
+    {"oldText": "second"},
+])
+def test_edit_requires_explicit_replacement(broker_session, project, arguments):
+    session = broker_session(refresh_models=False, extensions=False)
+    path = project / "config.txt"
+    path.write_bytes(b"first\nsecond\n")
+    rejected = run_tool(session, "Edit the config", "edit", {"path": path.name, **arguments})
+    assert rejected.is_error and "new_text" in rejected.text()
+    assert path.read_bytes() == b"first\nsecond\n"
+
+    deleted = run_tool(session, "Remove the second line", "edit", {
+        "path": path.name, "edits": [{"old_text": "second\n", "new_text": ""}],
+    })
+    assert not deleted.is_error and path.read_bytes() == b"first\n"
+
+
+def test_incomplete_search_notice_survives_output_paging(broker_session, project, monkeypatch):
+    monkeypatch.setattr("virgo.tools.fs.MAX_WALK_FILES", 1)
+    (project / "a").write_text(("hit" + "x" * 490 + "\n") * 120)
+    (project / "z").touch()
+    session = broker_session(refresh_models=False, extensions=False)
+    result = run_tool(session, "Search for matching lines", "grep", {"pattern": "hit", "limit": 120})
+    assert "output_id" in result.text()
+    assert "incomplete" in result.text().lower()
+
+
 def test_sandbox_file_mutation_roundtrip_and_failed_edit(broker_session, project):
     """Fresh-inode writes retain content/mode and do not commit a failed edit.
 
