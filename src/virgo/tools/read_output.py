@@ -54,7 +54,9 @@ def _iter_bounded_lines(stream, start_line: int, signal, needle: bytes | None):
             next_probe = end + len(block)
             # Only discard complete, short lines. A hit spanning the probe end
             # or a line exceeding the regex budget still takes the normal path.
-            if needle not in block and (stop := block.rfind(b"\n") + 1):
+            hit = block.find(needle)
+            stop = block.rfind(b"\n", 0, len(block) if hit < 0 else hit) + 1
+            if stop:
                 lineno += block.count(b"\n", 0, stop)
                 end += stop
                 stream.seek(end)
