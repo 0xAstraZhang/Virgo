@@ -96,9 +96,9 @@ Native process and network boundaries are enforced by the required native jobs i
 
 ## Per-tool latency
 
-Run the same driver and locked interpreter against both source trees. It uses a saved Workspace-Edit session and a scripted model. Each sample verifies the result of every tool offered to the main agent. The JSON records time from tool dispatch through publication of the journaled result and time for the complete prompt turn. Each process runs one warm-up before collecting samples.
+Run the same driver and locked interpreter against both source trees. It uses a saved Workspace-Edit session and a scripted model. Each sample checks the built-in tool registrations and their results. A local stdio peer exposes the conditional `mcp_status` tool. The JSON records time from tool dispatch through publication of the journaled result and time for the complete prompt turn. Each process runs one warm-up before collecting samples.
 
-Pass `--bash PATH` and `--powershell PATH` to select installed shells. The interactive client answers immediately. Web requests use fixed HTTP transport responses by default. Add `--live-web` to measure public requests to DuckDuckGo and Cloudflare separately.
+Pass `--bash PATH` and `--powershell PATH` to select installed shells. The interactive client answers immediately. Web requests use fixed HTTP transport responses by default. Add `--live-web` to measure public requests to DuckDuckGo and Cloudflare separately. The raw samples retain failed requests and their elapsed times. Medians summarize successful calls.
 
 ```sh
 uv run --no-sync python ci/measure_builtin_tools.py --samples 9 --output builtin-tools.json

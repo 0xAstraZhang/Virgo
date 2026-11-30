@@ -92,7 +92,7 @@ def fixture(root):
     return workspace
 
 
-def measure(session, name, args, expected, *, child=False):
+def measure(session, name, args, expected, *, child=False, record_failure=False):
     replies = [faux.reply(tools=[(name, args)])]
     if child:
         replies.append(faux.reply(MARKER))
@@ -106,15 +106,23 @@ def measure(session, name, args, expected, *, child=False):
     results = [msg for msg in session.main.messages[previous:] if isinstance(msg, ToolResultMessage)]
     if len(results) != 1 or results[0] is not ui.result or ui.result.tool_name != name:
         raise RuntimeError(f"{name}: expected one journaled tool result, got {results!r}")
+    timing = {"tool_ms": ui.measurement, "turn_ms": turn_ms}
+    if record_failure and ui.result.is_error:
+        return {**timing, "error": ui.result.text()[:1000]}
     if ui.result.is_error or expected not in ui.result.text():
         raise RuntimeError(f"{name}: unexpected result {ui.result.text()[:1000]}")
-    return {"tool_ms": ui.measurement, "turn_ms": turn_ms}
+    return timing
 
 
 def sample(root, workspace, shell, *, shell_name="bash", live_web=False):
     ui = TimingUI()
-    s = AgentSession(workspace, home=root / "home", ui=ui, model=f"faux/{MODEL}", refresh_models=False,
-                     settings={"execution": {"mode": "workspace-edit"}, "shell": {"executable": shell}})
+    settings = {"execution": {"mode": "workspace-edit"}, "shell": {"executable": shell}}
+    if shell_name == "bash":
+        peer = Path(__file__).resolve().parents[1] / "tests" / "support" / "mcp_echo_server.py"
+        settings["mcpServers"] = {"fixture": {"command": sys.executable, "args": [str(peer)],
+                                               "includeTools": ["echo"]}}
+    s = AgentSession(workspace, home=root / "home", ui=ui, model=f"faux/{MODEL}",
+                     refresh_models=False, settings=settings)
     try:
         current = s.services["shell"].current
         if current is None or current.tool_name != shell_name:
@@ -146,6 +154,7 @@ def sample(root, workspace, shell, *, shell_name="bash", live_web=False):
             "read_output": ({"output_id": str(log), "pattern": MARKER, "fixed_strings": True}, MARKER),
             shell_name: shell_op,
             "session_info": ({}, s.store.id),
+            "mcp_status": ({"server": "fixture"}, '"state": "ready"'),
             "diagnostic_get": ({"error_id": "bench-error"}, MARKER),
             "ask_user": ({"question": "Which marker?"}, MARKER),
             "agent": ({"description": "fixture task", "prompt": "Reply with the fixture marker."}, MARKER),
@@ -158,14 +167,16 @@ def sample(root, workspace, shell, *, shell_name="bash", live_web=False):
                                      "permissions": {"read_paths": [str(external)]}}, "Approved"),
         }
         offered = {tool.name for tool in s.main.request_context([]).tools}
-        if offered != set(ops) | {"job_kill"}:
-            raise RuntimeError(f"Benchmark/registry mismatch: {offered ^ (set(ops) | {'job_kill'})}")
+        expected_tools = set(ops) | {"job_kill", "mcp__fixture__echo"}
+        if offered != expected_tools:
+            raise RuntimeError(f"Benchmark/registry mismatch: {offered ^ expected_tools}")
         measurements = {}
         try:
             with nullcontext() if live_web else web_fixture():
                 for name, (args, expected) in ops.items():
-                    measurements[name] = measure(s, name, args, expected, child=name == "agent")
-                    if name == "web_search" and not s.ui.result.details["count"]:
+                    measurements[name] = measure(s, name, args, expected, child=name == "agent",
+                                                 record_failure=live_web and name in {"web_search", "web_fetch"})
+                    if name == "web_search" and not ui.result.is_error and not ui.result.details["count"]:
                         raise RuntimeError("Empty search result")
             if scratch.read_text(encoding="utf-8") != MARKER or module.read_bytes() != original.replace(
                 b"value_2048 = 2048", b"value_2048 = 0"
@@ -194,7 +205,8 @@ def main():
     args = parser.parse_args()
     if args.samples < 1:
         parser.error("--samples must be positive")
-    report = {"platform": platform.platform(), "python": sys.version, "source": str(Path(virgo.__file__).resolve()), "live_web": args.live_web, "samples": []}
+    report = {"platform": platform.platform(), "python": sys.version,
+              "source": str(Path(virgo.__file__).resolve()), "live_web": args.live_web, "samples": []}
     with tempfile.TemporaryDirectory(prefix="virgo-builtin-") as tmp:
         root = Path(tmp).resolve()
         workspace = fixture(root)
@@ -206,10 +218,13 @@ def main():
                 row.update(sample(run, workspace, args.powershell, shell_name="powershell"))
             if index:  # one unreported warm-up, then independent fresh sessions
                 report["samples"].append(row)
-    report["median_ms"] = {
-        name: {key: statistics.median(s[name][key] for s in report["samples"]) for key in values}
-        for name, values in row.items()
-    }
+    report["median_ms"] = {}
+    for name in row:
+        successful = [sample[name] for sample in report["samples"] if "error" not in sample[name]]
+        report["median_ms"][name] = {
+            key: statistics.median(s[key] for s in successful) if successful else None
+            for key in ("tool_ms", "turn_ms")
+        }
     args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(report["median_ms"], indent=2))
 
