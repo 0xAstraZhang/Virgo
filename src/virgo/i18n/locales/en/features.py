@@ -48,6 +48,8 @@ MESSAGES = {
     "features.fetch.mode": "fetch.mode must be auto, native, builtin or off",
     "features.fetch.selection": "Fetch backend must be auto, http, deepseek or off.",
     "features.jobs.captured": "Captured {count} bytes. [read_output output_id={output_id}]",
+    "features.jobs.completion_notification": "Completion sends a notification.",
+    "features.jobs.output_change": "{count} new bytes since the previous inspection.",
     "features.jobs.child_pending": "Final answer pending. Tool results returned: {count}.",
     "features.jobs.last_tool": "Last tool event: {tool} ({event}).",
     "features.jobs.tool_error": "error",

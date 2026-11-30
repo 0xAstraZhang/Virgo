@@ -126,12 +126,27 @@ def setup(api: ExtensionAPI) -> None:
         captured = None
         if job.log is not None:
             try:
-                captured = read_output(job.log, max_bytes=JOB_OUTPUT_PREVIEW_BYTES, execution_context=job.execution_context)
+                with job.inspection_lock:
+                    captured = read_output(job.log, max_bytes=JOB_OUTPUT_PREVIEW_BYTES, execution_context=job.execution_context)
+                    previous_bytes = job.last_output_bytes
+                    job.last_output_bytes = captured.total_bytes
             except FileAccessDenied as error:
                 return ToolResult.error(str(error), details={**details, "status": "resource_denied", "boundary": {
                     **job.execution_context.describe(), "kind": "resource_denied", "dimension": error.dimension,
                     "target": error.target, "payload_started": False, "side_effects": "none",
                 }})
+            if status == "running" and job.kind != "agent":
+                head += " " + english("features.jobs.completion_notification")
+                if previous_bytes is not None and captured.total_bytes >= previous_bytes:
+                    added = captured.total_bytes - previous_bytes
+                    details["new_output_bytes"] = added
+                    head += " " + english("features.jobs.output_change", count=added)
+                    if added == 0:
+                        return ToolResult.text(
+                            head + "\n" + english("features.jobs.captured", count=captured.total_bytes, output_id=str(job.log)),
+                            {**details, "output_id": str(job.log), "output_bytes": captured.total_bytes,
+                             "truncated": captured.truncated},
+                        )
             if not captured.truncated:
                 head += "\n" + english("features.jobs.captured", count=captured.total_bytes, output_id=str(job.log))
         full_head = f"{head}\n{capsule_text}" if capsule_text else head

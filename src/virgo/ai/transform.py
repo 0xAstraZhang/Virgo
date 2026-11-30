@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import re
+import sys
 from functools import lru_cache
 
 from .types import (
@@ -16,6 +17,7 @@ from .types import (
     ThinkingContent,
     ToolCall,
     ToolResultMessage,
+    UserMessage,
 )
 
 _ID_RE = re.compile(r"[^a-zA-Z0-9_-]")
@@ -39,6 +41,39 @@ def _foreign_tool_id(tid: str) -> str:
 _recent_foreign_tool_id = lru_cache(maxsize=2048)(_foreign_tool_id)
 
 
+def _observed_result(
+    message: ToolResultMessage, call: ToolCall, seen: dict[tuple[str, str], ToolCall], model: Model,
+) -> ToolResultMessage:
+    """Refer only to a full text result still present in this provider request."""
+    content = message.content
+    if not message.is_error and len(content) == 1 and isinstance(block := content[0], TextContent):
+        if len(block.text) >= 512 and not block.native and not block.citations:
+            key = (call.name, block.text)
+            previous = seen.get(key)
+            if previous and previous.id != call.id and previous.arguments == call.arguments:
+                ref = previous.id.partition("|")[0] if model.api in ("openai-responses", "openai-codex") else previous.id
+                content = [TextContent(f"[This call returned the same text as {call.name} call {ref}.]")]
+            else:
+                seen[key] = call
+    details = message.details
+    if isinstance(details, dict) and isinstance(details.get("execution"), dict) and details["execution"].get("started"):
+        facts = []
+        if (call.name in {"bash", "powershell"} and not message.is_error
+                and details.get("status") == "ok" and details.get("exit_code") == 0):
+            facts.append("Shell exit code: 0")
+        duration = details.get("duration")
+        if type(duration) in (int, float) and 10 <= duration <= sys.float_info.max:
+            facts.append(f"Tool duration: {duration:g}s")
+        if facts:
+            receipt = TextContent("[" + ", ".join(facts) + "]")
+            if not content or content[-1] != receipt:
+                content = [*content, receipt]
+    if content is not message.content:
+        message = copy.copy(message)
+        message.content = content
+    return message
+
+
 def _portable_document(data: dict) -> TextContent | None:
     fetched = data.get("content")
     if not isinstance(fetched, dict) or fetched.get("type") != "web_fetch_result":
@@ -58,10 +93,12 @@ def normalize(messages: list, model: Model) -> list:
     - normalize foreign tool IDs and their paired results for Messages / Chat Completions
     - add an error tool result for any tool call that never got one
     - drop tool results whose call is missing
+    - reference identical visible tool output and include observed execution facts
     - replace images with a placeholder for non-vision models
     """
     out: list = []
     open_calls: dict[str, ToolCall] = {}
+    seen_results: dict[tuple[str, str], ToolCall] = {}
     requires_portable_ids = model.api in ("anthropic", "openai")
 
     def close_open():
@@ -72,6 +109,8 @@ def normalize(messages: list, model: Model) -> list:
         open_calls.clear()
 
     for m in messages:
+        if isinstance(m, UserMessage):
+            seen_results.clear()
         if open_calls and not isinstance(m, ToolResultMessage):
             close_open()
         if isinstance(m, AssistantMessage):
@@ -146,6 +185,7 @@ def normalize(messages: list, model: Model) -> list:
             if m.tool_call_id != call.id:
                 m = copy.copy(m)
                 m.tool_call_id = call.id
+            m = _observed_result(m, call, seen_results, model)
         out.append(m if model.vision else _strip_images(m, model))
     close_open()
     return out

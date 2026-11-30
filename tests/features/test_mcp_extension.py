@@ -1160,3 +1160,19 @@ def test_mcp_url_rejects_repeated_header_in_json_file(mcp_peer, make_session, fi
     session.prompt("/mcp")
     assert "headers" in session.ui.text and "duplicate" in session.ui.text
     assert not mcp_peer.requests
+
+
+def test_mcp_delivers_structured_fields_alongside_summary_once(report_session):
+    session = report_session
+    fields = {"next_cursor": "page2", "count": 5}
+
+    def query(*texts):
+        set_report(session, *({"type": "text", "text": text} for text in texts), structuredContent=fields)
+        run_turn(session, "inspect", tool_reply(REPORT, {}), "ok")
+        return tool_results(session)[-1]
+
+    result = query("Five matches")
+    assert result.content[0].text == "Five matches"
+    assert json.loads(result.content[1].text) == fields
+    duplicate = query("Five matches", json.dumps(fields, indent=2, sort_keys=True))
+    assert len(duplicate.content) == 2

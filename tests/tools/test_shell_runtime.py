@@ -25,7 +25,7 @@ from virgo.ai.types import ToolResultMessage
 from virgo.diagnostics import capture_error
 from virgo.tools.output import MAX_BYTES
 
-from tests.support.harness import run_turn, tool_reply, wait_until
+from tests.support.harness import calls, last_message_text, run_turn, tool_reply, wait_until
 from tests.support.shell import invoke, python_command, result, selected
 
 ENGINES = [n for n in ("pwsh", "powershell") if shutil.which(n)] if os.name == "nt" else ["bash"]
@@ -435,3 +435,11 @@ def test_two_sessions_keep_separate_background_logs(make_session, engine):
     assert a.log != b.log
     assert a.log._path.read_text().strip() == "first session"
     assert b.log._path.read_text().strip() == "second session"
+
+
+def test_successful_foreground_command_reports_shell_exit_to_model(make_session):
+    session = make_session()
+    shell = selected(session)
+    run_turn(session, "check", tool_reply(shell.tool_name, {"command": python_command(shell, "print('checked')")}), "done")
+    observed = last_message_text(calls()[-1])
+    assert "checked" in observed and "Shell exit code: 0" in observed

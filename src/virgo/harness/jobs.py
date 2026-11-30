@@ -64,6 +64,8 @@ class Job:
     execution_context: object = field(default=None, repr=False)
     related_errors: list[dict] = field(default_factory=list)
     child_activity: ChildActivity = ChildActivity()
+    last_output_bytes: int | None = None
+    inspection_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def observe_child_tool(self, event: AgentEvent) -> None:
         if event.type not in ("tool_execution_start", "tool_execution_end"):

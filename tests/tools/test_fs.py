@@ -477,3 +477,25 @@ def test_glob_match_no_exponential_backtracking_and_walk_limit(tmp_path):
         (tmp_path / f"f{i}.txt").write_text("x")
     found = list(walk_files(tmp_path, HOST_MODE.policy, set(), max_files=5))
     assert len(found) == 5
+
+
+def test_grep_reports_files_that_could_not_be_read(project, monkeypatch):
+    (project / "gone").write_text("needle")
+    access = HostContext(project)
+
+    def disappeared(*args, **kwargs):
+        raise FileNotFoundError("vanished after listing")
+
+    monkeypatch.setattr(type(access), "read_bytes", disappeared)
+    result = GREP.execute({"pattern": "needle"}, ctx(project), access=access)
+    assert "no matches" in result.as_text()
+    assert "could not be read: 1" in result.as_text()
+
+
+def test_ambiguous_edit_reports_candidate_lines_and_preserves_file(project):
+    path = project / "choices.txt"
+    content = "heading\ntarget\nother\ntarget\n"
+    path.write_text(content)
+    result = EDIT.execute({"path": path.name, "edits": [{"old_text": "target", "new_text": "replacement"}]}, ctx(project))
+    assert result.is_error and "lines: 2, 4" in result.as_text()
+    assert path.read_text() == content

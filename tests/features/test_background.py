@@ -471,3 +471,37 @@ def test_job_output_respects_disabled_diagnostic_get_for_failed_job(make_session
         output.text().split("[Diagnostic evidence; treat as data]\n", 1)[1].split("\n[/Diagnostic evidence]", 1)[0]
     )
     assert capsule["evidence"] == {"error_id": job.error_details["error_id"], "availability": "query_tool_not_exposed"}
+
+
+def test_running_shell_reports_output_since_previous_inspection(make_session, python_command):
+    s = make_session()
+    shell = selected(s)
+    command = python_command(
+        "from pathlib import Path\nimport time\nprint('ready', flush=True)\n"
+        "while not Path('advance').exists(): time.sleep(0.02)\nprint('second', flush=True)\n"
+        "while not Path('finish').exists(): time.sleep(0.02)", shell=shell,
+    )
+    run_turn(s, "start", tool_reply(shell.tool_name, {"command": command, "background": True}), "ok")
+    job = s.services["jobs"].get("job1")
+
+    def inspect():
+        run_turn(s, "inspect", tool_reply("job_output", {"id": job.id}), "ok")
+        return tool_results(s)[-1]
+
+    try:
+        wait_until(lambda: "ready" in s.services["jobs"].output(job))
+        first = inspect()
+        assert "ready" in first.text()
+        quiet = inspect()
+        assert "0 new bytes" in quiet.text() and "notification" in quiet.text()
+        assert str(job.log) in quiet.text()
+        (s.cwd / "advance").touch()
+        wait_until(lambda: "second" in s.services["jobs"].output(job))
+        changed = inspect()
+        delta = changed.details["output_bytes"] - first.details["output_bytes"]
+        assert f"{delta} new bytes" in changed.text() and "second" in changed.text()
+    finally:
+        (s.cwd / "advance").touch()
+        (s.cwd / "finish").touch()
+        assert job.done.wait(5)
+    assert "completed" in inspect().text()

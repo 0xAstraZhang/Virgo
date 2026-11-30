@@ -14,7 +14,7 @@ from virgo.ai.types import AssistantMessage, Model, TextContent, ToolCall
 from virgo.i18n import english
 from virgo.tools import web_fetch
 
-from tests.support.harness import install_responses, tool_results
+from tests.support.harness import install_responses, run_turn, tool_reply, tool_results
 
 
 @pytest.fixture
@@ -269,14 +269,20 @@ def test_invalid_page_cannot_be_reported_as_success(make_session, monkeypatch, h
 
 
 def test_large_text_is_saved_with_explicit_truncation(make_session, monkeypatch, http):
-    http.update(body="Evidence " * 10000, headers={"content-type": "text/plain"})
+    http.update(body="界文🌎" * 12000, headers={"content-type": "text/plain; charset=utf-8"})
     s = make_session()
-    result, _ = fetch(s, monkeypatch)
+    with monkeypatch.context() as first_turn:
+        result, _ = fetch(s, first_turn)
     assert not result.is_error
     data = json.loads(result.text())
     assert data["truncated"]
     record = s.main.execution_context.outputs.lookup(data["output_id"])
     assert record._path.read_text() == http["body"]
+    offset = data["next_offset"]
+    assert offset == len(data["content"].encode())
+    run_turn(s, "continue reading", tool_reply("read_output", {"output_id": data["output_id"], "offset": offset}), "done")
+    remaining = tool_results(s)[-1].content[-1].text
+    assert remaining and http["body"].startswith(data["content"] + remaining)
 
 
 

@@ -22,12 +22,14 @@ Windows 后端使用 pywin32 查询系统资源并管理句柄。Virgo 负责授
 - **文件工具**（`virgo.tools.fs` + `virgo.file_access`）直接在 Broker 进程内按 `PermissionPolicy` 强制执行权限校验，配合末级组件 `O_NOFOLLOW` 与临时文件原子 `os.replace`，不引入独立的 OS 沙箱辅助进程（见[决策 002](../decisions/002-execution-boundaries-and-broker-tools.md)）。
   - `read` 按块读取文本页，每行以从 1 开始的 `<行号>|` 为前缀。还有内容时会给出下一页的偏移量，扫描到文件末尾时才能得到总行数。
   - `edit` 的每项替换都必须提供 `old_text` 和 `new_text`。显式传入空字符串会删除匹配片段。匹配范围外的字节原样保留。替换文本中的新行沿用首个受影响行的换行符。若文件末行没有换行符，则沿用前一个换行符。
-  - `glob` 和 `grep` 默认通过受权限策略约束的 Python 匹配器遵守 `.gitignore`，可用 `include_ignored=true` 包含被忽略的文件。目录中符合遍历条件的文件超过 10 万个时，两者都会提示搜索不完整。`grep` 支持 `content`、`files`、`count` 模式及 `fixed_strings` 字面量搜索，并报告本次搜索遇到且因超过 5 MiB 而跳过的文件数。
+  - `glob` 和 `grep` 默认通过受权限策略约束的 Python 匹配器遵守 `.gitignore`，可用 `include_ignored=true` 包含被忽略的文件。目录中符合遍历条件的文件超过 10 万个时，两者都会提示搜索不完整。`grep` 支持 `content`、`files`、`count` 模式及 `fixed_strings` 字面量搜索，并分别报告遇到的超出 5 MiB 的文件数和目录搜索中读取失败的文件数。
 - **命令输出**（`virgo.output_store.OutputStore`）通过管道回传 Broker，按会话持久化在 `<VIRGO_HOME>/outputs/session-<id>` 下，使用紧凑的 16 字符 ID（`out_<12-hex>`，兼容旧版 48 位十六进制 ID），通过 `read_output` 提供模式搜索、尾部读取、按行分页与 UTF-8 字符边界对齐的字节分页，支持会话回收清理与 7 天 TTL。未截断的前台命令会立即删除临时落盘文件。
 - **MCP 服务器**在主会话与子 Agent 间共享连接。Virgo 通过 `HostContext.unrestricted` 和 `SandboxExecutor` 启动 stdio 服务器；URL 端点由 Host 客户端连接。两类端点均执行项目信任校验与配置指纹绑定的工具授权（见 [MCP 配置](../guides/extensions.md#mcpmcp)）。
 - 每个 POSIX Host 命令拥有独立的进程组（`HostProcess`）；Windows Host 命令运行在关闭即终止的 Job Object（`WindowsProcess`）中。
 
 ## 读取已保存的输出
+
+客户端 `web_fetch` 截断页面时，会返回 `output_id` 和预览结束处的 UTF-8 字节偏移 `next_offset`。将其作为 `read_output` 的 `offset` 即可续读。
 
 前台 Shell 调用可用 `preview_kib`（1–50 KiB）选择首屏大小。预览缩短时会附上完整输出的 `output_id`。在同一个 ID 上，`read_output` 支持以下读取方式。
 
@@ -40,7 +42,7 @@ Windows 后端使用 pywin32 查询系统资源并管理句柄。Virgo 负责授
 
 部分字节页的首行给出从 0 开始的实际范围 `[offset, end_offset)`、总字节数和 `next_offset`。下一页的 `offset` 取返回的游标，以匹配实际的 UTF-8 边界。例如，从 `AB界CD` 的开头读四个字节，返回正文 `AB` 和 `next_offset=2`。游标为 null 表示已到末尾。从头读完的完整输出只有正文。
 
-文件搜索和已保存输出的搜索会展示长行中首次命中位置附近的文本。`grep.limit` 在 content 模式按匹配行计数，在 files/count 模式按匹配文件计数，默认 100。目标路径不存在时返回错误。编辑文件时，若使用了字符归一化或忽略行尾空白，回执会给出匹配方式和原文件的行号范围。
+文件搜索和已保存输出的搜索会展示长行中首次命中位置附近的文本。`grep.limit` 在 content 模式按匹配行计数，在 files/count 模式按匹配文件计数，默认 100。目标路径不存在时返回错误。编辑目标有多处匹配时，回执最多列出前五处候选起始行。编辑文件时，若使用了字符归一化或忽略行尾空白，回执会给出匹配方式和原文件的行号范围。
 
 已保存输出的模式搜索在遇到超过 1 MiB 的行时暂停。回执给出尚未搜索的字节范围，可按字节读取；若后面还有内容，同时给出下一行的偏移量。
 

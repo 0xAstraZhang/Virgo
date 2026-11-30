@@ -232,3 +232,40 @@ def test_completed_call_keeps_cancelled_result_and_execution_facts():
     wire = openai.convert_messages("", normalized)
     assert wire[0]["tool_calls"][0]["id"] == wire[1]["tool_call_id"] == "call"
     assert wire[1]["content"] == "Operation aborted."
+
+
+@pytest.mark.parametrize("model", [_DEEPSEEK, _ANTHROPIC, _RESPONSES, _CODEX])
+def test_repeated_tool_output_refers_to_visible_full_result_without_changing_the_journal(model):
+    body = "repeatable evidence\n" * 100
+    args = {"command": "show evidence"}
+
+    def pair(identifier, text, arguments=args, *, error=False):
+        return [
+            AssistantMessage(content=[ToolCall(identifier, "inspect", arguments)]),
+            ToolResultMessage(identifier, "inspect", [TextContent(text)], is_error=error),
+        ]
+
+    first, second = pair("first", body), pair("second", body)
+    view = normalize(first + second, model)
+    assert view[1].text() == body and second[1].text() == body
+    assert "first" in view[3].text() and "same" in view[3].text().lower()
+    assert body not in view[3].text()
+    assert normalize(second, model)[1].text() == body
+    assert normalize(first + [UserMessage("Read it again")] + second, model)[-1].text() == body
+    for other in (pair("third", body + "!"), pair("third", body, {"command": "other"}), pair("third", body, error=True)):
+        assert normalize(first + other, model)[-1].text() == other[-1].text()
+    annotated = pair("third", body)
+    annotated[-1].content[0].citations = [{"url": "https://example.com"}]
+    assert normalize(first + annotated, model)[-1].content == annotated[-1].content
+
+
+def test_slow_tool_duration_is_visible_in_request_but_private_details_stay_local():
+    model = resolve_model("deepseek/deepseek-flash")
+    result = ToolResultMessage("c", "custom", [TextContent("done")], details={
+        "duration": 187.25, "execution": {"started": True}, "private": "fixture secret",
+    })
+    history = [AssistantMessage(content=[ToolCall("c", "custom", {})]), result]
+    wire = openai.convert_messages("", normalize(history, model))
+    assert "187" in wire[-1]["content"] and "done" in wire[-1]["content"]
+    assert "fixture secret" not in wire[-1]["content"]
+    assert result.text() == "done"
