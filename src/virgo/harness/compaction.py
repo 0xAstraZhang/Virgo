@@ -24,6 +24,7 @@ import re
 import time
 import uuid
 from dataclasses import dataclass, fields, replace
+from pathlib import Path
 from typing import Any, Literal, Protocol
 
 from .. import ai
@@ -46,6 +47,7 @@ class CompactionHost(Protocol):
     """Narrow runtime contract consumed by CompactionController without importing Runtime."""
 
     name: str
+    cwd: Path
     messages: list
     ids: list
     model: Any
@@ -225,10 +227,12 @@ def find_cut(messages: list, keep_tokens: int) -> int:
 
 
 def _unread_tool_batch_start(messages: list) -> int | None:
-    """Start index of a trailing tool-call/result turn not yet seen by the assistant."""
-    if not messages or not isinstance(messages[-1], ToolResultMessage):
+    """Find results still awaiting their next assistant turn, including after steering."""
+    i = len(messages)
+    while i and isinstance(messages[i - 1], UserMessage):
+        i -= 1
+    if not i or not isinstance(messages[i - 1], ToolResultMessage):
         return None
-    i = len(messages) - 1
     while i > 0 and isinstance(messages[i - 1], ToolResultMessage):
         i -= 1
     if i > 0 and isinstance(messages[i - 1], AssistantMessage) and messages[i - 1].tool_calls():
@@ -302,18 +306,30 @@ def _file_sections(read: set[str], modified: set[str], *, limit: int | None = No
     return block("read-files", selected["read-files"]) + block("modified-files", selected["modified-files"])
 
 
-def _files(messages: list) -> tuple[set, set]:
+def _files(messages: list, cwd: Path) -> tuple[set[str], set[str]]:
     read, modified = set(), set()
+    requested = {}
     for m in messages:
         if isinstance(m, AssistantMessage):
-            for c in m.tool_calls():
-                p = c.arguments.get("path")
-                if not isinstance(p, str):
-                    continue
-                if c.name == "read":
-                    read.add(p)
-                elif c.name in ("write", "edit"):
-                    modified.add(p)
+            requested = {(c.id, c.name): c.arguments.get("path") for c in m.tool_calls()
+                         if isinstance(c.arguments, dict)}
+        if not isinstance(m, ToolResultMessage) or m.tool_name not in {"read", "write", "edit"}:
+            continue
+        details = m.details if isinstance(m.details, dict) else {}
+        execution = details.get("execution")
+        succeeded = (execution["outcome"] == "returned_success"
+                     if isinstance(execution, dict) and "outcome" in execution else not m.is_error)
+        if not succeeded:
+            continue
+        path = requested.get((m.tool_call_id, m.tool_name))
+        reported = details.get("path")
+        if isinstance(reported, str):
+            # Hooks can redirect a call. Preserve the requested spelling when it still matches.
+            actual = Path(reported)
+            if not isinstance(path, str) or cwd / path != actual:
+                path = str(actual.relative_to(cwd)) if actual.is_relative_to(cwd) else reported
+        if isinstance(path, str):
+            (read if m.tool_name == "read" else modified).add(path)
     return read, modified
 
 
@@ -431,6 +447,9 @@ def _plan_prune_tool_results(rt: CompactionHost, *, model, aggressive: bool = Fa
         if len(tool_indices) <= 2:
             return None
         protect_from = min(protect_from, tool_indices[-2])
+        unread = _unread_tool_batch_start(messages)
+        if unread is not None and unread < protect_from and (window <= 0 or rt.context_tokens() < window):
+            protect_from = unread
     else:
         # In aggressive overflow mode, protect only the very last tool result batch if at the tail.
         protect_from = min(protect_from, max(0, len(messages) - 1))
@@ -623,7 +642,7 @@ def summarize_context(
     rt.on_compaction_before()
     tokens_before = rt.context_tokens()
 
-    read, modified = _files(to_summarize)
+    read, modified = _files(to_summarize, rt.cwd)
     prev_text: str | None = None
     prior_notes = rt.previous_summary_user_notes() if prev else []
     if prev:

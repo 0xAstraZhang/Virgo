@@ -347,6 +347,24 @@ def test_l1_micro_compaction_skips_tiny_reclaim_to_preserve_cache(make_session, 
     assert prune_tool_results(session.main, model=session.model, reason="auto") is None
 
 
+def test_proactive_prune_keeps_every_result_of_an_unread_parallel_batch(make_session, project, monkeypatch):
+    session = make_session(settings={
+        "providers": {"faux": {"models": {"test": {"contextWindow": 32_000}}}},
+        "compaction": {"keepRecentTokens": 100, "pruneRatio": 0.2, "triggerTokens": 30_000},
+    })
+    tools = []
+    for name in ("a", "b", "c"):
+        (project / name).write_text(f"receipt {name}\n" + "ordinary file contents\n" * 680, encoding="utf-8")
+        tools.append(ToolCall(name, "read", {"path": name}))
+    seen = install_responses(monkeypatch, AssistantMessage(tools, stop_reason="tool_use"), "Read all receipts")
+
+    session.prompt("Read all three files and report their receipts.")
+
+    results = [m for m in seen[1][1].messages if isinstance(m, ToolResultMessage)]
+    assert [m.tool_call_id for m in results] == ["a", "b", "c"]
+    assert all(f"receipt {m.tool_call_id}" in m.text() for m in results)
+
+
 # ---------------------------------------------------------------------------
 # L2: Cache-Warm In-Context Summarization + Fallback tests
 # ---------------------------------------------------------------------------
@@ -1048,7 +1066,7 @@ def test_checkpoint_budget_counts_entire_replay_and_never_commits_overlarge_draf
     session.prompt("Continue after the handoff.")
     read = {f"src/read-{i:03d}.py" for i in range(180)}
     modified = {f"src/edit-{i:03d}.py" for i in range(180)}
-    monkeypatch.setattr("virgo.harness.compaction._files", lambda _: (read, modified))
+    monkeypatch.setattr("virgo.harness.compaction._files", lambda *_: (read, modified))
     oversized = "long unsimplified record " * 340
     reduced = "Release `AB-97`; pending: final receipt acceptance."
     seen = install_responses(monkeypatch, oversized, reduced if rewrite_fits else oversized)
@@ -1160,7 +1178,8 @@ def test_in_context_compaction_retries_retryable_errors_and_falls_back(make_sess
         assert session.diagnostics.recent() == []
 
 
-def test_auto_compaction_preserves_unread_tool_results_and_prevents_thrashing(make_session, project, monkeypatch):
+@pytest.mark.parametrize("steer", [False, True], ids=["uninterrupted", "steered"])
+def test_auto_compaction_preserves_unread_tool_results_and_prevents_thrashing(make_session, project, monkeypatch, steer):
     (project / "spec.txt").write_text("KEY=ALPHA-99\n" + ("filler line\n" * 1000), encoding="utf-8")
     session = make_session(
         persist=True,
@@ -1179,12 +1198,20 @@ def test_auto_compaction_preserves_unread_tool_results_and_prevents_thrashing(ma
         "## Goal & Constraints\nEarlier read summarized",
         "Saw KEY=ALPHA-99",
     )
+    if steer:
+        def add_instruction(event, _runtime):
+            if any(result.tool_call_id == "r1" for result in event.tool_results):
+                session.steer("Report the exact value from the file.")
+
+        session.bus.on("turn_end", add_instruction)
     session.prompt("Read spec.txt and report KEY.")
 
     # Call 0: first turn invokes read(spec.txt).
     # Before Call 1: only the unread read batch exists -> auto-compaction defers so Call 1 is a main
     # turn that sees KEY=ALPHA-99 directly!
     assert not _is_summary_request(seen[1][1])
+    if steer:
+        assert seen[1][1].messages[-1].text() == "Report the exact value from the file."
     assert any(
         isinstance(m, ToolResultMessage) and "KEY=ALPHA-99" in m.text() for m in seen[1][1].messages
     )

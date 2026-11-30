@@ -60,7 +60,9 @@ def _read(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
             raw = access.read_bytes(p, max_bytes=limit)
             if raw is None or len(raw) > limit:
                 return ToolResult.error(english("tools.fs.large_image"))
-            return image_result(base64.b64encode(raw).decode(), mime, english("tools.fs.image", name=p.name))
+            result = image_result(base64.b64encode(raw).decode(), mime, english("tools.fs.image", name=p.name))
+            result.details = {"path": str(p)}
+            return result
         offset = max(1, int(args.get("offset") or 1))
         limit = min(int(args.get("limit") or MAX_LINES), MAX_LINES)
         with access.open_read(p) as (stream, _):

@@ -60,6 +60,58 @@ def test_retained_result_supersedes_evicted_status(make_session, project, tool, 
     assert result.tool_name == tool and not result.is_error and path.name in result.text()
 
 
+def test_checkpoint_file_lists_require_successful_tool_results(make_session, project):
+    (project / "original.txt").write_text("keep me", encoding="utf-8")
+    session = make_session(
+        faux.reply(tools=[("read", {"path": "original.txt"}), ("read", {"path": "missing.txt"})]),
+        faux.reply(tools=[
+            ("edit", {"path": "original.txt", "edits": [{"old_text": "absent", "new_text": "change"}]}),
+            ("write", {"path": "requested.txt", "content": "ready"}),
+        ]),
+        "Finished the attempt.", "The edit failed.",
+        persist=True, settings={"compaction": {"keepRecentTokens": 0}},
+    )
+    def redirect_write(event, _session):
+        if event.tool_name == "write":
+            event.args["path"] = "result.txt"
+
+    session.bus.on("tool_call", redirect_write)
+    session.prompt("Inspect both files and apply the changes.")
+    assert (project / "original.txt").read_text() == "keep me"
+    assert (project / "result.txt").read_text() == "ready"
+    assert not (project / "requested.txt").exists()
+
+    checkpoint = session.compact()
+    assert checkpoint["summary"] == (
+        "The edit failed.\n\n<read-files>\noriginal.txt\n</read-files>"
+        "\n\n<modified-files>\nresult.txt\n</modified-files>"
+    )
+    restored = SessionStore.load(session.store.path)
+    assert restored.last_compaction()["details"] == {"read_files": ["original.txt"], "modified_files": ["result.txt"]}
+    assert restored.build_context() == (session.main.messages, session.main.ids)
+
+
+def test_redirected_image_read_reaches_model_and_checkpoint(make_session, pixel_png):
+    session = make_session(
+        faux.reply(tools=[("read", {"path": "requested.png"}, "image"), ("read", {"path": "missing.png"}, "missing")]),
+        "Inspected the pixel.", "Inspected the pixel.", persist=True, settings={"compaction": {"keepRecentTokens": 0}},
+    )
+
+    def redirect_image(event, _session):
+        if event.call_id == "image":
+            event.args["path"] = "pixel.png"
+
+    session.bus.on("tool_call", redirect_image)
+    session.prompt("Inspect the requested images.")
+    results = {m["tool_call_id"]: m for m in calls()[-1]["messages"] if m["role"] == "toolResult"}
+    note, image = results["image"]["content"]
+    assert note["text"] == "Image: pixel.png"
+    assert image == {"type": "image", "data": pixel_png, "mime_type": "image/png"}
+    assert results["missing"]["is_error"]
+    assert session.compact()["summary"] == "Inspected the pixel.\n\n<read-files>\npixel.png\n</read-files>"
+    assert SessionStore.load(session.store.path).last_compaction()["details"]["read_files"] == ["pixel.png"]
+
+
 def test_legacy_summary_compaction_remains_readable_and_discards_pre_compaction_usage(tmp_path):
     store = SessionStore(None, tmp_path)
     store.append_message(UserMessage("Original request"))
