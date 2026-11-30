@@ -9,7 +9,7 @@ can reuse a sub-agent across related tasks.
 from __future__ import annotations
 
 from ..agent.types import AgentTool, ToolContext, ToolResult
-from ..ai.types import AssistantMessage, TextContent, ToolResultMessage, UserMessage
+from ..ai.types import AssistantMessage, TextContent, ToolResultMessage, message_from_dict
 from ..diagnostics import safe_text
 from ..harness.extensions import ExtensionAPI
 from ..harness.subagents import SubagentBusyError, SubagentHandle, SubagentLookupError
@@ -125,7 +125,7 @@ class Subagents:
         rt = None
         failure = cleanup_error = None
         final_status = "error"
-        prompt_message = UserMessage(prompt)
+        trace_start = len(handle.store.entries)
         try:
             total_limit = api.settings.get("subagents.maxTotalTurns")
             remaining = total_limit - handle.assistant_turns()
@@ -158,7 +158,7 @@ class Subagents:
                     description=description,
                     job_id=job_id,
                 )
-                rt.agent.prompt([prompt_message])
+                rt.agent.prompt(prompt)
         except Exception as error:
             failure = api.report_error(
                 error, phase="subagent.run", store=owner, context={"agent": name, "role": "subagent"}
@@ -175,15 +175,12 @@ class Subagents:
                         context={"agent": name, "role": "subagent"},
                     )
 
-        # Only consider messages added during this run (or the compacted suffix if compaction occurred).
-        if rt:
-            start_index = next(
-                (i + 1 for i in range(len(rt.messages) - 1, -1, -1) if rt.messages[i] is prompt_message),
-                0,
-            )
-            new_messages = rt.messages[start_index:]
-        else:
-            new_messages = []
+        # The child's exclusive trace retains this run's tool results even when
+        # compaction removes the originating prompt and results from model context.
+        new_messages = [
+            message_from_dict(entry["message"])
+            for entry in handle.store.entries[trace_start:] if entry["type"] == "message"
+        ]
         last = next((m for m in reversed(new_messages) if isinstance(m, AssistantMessage)), None)
         details: dict = {
             "agent": name,

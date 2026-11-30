@@ -63,6 +63,25 @@ def test_subagent_returns_complete_answer_after_overflow_compaction(make_session
     (result,) = tool_results(session)
     assert not result.is_error
     assert result.text() == "First finding\n\n[agent_id: subagent-1]"
+    assert result.details["turns"] == 2
+
+
+def test_failed_child_reports_completed_write_after_compaction(make_session, project):
+    session = make_session(
+        ("agent", {"description": "create", "prompt": "Save and verify."}),
+        ("write", {"path": "marker.txt", "content": "created"}),
+        faux.reply("Verifying ", stop_reason="length"),
+        faux.error("context overflow", kind="overflow"),
+        "Earlier progress",
+        faux.error("provider unavailable", kind="fatal"),
+        "main handled the failure",
+        settings={"compaction": {"keepRecentTokens": 1}}, first_prompt="delegate",
+    )
+    assert (project / "marker.txt").read_text() == "created"
+    (result,) = tool_results(session)
+    assert result.is_error
+    assert "marker.txt" in result.text()
+    assert result.details["child_progress"]["completed_calls"] == 1
 
 
 def test_subagent_request_exposes_only_its_own_tools(make_session):
