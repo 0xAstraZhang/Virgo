@@ -5,6 +5,8 @@ from __future__ import annotations
 import threading
 import time
 
+import pytest
+
 from virgo.agent.types import AgentEvent
 from virgo.ai.providers import faux
 from virgo.ai.stream import StreamEvent
@@ -125,60 +127,42 @@ def test_busy_input_steers_commands_defer_and_readonly_commands_continue(start_c
     assert len(faux.CALLS["test"]) == 2
 
 
-def test_cancel_pending_preserves_current_run_and_notifications(start_controller):
+@pytest.mark.parametrize("after_abort", [False, True], ids=["running", "finished-worker"])
+def test_cancel_pending_preserves_notifications(start_controller, after_abort):
     entered, release = threading.Event(), threading.Event()
+    pending = "cancel this queued instruction" if after_abort else "cancel this queued steering"
 
     def response(_):
         entered.set()
         assert release.wait(4)
-        return faux.reply("current result")
+        return faux.reply("interrupted result" if after_abort else "current result")
 
     session, controller = start_controller(response, "notification handled", initial="current task")
     try:
         assert entered.wait(2)
-        controller.submit("cancel this queued steering")
-        controller.submit("/model faux/unwanted")
+        controller.submit(pending)
+        if not after_abort:
+            controller.submit("/model faux/unwanted")
         session.notify("keep this notification")
-        assert controller.cancel_pending() == 2
+        if after_abort:
+            controller.abort()
+        else:
+            assert controller.cancel_pending() == 2
+            assert not controller.pending and not session.main.agent.signal.is_set()
+    finally:
+        release.set()
+    if after_abort:
+        controller._worker.join(3)
+        assert not controller._worker.is_alive()
+        assert controller.pending == [f"steering: {pending}"]
+        assert any(message.text() == pending for message in session.wakeups)
+        assert controller.cancel_pending() == 1
         assert not controller.pending
-        assert not session.main.agent.signal.is_set()
-    finally:
-        release.set()
     pump(controller, lambda c: not c.busy and not session.wakeups)
     users = [message for message in session.main.messages if isinstance(message, UserMessage)]
+    assert not any(message.text() == pending for message in users)
     assert any(message.kind == "notification" and "keep this notification" in message.text() for message in users)
-    assert not any(message.text() == "cancel this queued steering" for message in users)
     assert session.model.spec == "faux/test"
-
-
-def test_cancel_pending_removes_unconsumed_input_after_worker_finishes(start_controller):
-    entered, release = threading.Event(), threading.Event()
-
-    def response(_):
-        entered.set()
-        assert release.wait(4)
-        return faux.reply("interrupted result")
-
-    session, controller = start_controller(response, "notification handled", initial="current task")
-    try:
-        assert entered.wait(2)
-        controller.submit("cancel this queued instruction")
-        session.notify("keep this notification")
-        controller.abort()
-    finally:
-        release.set()
-    controller._worker.join(3)
-    assert not controller._worker.is_alive()
-    assert controller.pending == ["steering: cancel this queued instruction"]
-    assert any(message.text() == "cancel this queued instruction" for message in session.wakeups)
-
-    assert controller.cancel_pending() == 1
-    assert not controller.pending
-    pump(controller, lambda c: not c.busy and not session.wakeups)
-
-    users = [message for message in session.main.messages if isinstance(message, UserMessage)]
-    assert not any(message.text() == "cancel this queued instruction" for message in users)
-    assert any(message.kind == "notification" and "keep this notification" in message.text() for message in users)
 
 
 def test_input_after_worker_finished_before_poll_is_scheduled(start_controller):

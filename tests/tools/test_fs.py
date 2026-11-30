@@ -305,74 +305,37 @@ def test_glob_patterns_respect_path_segments(project):
     assert searched("*.md") == {"src/pkg/notes.md"}
 
 
-def test_glob_and_grep_respect_gitignore_and_include_ignored(project):
-    (project / ".git" / "info").mkdir(parents=True)
-    (project / ".git" / "info" / "exclude").write_text("excluded.txt\n")
-    (project / ".git" / "config").write_text("needle\n")
-    (project / ".gitignore").write_text(
-        "# comment\n"
-        "*.log\n"
-        "!important.log\n"
-        "/root_only.txt\n"
-        "generated/\n"
-        "docs/**/*.tmp\n"
-    )
-    files = {
-        "keep.py": "needle\n",
-        "debug.log": "needle\n",
-        "important.log": "needle\n",
-        "root_only.txt": "needle\n",
-        "sub/root_only.txt": "needle\n",
+@pytest.mark.parametrize("tool", [GLOB, GREP], ids=["glob", "grep"])
+def test_glob_and_grep_respect_gitignore_and_include_ignored(project, tool):
+    visible = {"keep.py", "important.log", "sub/root_only.txt", "sub/local_keep.py"}
+    ignored = {"debug.log", "root_only.txt", "sub/local_skip.py", "generated/out.py",
+               "docs/a.tmp", "docs/nested/b.tmp", "excluded.txt", "dist/bundle.js"}
+    rules = {
+        ".git/info/exclude": "excluded.txt\n",
+        ".gitignore": "# comment\n*.log\n!important.log\n/root_only.txt\ngenerated/\ndocs/**/*.tmp\n",
         "sub/.gitignore": "local_skip.py\n",
-        "sub/local_skip.py": "needle\n",
-        "sub/local_keep.py": "needle\n",
-        "generated/out.py": "needle\n",
-        "docs/a.tmp": "needle\n",
-        "docs/nested/b.tmp": "needle\n",
-        "excluded.txt": "needle\n",
-        "dist/bundle.js": "needle\n",
     }
-    for rel, content in files.items():
+    for rel in sorted(visible | ignored | rules.keys() | {".git/config"}):
         path = project / rel
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content)
+        path.write_text(rules.get(rel, "needle\n"))
 
-    def glob_set(**kwargs):
-        out = GLOB.execute({"pattern": "**/*", **kwargs}, ctx(project)).as_text()
-        return {Path(line).as_posix() for line in out.splitlines()}
+    def paths(**options):
+        args = {"pattern": "**/*"} if tool is GLOB else {"pattern": "needle", "mode": "files"}
+        result = tool.execute({**args, **options}, ctx(project))
+        assert not result.is_error
+        return {Path(line).as_posix() for line in result.as_text().splitlines()}
 
-    default_files = glob_set()
-    assert {"keep.py", "important.log", "sub/root_only.txt", "sub/local_keep.py"} <= default_files
-    for ignored in ("debug.log", "root_only.txt", "sub/local_skip.py", "generated/out.py",
-                    "docs/a.tmp", "docs/nested/b.tmp", "excluded.txt", "dist/bundle.js", ".git/config"):
-        assert ignored not in default_files
-
-    # Subdirectory search still inherits ancestor .gitignore rules.
-    sub_files = glob_set(path="sub")
-    assert "sub/root_only.txt" in sub_files and "sub/local_keep.py" in sub_files
-    assert "sub/local_skip.py" not in sub_files
-
-    # include_ignored=True exposes gitignored and default-ignored dirs while still skipping .git.
-    all_files = glob_set(include_ignored=True)
-    for ignored in ("debug.log", "root_only.txt", "sub/local_skip.py", "generated/out.py",
-                    "docs/a.tmp", "docs/nested/b.tmp", "excluded.txt", "dist/bundle.js"):
-        assert ignored in all_files
-    assert ".git/config" not in all_files
-
-    # grep mirrors default .gitignore filtering and include_ignored opt-in.
-    grep_default = GREP.execute({"pattern": "needle", "mode": "files"}, ctx(project)).as_text().splitlines()
-    assert set(Path(p).as_posix() for p in grep_default) == {
-        "keep.py", "important.log", "sub/root_only.txt", "sub/local_keep.py",
-    }
-    grep_all = GREP.execute(
-        {"pattern": "needle", "mode": "files", "include_ignored": True}, ctx(project)
-    ).as_text().splitlines()
-    assert "generated/out.py" in {Path(p).as_posix() for p in grep_all}
-    assert ".git/config" not in {Path(p).as_posix() for p in grep_all}
-
-    # Explicit single-file grep still searches a file even if .gitignore ignores it.
-    direct = GREP.execute({"pattern": "needle", "path": "debug.log"}, ctx(project)).as_text()
-    assert direct == "debug.log:1:needle"
+    defaults = paths()
+    assert visible <= defaults and ignored.isdisjoint(defaults) and ".git/config" not in defaults
+    if tool is GREP:
+        assert defaults == visible
+        direct = GREP.execute({"pattern": "needle", "path": "debug.log"}, ctx(project))
+        assert direct.as_text() == "debug.log:1:needle"
+    sub = paths(path="sub")
+    assert {"sub/root_only.txt", "sub/local_keep.py"} <= sub and "sub/local_skip.py" not in sub
+    expanded = paths(include_ignored=True)
+    assert ignored <= expanded and ".git/config" not in expanded
 
 
 @pytest.mark.parametrize("mode", ["content", "files", "count"])

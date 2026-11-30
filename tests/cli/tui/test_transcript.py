@@ -28,6 +28,7 @@ from tests.support.tui import (
     commit_message,
     deliver,
     mounted_transcript,
+    refresh_transcript,
     stream_update,
     wait_for,
 )
@@ -40,14 +41,6 @@ def test_thought_preview_preserves_unicode_cells_after_long_whitespace():
     expected.truncate(80, overflow="ellipsis")
     assert row.summary().plain == "▸ Thought · " + expected.plain
     assert row.text == value
-
-
-async def refresh_transcript(view, pilot):
-    """Wait for already queued refresh callbacks, then process their updates."""
-    refreshed = asyncio.Event()
-    view.call_after_refresh(refreshed.set)
-    await asyncio.wait_for(refreshed.wait(), 4)
-    await pilot.pause()
 
 
 async def test_stream_and_final_share_one_card_with_folded_thinking():

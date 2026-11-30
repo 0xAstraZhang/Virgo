@@ -34,25 +34,6 @@ def test_text_typed_while_a_command_runs_becomes_the_next_prompt(make_session, m
     assert "[steering message queued]" not in ui.text
 
 
-def test_failing_inline_command_does_not_end_the_repl(make_session, monkeypatch):
-    monkeypatch.setattr(repl, "_setup_readline", lambda *args: None)
-    ui, broker = ReplUI(), ScriptedBroker()
-    session = make_session(ui=ui)
-
-    def broken(s, args):
-        raise RuntimeError("status unavailable")
-
-    session.commands.register("broken-status", broken, concurrent=True)
-    runner = threading.Thread(target=repl.run_repl, args=(session, ui, broker), daemon=True)
-    runner.start()
-    broker.push("line", "/broken-status")
-    wait_until(lambda: "status unavailable" in ui.text)
-    assert runner.is_alive()
-    broker.push("line", "/exit")
-    runner.join(5)
-    assert not runner.is_alive()
-
-
 def test_double_slash_input_is_steered_as_prompt_not_queued_as_command(make_session):
     session = make_session()
     steered = []

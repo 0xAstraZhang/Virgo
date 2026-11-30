@@ -15,7 +15,7 @@ from virgo.ai.types import AssistantMessage, TextContent
 from virgo.cli.tui import transcript as transcript_module
 from virgo.cli.tui.app import VirgoApp
 
-from tests.support.tui import deliver, mounted_transcript
+from tests.support.tui import deliver, mounted_transcript, refresh_transcript
 
 
 async def test_idle_frames_neither_relayout_nor_walk_the_transcript(ui, broker_session, monkeypatch):
@@ -83,8 +83,9 @@ async def test_text_stall_frames_skip_hidden_repaints_and_visible_relayouts(monk
         now += 2
         view.show_activity(Text("✻ Responding… (2s)"))
         assert header.display
-        # Settle the visibility transition and the last streamed Markdown update.
-        await pilot.pause(0.15)
+        # Wait for the content mount and resulting layout before measuring only idle frames.
+        await view.activity_card.events[0].flush_markdown()
+        await refresh_transcript(view, pilot)
         with (
             patch.object(header, "update", wraps=header.update) as repaint,
             patch.object(Markdown, "update", autospec=True, side_effect=Markdown.update) as markdown,

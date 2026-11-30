@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+from contextlib import contextmanager
 from unittest.mock import Mock
 
 import pytest
@@ -178,20 +179,27 @@ def test_close_during_workspace_switch_stops_the_candidate(start_controller, tmp
             candidate.shutdown()
 
 
-def test_browsing_pauses_wakeups_but_drains_deferred_commands(ui, make_session):
-    session = make_session("notification handled", ui=ui)
+@contextmanager
+def held_command(session, name, *, concurrent=False):
+    """Pause a real command worker while the caller interacts with its controller."""
     entered, release = threading.Event(), threading.Event()
-    session.commands.register("hold", lambda *_: (entered.set(), release.wait(3)))
-    controller = RunController(session, ui)
+    session.commands.register(name, lambda *_: (entered.set(), release.wait(3)), concurrent=concurrent)
+    controller = RunController(session, session.ui)
     controller.start()
     try:
-        controller.submit("/hold")
+        controller.submit("/" + name)
         assert entered.wait(3)
+        yield controller
+    finally:
+        release.set()
+
+
+def test_browsing_pauses_wakeups_but_drains_deferred_commands(ui, make_session):
+    session = make_session("notification handled", ui=ui)
+    with held_command(session, "hold") as controller:
         controller.browsing = True
         session.notify("pending notification")
         controller.submit("/effort high")
-    finally:
-        release.set()
     pump(controller, lambda c: not c.busy and not c.pending)
     assert controller.can_switch and session.wakeups and session.effort == "high"
     assert not faux.CALLS["test"]
@@ -201,52 +209,30 @@ def test_browsing_pauses_wakeups_but_drains_deferred_commands(ui, make_session):
     assert session.main.agent.last_text == "notification handled"
 
 
-def test_open_and_new_are_rejected_while_helper_is_running(ui, make_session, project):
+@pytest.mark.parametrize("concurrent", [True, False], ids=["active-helper", "queued-command"])
+def test_session_switch_waits_for_command_workers(ui, make_session, project, concurrent):
     path = saved_session(project)
     session = make_session(ui=ui)
-    entered, release = threading.Event(), threading.Event()
-    session.commands.register("waiting", lambda *_: (entered.set(), release.wait(3)), concurrent=True)
-    controller = RunController(session, ui)
-    controller.start()
-    try:
-        controller.submit("/waiting")
-        assert entered.wait(3)
+    with held_command(session, "waiting" if concurrent else "hold", concurrent=concurrent) as controller:
+        if not concurrent:
+            controller.submit("/effort high")
         assert not controller.can_switch
         assert not controller.open_session(path)
         assert not controller.new_session()
-    finally:
-        release.set()
     pump(controller, lambda c: c.can_switch)
-    assert controller.new_session()
-    pump(controller)
-    assert not session.main.messages
-    controller.request_close()
-    assert controller.wait_closed()
-    wait_until(lambda: controller.closing)
-    assert not controller.open_session(path)
-
-
-def test_queued_commands_finish_before_session_can_be_opened(ui, make_session, project):
-    path = saved_session(project)
-    session = make_session(ui=ui)
-    entered, release = threading.Event(), threading.Event()
-    session.commands.register("hold", lambda *_: (entered.set(), release.wait(3)))
-    controller = RunController(session, ui)
-    controller.start()
-    try:
-        controller.submit("/hold")
-        assert entered.wait(3)
-        controller.submit("/effort high")
-        assert not controller.can_switch
+    if concurrent:
+        assert controller.new_session()
+        pump(controller)
+        assert not session.main.messages
+        controller.request_close()
+        assert controller.wait_closed()
+        wait_until(lambda: controller.closing)
         assert not controller.open_session(path)
-        assert not controller.new_session()
-    finally:
-        release.set()
-    pump(controller, lambda c: c.can_switch)
-    assert session.effort == "high"
-    assert controller.open_session(path)
-    pump(controller)
-    assert session.store.path == path
+    else:
+        assert session.effort == "high"
+        assert controller.open_session(path)
+        pump(controller)
+        assert session.store.path == path
 
 
 def test_close_removes_empty_record_written_after_shutdown_hooks(ui, make_session, monkeypatch):

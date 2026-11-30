@@ -82,7 +82,11 @@ async def test_subagents_command_opens_picker_and_navigates_to_trace(ui, make_se
 
         app.editor.load_text("/subagents")
         app.editor.action_submit()
-        await wait_for(pilot, lambda: isinstance(app.screen, SubagentPicker) and app.screen.query_one(OptionList).option_count > 0)
+        def choices_ready():
+            options = app.screen.query_one_optional(OptionList) if isinstance(app.screen, SubagentPicker) else None
+            return options is not None and options.option_count > 0
+
+        await wait_for(pilot, choices_ready)
 
         picker = app.screen
         assert isinstance(picker, SubagentPicker)

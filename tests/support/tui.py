@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from contextlib import asynccontextmanager
 
@@ -21,6 +22,14 @@ async def wait_for(pilot, predicate, *, timeout: float = 4) -> None:
     while not predicate():
         assert time.monotonic() < deadline, "UI did not reach the expected state"
         await pilot.pause(0.01)
+
+
+async def refresh_transcript(view, pilot):
+    """Wait for already queued refresh callbacks, then process their updates."""
+    refreshed = asyncio.Event()
+    view.call_after_refresh(refreshed.set)
+    await asyncio.wait_for(refreshed.wait(), 4)
+    await pilot.pause()
 
 
 def post_mouse(app, event_type, x, y, *, widget=None, delta_x=0, delta_y=0):

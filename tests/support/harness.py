@@ -14,7 +14,7 @@ from virgo import ai
 from virgo.agent.types import ToolCallEvent
 from virgo.ai.providers import faux
 from virgo.ai.stream import EventStream, StreamEvent
-from virgo.ai.types import ToolResultMessage
+from virgo.ai.types import AssistantMessage, TextContent, ToolResultMessage
 from virgo.harness.ui import UI
 
 
@@ -152,9 +152,9 @@ def response_stream(message) -> EventStream:
 
 
 def install_responses(monkeypatch, *messages) -> list[tuple]:
-    """Answer each ``ai.stream`` call with the next message; return the (model, context) seen."""
+    """Script plain text or complete messages at the stream boundary and capture each request."""
     seen = []
-    replies = iter(messages)
+    replies = iter([AssistantMessage([TextContent(item)]) if isinstance(item, str) else item for item in messages])
 
     def stream(model, context, opts):
         seen.append((model, copy.deepcopy(context)))

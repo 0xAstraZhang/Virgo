@@ -361,7 +361,7 @@ def test_l2_in_context_falls_back_to_serialized_on_tool_use_or_overflow(make_ses
     seen = install_responses(
         monkeypatch,
         failure_reply,
-        AssistantMessage([TextContent("## Goal & Constraints\nBuild parser\n## Next Steps\nTest it")]),
+        "## Goal & Constraints\nBuild parser\n## Next Steps\nTest it",
     )
     res = session.compact(focus="parser rules")
     assert res is not None and res["strategy"] == "serialized"
@@ -447,7 +447,7 @@ def test_auto_compaction_waits_for_growth_from_first_reported_input(make_session
                          usage=usage, stop_reason="tool_use"),
         AssistantMessage([ToolCall("2", "read", {"path": "large.txt"})], provider="faux", model="test",
                          usage=Usage(input=usage.input_total + 200, output=150), stop_reason="tool_use"),
-        summary, AssistantMessage([TextContent("done")]),
+        summary, "done",
     )
     estimates, decisions = [], []
 
@@ -754,7 +754,7 @@ def test_prose_and_completion_budgets(make_session, monkeypatch, window, normal,
     target = replace(session.resolve("faux/fallback"), context_window=window, max_tokens=model_max, reasoning=reasoning)
     session.small_model = replace(session.resolve("faux/small"), context_window=200_000, reasoning=reasoning,
                                   supported_reasoning_levels=("low",) if reasoning else (), max_tokens=model_max)
-    seen = install_responses(monkeypatch, length_limited(), AssistantMessage([TextContent("Recovered")]))
+    seen = install_responses(monkeypatch, length_limited(), "Recovered")
     assert session.main.compact(reason="auto", model=target) is None
     assert session.main.compact(reason="overflow", model=target)["summary"] == "Recovered"
 
@@ -965,7 +965,7 @@ def test_compaction_success_clears_length_failure(after_length, monkeypatch, rea
     assert not rt.compactor.compaction_due()
     rt.messages[-1].usage.input = 61_440
     assert rt.compactor.compaction_due()
-    install_responses(monkeypatch, AssistantMessage([TextContent("complete checkpoint")]))
+    install_responses(monkeypatch, "complete checkpoint")
     assert rt.compact(reason=reason)["summary"] == "complete checkpoint"
     # Growth in this same run must allow ordinary compaction again, below the safety reserve.
     rt.messages.append(AssistantMessage(usage=Usage(input=57_196)))
@@ -990,7 +990,7 @@ def test_length_failure_resets_at_runtime_boundaries(after_length, monkeypatch, 
     elif reset == "prepare_run":
         rt.prepare_run()
     else:
-        install_responses(monkeypatch, length_limited(), AssistantMessage([TextContent("done")]))
+        install_responses(monkeypatch, length_limited(), "done")
         session.prompt("Continue")
         assert session.main.agent.last_text == "done"
         assert [row["max_tokens"] for row in summary_calls(session)] == [5120, 5120]
@@ -1007,7 +1007,7 @@ def test_length_failure_resets_on_retry_fallback(make_session, monkeypatch):
     monkeypatch.setattr(session.main.agent.signal, "wait", lambda _: False)
     overloaded = AssistantMessage(stop_reason="error", error_kind="retryable", error_message="overloaded")
     seen = install_responses(monkeypatch, length_limited(), overloaded, overloaded,
-                             AssistantMessage([TextContent("checkpoint")]), AssistantMessage([TextContent("done")]))
+                             "checkpoint", "done")
     session.prompt("Original task")
     assert session.main.agent.last_text == "done" and seen[-1][0].spec == "faux/fallback"
     assert [row["max_tokens"] for row in summary_calls(session)] == [5120, 5120]
@@ -1016,7 +1016,7 @@ def test_length_failure_resets_on_retry_fallback(make_session, monkeypatch):
 def test_successful_length_recovery_keeps_one_reactive_overflow_guard(make_session, monkeypatch):
     session = make_session(settings={"compaction": {"triggerTokens": 1, "pruneRatio": 0.0}})
     overflow = AssistantMessage(stop_reason="error", error_kind="overflow", error_message="context is too long")
-    install_responses(monkeypatch, length_limited(), overflow, AssistantMessage([TextContent("checkpoint")]), overflow)
+    install_responses(monkeypatch, length_limited(), overflow, "checkpoint", overflow)
     session.prompt("Original task")
     assert session.main.messages[-1].error_message == "context is too long"
     assert session.store.last_compaction()["reason"] == "overflow"
@@ -1029,7 +1029,7 @@ def test_summary_budget_tracks_evicted_input(make_session, monkeypatch, input_to
     session = make_session("acknowledged", settings={"compaction": {"keepRecentTokens": 0}})
     session.prompt("x" * (input_tokens * 4))
     model = replace(session.model, context_window=1_000_000, max_tokens=32_768)
-    seen = install_responses(monkeypatch, AssistantMessage([TextContent("verified state")]))
+    seen = install_responses(monkeypatch, "verified state")
     assert session.main.compact(model=model)
     [(sent_model, ctx)] = seen
     assert sent_model is model
@@ -1051,7 +1051,7 @@ def test_checkpoint_budget_counts_entire_replay_and_never_commits_overlarge_draf
     monkeypatch.setattr("virgo.harness.compaction._files", lambda _: (read, modified))
     oversized = "long unsimplified record " * 340
     reduced = "Release `AB-97`; pending: final receipt acceptance."
-    seen = install_responses(monkeypatch, *(AssistantMessage([TextContent(text)]) for text in (oversized, reduced if rewrite_fits else oversized)))
+    seen = install_responses(monkeypatch, oversized, reduced if rewrite_fits else oversized)
     before = session.store.build_context()
     result = session.main.compact(reason="auto", model=replace(session.model, context_window=65536))
     assert len(seen) == 2
@@ -1091,7 +1091,7 @@ def test_auto_compaction_plans_prune_before_persisting(make_session, monkeypatch
     offset = {"sufficient": -2000, "insufficient": -12_000, "prune-only": 3000}[scenario]
     session.settings.set("compaction.triggerTokens", runtime.context_tokens() + offset)
     assert runtime.compactor.compaction_due() is (scenario != "prune-only")
-    seen = install_responses(monkeypatch, AssistantMessage([TextContent(needle)]))
+    seen = install_responses(monkeypatch, needle)
 
     assert runtime.compactor.before_request() == "ok"
     reopened = SessionStore.load(session.store.path)
@@ -1121,7 +1121,7 @@ def test_in_context_compaction_preserves_hosted_web_tools_and_falls_back_if_invo
     assert expected_web_tools == [{"type": "web_search"}]
 
     # 1. Normal in-context summary must keep the exact hosted web_tools prefix to stay cache-warm.
-    seen = install_responses(monkeypatch, AssistantMessage([TextContent("## Goal & Constraints\nKept")]))
+    seen = install_responses(monkeypatch, "## Goal & Constraints\nKept")
     res = session.compact()
     assert res is not None and res["strategy"] == "in_context"
     assert seen[0][1].web_tools == expected_web_tools
@@ -1132,7 +1132,7 @@ def test_in_context_compaction_preserves_hosted_web_tools_and_falls_back_if_invo
     seen_fallback = install_responses(
         monkeypatch,
         AssistantMessage([TextContent("Searched")], native_started=True),
-        AssistantMessage([TextContent("## Goal & Constraints\nSerialized fallback")]),
+        "## Goal & Constraints\nSerialized fallback",
     )
     res2 = session.compact()
     assert res2 is not None and res2["strategy"] == "serialized"
@@ -1142,37 +1142,22 @@ def test_in_context_compaction_preserves_hosted_web_tools_and_falls_back_if_invo
 
 
 def test_in_context_compaction_retries_retryable_errors_and_falls_back(make_session, monkeypatch):
-    session = make_session(
-        "earlier work",
-        settings={"compaction": {"enabled": False}, "retry": {"maxRetries": 2}},
-    )
-    session.prompt("Build the parser")
+    session = make_session("earlier work", first_prompt="Build the parser",
+                           settings={"compaction": {"enabled": False}, "retry": {"maxRetries": 2}})
     monkeypatch.setattr(session.main.agent.signal, "wait", lambda _: False)
-
-    # 1. Transient retryable overload recovers on retry without recording persistent diagnostic pollution.
-    overload = AssistantMessage(
-        stop_reason="error", error_kind="retryable",
-        error_message="Our servers are currently overloaded. Please try again later.",
-    )
-    seen = install_responses(monkeypatch, overload, AssistantMessage([TextContent("## Goal & Constraints\nRecovered")]))
-    res = session.compact()
-    assert res is not None and res["strategy"] == "in_context"
-    assert len(seen) == 2
-    assert session.diagnostics.recent() == []
-
-    # 2. Exhausted retryable errors fall back to serialized summary cleanly.
-    session.main.messages.extend([UserMessage("Next step"), AssistantMessage([TextContent("Step done")])])
-    seen2 = install_responses(
-        monkeypatch,
-        overload, overload, overload,
-        AssistantMessage([TextContent("## Goal & Constraints\nFallback summary")]),
-    )
-    res2 = session.compact()
-    assert res2 is not None and res2["strategy"] == "serialized"
-    assert "Fallback summary" in res2["summary"]
-    assert len(seen2) == 4
-    assert seen2[-1][0] is session.small_model
-    assert session.diagnostics.recent() == []
+    overload = AssistantMessage(stop_reason="error", error_kind="retryable",
+                               error_message="Our servers are currently overloaded. Please try again later.")
+    # Keep both checkpoints in one session to exercise fallback after a successful retry.
+    for failures, strategy, summary in [(1, "in_context", "Recovered"), (3, "serialized", "Fallback summary")]:
+        if strategy == "serialized":
+            session.main.messages.extend([UserMessage("Next step"), AssistantMessage([TextContent("Step done")])])
+        seen = install_responses(monkeypatch, *([overload] * failures), "## Goal & Constraints\n" + summary)
+        result = session.compact()
+        assert result is not None and result["strategy"] == strategy and summary in result["summary"]
+        assert len(seen) == failures + 1
+        if strategy == "serialized":
+            assert seen[-1][0] is session.small_model
+        assert session.diagnostics.recent() == []
 
 
 def test_auto_compaction_preserves_unread_tool_results_and_prevents_thrashing(make_session, project, monkeypatch):
@@ -1191,8 +1176,8 @@ def test_auto_compaction_preserves_unread_tool_results_and_prevents_thrashing(ma
         monkeypatch,
         AssistantMessage([ToolCall("r1", "read", {"path": "spec.txt"})], stop_reason="tool_use"),
         AssistantMessage([ToolCall("r2", "read", {"path": "spec.txt"})], stop_reason="tool_use"),
-        AssistantMessage([TextContent("## Goal & Constraints\nEarlier read summarized")]),
-        AssistantMessage([TextContent("Saw KEY=ALPHA-99")]),
+        "## Goal & Constraints\nEarlier read summarized",
+        "Saw KEY=ALPHA-99",
     )
     session.prompt("Read spec.txt and report KEY.")
 

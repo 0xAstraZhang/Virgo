@@ -105,20 +105,21 @@ def test_shutdown_failure_cannot_replace_the_original_exit_code(make_session, mo
     assert "shutdown failed second" in capsys.readouterr().err
 
 
-def test_repl_inline_command_keeps_running_and_saves_error(make_session, monkeypatch):
+@pytest.mark.parametrize("error", ["status unavailable", "status lookup failed"])
+def test_repl_inline_command_keeps_running_and_saves_error(make_session, monkeypatch, error):
     monkeypatch.setattr(repl, "_setup_readline", lambda *args: None)
     ui, broker = ReplUI(), ScriptedBroker()
     session = make_session(ui=ui)
 
     def broken(s, args):
-        raise RuntimeError("status lookup failed")
+        raise RuntimeError(error)
 
     session.commands.register("broken-status", broken, concurrent=True)
     runner = threading.Thread(target=repl.run_repl, args=(session, ui, broker), daemon=True)
     runner.start()
     try:
         broker.push("line", "/broken-status")
-        wait_until(lambda: "status lookup failed" in ui.text)
+        wait_until(lambda: error in ui.text)
         assert runner.is_alive()
         records = _records(session.paths.user / "logs")
         record = next(row for row in records if row["phase"] == "cli.command")
