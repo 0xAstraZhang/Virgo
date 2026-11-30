@@ -1,9 +1,13 @@
 """The actual Textual transcript and picker show reading distinctly from search."""
 
 
+import json
+
+import pytest
+from textual.widgets import OptionList
+
 from virgo.agent.types import AgentEvent
 from virgo.ai.types import AssistantMessage, RawContent, TextContent
-from virgo.cli.tui.app import VirgoApp
 from virgo.cli.tui.transcript import ToolView
 
 from tests.support.tui import mounted_transcript, saved_entry, wait_for
@@ -30,13 +34,17 @@ async def test_native_open_page_and_find_are_reading_events_live_and_replayed():
             assert all("https://example.com" in row.text for row in rows)
 
 
-async def test_fetch_picker_changes_backend_without_chat_message(ui, make_session):
-    s = make_session(ui=ui)
-    app = VirgoApp(s, ui)
-    async with app.run_test(size=(90, 26)) as pilot:
-        app.controller.submit("/fetch")
+@pytest.mark.parametrize("command, backend", [("fetch", "http"), ("search", "duckduckgo")])
+async def test_web_backend_picker_applies_selection(run_app, command, backend):
+    async with run_app(size=(90, 26)) as (app, pilot):
+        app.controller.submit(f"/{command}")
         await wait_for(pilot, lambda: app.input_request is not None)
+        choices = app.query_one("#completions", OptionList)
+        assert choices.option_count == 4 and choices.highlighted == 0
+        assert len(app.screen_stack) == 1
         await pilot.press("down", "enter")
         await wait_for(pilot, lambda: not app.controller.busy and app.input_request is None)
-        assert s.services["fetch"].selection == "http"
-        assert not s.main.messages
+        session = app.session
+        assert session.services[command].selection == backend
+        assert session.model.spec == "faux/test" and not session.main.messages
+        assert json.loads((session.paths.user / "settings.json").read_text())[command]["backend"] == backend

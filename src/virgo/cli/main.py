@@ -104,45 +104,9 @@ def _windows_console_supports_vt() -> bool:
     if sys.platform != "win32":
         return False
     try:
-        import ctypes
-        import msvcrt
-        from ctypes import wintypes
+        from .windows_console import supports_vt
 
-        in_handle = msvcrt.get_osfhandle(sys.stdin.fileno())
-        out_handle = msvcrt.get_osfhandle(sys.stdout.fileno())
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        get_mode = kernel32.GetConsoleMode
-        get_mode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
-        get_mode.restype = wintypes.BOOL
-        set_mode = kernel32.SetConsoleMode
-        set_mode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
-        set_mode.restype = wintypes.BOOL
-
-        in_mode = wintypes.DWORD()
-        out_mode = wintypes.DWORD()
-        if not get_mode(in_handle, ctypes.byref(in_mode)):
-            return False
-        if not get_mode(out_handle, ctypes.byref(out_mode)):
-            return False
-
-        vt_in = 0x0200  # ENABLE_VIRTUAL_TERMINAL_INPUT
-        vt_out = 0x0004  # ENABLE_VIRTUAL_TERMINAL_PROCESSING
-        in_changed = out_changed = False
-        try:
-            if not (out_mode.value & vt_out):
-                if not set_mode(out_handle, out_mode.value | vt_out):
-                    return False
-                out_changed = True
-            if not (in_mode.value & vt_in):
-                if not set_mode(in_handle, in_mode.value | vt_in):
-                    return False
-                in_changed = True
-            return True
-        finally:
-            if in_changed:
-                set_mode(in_handle, in_mode.value)
-            if out_changed:
-                set_mode(out_handle, out_mode.value)
+        return supports_vt()
     except (AttributeError, ImportError, OSError, ValueError):
         return False
 

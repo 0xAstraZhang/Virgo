@@ -69,22 +69,17 @@ def test_options_put_the_recommendation_first_and_add_a_custom_choice(make_sessi
     assert result.details["choice"] == "B" and result.details["answered"] is True
 
 
-def test_custom_choice_reads_free_text(make_session):
-    ui = AskingUI(picks=[3], typed=["  DuckDB  "])
-    s = make_session(faux.reply(tools=[("ask_user", ASK)]), faux.reply("ok"), ui=ui)
-    s.prompt("set up storage")
-    assert [a[0] for a in ui.asks] == ["select", "input"]
-    assert ask_results(s)[0].text() == "The user answered: DuckDB"
-
-
-def test_without_options_the_user_gets_an_input_box(make_session):
-    ui = AskingUI(typed=["staging"])
-    s = make_session(
-        faux.reply(tools=[("ask_user", {"question": "Which environment?"})]), faux.reply("ok"), ui=ui
-    )
-    s.prompt("deploy")
-    assert ui.asks == [("input", "Which environment?", False, None)]
-    assert ask_results(s)[0].text() == "The user answered: staging"
+@pytest.mark.parametrize("args, prompt, picks, typed, interactions, answer", [
+    (ASK, "set up storage", [3], "  DuckDB  ", ["select", "input"], "DuckDB"),
+    ({"question": "Which environment?"}, "deploy", [], "staging", ["input"], "staging"),
+], ids=["custom-choice", "free-text"])
+def test_typed_answers(make_session, args, prompt, picks, typed, interactions, answer):
+    ui = AskingUI(picks=picks, typed=[typed])
+    s = make_session(faux.reply(tools=[("ask_user", args)]), faux.reply("ok"), ui=ui)
+    s.prompt(prompt)
+    assert [ask[0] for ask in ui.asks] == interactions
+    assert ui.asks[-1] == ("input", args["question"], False, None)
+    assert ask_results(s)[0].text() == f"The user answered: {answer}"
 
 
 def test_fewer_options_move_the_custom_choice_up(make_session):

@@ -100,21 +100,7 @@ _DefineDosDeviceW = _api(_kernel32, "DefineDosDeviceW", [DWORD, w.LPCWSTR, w.LPC
 _QueryDosDeviceW = _api(_kernel32, "QueryDosDeviceW", [w.LPCWSTR, w.LPWSTR, DWORD], DWORD)
 
 
-class _FileTime(ctypes.Structure):
-    _fields_ = [("dwLowDateTime", DWORD), ("dwHighDateTime", DWORD)]
-
-
-_GetProcessTimes = _api(
-    _kernel32,
-    "GetProcessTimes",
-    [
-        HANDLE,
-        ctypes.POINTER(_FileTime),
-        ctypes.POINTER(_FileTime),
-        ctypes.POINTER(_FileTime),
-        ctypes.POINTER(_FileTime),
-    ],
-)
+_GetProcessTimes = _api(_kernel32, "GetProcessTimes", [HANDLE, *([ctypes.POINTER(w.FILETIME)] * 4)])
 
 SYSTEM_DIRECTORY = Path(normalize_path(_win32.system_directory()))
 WINDOWS_DIRECTORY = Path(normalize_path(_win32.windows_directory()))
@@ -207,16 +193,11 @@ def _hresult(value: int, operation: str) -> None:
         raise SandboxUnavailable(f"Windows {operation} failed (HRESULT 0x{value & 0xFFFFFFFF:08X})")
 
 
-def _filetime_to_int(ft: _FileTime) -> int:
-    return (int(ft.dwHighDateTime) << 32) | int(ft.dwLowDateTime)
-
-
-def _current_process_create_time() -> int | None:
-    ct, et, kt, ut = _FileTime(), _FileTime(), _FileTime(), _FileTime()
-    if _GetProcessTimes(
-        _GetCurrentProcess(), ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)
-    ):
-        return _filetime_to_int(ct)
+def _process_create_time(handle: HANDLE) -> int | None:
+    # Preserve every FILETIME tick for journals written by earlier versions.
+    created, exited, kernel, user = (w.FILETIME() for _ in range(4))
+    if _GetProcessTimes(handle, *(ctypes.byref(value) for value in (created, exited, kernel, user))):
+        return (created.dwHighDateTime << 32) | created.dwLowDateTime
     return None
 
 
@@ -232,12 +213,9 @@ def is_process_alive(pid: int, expected_create_time: int | None = None) -> bool:
         if not _GetExitCodeProcess(handle, ctypes.byref(code)) or code.value != STILL_ACTIVE:
             return False
         if expected_create_time is not None:
-            ct, et, kt, ut = _FileTime(), _FileTime(), _FileTime(), _FileTime()
-            if _GetProcessTimes(
-                handle, ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)
-            ):
-                if _filetime_to_int(ct) != expected_create_time:
-                    return False
+            actual = _process_create_time(handle)
+            if actual is not None and actual != expected_create_time:
+                return False
         return True
     finally:
         _CloseHandle(handle)
@@ -966,7 +944,7 @@ class WindowsSandboxSession:
             "profile_name": self.profile_name,
             "sid_str": self.package_name,
             "owner_pid": os.getpid(),
-            "owner_create_time": _current_process_create_time(),
+            "owner_create_time": _process_create_time(_GetCurrentProcess()),
             "created_at": self.created_at,
             "dos_drive": self.dos_drive,
             "dos_target": self.dos_target,

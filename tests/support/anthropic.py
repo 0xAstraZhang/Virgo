@@ -9,6 +9,14 @@ def block_events(index, content, *deltas):
     ]
 
 
+def message_end(reason, output_tokens):
+    return [
+        {"type": "message_delta", "delta": {"stop_reason": reason, "stop_sequence": None},
+         "usage": {"output_tokens": output_tokens}},
+        {"type": "message_stop"},
+    ]
+
+
 # A complete streamed reply: signed thinking, text, then a tool call split across two deltas.
 ANTHROPIC_EVENTS = [
     {
@@ -31,10 +39,5 @@ ANTHROPIC_EVENTS = [
     *block_events(2, {"type": "tool_use", "id": "toolu_1", "name": "read", "input": {}},
                   {"type": "input_json_delta", "partial_json": '{"path": "RE'},
                   {"type": "input_json_delta", "partial_json": 'ADME.md"}'}),
-    {
-        "type": "message_delta",
-        "delta": {"stop_reason": "tool_use", "stop_sequence": None},
-        "usage": {"output_tokens": 40},
-    },
-    {"type": "message_stop"},
+    *message_end("tool_use", 40),
 ]

@@ -6,7 +6,6 @@ import base64
 import difflib
 import fnmatch
 import re
-import threading
 from collections import deque
 from contextlib import ExitStack
 from dataclasses import replace
@@ -16,6 +15,7 @@ from pathlib import Path
 from ..agent.types import AgentTool, ToolContext, ToolResult, image_result
 from ..execution import FileAccessDenied, HostContext
 from ..file_access import IGNORE_DIRS, MAX_WALK_FILES, resolve_read_path, resolve_write_path
+from ..paths import file_lock
 from .output import MAX_BYTES, MAX_LINES, file_line_window, search_excerpt
 
 BOM = "\ufeff"
@@ -28,16 +28,6 @@ IMAGE_TYPES = {
     ".gif": "image/gif",
     ".webp": "image/webp",
 }
-
-_locks: dict[str, threading.Lock] = {}
-_locks_guard = threading.Lock()
-
-
-def file_lock(path: Path) -> threading.Lock:
-    """Serialize mutations of the same file when tools run in parallel."""
-    with _locks_guard:
-        return _locks.setdefault(str(path), threading.Lock())
-
 
 def _display(p: Path, cwd: Path) -> str:
     try:

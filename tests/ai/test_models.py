@@ -27,68 +27,34 @@ def test_luna_can_send_low_effort_through_each_openai_transport(provider, api, b
     assert request["reasoning_effort"] == "low" if api == "openai" else request["reasoning"]["effort"] == "low"
 
 
-def test_configured_capabilities_enable_reasoning_and_override_known_levels():
-    model = resolve_model("openai/gpt-6-luna", {"openai": {"models": {"gpt-6-luna": {
-        "supportedReasoningLevels": ["high"], "defaultReasoningLevel": "high",
-    }}}})
-    assert model.supported_reasoning_levels == ("high",)
-    assert model.default_reasoning_level == "high"
-    unknown = resolve_model("openai/new-model", {"openai": {"models": {"new-model": {
-        "supportedReasoningLevels": ["medium", "high"], "defaultReasoningLevel": "medium",
-    }}}})
-    assert unknown.reasoning and unknown.supported_reasoning_levels == ("medium", "high")
-    assert unknown.default_reasoning_level == "medium"
-
-
-def test_default_only_capability_enables_reasoning_without_inventing_support():
-    model = resolve_model("openai/new-model", {"openai": {"models": {"new-model": {
-        "defaultReasoningLevel": "high",
-    }}}})
-    assert model.reasoning and model.supported_reasoning_levels is None
-    assert model.default_reasoning_level == "high"
-
-
-@pytest.mark.parametrize("metadata", [
-    {"supportedReasoningLevels": ["high"]},
-    {"supportedReasoningLevels": ["high"], "defaultReasoningLevel": "medium"},
-    {"supportedReasoningLevels": []},
+@pytest.mark.parametrize("model_id, metadata, reasoning, levels, default", [
+    pytest.param("gpt-6-luna", {"supportedReasoningLevels": ["high"], "defaultReasoningLevel": "high"},
+                 True, ("high",), "high", id="catalog-override"),
+    pytest.param("new-model", {"supportedReasoningLevels": ["medium", "high"], "defaultReasoningLevel": "medium"},
+                 True, ("medium", "high"), "medium", id="custom-levels"),
+    pytest.param("new-model", {"defaultReasoningLevel": "high"}, True, None, "high", id="default-only"),
+    pytest.param("gpt-6-luna", {"supportedReasoningLevels": ["high"]}, True, ("high",), None, id="restrict-catalog"),
+    pytest.param("gpt-6-luna", {"supportedReasoningLevels": ["high"], "defaultReasoningLevel": "medium"},
+                 True, ("high",), None, id="unsupported-default"),
+    pytest.param("gpt-6-luna", {"supportedReasoningLevels": []}, True, (), None, id="remove-catalog-levels"),
+    pytest.param("gpt-6-luna", {"reasoning": False}, False, (), None, id="disable-catalog-reasoning"),
+    pytest.param("new-model", {"reasoning": True}, True, None, None, id="unknown-levels"),
+    pytest.param("new-model", {"reasoning": True, "supportedReasoningLevels": []}, True, (), None, id="empty-levels"),
 ])
-def test_restricted_capabilities_do_not_retain_an_unsupported_default(metadata):
-    model = resolve_model("openai/gpt-6-luna", {"openai": {"models": {"gpt-6-luna": metadata}}})
-    assert model.default_reasoning_level is None
+def test_model_reasoning_metadata(model_id, metadata, reasoning, levels, default):
+    model = resolve_model(f"openai/{model_id}", {"openai": {"models": {model_id: metadata}}})
+    assert (model.reasoning, model.supported_reasoning_levels, model.default_reasoning_level) == (reasoning, levels, default)
 
 
-def test_effort_mapping_does_not_retain_a_disabled_default():
-    model = resolve_model("openai/gpt-6-luna", {"openai": {
-        "reasoningEffortMap": {"low": None, "medium": None, "high": "high"},
-    }})
-    assert model.supported_reasoning_levels == ("high",)
-    assert model.default_reasoning_level is None
-
-
-def test_explicit_reasoning_disable_wins_over_known_capabilities():
-    model = resolve_model("openai/gpt-6-luna", {"openai": {"models": {"gpt-6-luna": {"reasoning": False}}}})
-    assert not model.reasoning
-    assert model.supported_reasoning_levels == () and model.default_reasoning_level is None
-
-
-def test_unknown_and_explicitly_empty_reasoning_levels_remain_distinct():
-    unknown = resolve_model("openai/new-model", {"openai": {"models": {"new-model": {"reasoning": True}}}})
-    empty = resolve_model("openai/new-model", {"openai": {"models": {"new-model": {
-        "reasoning": True, "supportedReasoningLevels": [],
-    }}}})
-    assert unknown.supported_reasoning_levels is None
-    assert empty.supported_reasoning_levels == ()
-
-
-def test_provider_effort_mapping_excludes_disabled_or_remapped_levels():
-    providers = {"deepseek": {"reasoningEffortMap": {"low": None, "medium": "high", "high": "high"}}}
-    model = resolve_model("deepseek/deepseek-flash", providers)
-    assert model.reasoning and model.supported_reasoning_levels == ("high",)
-    model = resolve_model("deepseek/deepseek-flash", {"deepseek": {
-        **providers["deepseek"], "models": {"deepseek-flash": {"supportedReasoningLevels": ["low", "high"]}},
-    }})
-    assert model.supported_reasoning_levels == ("high",)
+@pytest.mark.parametrize("spec, medium, models, default", [
+    ("openai/gpt-6-luna", None, {}, None),
+    ("deepseek/deepseek-flash", "high", {}, "high"),
+    ("deepseek/deepseek-flash", "high", {"deepseek-flash": {"supportedReasoningLevels": ["low", "high"]}}, "high"),
+], ids=["disabled-default", "remapped-level", "remapped-explicit-levels"])
+def test_provider_effort_mapping(spec, medium, models, default):
+    config = {"reasoningEffortMap": {"low": None, "medium": medium, "high": "high"}, "models": models}
+    model = resolve_model(spec, {spec.split("/")[0]: config})
+    assert (model.reasoning, model.supported_reasoning_levels, model.default_reasoning_level) == (True, ("high",), default)
 
 
 @pytest.mark.parametrize("spec", ["anthropic/claude-opus-5-5", "deepseek/deepseek-flash"])

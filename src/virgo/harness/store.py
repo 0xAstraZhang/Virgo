@@ -33,7 +33,7 @@ from ..ai.types import (
     message_from_dict,
     message_to_dict,
 )
-from ..tools.fs import file_lock
+from ..paths import file_lock
 from .compaction_records import (
     replay_compaction_context,
     validate_compaction_record,
@@ -43,31 +43,13 @@ from .compaction_records import (
 )
 
 if os.name == "nt":
-    import ctypes
     import msvcrt
-    from ctypes import wintypes
 
-    class _Overlapped(ctypes.Structure):
-        # File locks use the two DWORD offsets in OVERLAPPED's union.
-        _fields_ = [
-            ("Internal", ctypes.c_size_t),
-            ("InternalHigh", ctypes.c_size_t),
-            ("Offset", wintypes.DWORD),
-            ("OffsetHigh", wintypes.DWORD),
-            ("hEvent", wintypes.HANDLE),
-        ]
+    import pywintypes
+    import win32con
+    import win32file
 
-    _LOCKFILE_EXCLUSIVE_LOCK = 0x00000002
-    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    _kernel32.LockFileEx.argtypes = (
-        wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
-        ctypes.POINTER(_Overlapped),
-    )
-    _kernel32.LockFileEx.restype = wintypes.BOOL
-    _kernel32.UnlockFileEx.argtypes = (
-        wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(_Overlapped),
-    )
-    _kernel32.UnlockFileEx.restype = wintypes.BOOL
+    from .._win32 import win32_call
 else:
     import fcntl
 
@@ -134,16 +116,14 @@ def _locked_file(path: Path, mode: str):
             return  # Close flushes before releasing flock.
 
         native_handle = msvcrt.get_osfhandle(handle.fileno())
-        offset = _Overlapped()  # Zero offset and event for a synchronous file handle.
-        flags = 0 if mode == "rb" else _LOCKFILE_EXCLUSIVE_LOCK
-        if not _kernel32.LockFileEx(native_handle, flags, 0, 1, 0, ctypes.byref(offset)):
-            raise ctypes.WinError(ctypes.get_last_error())
+        offset = pywintypes.OVERLAPPED()  # Zero offset and event for a synchronous file handle.
+        flags = 0 if mode == "rb" else win32con.LOCKFILE_EXCLUSIVE_LOCK
+        win32_call(win32file.LockFileEx, native_handle, flags, 1, 0, offset)
         try:
             yield handle
         finally:
             handle.flush()
-            if not _kernel32.UnlockFileEx(native_handle, 0, 1, 0, ctypes.byref(offset)):
-                raise ctypes.WinError(ctypes.get_last_error())
+            win32_call(win32file.UnlockFileEx, native_handle, 1, 0, offset)
 
 
 @dataclass(frozen=True)

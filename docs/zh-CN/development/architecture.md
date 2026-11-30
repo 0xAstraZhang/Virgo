@@ -69,6 +69,8 @@ Codex 账号适配器的请求共享会话 HTTP 连接池。只有在账号、�
 | `logs/diagnostics.sqlite3` | WAL 模式持久化诊断错误库（与会话存储故障隔离；通过 `diagnostic_get` 向模型暴露当前运行时范围的诊断证据） |
 | `permission-grants.sqlite3` | 持久化的**始终允许**资源授权（`resource_grants` 表，按 `(project, mode, resource, target)` 索引） |
 
+输出存储和子代理存储通过 `paths.SessionArtifacts` 共用会话目录规则。各存储自行管理记录，并决定何时解除活动句柄的绑定。会话日志与 Broker 文件工具从 `paths` 获取同一路径的进程内锁。会话日志还使用操作系统文件锁协调跨进程访问。
+
 主代理可通过 `session_info` 获取与 `/session` 相同的会话 ID 和轨迹文件路径。仅保存在内存中的会话返回空路径（`null`）。
 
 主模型首次请求（含恢复会话后）和配置变化时，在适配器分派前追加 `custom/request_header`，记录提供方、模型、API、请求的推理强度、协议发送值、解析后的有效值及输出上限。用量继续记在助手消息上。

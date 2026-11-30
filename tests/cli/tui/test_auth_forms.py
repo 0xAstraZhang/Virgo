@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import json
-import threading
 
+import pytest
 from textual import events
 from textual.widgets import Input, OptionList
 
@@ -43,20 +43,17 @@ def test_headless_forms_do_not_wait():
     assert ui.select("Provider", ["one", "two"]) is None
 
 
-def test_form_cancellation_and_shutdown_release_workers():
-    for cancel in (lambda ui: ui.cancel_inputs(), lambda ui: ui.close()):
-        ui = FullscreenUI()
-        answers = []
-        worker = threading.Thread(target=lambda ui=ui, answers=answers: answers.append(ui.input("API key", password=True)))
-        worker.start()
-        wait_until(lambda ui=ui: bool(ui._inputs))
-        cancel(ui)
-        worker.join(1)
-        assert answers == [None]
-        assert not ui._inputs
-        assert any(update.kind == "input_cancelled" for update in ui.drain())
-    assert ui.input("Again") is None
-    assert ui.select("Provider", ["one"]) is None
+@pytest.mark.parametrize("cancel", [FullscreenUI.cancel_inputs, FullscreenUI.close], ids=["cancel", "close"])
+def test_form_cancellation_and_shutdown_release_workers(ui, ui_workers, cancel):
+    start, answers = ui_workers
+    worker = start("input", lambda: ui.input("API key", password=True))
+    wait_until(lambda: bool(ui._inputs))
+    cancel(ui)
+    worker.join(1)
+    assert answers == {"input": None} and not ui._inputs
+    assert any(update.kind == "input_cancelled" for update in ui.drain())
+    if cancel is FullscreenUI.close:
+        assert ui.input("Again") is None and ui.select("Provider", ["one"]) is None
 
 
 async def test_inline_select_password_and_default_stay_out_of_history(ui, make_session):

@@ -11,17 +11,16 @@ import re
 import secrets
 import shutil
 import stat
-import tempfile
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from .execution_types import ExecutionUnavailable, FileAccessDenied
+from .paths import SessionArtifacts, atomic_text_writer
 
 DEFAULT_TTL_SECONDS = 7 * 24 * 3600
-_SAFE_SESSION = re.compile(r"[^A-Za-z0-9._-]")
 _REGISTRY_FILE = "registry.json"
 
 
@@ -127,13 +126,13 @@ class OutputPipe:
         self.close()
 
 
-class OutputStore:
+class OutputStore(SessionArtifacts):
     """Session-scoped private output store with persistent registry."""
 
+    category = "outputs"
+
     def __init__(self, directory: Path, *, persist: bool = True):
-        self.directory = Path(directory)
-        self._persist = persist
-        self._lock = threading.RLock()
+        super().__init__(directory, persist=persist)
         self._records: dict[str, OutputRecord] = {}
         if self._persist:
             self._load_registry()
@@ -159,22 +158,11 @@ class OutputStore:
     def _save_registry(self) -> None:
         if not self._persist or not self.directory.is_dir():
             return
-        payload = json.dumps(sorted(self._records), ensure_ascii=True).encode("ascii")
-        fd, tmp_name = tempfile.mkstemp(prefix=".registry-", suffix=".tmp", dir=self.directory)
-        tmp = Path(tmp_name)
-        try:
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(payload)
+        with atomic_text_writer(self._registry_path(), prefix=".registry-") as handle:
+            json.dump(sorted(self._records), handle, ensure_ascii=True)
             if os.name == "posix":
-                try:
-                    os.chmod(tmp, 0o600)
-                except OSError:
-                    pass
-            os.replace(tmp, self._registry_path())
-            tmp = None
-        finally:
-            if tmp is not None:
-                tmp.unlink(missing_ok=True)
+                with suppress(OSError):
+                    os.fchmod(handle.fileno(), 0o600)
 
     def _remove_record(self, identifier: str) -> None:
         with self._lock:
@@ -273,19 +261,6 @@ class OutputStore:
         with self._lock:
             self._records.clear()
         shutil.rmtree(self.directory, ignore_errors=True)
-
-    @staticmethod
-    def session_directory(user_dir: Path, session_id: str) -> Path:
-        safe = _SAFE_SESSION.sub("_", str(session_id or "ephemeral"))[:128] or "ephemeral"
-        return Path(user_dir) / "outputs" / f"session-{safe}"
-
-    @classmethod
-    def for_session(cls, user_dir: Path, session_id: str, *, persist: bool = True) -> OutputStore:
-        return cls(cls.session_directory(user_dir, session_id), persist=persist)
-
-    @classmethod
-    def delete_session(cls, user_dir: Path, session_id: str) -> None:
-        shutil.rmtree(cls.session_directory(user_dir, session_id), ignore_errors=True)
 
     @staticmethod
     def prune_expired(outputs_root: Path, *, max_age_seconds: float = DEFAULT_TTL_SECONDS) -> int:

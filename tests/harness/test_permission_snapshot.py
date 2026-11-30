@@ -31,20 +31,13 @@ def test_child_snapshot_keeps_the_parent_ceiling(broker_session):
         assert child.permission_snapshot.approval == "never"
 
 
-def test_active_run_keeps_the_captured_approval_policy(broker_session):
-    session = broker_session(approval="never")
-    runtime = session.main
-    runtime.prepare_run()
-    session.approval_policy = "ask"
-    assert runtime.permission_snapshot.approval == "never"
-
-
-def test_next_run_captures_a_new_approval_policy(broker_session):
+def test_approval_changes_take_effect_on_the_next_run(broker_session):
     session = broker_session(approval="never")
     runtime = session.main
     runtime.prepare_run()
     assert runtime.permission_snapshot.approval == "never"
     session.approval_policy = "ask"
+    assert runtime.permission_snapshot.approval == "never"
     runtime.prepare_run()
     assert runtime.permission_snapshot.approval == "ask"
 

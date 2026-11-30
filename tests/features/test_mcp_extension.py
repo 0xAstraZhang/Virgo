@@ -41,24 +41,19 @@ def peer_args(name, *args):
     return [str(SUPPORT / "mcp_stdio_peer.py"), name, *args]
 
 
-def configure(path: Path, command: str = sys.executable, args: list[str] | None = None,
-              *, env: dict | None = None, timeout: float | None = None) -> None:
+def write_servers(path, **servers):
     path.parent.mkdir(parents=True, exist_ok=True)
-    entry: dict = {
-        "command": command,
-        "args": args if args is not None else [str(SERVER)],
-    }
-    if env is not None:
-        entry["env"] = env
-    if timeout is not None:
-        entry["timeout"] = timeout
-    path.write_text(json.dumps({"mcpServers": {"echo": entry}}), encoding="utf-8")
+    path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
+
+
+def stdio(*args, command=sys.executable, **fields):
+    return {"command": command, "args": list(args), **fields}
 
 
 @pytest.fixture
 def report_session(make_session, project):
     """Serve a supplied CallToolResult over stdio and count remote dispatches."""
-    configure(project / ".virgo" / "mcp.json", args=peer_args("report"))
+    write_servers(project / ".virgo" / "mcp.json", echo=stdio(*peer_args("report")))
     session = make_session()
     wait_until(lambda: session.tool(REPORT) is not None)
     return session
@@ -250,7 +245,7 @@ def test_mcp_builtin_lazy_sdk_and_dynamic_status(make_session, project, tmp_path
 
     # Reconnecting onto a broken server dynamically publishes mcp_status so the failure is inspectable.
     cfg = Path(os.environ["VIRGO_HOME"]) / "mcp.json"
-    configure(cfg, command="/nonexistent/mcp-server", args=[], timeout=5)
+    write_servers(cfg, echo=stdio(command="/nonexistent/mcp-server", timeout=5))
     session.prompt("/mcp reconnect")
     assert session.tool("mcp_status") is not None
     status = session.tool("mcp_status").execute(
@@ -259,14 +254,14 @@ def test_mcp_builtin_lazy_sdk_and_dynamic_status(make_session, project, tmp_path
     assert '"server": "echo"' in status and '"state": "unavailable"' in status
 
     # Reconnecting back to an empty config hides mcp_status again.
-    cfg.write_text(json.dumps({"mcpServers": {}}), encoding="utf-8")
+    write_servers(cfg)
     session.prompt("/mcp reconnect")
     assert session.tool("mcp_status") is None
 
 
 def test_mcp_builtin_disable_override_and_untrusted_project_isolation(make_session, project):
     """Built-in mcp respects --no-extensions, extensions.disabled, user overrides, and R5 project trust."""
-    configure(Path(os.environ["VIRGO_HOME"]) / "mcp.json")
+    write_servers(Path(os.environ["VIRGO_HOME"]) / "mcp.json", echo=stdio(str(SERVER)))
 
     no_ext = make_session(extensions=False, settings={"execution": {"mode": "no-limit"}})
     assert no_ext.commands.get("mcp") is None
@@ -319,7 +314,7 @@ def test_mcp_builtin_disable_override_and_untrusted_project_isolation(make_sessi
 
 def test_mcp_untrusted_project_config_is_ignored_with_warning(make_session, project):
     """Project-level .virgo/mcp.json requires explicit project trust (R5)."""
-    configure(project / ".virgo" / "mcp.json")
+    write_servers(project / ".virgo" / "mcp.json", echo=stdio(str(SERVER)))
     ui = RecordingUI()
     session = make_session(ui=ui, trust_project_extensions=False)
     assert session.tool("mcp__echo__echo") is None
@@ -329,7 +324,7 @@ def test_mcp_untrusted_project_config_is_ignored_with_warning(make_session, proj
 
 def test_mcp_extension_exposes_and_rebinds_tools(make_session, project):
     config = project / ".virgo" / "mcp.json"
-    configure(config)
+    write_servers(config, echo=stdio(str(SERVER)))
     session = make_session(
         faux.reply(
             tools=[
@@ -355,13 +350,13 @@ def test_mcp_extension_exposes_and_rebinds_tools(make_session, project):
     assert session.tool("mcp_status").execute({"server": "missing"}, context).is_error
 
     # Removing the server removes its tools and hides mcp_status at the next publication.
-    config.write_text(json.dumps({"mcpServers": {}}), encoding="utf-8")
+    write_servers(config)
     session.prompt("/mcp reconnect")
     assert session.tool("mcp__echo__add") is None
     assert session.tool("mcp_status") is None
     assert not any(tool.name.startswith("mcp__") for tool in session.tools_for("main"))
 
-    configure(config)
+    write_servers(config, echo=stdio(str(SERVER)))
     session.prompt("/mcp reconnect")
     assert session.tool("mcp__echo__echo") is not None
     assert session.tool("mcp_status") is not None
@@ -379,7 +374,7 @@ def test_mcp_extension_reports_unavailable_servers_without_stopping(make_session
 
 
 def test_mcp_extension_skips_unsupported_schemas(make_session, project):
-    configure(project / ".virgo" / "mcp.json", args=peer_args("schema"))
+    write_servers(project / ".virgo" / "mcp.json", echo=stdio(*peer_args("schema")))
     session = make_session(trust_project_extensions=True)
     assert session.tool("mcp__echo__good") is not None
     assert session.tool("mcp__echo__bad") is None
@@ -388,7 +383,7 @@ def test_mcp_extension_skips_unsupported_schemas(make_session, project):
 
 def test_mcp_extension_reports_terminated_connections_and_reaps_threads(make_session, project):
     """A server that exits spontaneously transitions to unavailable and reaps its loop/stderr threads."""
-    configure(project / ".virgo" / "mcp.json", args=peer_args("exit"))
+    write_servers(project / ".virgo" / "mcp.json", echo=stdio(*peer_args("exit")))
     session = make_session(trust_project_extensions=True)
     context = ToolContext("status", project, threading.Event())
     assert session.tool("mcp__echo__echo") is not None
@@ -411,7 +406,7 @@ def test_mcp_extension_ignores_malformed_config(make_session, project):
 
 def test_mcp_jsonrpc_error_keeps_connection_healthy_and_shared_across_subagents(make_session, project):
     """JSON-RPC -32602 keeps connection healthy; two subagents reuse one shared Host server PID."""
-    configure(Path(os.environ["VIRGO_HOME"]) / "mcp.json", args=peer_args("pid"))
+    write_servers(Path(os.environ["VIRGO_HOME"]) / "mcp.json", echo=stdio(*peer_args("pid")))
     session = make_session(settings={"execution": {"mode": "no-limit"}})
     ctx = ToolContext("call", project, threading.Event())
     ping = session.tool("mcp__echo__ping")
@@ -501,7 +496,7 @@ def test_mcp_crashed_server_rejected_and_stderr_redacted_with_boundary(tmp_path)
 def test_mcp_always_allow_bound_to_server_config_fingerprint(broker_session):
     """'Always allow' persists for identical server config fingerprint and invalidates when config changes."""
     cfg_path = Path(os.environ["VIRGO_HOME"]) / "mcp.json"
-    configure(cfg_path, args=[str(SERVER)], env={"SERVER_TAG": "v1"})
+    write_servers(cfg_path, echo=stdio(str(SERVER), env={"SERVER_TAG": "v1"}))
     ui = RecordingUI(["a", "n"])
     session = broker_session(
         faux.reply(tools=[("mcp__echo__add", {"a": 1, "b": 2})]),
@@ -520,7 +515,7 @@ def test_mcp_always_allow_bound_to_server_config_fingerprint(broker_session):
     assert len(ui.questions) == 1
 
     # Change server env -> config fingerprint changes -> reconnected tool must prompt again (and "n" blocks it).
-    configure(cfg_path, args=[str(SERVER)], env={"SERVER_TAG": "v2"})
+    write_servers(cfg_path, echo=stdio(str(SERVER), env={"SERVER_TAG": "v2"}))
     session.prompt("/mcp reconnect")
     run_turn(session, "Add after config change", tool_reply("mcp__echo__add", {"a": 5, "b": 6}), "done")
     latest = tool_results(session)[-1]
@@ -581,7 +576,7 @@ def test_mcp_windows_host_path_and_cmd_bat_resolution():
 
 def test_mcp_tool_crash_stderr_is_retained_in_diagnostic_get(make_session, project):
     """Real MCP tool failure stderr is forwarded through Runtime into DiagnosticAccess section='stderr'."""
-    configure(Path(os.environ["VIRGO_HOME"]) / "mcp.json", args=peer_args("crash"))
+    write_servers(Path(os.environ["VIRGO_HOME"]) / "mcp.json", echo=stdio(*peer_args("crash")))
     session = make_session(
         faux.reply(tools=[("mcp__echo__boom", {})]),
         faux.reply("done"),
@@ -604,15 +599,7 @@ def test_mcp_bounded_startup_does_not_block_cold_start_and_cancels_cleanly(make_
     hang = tmp_path / "hang_mcp.py"
     hang.write_text("import time\ntime.sleep(60)\n", encoding="utf-8")
     cfg = Path(os.environ["VIRGO_HOME"]) / "mcp.json"
-    cfg.write_text(
-        json.dumps({
-            "mcpServers": {
-                "fast": {"command": sys.executable, "args": [str(SERVER)]},
-                "slow": {"command": sys.executable, "args": [str(hang)], "timeout": 30},
-            }
-        }),
-        encoding="utf-8",
-    )
+    write_servers(cfg, fast=stdio(str(SERVER)), slow=stdio(str(hang), timeout=30))
     started = time.monotonic()
     session = make_session(settings={"execution": {"mode": "no-limit"}})
     elapsed = time.monotonic() - started
@@ -638,18 +625,7 @@ def test_mcp_tool_name_collision_disambiguation_and_filtering(make_session, proj
     """Long truncated names and punctuation-normalized duplicates are disambiguated; include/exclude filter tools."""
     prefix = "create_pull_request_review_comment_for_enterprise_repository_"
     cfg = Path(os.environ["VIRGO_HOME"]) / "mcp.json"
-    cfg.write_text(
-        json.dumps({
-            "mcpServers": {
-                "col": {
-                    "command": sys.executable,
-                    "args": peer_args("collision", prefix),
-                    "excludeTools": ["secret_*"],
-                }
-            }
-        }),
-        encoding="utf-8",
-    )
+    write_servers(cfg, col=stdio(*peer_args("collision", prefix), excludeTools=["secret_*"]))
     session = make_session(settings={"execution": {"mode": "no-limit"}})
     mcp_tools = [t for t in session.tools_for("main") if t.name.startswith("mcp__col__")]
     assert len(mcp_tools) == 4
@@ -664,25 +640,15 @@ def test_mcp_config_precedence_and_reconnect_reloads_settings_and_call_timeout(m
     """Trusted project mcp.json overrides user settings.json; reconnect reloads settings.json; callTimeout & cancel work."""
     home = Path(os.environ["VIRGO_HOME"])
     # User settings.json defines 'svc' -> broken; trusted project .virgo/mcp.json overrides 'svc' -> echo server.
-    (home / "settings.json").write_text(
-        json.dumps({"mcpServers": {"svc": {"command": "/nonexistent/user-cmd"}}}),
-        encoding="utf-8",
-    )
-    (project / ".virgo").mkdir(parents=True, exist_ok=True)
-    (project / ".virgo" / "mcp.json").write_text(
-        json.dumps({"mcpServers": {"svc": {"command": sys.executable, "args": [str(SERVER)], "includeTools": ["echo"]}}}),
-        encoding="utf-8",
-    )
+    write_servers(home / "settings.json", svc={"command": "/nonexistent/user-cmd"})
+    write_servers(project / ".virgo" / "mcp.json", svc=stdio(str(SERVER), includeTools=["echo"]))
     session = make_session(trust_project_extensions=True, settings={"execution": {"mode": "no-limit"}})
     assert session.tool("mcp__svc__echo") is not None
     assert session.tool("mcp__svc__add") is None  # filtered out by includeTools
 
     # Removing project override and updating user settings.json is picked up by /mcp reconnect.
     (project / ".virgo" / "mcp.json").unlink()
-    (home / "settings.json").write_text(
-        json.dumps({"mcpServers": {"svc": {"command": sys.executable, "args": peer_args("slow"), "callTimeout": 0.25}}}),
-        encoding="utf-8",
-    )
+    write_servers(home / "settings.json", svc=stdio(*peer_args("slow"), callTimeout=0.25))
     session.prompt("/mcp reconnect")
     sleep_tool = session.tool("mcp__svc__sleep")
     assert sleep_tool is not None
@@ -712,7 +678,7 @@ def test_mcp_colliding_server_names_are_order_independent_across_startup_and_rec
                    "env": {"SERVER_TAG": tag, "HANDSHAKE_DELAY": delay}}
             for name, tag, delay in (("prod.api", "dot", dot), ("prod_api", "under", under))
         }
-        cfg.write_text(json.dumps({"mcpServers": entries}), encoding="utf-8")
+        write_servers(cfg, **entries)
 
     # prod.api is configured first but finishes handshake after prod_api.
     set_delays("0.3", "0")

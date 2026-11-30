@@ -2,19 +2,13 @@
 
 from __future__ import annotations
 
-import asyncio
 import copy
 import json
 
 import pytest
-from textual.widgets import OptionList
 
-from virgo.cli.tui.app import VirgoApp
-from virgo.cli.tui.bridge import FullscreenUI
 from virgo.harness.settings import Settings
 from virgo.harness.ui import UI
-
-from tests.support.tui import wait_for
 
 
 class SearchUI(UI):
@@ -159,24 +153,3 @@ def test_initially_disabled_search_can_be_enabled_immediately(make_session):
     assert any(t.name == "web_search" for t in session.main.request_context([]).tools)
     session.prompt("/search off")
     assert not any(t.name == "web_search" for t in session.main.request_context([]).tools)
-
-
-def test_fullscreen_search_picker_applies_selection_without_chat_message(make_session):
-    async def scenario():
-        ui = FullscreenUI()
-        session = make_session(ui=ui)
-        app = VirgoApp(session, ui)
-        async with app.run_test(size=(90, 26)) as pilot:
-            app.controller.submit("/search")
-            await wait_for(pilot, lambda: app.input_request is not None)
-            choices = app.query_one("#completions", OptionList)
-            assert choices.option_count == 4 and choices.highlighted == 0
-            assert len(app.screen_stack) == 1
-            await pilot.press("down", "enter")
-            await wait_for(pilot, lambda: not app.controller.busy and app.input_request is None)
-            assert session.services["search"].selection == "duckduckgo"
-            assert session.model.spec == "faux/test"
-            assert not session.main.messages
-            assert json.loads((session.paths.user / "settings.json").read_text())["search"]["backend"] == "duckduckgo"
-
-    asyncio.run(scenario())

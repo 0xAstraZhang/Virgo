@@ -35,6 +35,8 @@ class RunFinished:
 
 @dataclass(frozen=True)
 class Confirmation:
+    kind = "confirmation"
+
     id: int
     question: str
     agent: str
@@ -43,6 +45,9 @@ class Confirmation:
 
 @dataclass(frozen=True)
 class InputRequest:
+    kind = "input"
+    agent = "main"
+
     id: int
     question: str
     options: tuple[str, ...] | None = None
@@ -133,26 +138,10 @@ class FullscreenUI(UI):
                 self._signals.pop(agent, None)
 
     def confirm(self, question: str, agent: str = "main") -> str | None:
-        return self._confirm(question, agent)
+        return self._ask(Confirmation, question, agent=agent)
 
     def confirm_once(self, question: str, agent: str = "main") -> str | None:
-        return self._confirm(question, agent, once_only=True)
-
-    def _confirm(self, question: str, agent: str, *, once_only: bool = False) -> str | None:
-        with self._lock:
-            signal = self._signals.get(agent)
-            if self._closed or (signal is not None and signal.is_set()):
-                return None
-            request = Confirmation(next(self._ids), question, agent, once_only)
-            waiting = _Waiting(request)
-            self._waiting[request.id] = waiting
-            self.push("confirmation", request)
-        # No queue or UI lock is held while waiting. Shared cancellation signals
-        # also release foreground sub-agent confirmations when the lead aborts.
-        while not waiting.ready.wait(0.05):
-            if signal is not None and signal.is_set():
-                self.resolve_confirmation(request.id, None)
-        return waiting.answer
+        return self._ask(Confirmation, question, agent=agent, once_only=True)
 
     @property
     def has_pending_requests(self) -> bool:
@@ -167,19 +156,12 @@ class FullscreenUI(UI):
         if answer not in (None, "y", "n", "a"):
             raise ValueError(tr(self, "ui.bridge.invalid_confirmation"))
         with self._lock:
-            waiting = self._waiting.pop(request_id, None)
+            waiting = self._waiting.get(request_id)
             if waiting is None:
                 return False
-            signal = self._signals.get(waiting.request.agent)
-            if self._closed or (signal is not None and signal.is_set()):
-                answer = None
             if waiting.request.once_only and answer == "a":
                 answer = "y"
-            waiting.answer = answer
-            waiting.ready.set()
-            if answer is None:
-                self.push("confirmation_cancelled", request_id)
-            return True
+            return self._finish(self._waiting, waiting, answer)
 
     def cancel_confirmations(self, agent: str | None = None) -> None:
         with self._lock:
@@ -190,47 +172,59 @@ class FullscreenUI(UI):
     def select(self, question: str, options: list[str], *, timeout: float | None = None) -> str | None:
         if not options:
             return None
-        return self._ask_input(question, timeout=timeout, options=tuple(options))
+        return self._ask(InputRequest, question, timeout=timeout, options=tuple(options))
 
     def input(
         self, question: str, *, password: bool = False, default: str = "", timeout: float | None = None
     ) -> str | None:
-        return self._ask_input(question, timeout=timeout, password=password, default=default)
+        return self._ask(InputRequest, question, timeout=timeout, password=password, default=default)
 
     def choose_preferences(self, request: PreferenceRequest) -> PreferenceChoice | None:
-        return self._ask_input(
+        return self._ask(
+            InputRequest,
             tr(self, "ui.preference.select_model")
             if request.kind == "model"
             else tr(self, "ui.preference.effort"),
             preferences=request,
         )
 
-    def _ask_input(
-        self, question: str, timeout: float | None = None, **kwargs
-    ) -> str | PreferenceChoice | None:
+    def _ask(self, request_type, question: str, *, timeout: float | None = None, **fields):
+        """Publish one synchronous request and let its answer, cancellation or timeout win once."""
+        pending = self._waiting if request_type is Confirmation else self._inputs
         with self._lock:
-            signal = self._signals.get("main")
+            signal = self._signals.get(fields.get("agent", "main"))
             if self._closed or (signal is not None and signal.is_set()):
                 return None
-            request = InputRequest(
-                next(self._ids),
-                question,
-                **kwargs,
-            )
-            waiting = _Waiting(request)
-            self._inputs[request.id] = waiting
-            self.push("input", request)
+            request = request_type(next(self._ids), question, **fields)
+            waiting = pending[request.id] = _Waiting(request)
+            self.push(request.kind, request)
+
         deadline = None if timeout is None else time.monotonic() + timeout
-        timed_out = False
         while not waiting.ready.wait(0.05):
-            if signal is not None and signal.is_set():
-                self.resolve_input(request.id, None)
-            elif deadline is not None and time.monotonic() >= deadline:
-                # Withdraws the form; an answer that won the race is kept instead.
-                with self._lock:
-                    if not waiting.timeout_cancelled.is_set():
-                        timed_out = self.resolve_input(request.id, None)
-        return TIMED_OUT if timed_out else waiting.answer
+            cancelled = signal is not None and signal.is_set()
+            expired = deadline is not None and time.monotonic() >= deadline
+            if not (cancelled or expired):
+                continue
+            with self._lock:
+                if request.id not in pending:
+                    break
+                if cancelled:
+                    self._finish(pending, waiting, None)
+                elif not waiting.timeout_cancelled.is_set():
+                    self._finish(pending, waiting, None)
+                    return TIMED_OUT
+        return waiting.answer
+
+    def _finish(self, pending, waiting, answer) -> bool:
+        """Complete a registered request under the bridge lock."""
+        request = waiting.request
+        del pending[request.id]
+        signal = self._signals.get(request.agent)
+        waiting.answer = None if self._closed or (signal is not None and signal.is_set()) else answer
+        waiting.ready.set()
+        if waiting.answer is None:
+            self.push(request.kind + "_cancelled", request.id)
+        return True
 
     def cancel_input_timeouts(self) -> None:
         with self._lock:
@@ -253,15 +247,7 @@ class FullscreenUI(UI):
             if answer is not None and preferences is not None:
                 if not isinstance(answer, PreferenceChoice) or not preferences.offers(answer):
                     raise ValueError(tr(self, "ui.bridge.invalid_model"))
-            self._inputs.pop(request_id)
-            signal = self._signals.get("main")
-            if self._closed or (signal is not None and signal.is_set()):
-                answer = None
-            waiting.answer = answer
-            waiting.ready.set()
-            if answer is None:
-                self.push("input_cancelled", request_id)
-            return True
+            return self._finish(self._inputs, waiting, answer)
 
     def cancel_inputs(self) -> None:
         with self._lock:

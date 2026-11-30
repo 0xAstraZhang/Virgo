@@ -13,14 +13,13 @@ from __future__ import annotations
 
 import re
 import shutil
-import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ..paths import SessionArtifacts
 from .store import SessionStore
 
-_SAFE_SESSION = re.compile(r"[^A-Za-z0-9._-]")
 _AGENT_ID_RE = re.compile(r"subagent-([1-9][0-9]*)")
 
 
@@ -100,28 +99,15 @@ def _extract_meta(store: SessionStore) -> tuple[str, str, int]:
     return description, status, runs
 
 
-class SubagentStore:
+class SubagentStore(SessionArtifacts):
     """Session-scoped registry of reusable sub-agents and their JSONL traces."""
 
+    category = "subagents"
+
     def __init__(self, directory: Path, *, persist: bool = True) -> None:
-        self.directory = Path(directory)
-        self._persist = persist
+        super().__init__(directory, persist=persist)
         self._deleted = False
-        self._lock = threading.RLock()
         self._handles: dict[str, SubagentHandle] = {}
-
-    @staticmethod
-    def session_directory(user_dir: Path, session_id: str) -> Path:
-        safe = _SAFE_SESSION.sub("_", str(session_id or "ephemeral"))[:128] or "ephemeral"
-        return Path(user_dir) / "subagents" / f"session-{safe}"
-
-    @classmethod
-    def for_session(cls, user_dir: Path, session_id: str, *, persist: bool = True) -> SubagentStore:
-        return cls(cls.session_directory(user_dir, session_id), persist=persist)
-
-    @classmethod
-    def delete_session(cls, user_dir: Path, session_id: str) -> None:
-        shutil.rmtree(cls.session_directory(user_dir, session_id), ignore_errors=True)
 
     def delete_all(self) -> None:
         with self._lock:

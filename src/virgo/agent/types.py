@@ -52,7 +52,7 @@ class ToolContext:
 EXECUTION_SCOPES = frozenset({"file", "process", "web", "broker", "delegate", "external"})
 
 
-@dataclass(init=False)
+@dataclass
 class AgentTool:
     name: str
     description: str
@@ -60,47 +60,24 @@ class AgentTool:
     execute: Callable[[dict, ToolContext], ToolResult | str]
     label: str = ""
     side_effect: str = "write"  # "read" or "write"; separate from the run permission
-    execution_scope: str = "external"  # trusted adapter contract, never inferred from command text
+    execution_scope: str = field(default="external", kw_only=True)  # trusted adapter contract, never inferred from command text
     sequential: bool = False  # force the whole batch to run sequentially
     prepare_arguments: Callable[[dict], dict] | None = None
     i18n_key: str = field(default="", kw_only=True)
-    i18n_values: dict | Callable[[Translator], dict] = field(default_factory=dict, kw_only=True)
+    i18n_values: dict | Callable[[Translator], dict] | None = field(default=None, kw_only=True)
     config_fingerprint: str | None = field(default=None, kw_only=True)
 
-    def __init__(
-        self,
-        name: str,
-        description: str,
-        parameters: dict,
-        execute: Callable[[dict, ToolContext], ToolResult | str],
-        label: str = "",
-        side_effect: str = "write",
-        sequential: bool = False,
-        prepare_arguments: Callable[[dict], dict] | None = None,
-        *,
-        execution_scope: str = "external",
-        i18n_key: str = "",
-        i18n_values: dict | Callable[[Translator], dict] | None = None,
-        config_fingerprint: str | None = None,
-    ):
-        if side_effect not in {"read", "write"}:
+    # Structural match order predates the keyword-only execution scope.
+    __match_args__ = ("name", "description", "parameters", "execute", "label", "side_effect",
+                      "execution_scope", "sequential", "prepare_arguments")
+
+    def __post_init__(self):
+        if self.side_effect not in {"read", "write"}:
             raise ValueError("AgentTool.side_effect must be 'read' or 'write'")
-        if execution_scope not in EXECUTION_SCOPES:
-            raise ValueError(
-                f"AgentTool.execution_scope must be one of {sorted(EXECUTION_SCOPES)}"
-            )
-        self.name = name
-        self.description = description
-        self.parameters = parameters
-        self.execute = execute
-        self.label = label
-        self.execution_scope = execution_scope
-        self.side_effect = side_effect
-        self.sequential = sequential
-        self.prepare_arguments = prepare_arguments
-        self.i18n_key = i18n_key
-        self.i18n_values = {} if i18n_values is None else i18n_values
-        self.config_fingerprint = config_fingerprint
+        if self.execution_scope not in EXECUTION_SCOPES:
+            raise ValueError(f"AgentTool.execution_scope must be one of {sorted(EXECUTION_SCOPES)}")
+        if self.i18n_values is None:
+            self.i18n_values = {}
 
     @classmethod
     def builtin(

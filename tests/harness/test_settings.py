@@ -148,24 +148,17 @@ def test_project_layer_still_rejects_grants_when_the_paths_differ(project, tmp_p
         Settings.load(Paths(project))
 
 
-def test_invalid_legacy_modes_value_is_a_configuration_error(project):
-    with pytest.raises(ValueError, match="Retired permissions setting.*execution\\.mode"):
-        Settings.load(Paths(project), {"permissions": {"modes": "nope", "presets": {}}})
+_OFFLINE_PERMISSIONS = {"readOnly": True, "workspaceOnly": True, "networkAllowed": False}
 
 
-def test_reserved_permission_preset_ids_are_rejected(project):
-    with pytest.raises(ValueError, match="Retired permissions setting.*execution\\.mode"):
-        Settings.load(Paths(project), {"permissions": {"preset": "ask", "presets": {"ask": {
-            "name": "Ask", "readOnly": True, "workspaceOnly": True, "networkAllowed": False}}}})
-
-
-def test_invalid_presets_value_is_a_configuration_error(project):
-    with pytest.raises(ValueError, match="Retired permissions setting.*execution\\.mode"):
-        Settings.load(Paths(project), {"permissions": {
-            "modes": {"offline": {"name": "Offline", "readOnly": True,
-                                  "workspaceOnly": True, "networkAllowed": False}},
-            "presets": "nope",
-        }})
+@pytest.mark.parametrize("permissions", [
+    {"modes": "nope", "presets": {}},
+    {"preset": "ask", "presets": {"ask": {"name": "Ask", **_OFFLINE_PERMISSIONS}}},
+    {"modes": {"offline": {"name": "Offline", **_OFFLINE_PERMISSIONS}}, "presets": "nope"},
+], ids=["invalid-modes", "reserved-preset", "invalid-presets"])
+def test_retired_permission_presets_fail_at_load(project, permissions):
+    with pytest.raises(ValueError, match=r"Retired permissions setting.*execution\.mode"):
+        Settings.load(Paths(project), {"permissions": permissions})
 
 
 def test_retired_task_configuration_is_ignored_with_a_notice(project, tmp_path, monkeypatch):

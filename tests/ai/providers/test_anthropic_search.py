@@ -10,7 +10,7 @@ import pytest
 from virgo.ai.providers import anthropic as anth
 from virgo.ai.types import Context, Model, RawContent, StreamOptions, TextContent, ToolSpec, UserMessage
 
-from tests.support.anthropic import ANTHROPIC_EVENTS, block_events
+from tests.support.anthropic import ANTHROPIC_EVENTS, block_events, message_end
 from tests.support.http import sse
 
 SEARCH = {"type": "web_search_20250305", "name": "web_search", "max_uses": 5}
@@ -52,9 +52,7 @@ def search_events(*, stop="end_turn", result=None):
         *block_events(2, {"type": "text", "text": "Released ", "citations": [CITATION]},
                       {"type": "text_delta", "text": "today."},
                       {"type": "citations_delta", "citation": {**CITATION, "url": "https://example.com/details"}}),
-        {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": None},
-         "usage": {"output_tokens": 20}},
-        {"type": "message_stop"},
+        *message_end(stop, 20),
     ]
 
 
@@ -143,16 +141,9 @@ def test_native_search_service_failure_is_not_a_capability_rejection(server):
     assert result.content[1].data == failed_result
 
 
-def test_interrupted_native_search_exposes_started_state(server):
-    server["drop"] = True
-    server["body"] = sse(search_events()[:5], named=True)
-    result = anth.stream(model(server["url"]), context(), StreamOptions()).result()
-    assert result.stop_reason == "error"
-    assert result.error_kind == "retryable"
-    assert result.native_started
-
-
-def test_clean_eof_without_message_stop_is_not_a_success(server):
+@pytest.mark.parametrize("drop", [True, False], ids=["connection-drop", "early-eof"])
+def test_incomplete_native_search_keeps_started_state(server, drop):
+    server["drop"] = drop
     server["body"] = sse(search_events()[:5], named=True)
     result = anth.stream(model(server["url"]), context(), StreamOptions()).result()
     assert result.stop_reason == "error"

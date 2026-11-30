@@ -6,14 +6,39 @@ import codecs
 import msvcrt
 import sys
 import threading
+from contextlib import ExitStack, suppress
 
+import pywintypes
 import win32con
 import win32console
 import win32event
 
 
+def _console(stream):
+    return win32console.PyConsoleScreenBufferType(msvcrt.get_osfhandle(stream.fileno()))
+
+
+def supports_vt() -> bool:
+    """Temporarily enable VT processing on output and VT input on the keyboard."""
+    def restore(console, mode):
+        with suppress(pywintypes.error):
+            console.SetConsoleMode(mode)
+
+    try:
+        stdin, stdout = _console(sys.stdin), _console(sys.stdout)
+        in_mode, out_mode = stdin.GetConsoleMode(), stdout.GetConsoleMode()
+        with ExitStack() as cleanup:
+            for console, mode, flag in ((stdout, out_mode, 0x0004), (stdin, in_mode, 0x0200)):
+                if not mode & flag:
+                    console.SetConsoleMode(mode | flag)
+                    cleanup.callback(restore, console, mode)
+        return True
+    except pywintypes.error:
+        return False
+
+
 def read_answer(waiting: threading.Event, ready: threading.Event, *, password: bool) -> str | None:
-    console = win32console.PyConsoleScreenBufferType(msvcrt.get_osfhandle(sys.stdin.fileno()))
+    console = _console(sys.stdin)
     # ReadConsoleInput bypasses line editing and echo. Only echo visible form fields.
     decoder = codecs.getincrementaldecoder("utf-16-le")(errors="replace")
     value: list[str] = []
