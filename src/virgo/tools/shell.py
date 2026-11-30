@@ -12,7 +12,7 @@ from itertools import groupby, pairwise
 
 from ..agent.types import AgentTool, ToolResult
 from ..execution_types import ExecutionCancelled, ExecutionFailed, ExecutionUnavailable
-from ..i18n import Translator
+from ..i18n import english
 from . import bash as _bash
 from .output import MAX_LINES
 from .shell_env import (
@@ -421,8 +421,6 @@ def sandbox_failure_details(
     command: str,
     output_text: str,
     boundary: dict | None,
-    *,
-    t=None,
 ) -> SandboxHint | None:
     """Classify a sandbox write-boundary denial into a structured hint."""
     if not isinstance(boundary, dict) or boundary.get("provider") != "sandbox":
@@ -433,7 +431,6 @@ def sandbox_failure_details(
     evidence = _denied_write(command or "", output_text or "")
     if evidence is None:
         return None
-    t = t or Translator()
     write_paths = effective.get("write_paths") or []
     is_posix = boundary.get("backend") != "windows-appcontainer"
     if is_posix and not _tmp_is_writable(write_paths) and _TMP_PATH_RE.search(evidence):
@@ -444,18 +441,16 @@ def sandbox_failure_details(
     else:
         code = "write_outside_boundary"
         key = "tools.output.sandbox_write_hint" if is_posix else "tools.output.sandbox_windows_write_hint"
-    return SandboxHint(code=code, dimension="write_paths", message_key=key, message=t(key))
+    return SandboxHint(code=code, dimension="write_paths", message_key=key, message=english(key))
 
 
 def sandbox_failure_hint(
     command: str,
     output_text: str,
     boundary: dict | None,
-    *,
-    t=None,
 ) -> str | None:
     """Return a concise sandbox write-boundary hint when a sandboxed command hits a write denial."""
-    hint = sandbox_failure_details(command, output_text, boundary, t=t)
+    hint = sandbox_failure_details(command, output_text, boundary)
     return hint.message if hint is not None else None
 
 
@@ -540,7 +535,7 @@ def make_shell_tool(shell: Shell, jobs=None, *, execution=None, on_unavailable=N
                 execution_context=policy, cancellation=ctx.signal,
             )
             return ToolResult.text(
-                ctx.t("tools.shell.job_started", id=job.id, kind=shell.kind, version=shell.version, output_id=str(job.log)),
+                english("tools.shell.job_started", id=job.id, kind=shell.kind, version=shell.version, output_id=str(job.log)),
                 details={"job_id": job.id, "output_id": str(job.log), "boundary": dict(job.boundary or {})},
             )
         preview_bytes = int(args.get("preview_kib", _bash.DEFAULT_PREVIEW_KIB)) * 1024
@@ -548,13 +543,13 @@ def make_shell_tool(shell: Shell, jobs=None, *, execution=None, on_unavailable=N
             args["command"], ctx.cwd, timeout, ctx.signal, interpreter=shell, preview_bytes=preview_bytes,
             **({"execution_context": policy} if policy is not None else {}),
         )
-        result = _bash.format_output(out, code, status, ctx.cwd, timeout, preview_bytes=preview_bytes, t=ctx.t)
+        result = _bash.format_output(out, code, status, ctx.cwd, timeout, preview_bytes=preview_bytes)
         result.details.update(shell=shell.kind, executable=shell.executable, version=shell.version)
         if out.boundary is not None:
             result.details["boundary"] = dict(out.boundary)
         if status == "ok" and code:
             effective_boundary = {**(policy.describe() if policy is not None else {}), **(out.boundary or {})}
-            hint = sandbox_failure_details(args["command"], out.text, effective_boundary, t=ctx.t)
+            hint = sandbox_failure_details(args["command"], out.text, effective_boundary)
             if hint is not None:
                 boundary = dict(result.details.get("boundary") or {})
                 boundary["hint"] = hint.to_dict()
@@ -569,32 +564,23 @@ def make_shell_tool(shell: Shell, jobs=None, *, execution=None, on_unavailable=N
             "description": "Run in the background; job_output/job_kill manage the job.",
         }
 
-    def values(t):
-        error_key = "tools.shell.errors.posix"
-        if shell.tool_name == "powershell":
-            error_key = (
-                "tools.shell.errors.powershell" if shell.native_errors else "tools.shell.errors.compatibility"
-            )
-        elif shell.kind in {"sh", "dash"}:
-            error_key = "tools.shell.errors.sh"
-        return {
-            "syntax": shell.syntax,
-            "environment": shell.environment(t),
-            "errors": t(error_key),
-            "max_lines": MAX_LINES,
-            "max_kb": _bash.DEFAULT_PREVIEW_KIB,
-            "background": t("tools.shell.background") if jobs is not None else "",
-        }
-
-    translator = Translator()
+    error_key = "tools.shell.errors.posix"
+    if shell.tool_name == "powershell":
+        error_key = (
+            "tools.shell.errors.powershell" if shell.native_errors else "tools.shell.errors.compatibility"
+        )
+    elif shell.kind in {"sh", "dash"}:
+        error_key = "tools.shell.errors.sh"
     return ShellTool(
         execution_scope="process",
         name=shell.tool_name,
         label=shell.syntax,
-        description=translator("tools.shell.description", **values(translator)),
+        description=english(
+            "tools.shell.description", syntax=shell.syntax, environment=shell.environment(),
+            errors=english(error_key), max_lines=MAX_LINES, max_kb=_bash.DEFAULT_PREVIEW_KIB,
+            background=english("tools.shell.background") if jobs is not None else "",
+        ),
         parameters=params,
         execute=execute,
         shell=shell,
-        i18n_key="tools.shell",
-        i18n_values=values,
     )

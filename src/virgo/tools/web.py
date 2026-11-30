@@ -12,7 +12,7 @@ from html.parser import HTMLParser
 from urllib.parse import parse_qs, urlsplit
 
 from ..agent.types import AgentTool, ToolContext, ToolResult
-from ..i18n import Translator
+from ..i18n import english
 
 MAX_BYTES = 1_048_576
 MAX_RESULTS = 10
@@ -81,11 +81,10 @@ class _Results(HTMLParser):
             self.current[self.capture] = (self.current[self.capture] + data)[:cap]
 
 
-def _duckduckgo(body: str, limit: int, t=None) -> list[dict]:
-    t = t or Translator()
+def _duckduckgo(body: str, limit: int) -> list[dict]:
     lower = body.lower()
     if any(marker in lower for marker in ("anomaly.js", "anomaly-modal", "challenge-form")):
-        raise SearchError(t("tools.search.ddg_challenge"))
+        raise SearchError(english("tools.search.ddg_challenge"))
     parser = _Results()
     parser.feed(body)
     parser.close()
@@ -97,12 +96,11 @@ def _duckduckgo(body: str, limit: int, t=None) -> list[dict]:
     if not results and not any(
         marker in lower for marker in ("no results found", "no-results", "no more results")
     ):
-        raise SearchError(t("tools.search.ddg_invalid"))
+        raise SearchError(english("tools.search.ddg_invalid"))
     return results
 
 
-def _deepseek(body: str, limit: int, t=None) -> list[dict]:
-    t = t or Translator()
+def _deepseek(body: str, limit: int) -> list[dict]:
     try:
         data = json.loads(body)
         if not isinstance(data, dict) or "error" in data:
@@ -111,7 +109,7 @@ def _deepseek(body: str, limit: int, t=None) -> list[dict]:
         if not isinstance(rows, list):
             raise ValueError("invalid results")
     except (ValueError, TypeError, AttributeError) as error:
-        raise SearchError(t("tools.search.deepseek_invalid")) from error
+        raise SearchError(english("tools.search.deepseek_invalid")) from error
     results, seen = [], set()
     for row in rows:
         if not isinstance(row, dict):
@@ -138,7 +136,7 @@ def _deepseek(body: str, limit: int, t=None) -> list[dict]:
 
 def _check_cancelled(ctx: ToolContext) -> None:
     if ctx.signal.is_set():
-        raise SearchError(ctx.t("tools.search.cancelled"), cancelled=True)
+        raise SearchError(english("tools.search.cancelled"), cancelled=True)
 
 
 def _fetch(
@@ -155,22 +153,22 @@ def _fetch(
             _check_cancelled(ctx)
             status = response.status_code
             if status == 202:
-                raise SearchError(ctx.t("tools.search.challenge"))
+                raise SearchError(english("tools.search.challenge"))
             if status == 429:
-                raise SearchError(ctx.t("tools.search.rate_limit"))
+                raise SearchError(english("tools.search.rate_limit"))
             if status in (401, 403):
-                raise SearchError(ctx.t("tools.search.denied"))
+                raise SearchError(english("tools.search.denied"))
             if status == 402:
-                raise SearchError(ctx.t("tools.search.balance"))
+                raise SearchError(english("tools.search.balance"))
             if status != 200:
-                raise SearchError(ctx.t("tools.search.http", status=status))
+                raise SearchError(english("tools.search.http", status=status))
             content = bytearray()
             for chunk in response.iter_bytes(chunk_size=65536):
                 _check_cancelled(ctx)
                 if time.monotonic() > deadline:
-                    raise SearchError(ctx.t("tools.search.timeout"))
+                    raise SearchError(english("tools.search.timeout"))
                 if len(content) + len(chunk) > MAX_BYTES:
-                    raise SearchError(ctx.t("tools.search.large"))
+                    raise SearchError(english("tools.search.large"))
                 content.extend(chunk)
             _check_cancelled(ctx)
             return content.decode("utf-8", errors="replace")
@@ -193,12 +191,12 @@ def make_web_search(
             query = args.get("query")
             limit = args.get("limit", 5)
             if not isinstance(query, str) or not query.strip() or len(query) > 2000:
-                raise SearchError(ctx.t("tools.search.query"))
+                raise SearchError(english("tools.search.query"))
             if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_RESULTS:
-                raise SearchError(ctx.t("tools.search.limit"))
+                raise SearchError(english("tools.search.limit"))
             timeout = float(settings.get("timeout", 15))
             if not math.isfinite(timeout) or timeout <= 0:
-                raise SearchError(ctx.t("tools.search.timeout_config"))
+                raise SearchError(english("tools.search.timeout_config"))
             timeout = min(timeout, 30)
             backend = resolve_backend(ctx) if resolve_backend else settings.get("backend", "duckduckgo")
             headers = {"User-Agent": "Virgo/0.1 (web search)", "Accept": "text/html"}
@@ -207,7 +205,7 @@ def make_web_search(
                 url, params, parse = DUCKDUCKGO_URL, {"q": query.strip()}, _duckduckgo
             elif backend == "deepseek":
                 if len(query.strip()) > 128:
-                    raise SearchError(ctx.t("tools.search.deepseek_query"))
+                    raise SearchError(english("tools.search.deepseek_query"))
                 env_name = settings.get("apiKeyEnv", "DEEPSEEK_API_KEY")
                 key = (
                     resolve_api_key(ctx)
@@ -215,15 +213,15 @@ def make_web_search(
                     else (os.environ.get(env_name, "") if isinstance(env_name, str) else "")
                 )
                 if not isinstance(key, str) or not key.strip():
-                    raise SearchError(ctx.t("tools.search.key"))
+                    raise SearchError(english("tools.search.key"))
                 headers = {"Accept": "application/json", "Authorization": f"Bearer {key}"}
                 url, params, parse = DEEPSEEK_URL, {}, _deepseek
                 json_body = {"query": query.strip(), "count": limit, "need_content": False}
             else:
-                raise SearchError(ctx.t("tools.search.backend"))
+                raise SearchError(english("tools.search.backend"))
             if before_search is not None:
                 before_search(ctx)
-            rows = parse(_fetch(url, params, headers, timeout, ctx, json_body=json_body), limit, ctx.t)
+            rows = parse(_fetch(url, params, headers, timeout, ctx, json_body=json_body), limit)
             result = {
                 "query": query.strip(),
                 "backend": backend,
@@ -236,9 +234,9 @@ def make_web_search(
         except httpx.TimeoutException as error:
             # Exception text may contain the request URL or credentials. The
             # transport class still distinguishes read, connect and pool timeouts.
-            return ToolResult.error(f"{ctx.t('tools.search.timeout')} ({type(error).__name__})")
+            return ToolResult.error(f"{english('tools.search.timeout')} ({type(error).__name__})")
         except httpx.HTTPError as error:
-            return ToolResult.error(f"{ctx.t('tools.search.network')} ({type(error).__name__})")
+            return ToolResult.error(f"{english('tools.search.network')} ({type(error).__name__})")
         except (SearchError, ValueError, TypeError) as error:
             return ToolResult.error(
                 str(error), details={"cancelled": True} if getattr(error, "cancelled", False) else None

@@ -9,6 +9,7 @@ from dataclasses import dataclass
 
 from ...ai.types import UserMessage
 from ...ai.web import offers_for, started
+from ...i18n import english
 
 GUIDANCE = (
     "Web search returns source URLs and snippets. Web fetch retrieves page content. "
@@ -22,6 +23,7 @@ GUIDANCE = (
 class WebRuntimeState:
     models: tuple
     paths: dict[str, str]
+    path_reasons: dict[str, tuple[str, dict]]
     backends: dict[str, str | None]
     backend_config: dict[str, dict]
 
@@ -61,7 +63,12 @@ class Web:
 
     def paths_for(self, runtime) -> dict[str, str]:
         state = self.state_for(runtime)
-        return dict(state.paths) if state is not None else {}
+        if state is None:
+            return {}
+        paths = dict(state.paths)
+        for capability, (key, values) in state.path_reasons.items():
+            paths[capability] += f" ({self.api.t(key, **values)})"
+        return paths
 
     def consume(self, runtime, operation, operation_limit):
         """Reserve one client operation, shared by search and fetch for this user request."""
@@ -72,9 +79,9 @@ class Web:
             previous, counts = self._uses.get(runtime, (None, {}))
             counts = counts if previous is request else {}
             if self.max_calls is not None and sum(counts.values()) >= self.max_calls:
-                raise ValueError(self.api.t("features.web.call_limit"))
+                raise ValueError(english("features.web.call_limit"))
             if operation_limit is not None and counts.get(operation, 0) >= operation_limit:
-                raise ValueError(self.api.t("features.web.operation_limit", operation=operation))
+                raise ValueError(english("features.web.operation_limit", operation=operation))
             self._uses[runtime] = (request, {**counts, operation: counts.get(operation, 0) + 1})
 
     def clear(self):
@@ -84,18 +91,20 @@ class Web:
     def _hosted_budget_reason(self, offer, services):
         # A quota requires client dispatch unless the provider itself can enforce it.
         if self.max_calls is not None:
-            return self.api.t("features.web.budget_requires_client")
+            return ("features.web.budget_requires_client", {})
         controls = set(offer.controls.values())
         missing = [f"{cap}.maxUses" for cap in sorted(offer.capabilities)
                    if services[cap].max_uses is not None and (cap, "maxUses") not in controls]
         if missing:
-            return self.api.t("features.web.operation_budget_requires_client", setting=", ".join(missing))
+            return ("features.web.operation_budget_requires_client", {"setting": ", ".join(missing)})
         return None
 
     def prepare(self, runtime, context, model):
         models = (runtime.model, model)
         with self.lock:
-            self._runtime_states[runtime] = WebRuntimeState(models=models, paths={}, backends={}, backend_config={})
+            self._runtime_states[runtime] = WebRuntimeState(
+                models=models, paths={}, path_reasons={}, backends={}, backend_config={},
+            )
         services = {}
         paths = {}
         backends = {}
@@ -119,7 +128,7 @@ class Web:
         for offer in candidates:
             caps = offer.capabilities
             if not caps <= services.keys():
-                reasons.update(dict.fromkeys(caps & services.keys(), self.api.t("features.web.requires_capabilities")))
+                reasons.update(dict.fromkeys(caps & services.keys(), ("features.web.requires_capabilities", {})))
                 continue
             if caps & chosen:
                 continue
@@ -132,18 +141,18 @@ class Web:
                 services[c].mode == "builtin" or model.options.get("native" + c.title()) is False
                 for c in caps
             ):
-                reasons.update(dict.fromkeys(caps, self.api.t("features.web.combined")))
+                reasons.update(dict.fromkeys(caps, ("features.web.combined", {})))
                 continue
             if model_key is None:
                 model_key = next(iter(services.values())).key(model)
             with self.lock:
                 unavailable = (model_key, offer.id) in self.unavailable
             if unavailable:
-                reasons.update(dict.fromkeys(caps, self.api.t("features.web.rejected")))
+                reasons.update(dict.fromkeys(caps, ("features.web.rejected", {})))
                 continue
             if not offer.hosted:
                 if any(not services[c].client_available(offer.backend, model) for c in caps):
-                    reasons.update(dict.fromkeys(caps, self.api.t("features.web.credentials", backend=offer.backend)))
+                    reasons.update(dict.fromkeys(caps, ("features.web.credentials", {"backend": offer.backend})))
                     continue
                 for c in caps:
                     services[c]._prepare_client(context, model, offer.backend)
@@ -151,7 +160,7 @@ class Web:
                     backends[c] = offer.backend
             else:
                 if not all(services[c]._permitted(runtime, model) for c in sorted(caps)):
-                    reasons.update(dict.fromkeys(caps, self.api.t("features.web.permissions")))
+                    reasons.update(dict.fromkeys(caps, ("features.web.permissions", {})))
                     continue
                 declaration = copy.deepcopy(offer.declaration)
                 for param, (cap, setting) in offer.controls.items():
@@ -169,21 +178,23 @@ class Web:
             if capability in chosen:
                 continue
             if service.mode == "native":
+                key, values = reasons.get(capability, ("features.web.no_adapter", {}))
                 raise ValueError(
-                    self.api.t(
+                    english(
                         "features.web.native_unavailable",
                         capability=capability,
                         model=model.spec,
-                        reason=reasons.get(capability, self.api.t("features.web.no_adapter")),
+                        reason=english(key, **values),
                     )
                 )
             backend = service.config.get("backend", service.default_backend)
             service._prepare_client(context, model, backend)
             backends[capability] = backend
-            paths[capability] = backend + (f" ({reasons[capability]})" if capability in reasons else "")
+            paths[capability] = backend
         state = WebRuntimeState(
             models=models,
             paths=paths,
+            path_reasons={c: reason for c, reason in reasons.items() if c not in chosen},
             backends=backends,
             backend_config={c: copy.deepcopy(s.config) for c, s in services.items()},
         )
@@ -212,6 +223,6 @@ class Web:
         with self.lock:
             self.unavailable.update((service.key(model), o.id) for o in rejected)
         self.api.ui.print(
-            f"[native {capability} unavailable for {model.spec}; using builtin web_{capability}]", "warn"
+            self.api.t("features.web.fallback", model=model.spec, capability=capability), "warn"
         )
         return f"{capability}-fallback"

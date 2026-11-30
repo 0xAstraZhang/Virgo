@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import copy
-
+from ...i18n import english
 from ...tools.web import make_web_search
 from .access import WebAccess
 from .commands import register
@@ -37,13 +36,12 @@ class Search(WebAccess):
     def _prepare_client(self, context, model, backend=None) -> None:
         backend = backend or self.backend_for(model)
         if backend == "deepseek" and not self.deepseek_key(model):
-            raise ValueError(self.api.t("features.search.key"))
+            raise ValueError(english("features.search.key"))
         limit = 128 if backend == "deepseek" else 2000
         for tool in context.tools:
             if tool.name == "web_search":
-                tool.parameters = copy.deepcopy(tool.parameters)
                 tool.parameters["properties"]["query"].update(
-                    maxLength=limit, description=self.api.t("features.search.query", limit=limit)
+                    maxLength=limit, description=english("features.search.query", limit=limit)
                 )
 
 

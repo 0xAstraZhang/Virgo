@@ -11,7 +11,7 @@ from pathlib import Path
 
 from ..agent.types import ToolResult
 from ..execution_types import ProcessRequest, cleanup_process
-from ..i18n import Translator
+from ..i18n import english
 from .output import MAX_BYTES, CommandOutput, display_output, open_output, read_output
 from .shell_env import shell_environment
 
@@ -132,10 +132,8 @@ def format_output(
     *,
     prefix="bash",
     preview_bytes: int = MAX_BYTES,
-    t=None,
 ) -> ToolResult:
-    t = t or Translator()
-    text = display_output(output, max_bytes=preview_bytes, reserved_bytes=_STATUS_RESERVE, t=t)
+    text = display_output(output, max_bytes=preview_bytes, reserved_bytes=_STATUS_RESERVE)
     details = {
         "exit_code": code,
         "status": status,
@@ -144,10 +142,10 @@ def format_output(
         "output_id": str(output.path) if output.path else None,
     }
     if status == "timeout":
-        return ToolResult.error(t("tools.output.timeout", text=text, timeout=timeout), details)
+        return ToolResult.error(english("tools.output.timeout", text=text, timeout=timeout), details)
     if status == "aborted":
         details["cancelled"] = True
-        return ToolResult.error(t("tools.output.aborted", text=text), details)
+        return ToolResult.error(english("tools.output.aborted", text=text), details)
     if code:
-        return ToolResult.error(t("tools.output.exit", text=text, code=code), details)
+        return ToolResult.error(english("tools.output.exit", text=text, code=code), details)
     return ToolResult.text(text, details)

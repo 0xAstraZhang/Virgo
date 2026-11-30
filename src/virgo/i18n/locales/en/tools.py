@@ -19,8 +19,7 @@ MESSAGES = {
     "tools.ask_user.description": "Ask one question and wait for the user. Offer up to 3 options (the first is "
     "shown as recommended), or omit options for free text. A custom-answer choice "
     "is always available. Answers are saved in the conversation; do not request "
-    "secrets. Timeout, dismissal and non-interactive sessions return "
-    "answered=false without an answer.",
+    "secrets. If the user does not answer, the result explains why.",
     "tools.ask_user.label": "Ask user",
     "tools.ask_user.parameters.properties.options.description": "Optional choices, recommended first. A "
     "free-text choice is added automatically.",
@@ -258,13 +257,8 @@ MESSAGES = {
     "tools.shell.errors.sh": "Stops on unhandled command errors; earlier pipeline failures may be hidden.",
     "tools.shell.job_started": "Started background job {id} using {kind} {version}. job_id={id} for job_output or job_kill. "
     "Captured stdout/stderr: read_output output_id={output_id}. Completion sends a notification.",
-    "tools.shell.label": "{syntax}",
     "tools.shell.none_available": "No supported shell is available; install PowerShell 7 or Bash and use "
     "/shell.",
-    "tools.shell.parameters.properties.background.description": "Run in the background; job_output/job_kill "
-    "manage the job.",
-    "tools.shell.parameters.properties.preview_kib.description": "Foreground output preview size in KiB. Longer output is available through read_output.",
-    "tools.shell.parameters.properties.timeout.description": "Command time limit in seconds (foreground default 300, maximum 3600).",
     "tools.shell.powershell_version": "PowerShell requires Windows PowerShell 5.1 or PowerShell 7+.",
     "tools.shell.probe_failed_details": "Shell unavailable: {executable} ({reason}; exit_code={code}; "
     "stdout={stdout}; stderr={stderr})",

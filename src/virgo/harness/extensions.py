@@ -44,6 +44,7 @@ from ..agent.types import AgentTool, Block, Continue, ToolResult
 from ..ai.types import TextContent
 from ..diagnostics import capture_error, emergency_write, safe_text
 from ..file_access import same_directory
+from ..i18n import english
 from .contracts import ExtensionHost
 from .settings import BUILTIN_EXTENSIONS, PLUGIN_IDS
 
@@ -529,7 +530,7 @@ def install_command_hooks(session: ExtensionHost) -> None:
                  "tool_input": ev.args, "agent": ev.agent},
                 index, store=store,
             )
-            return Block(err or out or session.t("harness.hooks.blocked", index=index)) if code == 2 else None
+            return Block(err or out or english("harness.hooks.blocked", index=index)) if code == 2 else None
 
         session.bus.on("tool_call", pre, priority=50)
 
@@ -550,7 +551,7 @@ def install_command_hooks(session: ExtensionHost) -> None:
             }
             code, out, err = run(hook, payload, index, store=store)
             if code == 2 and (err or out):
-                return _with_feedback(res, session.t("harness.hooks.feedback", text=err or out))
+                return _with_feedback(res, english("harness.hooks.feedback", text=err or out))
             return None
 
         session.bus.on("tool_result", post)

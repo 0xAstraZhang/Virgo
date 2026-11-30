@@ -8,7 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..i18n import Translator
+from ..i18n import english
 from ..output_store import OutputRecord, leading_utf8_continuations, private_output_store
 from .output_text import DEFAULT_OUTPUT_MATCHES as DEFAULT_OUTPUT_MATCHES
 from .output_text import (
@@ -57,17 +57,16 @@ def bound(text: str, cwd: Path, prefix: str, keep: str = "head", *, max_bytes: i
     return CommandOutput(shown, record, cut, size)
 
 
-def budget(text: str, cwd: Path, prefix: str, keep: str = "head", *, t=None, execution_context=None) -> str:
+def budget(text: str, cwd: Path, prefix: str, keep: str = "head", *, execution_context=None) -> str:
     """Fit both the preview and its private output ID within the byte and line limits."""
     if not exceeds_budget(text):
         return text
     record = save_output(text, cwd, prefix, execution_context=execution_context)
-    t = t or Translator()
     total, _ = _line_window(_blocks(text), 1, 0)
-    where = t("tools.output.last" if keep == "tail" else "tools.output.first")
+    where = english("tools.output.last" if keep == "tail" else "tools.output.first")
 
     def render(shown: str, count: int) -> str:
-        return t("tools.output.budget", shown=shown, where=where, count=count, total=total, path=record)
+        return english("tools.output.budget", shown=shown, where=where, count=count, total=total, path=record)
 
     # Reserve space for the largest possible count, the separators and the actual ID.
     notice = render("", min(total, MAX_LINES))
@@ -96,14 +95,13 @@ def read_output(record: OutputRecord, *, max_bytes: int = MAX_BYTES, max_lines: 
     return CommandOutput(text, record, start > 0 or cut, total)
 
 
-def display_output(output: CommandOutput, *, max_bytes: int = MAX_BYTES, reserved_bytes: int = 0, t=None) -> str:
+def display_output(output: CommandOutput, *, max_bytes: int = MAX_BYTES, reserved_bytes: int = 0) -> str:
     """Render within the total preview budget, allowing for caller-supplied text."""
-    t = t or Translator()
     available = max(0, max_bytes - reserved_bytes)
-    text = output.text.rstrip() or t("tools.output.empty")
+    text = output.text.rstrip() or english("tools.output.empty")
     if not output.truncated and len(_encode(text)) <= available:
         return text
-    header = t(
+    header = english(
         "tools.output.truncated",
         max_lines=MAX_LINES,
         max_kb=str(max_bytes / 1024).removesuffix(".0"),

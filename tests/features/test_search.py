@@ -9,7 +9,7 @@ import pytest
 
 from virgo import ai
 from virgo.agent.types import AgentTool, ToolCallEvent, ToolResult
-from virgo.ai.providers import openai
+from virgo.ai.providers import openai, responses
 from virgo.ai.providers._http import ProviderError
 from virgo.ai.providers.web import native_tool
 from virgo.ai.transform import normalize
@@ -109,8 +109,9 @@ def test_subagent_tool_scope_cannot_acquire_native_search(make_session):
     assert "web_search" not in [tool.name for tool in context.tools]
 
 
-def test_explicit_unsupported_falls_back_executes_builtin_and_caches(make_session, monkeypatch):
-    session = make_session(settings={"compaction": {"enabled": False}})
+@pytest.mark.parametrize("language,notice", [("en", "using builtin web_search"), ("zh-CN", "改用内置工具 web_search")])
+def test_explicit_unsupported_falls_back_executes_builtin_and_caches(make_session, monkeypatch, language, notice):
+    session = make_session(settings={"compaction": {"enabled": False}, "language": language})
     runtime = select(session)
     calls = []
 
@@ -133,7 +134,7 @@ def test_explicit_unsupported_falls_back_executes_builtin_and_caches(make_sessio
     assert all("web_search" in [t.name for t in ctx.tools] for _, ctx in seen[1:])
     assert calls == [{"query": "Python documentation"}]
     assert any(isinstance(m, ToolResultMessage) and "docs.python.org" in m.text() for m in runtime.messages)
-    assert session.ui.text.count("using builtin web_search") == 1
+    assert session.ui.text.count(notice) == 1
     assert session.store.custom("model_call")[-1]["purpose"] == "search-fallback"
     assert runtime.agent.last_text == "Follow-up answer"
 
@@ -324,10 +325,11 @@ def test_retryable_failure_retries_native_without_downgrade(make_session, monkey
     assert all(context.web_tools for _, context in seen)
 
 
-def test_unified_stream_routes_openai_after_auth_and_adds_portable_sources(monkeypatch):
+def test_unified_stream_routes_openai_after_auth_and_adds_portable_sources(make_session, monkeypatch):
     model = Model("openai", "gpt-6-luna", "openai")
     declaration = {"type": "web_search"}
-    context = Context("Research", [UserMessage("Python docs")], web_tools=[declaration])
+    session = make_session(settings={"language": "zh-CN"})
+    context = session.main.request_context([UserMessage("Python docs")], model)
     authenticated = []
     requests = []
 
@@ -335,8 +337,10 @@ def test_unified_stream_routes_openai_after_auth_and_adds_portable_sources(monke
         authenticated.append(selected.api)
         return selected
 
-    def respond(selected, ctx, _opts):
-        requests.append((selected.api, ctx.web_tools))
+    def respond(selected, ctx, opts):
+        tools = responses.build_params(selected, ctx, opts)["tools"]
+        requests.append((selected.api, [tool for tool in tools if tool.get("type") == "web_search"
+                                        or tool.get("name") in {"web_search", "web_fetch"}]))
         return response_stream(AssistantMessage(api=selected.api, content=[TextContent(
             "Python docs", citations=[{"type": "url_citation", "url": "https://docs.python.org", "title": "Python"}]
         )]))

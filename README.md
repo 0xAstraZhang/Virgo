@@ -25,7 +25,7 @@ On Tier 1 platforms, Virgo starts in **Workspace-Edit** by default, constraining
 - **Choose your model.** Connect an account, bring an API key, or use a compatible local endpoint. Change models and reasoning effort during a session.
 - **Give larger tasks room to run.** Delegate focused work to subagents and track background jobs without losing the main conversation.
 - **Make it your own.** Add project instructions, skills, prompt templates, and Python extensions, alongside built-in MCP and Todos extensions.
-- **Choose your interface language.** Switch interface messages, command help, and built-in tool descriptions with `/language 中文` or `/language English`. Virgo replies in the language of your message unless you ask for another.
+- **Choose your interface language.** Use `/language 中文` or `/language English` for menus, command help, and approval dialogs. Built-in tool descriptions and feedback sent to the model use English. Virgo replies in the language of your message unless you ask for another.
 
 Virgo keeps its model adapters, agent loop, execution layer, and session harness separate so you can extend the parts you need.
 

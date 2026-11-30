@@ -55,6 +55,8 @@ Pass `side_effect="read"` to `AgentTool` for read-only tools and
 has been removed. The `read_only` property is still available when inspecting a
 tool.
 
+Supply model-facing descriptions and parameter schemas directly on `AgentTool`. Extensions that used `i18n_key` or `i18n_values` should put the final text in the declaration. Call `spec()` without a translator. Use `api.t(...)` for UI controls previously rendered with `ctx.t(...)`. Third-party tool declarations and returned data keep their source language.
+
 ## Todos (`todo`)
 
 Enabled by default as a built-in extension. It works directly in **Read-Only**
@@ -79,8 +81,7 @@ omitted or `null`. A shared step permits parallel work; the tool does not enforc
 scheduling. An empty list clears the checklist. Multiple items may be
 `in_progress`.
 
-Successful model-visible results contain only a short acknowledgement (`Todos
-updated.` in English, `Todos 状态更新成功` in Chinese). Full state stays in result
+On success the model receives `Todos updated.`. Full state stays in result
 details and follows the originating conversation and active branch. If compaction
 removes the latest complete call/result pair while any item remains unfinished, a
 request section retains the entire latest state, including completed items and

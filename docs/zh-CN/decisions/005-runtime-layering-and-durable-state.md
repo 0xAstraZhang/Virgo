@@ -15,6 +15,7 @@
   - **核心工具**（`fs`、`shell`、`output`、`request_permissions`）由 `AgentSession` 直接装配。
   - **内置插件**（`virgo.plugins`：`diagnostic_get`、`skills`、`ask_user`、`subagent`、`background`、`web`）经 `setup(api)` 在事务中加载，通过 `plugins.<id>.enabled` 开关，不可按文件名覆盖，也不受 `--no-extensions` 影响。
   - **内置扩展**（`virgo.extensions`：`todo`、`mcp`）走标准用户/项目扩展解析管道（`内置 < 用户 < 受信任项目`），可通过 `extensions.disabled` 或 `--no-extensions` 禁用，并严格控制冷启动成本（例如 `mcp` 仅在配置了至少一个服务器时延迟导入 MCP SDK）。
+- 会话语言属于呈现层。Virgo 发给模型的指令、内置工具声明和回执使用英文，使切换界面语言前后的请求内容保持一致。用户输入、文件内容和外部工具数据保留原文。
 - **Core 统一托管后台任务**：`AgentSession`（组合 `ToolRegistry` 与 `ModelRegistry`）与 `JobManager` 负责会话存储、生命周期通知和进程/任务清理，`Runtime` 专注执行单条对话循环，插件仅通过 `ExtensionAPI` 暴露用户命令和模型工具。
 - **按职责拆分的故障隔离持久化存储**：
   - **会话树（`sessions/<workspace-slug>/*.jsonl`）**：带文件锁的追加写入 JSONL 树，可写恢复时自动截断末尾未换行的不完整记录；持久化异常时 fail-closed 抛出 `SessionSaveError` 且不丢弃内存历史。

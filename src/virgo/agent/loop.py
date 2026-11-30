@@ -16,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from ..ai.types import AssistantMessage, ImageContent, TextContent, ToolCall, ToolResultMessage, UserMessage
 from ..ai.validate import INVALID_ARGUMENTS, validate
 from ..diagnostics import capture_error, emergency_write, safe_text
+from ..i18n import english
 from .types import AgentConfig, AgentEvent, ToolCallEvent, ToolContext, ToolResult
 
 Emit = Callable[[AgentEvent], None]
@@ -64,7 +65,7 @@ def run_loop(
                 push(m)
             pending = []
             if cfg.max_turns is not None and turns >= cfg.max_turns:
-                stop_with_notice("turn_limit", cfg.t("core.agent.turn_limit", turns=cfg.max_turns))
+                stop_with_notice("turn_limit", english("core.agent.turn_limit", turns=cfg.max_turns))
                 return
             if signal.is_set() or (cfg.can_run is not None and not cfg.can_run()):
                 return
@@ -72,7 +73,7 @@ def run_loop(
             recovery_used = length_prompt
             length_prompt = None
             if recovery_used:
-                push(UserMessage(cfg.t(recovery_used), kind="continue"))
+                push(UserMessage(english(recovery_used), kind="continue"))
                 if signal.is_set() or (cfg.can_run is not None and not cfg.can_run()):
                     return
                 length_continues += 1
@@ -104,7 +105,7 @@ def run_loop(
             if msg.stop_reason == "pause_turn":
                 native_continues += 1
                 if native_continues > 3:
-                    stop_with_notice("search_paused", cfg.t("core.agent.search_paused"))
+                    stop_with_notice("search_paused", english("core.agent.search_paused"))
                     return
             else:
                 native_continues = 0
@@ -166,7 +167,7 @@ def _stream_assistant(
     except Exception as error:  # noqa: BLE001 - custom model callbacks follow the stream contract
         if signal.is_set():
             msg.stop_reason = "aborted"
-            msg.error_message = cfg.t("core.agent.aborted")
+            msg.error_message = english("core.agent.aborted")
         else:
             msg.stop_reason = "error"
             msg.error_kind = "fatal"
@@ -315,20 +316,20 @@ def _execute(
             )
         )
         if signal.is_set():
-            reject(i, cfg.t("core.agent.operation_aborted"), details={"cancelled": True})
+            reject(i, english("core.agent.operation_aborted"), details={"cancelled": True})
             continue
         if msg.stop_reason == "length":
             reject(
                 i,
-                cfg.t("core.agent.truncated_arguments"),
+                english("core.agent.truncated_arguments"),
             )
             continue
         tool = tools.get(call.name)
         if tool is None:
-            reject(i, cfg.t("core.agent.unknown_tool", name=call.name, tools=", ".join(sorted(tools))))
+            reject(i, english("core.agent.unknown_tool", name=call.name, tools=", ".join(sorted(tools))))
             continue
         if not isinstance(call.arguments, dict) or INVALID_ARGUMENTS in call.arguments:
-            reject(i, cfg.t("core.agent.invalid_json"))
+            reject(i, english("core.agent.invalid_json"))
             continue
         args = dict(call.arguments)
         try:
@@ -336,17 +337,17 @@ def _execute(
                 args = tool.prepare_arguments(args)
             args, errs = validate(args, tool.parameters)
         except Exception as e:  # noqa: BLE001
-            reject(i, cfg.t("core.agent.invalid_args", errors=f"- {type(e).__name__}: {safe_text(e)}"), phase="tool.prepare", error=e)
+            reject(i, english("core.agent.invalid_args", errors=f"- {type(e).__name__}: {safe_text(e)}"), phase="tool.prepare", error=e)
             continue
         if errs:
-            reject(i, cfg.t("core.agent.invalid_args", errors="\n".join(f"- {e}" for e in errs)), phase="tool.prepare")
+            reject(i, english("core.agent.invalid_args", errors="\n".join(f"- {e}" for e in errs)), phase="tool.prepare")
             continue
         ev = ToolCallEvent(call.id, call.name, args, tool, cfg.name, cfg.cwd, signal=signal)
         if cfg.before_tool_call:
             try:
                 block = cfg.before_tool_call(ev)
             except Exception as e:  # noqa: BLE001
-                reject(i, cfg.t("core.agent.hook_failed", error=safe_text(e)), error=e)
+                reject(i, english("core.agent.hook_failed", error=safe_text(e)), error=e)
                 continue
             if block is not None:
                 reject(i, block.reason, details=block.details, kind="blocked")
@@ -357,13 +358,13 @@ def _execute(
     def run(i: int) -> None:
         ev = events[i]
         if signal.is_set():
-            results[i] = _execution_facts(ToolResult.error(cfg.t("core.agent.operation_aborted"), details={"cancelled": True}))
+            results[i] = _execution_facts(ToolResult.error(english("core.agent.operation_aborted"), details={"cancelled": True}))
             return
         if cfg.before_tool_execute:
             try:
                 block = cfg.before_tool_execute(ev)
             except Exception as e:  # noqa: BLE001
-                results[i] = _tool_error(calls[i], cfg, cfg.t("core.agent.permission_failed", error=safe_text(e)),
+                results[i] = _tool_error(calls[i], cfg, english("core.agent.permission_failed", error=safe_text(e)),
                                          phase="tool.permission", error=e)
                 _execution_facts(results[i])
                 return
@@ -373,10 +374,10 @@ def _execute(
                 _execution_facts(results[i])
                 return
             if signal.is_set():
-                results[i] = _execution_facts(ToolResult.error(cfg.t("core.agent.operation_aborted"), details={"cancelled": True}))
+                results[i] = _execution_facts(ToolResult.error(english("core.agent.operation_aborted"), details={"cancelled": True}))
                 return
         ctx = ToolContext(ev.call_id, ev.cwd, signal, cfg.name, origin=ev.origin,
-                          translator=cfg.translator, dispatch_event=ev)
+                          dispatch_event=ev)
         start = time.monotonic()
         outcome = "unknown"
         try:
@@ -404,7 +405,7 @@ def _execute(
                 result_hook = "returned"
             except Exception as e:  # noqa: BLE001
                 result_hook = "failed"
-                res = _tool_error(calls[i], cfg, cfg.t("core.agent.result_hook_failed", error=safe_text(e)),
+                res = _tool_error(calls[i], cfg, english("core.agent.result_hook_failed", error=safe_text(e)),
                                   phase="tool.result_hook", error=e)
             _preserve_errors(res, previous)
             if not signal.is_set():

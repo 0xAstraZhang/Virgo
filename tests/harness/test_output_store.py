@@ -12,7 +12,7 @@ import pytest
 from virgo.ai.providers import faux
 from virgo.ai.providers.openai import convert_messages
 from virgo.execution import FileAccessDenied, HostContext
-from virgo.i18n import Translator
+from virgo.i18n import english
 from virgo.output_store import OutputStore
 from virgo.tools import output
 from virgo.tools.output import MAX_BYTES, MAX_LINES, CommandOutput, budget, display_output, save_output
@@ -45,13 +45,11 @@ def provider_text(results):
     return convert_messages("", results)[0]["content"]
 
 
-@pytest.mark.parametrize(("language", "notice"), [("en", "Output truncated"), ("zh-CN", "输出已截断")],
-                         ids=["en", "zh-CN"])
-def test_display_output_reports_custom_byte_budget(language, notice):
+def test_display_output_reports_custom_byte_budget():
     output = CommandOutput("界" * 3000, truncated=True, total_bytes=9000)
-    preview = display_output(output, max_bytes=4096, t=Translator(language))
+    preview = display_output(output, max_bytes=4096)
     heading, tail = preview.split("\n", 1)
-    assert notice in heading and "4KB" in heading
+    assert "Output truncated" in heading and "4KB" in heading
     assert len(preview.encode()) <= 4096 and tail and output.text.endswith(tail)
 
 
@@ -70,25 +68,23 @@ def test_large_text_previews_only_allocate_the_requested_window(truncate):
     assert peak < 128 * 1024
 
 
-@pytest.mark.parametrize("language", ["en", "zh-CN"])
 @pytest.mark.parametrize("keep", ["head", "tail"])
 @pytest.mark.parametrize("original", [
     "row \n" * (MAX_LINES + 1),
     "🚀界" * (MAX_BYTES // 7 + 1),
     "b" * 65_535 + "\r\n" + "界" * 65_536 + "\u2028last",
 ], ids=["lines", "utf8-bytes", "mixed-line-endings-across-blocks"])
-def test_budget_includes_localized_notice_and_id(tmp_path, original, keep, language):
+def test_budget_includes_english_notice_and_id(tmp_path, original, keep):
     ctx = HostContext.unrestricted(tmp_path, outputs=OutputStore(tmp_path / "records"))
-    t = Translator(language)
-    preview = budget(original, tmp_path, "test", keep, t=t, execution_context=ctx)
+    preview = budget(original, tmp_path, "test", keep, execution_context=ctx)
     assert len(preview.encode()) <= MAX_BYTES
     assert len(preview.splitlines()) <= MAX_LINES
     [path] = ctx.outputs.directory.glob("*.log")
     assert path.read_bytes() == original.encode()
     body, _ = preview.rsplit("\n\n", 1)
     assert body and (original.startswith(body) if keep == "head" else body in original)
-    assert preview == t("tools.output.budget", shown=body, count=len(body.splitlines()),
-                        where=t("tools.output.first" if keep == "head" else "tools.output.last"),
+    assert preview == english("tools.output.budget", shown=body, count=len(body.splitlines()),
+                        where=english("tools.output.first" if keep == "head" else "tools.output.last"),
                         total=len(original.splitlines()), path=path.stem)
 
 
@@ -367,19 +363,15 @@ def test_read_output_tail_bytes_aligns_utf8_and_validates_conflicts(saved_querie
     assert bad_flags.is_error and "pattern" in bad_flags.text()
 
 
-def test_tool_descriptions_and_params_localize_to_chinese(broker_session):
-    session = broker_session(preset="read-only")
-    en, zh = Translator("en"), Translator("zh-CN")
+def test_file_tool_schemas_keep_english_descriptions_in_chinese_ui(broker_session):
+    session = broker_session(preset="read-only", settings={"language": "zh-CN"})
+    specs = {tool.name: tool for tool in session.main.request_context([]).tools}
     for name in ("read", "glob", "grep", "read_output"):
-        tool = session.tool(name)
-        assert tool is not None
-        en_spec, zh_spec = tool.spec(en), tool.spec(zh)
-        assert zh_spec.description != en_spec.description, f"{name}.description was not localized"
-        for prop, schema in en_spec.parameters["properties"].items():
+        assert specs[name] == session.tool(name).spec()
+        assert specs[name].description == english(f"tools.{name}.description")
+        for prop, schema in specs[name].parameters["properties"].items():
             if "description" in schema:
-                assert zh_spec.parameters["properties"][prop]["description"] != schema["description"], (
-                    f"{name}.{prop} description was not localized"
-                )
+                assert schema["description"] == english(f"tools.{name}.parameters.properties.{prop}.description")
 
 
 @pytest.mark.parametrize("payload,query,error,details", [

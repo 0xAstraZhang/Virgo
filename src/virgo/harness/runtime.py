@@ -23,6 +23,7 @@ from ..ai.types import (
 )
 from ..diagnostics import capture_error, safe_text
 from ..execution_policy import normalize_approval_policy
+from ..i18n import english
 from ..tools.shell import ShellTool
 from . import compaction as compaction_mod
 from .compaction_records import compacted_message, summary_message, summary_user_notes
@@ -145,7 +146,6 @@ class Runtime:
             on_error=lambda details: self.report_error(details, phase="agent.listener"),
             project_tool_result=self._project_tool_result,
             classify_tool_error=_classify_tool_error,
-            translator=session.translator,
         )
         self.agent = Agent(cfg, messages=list(messages or []), signal=signal)
         self.origin = ExecutionOrigin(self, origin_parent)
@@ -481,23 +481,14 @@ class Runtime:
         return compaction_mod.estimate_tokens(context.messages, len(context.messages),
                                               system=context.system, tools=context.tools)
 
-    def _base_context(self, messages: list, *, report_errors: bool = False) -> Context:
-        """Assemble instructions and schemas; only actual requests report formatting failures."""
+    def _base_context(self, messages: list) -> Context:
+        """Assemble model instructions and tool declarations for this runtime."""
         s = self.session
-        system = self.system + "\n\n<language>\n" + s.t("harness.response_language") + "\n</language>"
-        tools = []
+        system = self.system + "\n\n<language>\n" + english("harness.response_language") + "\n</language>"
         execution_provider = s.services["execution"]
         filter_tools = getattr(execution_provider, "filter_tools", None)
         visible_tools = filter_tools(self, self.tools) if callable(filter_tools) else self.tools
-        for tool in visible_tools:
-            try:
-                tools.append(tool.spec(s.translator))
-            except Exception as error:
-                # Extension-provided translation values are presentation data;
-                # a broken formatter must not disable an otherwise usable tool.
-                if report_errors:
-                    self.report_error(error, phase="i18n.tool", context={"tool_name": tool.name})
-                tools.append(tool.spec())
+        tools = [tool.spec() for tool in visible_tools]
         if instructions := execution_provider.instructions(self):
             system += "\n\n" + instructions
         for _order, _name, section in sorted(s.request_sections, key=lambda item: item[0]):
@@ -509,7 +500,7 @@ class Runtime:
         """Use the same instructions, tools and extension view for generation and compaction."""
         s = self.session
         view = s.bus.chain("context", list(messages), self)
-        context = self._base_context(view, report_errors=True)
+        context = self._base_context(view)
         target_model = model or self.model
         for _order, _name, prepare in sorted(s.request_preparers, key=lambda item: item[0]):
             prepare(self, context, target_model)

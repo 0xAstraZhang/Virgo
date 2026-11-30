@@ -14,6 +14,7 @@ from __future__ import annotations
 from ..agent.types import AgentTool, ToolContext, ToolResult
 from ..harness.extensions import ExtensionAPI
 from ..harness.ui import TIMED_OUT
+from ..i18n import english
 from ..i18n.locales.en.tools import MESSAGES
 
 LETTERS = "ABCD"
@@ -29,14 +30,11 @@ def _timeout(api: ExtensionAPI) -> float:
     return max(0.0, float(value))
 
 
-def _wait_text(seconds: float, t=None) -> str:
-    from ..i18n import Translator
-
-    t = t or Translator()
+def _wait_text(seconds: float) -> str:
     if seconds >= 60 and seconds % 60 == 0:
         n = int(seconds // 60)
-        return t("features.ask_user.minute" if n == 1 else "features.ask_user.minutes", count=n)
-    return t("features.ask_user.seconds", seconds=seconds)
+        return english("features.ask_user.minute" if n == 1 else "features.ask_user.minutes", count=n)
+    return english("features.ask_user.seconds", seconds=seconds)
 
 
 def setup(api: ExtensionAPI) -> None:
@@ -61,13 +59,13 @@ def setup(api: ExtensionAPI) -> None:
             for o in args.get("options") or []
         ]
         if not question:
-            return ToolResult.error(ctx.t("features.ask_user.empty"))
+            return ToolResult.error(english("features.ask_user.empty"))
         if any(not o["label"] for o in options):
-            return ToolResult.error(ctx.t("features.ask_user.empty_option"))
+            return ToolResult.error(english("features.ask_user.empty_option"))
         ui = api.ui
         if not getattr(ui, "interactive", False):
             return ToolResult.text(
-                ctx.t("features.ask_user.no_user"), details={"question": question, "answered": False}
+                english("features.ask_user.no_user"), details={"question": question, "answered": False}
             )
         timeout = _timeout(api) if state["unattended"] else None
         details: dict = {"question": question, "options": [o["label"] for o in options]}
@@ -75,17 +73,17 @@ def setup(api: ExtensionAPI) -> None:
         def declined() -> ToolResult:
             if ctx.signal.is_set():
                 return ToolResult.text(
-                    ctx.t("features.ask_user.cancelled"),
+                    english("features.ask_user.cancelled"),
                     is_error=True,
                     details={**details, "answered": False, "cancelled": True},
                 )
             return ToolResult.text(
-                ctx.t("features.ask_user.declined"), details={**details, "answered": False}
+                english("features.ask_user.declined"), details={**details, "answered": False}
             )
 
         def timed_out() -> ToolResult:
             return ToolResult.text(
-                ctx.t("features.ask_user.timed_out", duration=_wait_text(timeout, ctx.t)),
+                english("features.ask_user.timed_out", duration=_wait_text(timeout)),
                 details={**details, "answered": False, "timed_out": True},
             )
 
@@ -93,10 +91,10 @@ def setup(api: ExtensionAPI) -> None:
             labels = []
             for i, o in enumerate(options):
                 label = f"{LETTERS[i]}. {o['label']}" + (
-                    ctx.t("features.ask_user.recommended") if i == 0 else ""
+                    api.t("features.ask_user.recommended") if i == 0 else ""
                 )
                 labels.append(label + (f" — {o['description']}" if o["description"] else ""))
-            custom = ctx.t("features.ask_user.custom", letter=LETTERS[len(options)])
+            custom = api.t("features.ask_user.custom", letter=LETTERS[len(options)])
             picked = ui.select(question, [*labels, custom], timeout=timeout)
             if picked is TIMED_OUT:
                 return timed_out()
@@ -106,7 +104,7 @@ def setup(api: ExtensionAPI) -> None:
             if picked != custom:
                 i = labels.index(picked)
                 return ToolResult.text(
-                    ctx.t("features.ask_user.chose", letter=LETTERS[i], answer=options[i]["label"]),
+                    english("features.ask_user.chose", letter=LETTERS[i], answer=options[i]["label"]),
                     details={
                         **details,
                         "answered": True,
@@ -124,7 +122,7 @@ def setup(api: ExtensionAPI) -> None:
             return declined()
         answer = answer.strip()
         return ToolResult.text(
-            ctx.t("features.ask_user.answered", answer=answer),
+            english("features.ask_user.answered", answer=answer),
             details={**details, "answered": True, "answer": answer},
         )
 

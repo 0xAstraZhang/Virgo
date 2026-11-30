@@ -32,7 +32,7 @@ from ..ai.types import (
 from ..diagnostics import capture_error, emergency_write, error_summary, safe_text
 from ..execution import is_windows_sandbox_supported
 from ..execution_policy import is_native_windows, normalize_approval_policy
-from ..i18n import Translator, normalize_language
+from ..i18n import Translator, english, normalize_language
 from ..output_store import OutputStore
 from ..tools.output import MAX_BYTES, budget
 from ..tools.shell import Shell
@@ -905,7 +905,7 @@ class AgentSession:
 
     def _persistence_block(self, ev):
         runtime = ev.origin.runtime if ev.origin is not None else self.main
-        return None if runtime.can_run() else Block(self.t("harness.session.unsaved"))
+        return None if runtime.can_run() else Block(english("harness.session.unsaved"))
 
     def _check_policy(self, method, ev):
         if block := self._persistence_block(ev):
@@ -919,7 +919,7 @@ class AgentSession:
                 "tool_name": ev.tool_name, "tool_call_id": ev.call_id,
                 "policy": type(self.services["execution"]).__qualname__,
             })
-            return Block(self.t("harness.permission.failed", error=safe_text(error)) + "; payload not started", details={
+            return Block(english("harness.permission.failed", error=safe_text(error)) + "; payload not started", details={
                 "error": details, "status": "execution_unavailable", "boundary": {
                     **runtime.execution_context.describe(), "state": "admission_failed", "payload_started": False,
                     "side_effects": "none", "restricted_resource": "execution admission",
@@ -949,7 +949,7 @@ class AgentSession:
         bounded = []
         for b in res.content:
             if isinstance(b, TextContent) and len(b.text.encode("utf-8")) > MAX_BYTES:
-                b = TextContent(budget(b.text, ev.cwd, ev.tool_name, t=self.t,
+                b = TextContent(budget(b.text, ev.cwd, ev.tool_name,
                                        execution_context=ev.origin.runtime.execution_context))
             bounded.append(b)
         res.content = bounded

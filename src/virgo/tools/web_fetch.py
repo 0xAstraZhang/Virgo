@@ -17,7 +17,7 @@ from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
 from ..agent.types import AgentTool, ToolResult
-from ..i18n import Translator
+from ..i18n import english
 from .output import save_output, truncate_head
 
 DEEPSEEK_URL = "https://api.deepseek.com/v1/tools/fetch"
@@ -43,9 +43,9 @@ class FetchError(ValueError):
 
 def _check(ctx, deadline):
     if ctx.signal.is_set():
-        raise FetchError(ctx.t("tools.fetch.cancelled"), cancelled=True)
+        raise FetchError(english("tools.fetch.cancelled"), cancelled=True)
     if time.monotonic() >= deadline:
-        raise FetchError(ctx.t("tools.fetch.timeout"))
+        raise FetchError(english("tools.fetch.timeout"))
 
 
 def _wait(call, ctx, deadline):
@@ -80,8 +80,7 @@ def _wait(call, ctx, deadline):
         stopped.set()
 
 
-def _public(address, t=None, *, error_key="tools.fetch.public_only"):
-    t = t or Translator()
+def _public(address, *, error_key="tools.fetch.public_only"):
     ip = ipaddress.ip_address(address)
     if (
         not ip.is_global
@@ -89,15 +88,14 @@ def _public(address, t=None, *, error_key="tools.fetch.public_only"):
         or getattr(ip, "ipv4_mapped", None)
         and not ip.ipv4_mapped.is_global
     ):
-        raise FetchError(t(error_key))
+        raise FetchError(english(error_key))
 
 
-def validate_url(url, t=None):
+def validate_url(url):
     import httpx
 
-    t = t or Translator()
     if not isinstance(url, str) or not url or len(url) > 8192 or any(c.isspace() or ord(c) < 32 for c in url):
-        raise FetchError(t("tools.fetch.url_size"))
+        raise FetchError(english("tools.fetch.url_size"))
     try:
         parts = urlsplit(url)
         if (
@@ -116,13 +114,13 @@ def validate_url(url, t=None):
         except ValueError:
             hostname = host.lower().rstrip(".")
             if hostname in {"localhost", "localhost.localdomain"} or hostname.endswith(".localhost"):
-                raise FetchError(t("tools.fetch.public_only")) from None
+                raise FetchError(english("tools.fetch.public_only")) from None
         else:
-            _public(host, t)
+            _public(host)
     except FetchError:
         raise
     except ValueError as error:
-        raise FetchError(t("tools.fetch.url_format")) from error
+        raise FetchError(english("tools.fetch.url_format")) from error
     return str(httpx.URL(url).copy_with(fragment=None))
 
 
@@ -132,7 +130,7 @@ def _addresses(host, port, ctx, deadline):
     try:
         records = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError as error:
-        raise FetchError(ctx.t("tools.fetch.dns")) from error
+        raise FetchError(english("tools.fetch.dns")) from error
     _check(ctx, deadline)
     return list(dict.fromkeys(row[4][0] for row in records))
 
@@ -141,21 +139,21 @@ def _body(response, maximum, ctx, deadline):
     encoding = response.headers.get("content-encoding", "identity").lower()
     decoder = zlib.decompressobj(16 + zlib.MAX_WBITS) if encoding == "gzip" else None
     if encoding not in {"identity", "gzip", ""}:
-        raise FetchError(ctx.t("tools.fetch.encoding"))
+        raise FetchError(english("tools.fetch.encoding"))
     data = bytearray()
     raw_size = 0
     for chunk in response.iter_raw():
         _check(ctx, deadline)
         raw_size += len(chunk)
         if raw_size > maximum:
-            raise FetchError(ctx.t("tools.fetch.large"))
+            raise FetchError(english("tools.fetch.large"))
         if decoder:
             chunk = decoder.decompress(chunk, maximum - len(data) + 1)
         data.extend(chunk)
         if len(data) > maximum:
-            raise FetchError(ctx.t("tools.fetch.large_decoded"))
+            raise FetchError(english("tools.fetch.large_decoded"))
     if decoder and (not decoder.eof or decoder.unused_data):
-        raise FetchError(ctx.t("tools.fetch.incomplete"))
+        raise FetchError(english("tools.fetch.incomplete"))
     _check(ctx, deadline)
     return bytes(data)
 
@@ -223,17 +221,17 @@ def _http(url, maximum, timeout, ctx, deadline, review):
 
     for redirect in range(6):
         _check(ctx, deadline)
-        url = validate_url(url, ctx.t)
+        url = validate_url(url)
         if redirect and review:
-            url = validate_url(review(url, ctx), ctx.t)
+            url = validate_url(review(url, ctx))
         parsed = httpx.URL(url)
         addresses = _addresses(
             parsed.host, parsed.port or (443 if parsed.scheme == "https" else 80), ctx, deadline
         )
         if not addresses:
-            raise FetchError(ctx.t("tools.fetch.no_address"))
+            raise FetchError(english("tools.fetch.no_address"))
         for address in addresses:
-            _public(address, ctx.t, error_key="tools.fetch.dns_nonpublic")
+            _public(address, error_key="tools.fetch.dns_nonpublic")
         # Connect to exactly the validated address. HTTP Host and TLS SNI/certificate
         # verification retain the original hostname; no second DNS resolution or proxy.
         pinned = parsed.copy_with(host=addresses[0])
@@ -254,17 +252,17 @@ def _http(url, maximum, timeout, ctx, deadline, review):
                 if response.status_code in {301, 302, 303, 307, 308}:
                     location = response.headers.get("location")
                     if not location:
-                        raise FetchError(ctx.t("tools.fetch.no_location"))
+                        raise FetchError(english("tools.fetch.no_location"))
                     url = urljoin(url, location)
                     continue
                 if response.status_code == 429:
-                    raise FetchError(ctx.t("tools.fetch.rate_limited"))
+                    raise FetchError(english("tools.fetch.rate_limited"))
                 if response.status_code != 200:
-                    raise FetchError(ctx.t("tools.fetch.http", status=response.status_code))
+                    raise FetchError(english("tools.fetch.http", status=response.status_code))
                 media = response.headers.get("content-type", "").split(";")[0].strip().lower()
                 if not _is_supported_media(media):
                     raise FetchError(
-                        ctx.t("tools.fetch.content_type", type=media or ctx.t("tools.fetch.unknown"))
+                        english("tools.fetch.content_type", type=media or english("tools.fetch.unknown"))
                     )
                 body = _body(response, maximum, ctx, deadline).decode(
                     response.encoding or "utf-8", errors="replace"
@@ -277,7 +275,7 @@ def _http(url, maximum, timeout, ctx, deadline, review):
             body = re.sub(r"\n[ \t]*\n(?:[ \t]*\n)+", "\n\n", "".join(page.parts)).strip()
             return title, body, "markdown", url
         return "", body, "markdown" if media == "text/markdown" else "text", url
-    raise FetchError(ctx.t("tools.fetch.redirects"))
+    raise FetchError(english("tools.fetch.redirects"))
 
 
 def make_web_fetch(settings, *, resolve_backend, resolve_api_key, before_fetch=None, review_redirect=None,
@@ -290,12 +288,12 @@ def make_web_fetch(settings, *, resolve_backend, resolve_api_key, before_fetch=N
             config = settings() if callable(settings) else settings
             timeout, maximum = float(config.get("timeout", 20)), config.get("maxBytes", 2097152)
             if not math.isfinite(timeout) or timeout <= 0 or timeout > 60:
-                raise FetchError(ctx.t("tools.fetch.timeout_config"))
+                raise FetchError(english("tools.fetch.timeout_config"))
             if type(maximum) is not int or not 1 <= maximum <= 16 * 1024 * 1024:
-                raise FetchError(ctx.t("tools.fetch.size_config"))
+                raise FetchError(english("tools.fetch.size_config"))
             deadline = started + timeout
             _check(ctx, deadline)
-            url = validate_url(args.get("url"), ctx.t)
+            url = validate_url(args.get("url"))
             if before_fetch:
                 before_fetch(ctx)
             backend = resolve_backend(ctx)
@@ -305,7 +303,7 @@ def make_web_fetch(settings, *, resolve_backend, resolve_api_key, before_fetch=N
             def retrieve_deepseek(call_ctx):
                 key = resolve_api_key(ctx)
                 if not key:
-                    raise FetchError(ctx.t("tools.fetch.key"), allow_fallback=False)
+                    raise FetchError(english("tools.fetch.key"), allow_fallback=False)
                 with httpx.Client(timeout=timeout, follow_redirects=False, trust_env=False) as client:
                     with client.stream(
                         "POST",
@@ -315,7 +313,7 @@ def make_web_fetch(settings, *, resolve_backend, resolve_api_key, before_fetch=N
                     ) as response:
                         if response.status_code != 200:
                             raise FetchError(
-                                ctx.t("tools.fetch.deepseek_http", status=response.status_code),
+                                english("tools.fetch.deepseek_http", status=response.status_code),
                                 allow_fallback=response.status_code not in _DEEPSEEK_NO_FALLBACK_STATUSES,
                             )
                         data = json.loads(_body(response, maximum, call_ctx, deadline))
@@ -324,9 +322,9 @@ def make_web_fetch(settings, *, resolve_backend, resolve_api_key, before_fetch=N
                     or not isinstance(data.get("title"), str)
                     or not isinstance(data.get("content"), str)
                 ):
-                    raise FetchError(ctx.t("tools.fetch.deepseek_invalid"))
+                    raise FetchError(english("tools.fetch.deepseek_invalid"))
                 if not data["content"].strip():
-                    raise FetchError(ctx.t("tools.fetch.empty"))
+                    raise FetchError(english("tools.fetch.empty"))
                 return data["title"], data["content"], "markdown", None
 
             def retrieve_http(call_ctx, active_deadline):
@@ -334,7 +332,7 @@ def make_web_fetch(settings, *, resolve_backend, resolve_api_key, before_fetch=N
                     url, maximum, timeout, call_ctx, active_deadline, review_redirect
                 )
                 if not content.strip():
-                    raise FetchError(ctx.t("tools.fetch.empty"))
+                    raise FetchError(english("tools.fetch.empty"))
                 return title, content, fmt, final
 
             if backend == "deepseek":
@@ -361,7 +359,7 @@ def make_web_fetch(settings, *, resolve_backend, resolve_api_key, before_fetch=N
                 )
                 _check(ctx, deadline)
             else:
-                raise FetchError(ctx.t("tools.fetch.backend"))
+                raise FetchError(english("tools.fetch.backend"))
 
             shown, cut = truncate_head(content, max_bytes=32 * 1024)
             result = {
@@ -388,9 +386,9 @@ def make_web_fetch(settings, *, resolve_backend, resolve_api_key, before_fetch=N
             )
         except httpx.TimeoutException as error:
             # Do not expose raw transport exceptions: they can embed query secrets.
-            return ToolResult.error(f"{ctx.t('tools.fetch.timeout')} ({type(error).__name__})")
+            return ToolResult.error(f"{english('tools.fetch.timeout')} ({type(error).__name__})")
         except (httpx.HTTPError, OSError) as error:
-            return ToolResult.error(f"{ctx.t('tools.fetch.network')} ({type(error).__name__})")
+            return ToolResult.error(f"{english('tools.fetch.network')} ({type(error).__name__})")
         except (ValueError, TypeError, zlib.error) as error:
             return ToolResult.error(
                 str(error), details={"cancelled": True} if getattr(error, "cancelled", False) else None

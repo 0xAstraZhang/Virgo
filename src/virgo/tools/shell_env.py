@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..i18n import Translator
+from ..i18n import Translator, english
 
 SUPPORTED = ("bash", "zsh", "sh", "dash", "pwsh", "powershell")
 SHELL_TOOLS = {"bash", "powershell"}
@@ -44,9 +44,8 @@ class Shell:
     def label(self) -> str:
         return f"{self.kind} {self.version} — {self.executable}"
 
-    def environment(self, t=None) -> str:
-        t = t or Translator()
-        return t(
+    def environment(self) -> str:
+        return english(
             "tools.shell.environment",
             tool=self.tool_name,
             kind=self.kind,

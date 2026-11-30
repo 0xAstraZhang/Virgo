@@ -1,6 +1,14 @@
 """Terminal and command-line presentation messages."""
 
 MESSAGES = {
+    "ui.approval.operation": "操作：{operation}",
+    "ui.approval.reason": "原因：{reason}",
+    "ui.approval.cwd": "工作目录：{cwd}",
+    "ui.approval.project": "项目：{project}",
+    "ui.approval.external": "外部工具：{tool}\n参数：{arguments}\n此受信任的扩展将在原生沙箱外运行，可能修改主机状态。",
+    "ui.approval.high_risk": "检测到高风险命令（{category}）：{risk}\n命令：{command}\n工作目录：{cwd}\n允许执行这一次命令吗？",
+    "ui.approval.no_limit": "原生沙箱不可用：{error}\n命令：{command}\n工作目录：{cwd}\n"
+    "允许以 No-Limit（主机）权限执行这一次命令吗？（会话仍使用 {mode}，可用 /permissions no-limit 永久切换。）",
     'ui.modes.read_paths': '可读路径',
     'ui.modes.write_paths': '可写路径',
     'ui.modes.network_allowed': 'Shell 联网',

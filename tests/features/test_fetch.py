@@ -11,7 +11,7 @@ import pytest
 from virgo.agent import ToolContext
 from virgo.ai import web
 from virgo.ai.types import AssistantMessage, Model, TextContent, ToolCall
-from virgo.i18n import Translator
+from virgo.i18n import english
 from virgo.tools import web_fetch
 
 from tests.support.harness import install_responses, tool_results
@@ -48,8 +48,8 @@ def http(monkeypatch):
 def fetch_tool(project):
     tool = web_fetch.make_web_fetch({}, resolve_backend=lambda _: "http", resolve_api_key=lambda _: None)
 
-    def execute(url="https://example.com/article", *, language="en", signal=None):
-        context = ToolContext("fetch", project, signal or threading.Event(), translator=Translator(language))
+    def execute(url="https://example.com/article", *, signal=None):
+        context = ToolContext("fetch", project, signal or threading.Event())
         return tool.execute({"url": url}, context)
 
     return execute
@@ -194,31 +194,29 @@ def test_unsafe_urls_never_connect(fetch_tool, http, url):
     assert not http["requests"]
 
 
-@pytest.mark.parametrize("language", ["en", "zh-CN"])
 @pytest.mark.parametrize("url", [
     "http://127.0.0.1:8080/secret", "http://10.0.0.1/", "http://192.168.1.1/",
     "http://[::1]/", "http://198.18.2.29/", "http://localhost/admin",
     "http://app.localhost/", "http://app.localhost./",
 ])
-def test_private_ip_or_localhost_rejected_before_dns(fetch_tool, monkeypatch, http, language, url):
+def test_private_ip_or_localhost_rejected_before_dns(fetch_tool, monkeypatch, http, url):
     resolve = Mock(return_value=[])
     monkeypatch.setattr(web_fetch, "_addresses", resolve)
-    result = fetch_tool(url, language=language)
+    result = fetch_tool(url)
     resolve.assert_not_called()
     assert not http["requests"]
-    assert result.is_error and result.as_text() == Translator(language)("tools.fetch.public_only")
+    assert result.is_error and result.as_text() == english("tools.fetch.public_only")
 
 
-@pytest.mark.parametrize(("language", "description"), [("en", "non-public address"), ("zh-CN", "非公网地址")])
 @pytest.mark.parametrize("addresses", [["198.18.2.29"], ["10.0.0.5"], ["93.184.216.34", "127.0.0.1"]])
-def test_private_dns_answer_never_connects(fetch_tool, monkeypatch, http, language, description, addresses):
+def test_private_dns_answer_never_connects(fetch_tool, monkeypatch, http, addresses):
     monkeypatch.setattr(web_fetch, "_addresses", lambda *args: addresses)
-    result = fetch_tool(language=language)
+    result = fetch_tool()
     assert result.is_error and not http["requests"]
     message = result.as_text()
     assert all(address not in message for address in addresses)
-    assert description in message and "DNS" in message and "/fetch deepseek" in message
-    assert message == Translator(language)("tools.fetch.dns_nonpublic")
+    assert "non-public address" in message and "DNS" in message and "/fetch deepseek" in message
+    assert message == english("tools.fetch.dns_nonpublic")
 
 
 def test_redirect_to_hostname_with_private_dns_answer_stops_at_first_request(make_session, monkeypatch, http):

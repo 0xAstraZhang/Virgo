@@ -118,6 +118,18 @@ def test_native_fetch_started_disables_model_retry(make_session, monkeypatch):
     assert len(seen) == 1
 
 
+def test_fetch_status_uses_current_ui_language_and_native_errors_use_english(make_session):
+    session = make_session(settings={"fetch": {"maxUses": 1}})
+    model = Model("openai", "gpt-6-luna", "openai")
+    context(session, model)
+    session.set_language("zh-CN", persist=False)
+    session.prompt("/fetch")
+    assert "该托管网页工具不支持显式的 fetch.maxUses 配额" in session.ui.text
+    session.settings.set("fetch.mode", "native")
+    with pytest.raises(ValueError, match="An explicit fetch.maxUses budget"):
+        session.main.request_context([])
+
+
 def test_fetch_command_persists_without_chat_message(make_session):
     s = make_session(first_prompt="/fetch http")
     assert s.settings.get("fetch.mode") == "builtin"

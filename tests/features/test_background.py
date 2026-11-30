@@ -9,7 +9,6 @@ import pytest
 from virgo.agent.types import ToolContext
 from virgo.ai.providers import faux
 from virgo.harness import jobs as supervision
-from virgo.i18n import Translator
 
 from tests.support.harness import (
     RecordingUI,
@@ -112,28 +111,24 @@ def test_running_child_reports_only_this_runs_observed_tool_results(make_session
     session.wait_idle(timeout=5)
 
 
-@pytest.mark.parametrize("language,pending,immediate", [
-    ("en", "tool activity", "immediately"), ("zh-CN", "工具活动", "立即"),
-])
-def test_job_tool_specs_describe_live_output_and_optional_wait(make_session, language, pending, immediate):
-    session = make_session()
-    t = Translator(language)
-    shell = session.tool(selected(session).tool_name).spec(t)
-    agent = session.tool("agent").spec(t)
-    query = session.tool("job_output").spec(t)
+@pytest.mark.parametrize("language", ["en", "zh-CN"])
+def test_job_tool_specs_describe_live_output_and_optional_wait(make_session, language):
+    session = make_session(settings={"language": language})
+    specs = {tool.name: tool for tool in session.main.request_context([]).tools}
+    shell, agent, query = specs[selected(session).tool_name], specs["agent"], specs["job_output"]
     assert all(name in shell.description for name in ("background=true", "output_id", "timeout"))
-    assert all(name in agent.description for name in ("job_id", "agent_id", pending))
-    assert pending in query.description and immediate in query.description
+    assert all(name in agent.description for name in ("job_id", "agent_id", "tool activity"))
+    assert "tool activity" in query.description and "immediately" in query.description
     assert "600" in query.parameters["properties"]["wait"]["description"]
     assert query.parameters["required"] == ["id"]
-    child_shell = next(tool for tool in session.tools_for("subagent") if tool.name == shell.name).spec(t)
+    child_shell = next(tool for tool in session.tools_for("subagent") if tool.name == shell.name).spec()
     assert "background=true" not in child_shell.description
 
 
 def test_long_child_notification_allows_query_and_followup(make_session):
     release = threading.Event()
     answer = "FIRST\n" + "界" * 21000 + "\nEND"
-    session = make_session(persist=True)
+    session = make_session(persist=True, settings={"language": "zh-CN"})
 
     def respond(ctx):
         if "You are a Virgo sub-agent" in ctx.system:
@@ -149,6 +144,7 @@ def test_long_child_notification_allows_query_and_followup(make_session):
         release.set()
     session.wait_idle(timeout=5)
     note = next(m.text() for m in session.main.messages if getattr(m, "kind", None) == "notification")
+    assert "Background job job1" in note
     assert len(note.encode()) < 8 * 1024 and all(key in note for key in ("job1", "subagent-1", "job_output"))
     run_turn(session, "read the job", tool_reply("job_output", {"id": "job1"}), "done")
     result = tool_results(session)[-1]

@@ -18,6 +18,7 @@ from ..execution_policy import (
     parse_network,
 )
 from ..file_access import resolve_read_path, resolve_write_path
+from ..i18n import english
 from .origin_context import source_for
 from .resource_rules import ResourceRules, external_tool_target
 
@@ -171,7 +172,7 @@ class ResourceApprovals:
             dimension, target = "unmanaged_tool", target.rpartition(":")[0]
             if reason == "user_declined":
                 key = "external_declined"
-        message = self.session.t(f"features.permission.{key}")
+        message = english(f"features.permission.{key}")
         return self._denial(base, f"{detail} {message}" if detail else message, dimension, target, reason=reason)
 
     def _check(self, event, policy):
@@ -244,9 +245,8 @@ class ResourceApprovals:
         self._run_denials.setdefault(run_id, set()).update(resources)
 
     def _confirm_external(self, event, base, resources):
-        question = (f"External tool: {event.tool_name}\n"
-                    f"Arguments: {json.dumps(event.args, ensure_ascii=False)}\n"
-                    "This trusted extension runs outside the native sandbox and may modify host state.")
+        question = self.session.t("ui.approval.external", tool=event.tool_name,
+                                  arguments=json.dumps(event.args, ensure_ascii=False))
         return self._ask(event, base, resources, question, persistent=bool(external_tool_target(event)))
 
     def _admit(self, event, *, consume):
@@ -337,7 +337,7 @@ class ResourceApprovals:
                         value, context.cwd, access=access, workspace=base.workspace, for_process=for_process,
                     )
                     if base.policy.hard_denied(real):
-                        return self._denial(base, self.session.t("features.permission.protected_path", path=real),
+                        return self._denial(base, english("features.permission.protected_path", path=real),
                                             "protected_path", real, reason="protected_path")
                     requested.append((kind, str(real)))
             if parse_network(delta.get("network_allowed", False)):
@@ -374,12 +374,14 @@ class ResourceApprovals:
                 lines.append(self.session.t("features.permission.network_allowed"))
             else:
                 lines.append(json.dumps((kind, target), ensure_ascii=False))
-        operation = f"Operation: {display_tool}"
+        operation = display_tool
         if display_args:
             operation += " " + json.dumps(display_args, ensure_ascii=False)
-        lines.extend([operation, f"Reason: {reason}", f"Working directory: {cwd}"])
+        lines.extend([self.session.t("ui.approval.operation", operation=operation),
+                      self.session.t("ui.approval.reason", reason=reason),
+                      self.session.t("ui.approval.cwd", cwd=cwd)])
         if project != cwd:
-            lines.append(f"Project: {project}")
+            lines.append(self.session.t("ui.approval.project", project=project))
         return self._ask(context_or_event, base, missing, "\n".join(lines), audit_tool=display_tool)
 
     def _ask(self, context, base, missing, question, *, persistent=True, audit_tool=None):

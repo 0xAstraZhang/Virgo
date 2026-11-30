@@ -28,10 +28,14 @@ def test_grants_precede_details_with_distinct_project(broker_session, project, l
                "permissions": {"read_paths": [str(outside)], "write_paths": [args["path"]], "network_allowed": True}}
     ctx = ToolContext("request", cwd, threading.Event(), origin=session.main.origin)
     session.tool("request_permissions").execute(request, ctx)
+    operation = f"write {json.dumps(args, ensure_ascii=False)}"
+    if language == "zh-CN":
+        details = [f"操作：{operation}", "原因：Export results", f"工作目录：{cwd.resolve()}", f"项目：{project.resolve()}"]
+    else:
+        details = [f"Operation: {operation}", "Reason: Export results",
+                   f"Working directory: {cwd.resolve()}", f"Project: {project.resolve()}"]
     assert session.ui.questions[0].splitlines() == [
-        f"{read}{outside.resolve()}", f"{write}{(cwd / args['path']).resolve()}", network,
-        f"Operation: write {json.dumps(args, ensure_ascii=False)}", "Reason: Export results",
-        f"Working directory: {cwd.resolve()}", f"Project: {project.resolve()}",
+        f"{read}{outside.resolve()}", f"{write}{(cwd / args['path']).resolve()}", network, *details,
     ]
 
 
@@ -45,13 +49,14 @@ def test_unknown_grant_displays_its_kind_and_target(broker_session):
     assert "other_kind" in first and "other target" in first
 
 
-def test_external_tool_question_ends_with_host_scope(broker_session):
-    session = broker_session()
+@pytest.mark.parametrize("language,scope", [("en", "may modify host state."), ("zh-CN", "可能修改主机状态。")])
+def test_external_tool_question_ends_with_host_scope(broker_session, language, scope):
+    session = broker_session(settings={"language": language})
     session.register_tool(AgentTool("publish", "External write", {"type": "object"}, lambda *_: "done"),
                           roles=("main",), owner="test")
     run_turn(session, "Request external tool", tool_reply("publish", {}), "done", reset=True)
     question, = session.ui.questions
-    assert question.endswith("may modify host state.")
+    assert question.endswith(scope)
 
 
 @pytest.mark.parametrize("language,hint", [
@@ -82,5 +87,7 @@ def test_plain_single_operation_has_one_stdin_hint(broker_session, monkeypatch, 
     monkeypatch.setattr(broker, "read_value", lambda question, write: prompts.append(question) or "n")
     assert invoke(session, command).is_error
     prompt, = prompts
+    if language == "zh-CN":
+        ending = "允许执行这一次命令吗？" if command.startswith("git") else "可用 /permissions no-limit 永久切换。）"
     assert prompt.endswith(ending + " [y/N] ")
     assert prompt.lower().count("[y/n]") == 1

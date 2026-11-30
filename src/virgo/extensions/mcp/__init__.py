@@ -54,7 +54,7 @@ if TYPE_CHECKING:
 STARTUP_WAIT = 2.0
 
 
-def _content(result: types.CallToolResult, cwd: Path, name: str, *, t, execution_context, secrets) -> ToolResult:
+def _content(result: types.CallToolResult, cwd: Path, name: str, *, execution_context, secrets) -> ToolResult:
     converted = ToolResult([], is_error=bool(result.is_error))
     sensitive = diagnostics._secrets(secrets) if result.is_error else ()
 
@@ -71,7 +71,7 @@ def _content(result: types.CallToolResult, cwd: Path, name: str, *, t, execution
                 converted.is_error = True
         else:
             try:
-                text = budget(text, cwd, name, t=t, execution_context=execution_context)
+                text = budget(text, cwd, name, execution_context=execution_context)
             except Exception:
                 text = "The MCP tool already ran, but its oversized output could not be stored."
                 converted.is_error = True
@@ -125,7 +125,7 @@ def _agent_tool(api, connection: _Connection, spec, name: str) -> AgentTool:
             return ToolResult.error(message, details=details)
         runtime = api.runtime_for_context(ctx)
         converted = _content(
-            result, ctx.cwd, name, t=ctx.translator or api.translator,
+            result, ctx.cwd, name,
             execution_context=runtime.execution_context if runtime is not None else None,
             secrets=connection._secrets,
         )

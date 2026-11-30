@@ -58,7 +58,6 @@ class RuntimeHost(Protocol):
     cwd: Path
     model: Any
     settings: Any
-    translator: Any
     ui: Any
     bus: Any
     store: Any
@@ -88,7 +87,6 @@ class JobHost(Protocol):
     store: Any
     bus: Any
 
-    def t(self, key: str, /, **values: object) -> str: ...
     def register_cleanup(self, owner: str, callback: Callable[[], None]) -> None: ...
     def report_error(self, error: Any, *, phase: str, **kwargs: Any) -> dict: ...
     def runtime_for_store(self, store: Any) -> Any: ...

@@ -65,8 +65,9 @@ async def test_initial_viewport_identifies_requested_parent(broker_session, tmp_
         assert "".join(viewport.split()).startswith("".join(grant.split()))
         assert "read {}" not in viewport and "Project:" not in viewport
         assert picker.confirmation.question.splitlines() == [
-            grant, "Operation: read",
-            "Reason: Read outside_docs/note_deny.txt for the user.", f"Working directory: {workspace.resolve()}",
+            grant, session.t("ui.approval.operation", operation="read"),
+            session.t("ui.approval.reason", reason=request[1]["reason"]),
+            session.t("ui.approval.cwd", cwd=workspace.resolve()),
         ]
         assert rendered_rows(app, options.region) == RESOURCE_CHOICES[language]
 
@@ -105,8 +106,10 @@ async def test_paging_shows_full_details_and_keeps_choices_visible(broker_sessio
             await pilot.wait_for_scheduled_animations()
             assert question.scroll_offset.y > first
         visible = "".join("".join(seen[i] for i in range(len(seen))).split())
-        details = (f"Operation: {shell} {json.dumps(args, ensure_ascii=False)}"
-                   f"Reason: {reason}Working directory: {session.cwd.resolve()}")
+        operation = f"{shell} {json.dumps(args, ensure_ascii=False)}"
+        details = (session.t("ui.approval.operation", operation=operation)
+                   + session.t("ui.approval.reason", reason=reason)
+                   + session.t("ui.approval.cwd", cwd=session.cwd.resolve()))
         assert "".join(details.split()) in visible
         while question.scroll_offset.y:
             before = question.scroll_offset.y
@@ -136,6 +139,8 @@ async def test_single_operation_picker(broker_session, language, once, deny, sco
         assert question.max_scroll_y == 0 and not question.show_vertical_scrollbar
         assert scope in rendered_rows(app, picker.query_one("#approval-title").region)[0]
         assert rendered_rows(app, options.region) == [once, deny]
+        if language == "zh-CN":
+            ending = "允许执行这一次命令吗？" if command.startswith("git") else "可用 /permissions no-limit 永久切换。）"
         assert " ".join(rendered_rows(app, question.scrollable_content_region)).endswith(ending)
         assert "[y/n]" not in picker.confirmation.question.lower()
 

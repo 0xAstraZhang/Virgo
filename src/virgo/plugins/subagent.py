@@ -14,11 +14,12 @@ from ..diagnostics import safe_text
 from ..harness.extensions import ExtensionAPI
 from ..harness.subagents import SubagentBusyError, SubagentHandle, SubagentLookupError
 from ..harness.ui import effort_levels
+from ..i18n import english
 from ..tools.output import MAX_BYTES
 
 
-def _busy_result(error, t, agent_id):
-    text = t("features.agent.busy", id=agent_id)
+def _busy_result(error, agent_id):
+    text = english("features.agent.busy", id=agent_id)
     if error.job_id:
         text += f" [job_id: {error.job_id}]"
     return ToolResult.error(text)
@@ -34,7 +35,7 @@ def _failure_reason(message):
     return "…" + encoded[-317:].decode("utf-8", errors="ignore") if len(encoded) > 320 else excerpt
 
 
-def _failure_progress(t, messages, details):
+def _failure_progress(messages, details):
     """Project recent child work and diagnostic IDs into a bounded handoff for the parent."""
     results = [message for message in messages if isinstance(message, ToolResultMessage)]
     if details.get("cancelled"):
@@ -71,7 +72,7 @@ def _failure_progress(t, messages, details):
         details["related_errors"] = related
     details["child_progress"] = {"completed_calls": sum(not message.is_error for message in results),
                                  "recent_tools": recent, "side_effects": "unknown"}
-    return t("features.agent.progress", count=len(results)) + "\n".join(
+    return english("features.agent.progress", count=len(results)) + "\n".join(
         f"- {item['tool']} ({item['call_id']}): {item['outcome']}"
         + (f" — {item['path']}" if item.get("path") else "")
         + (f" — {item['reason']}" if item.get("reason") else "") for item in recent
@@ -83,13 +84,13 @@ class Subagents:
         self.api = api
 
     @staticmethod
-    def _acquire(registry, agent_id, *, t, **options):
+    def _acquire(registry, agent_id, **options):
         try:
             return registry.acquire(agent_id, **options)
         except SubagentLookupError:
-            return ToolResult.error(t("features.agent.unknown_id", id=agent_id))
+            return ToolResult.error(english("features.agent.unknown_id", id=agent_id))
         except SubagentBusyError as error:
-            return _busy_result(error, t, agent_id)
+            return _busy_result(error, agent_id)
 
     def run(
         self,
@@ -114,7 +115,7 @@ class Subagents:
         registry = api.subagent_store_for(owner)
         if handle is None:
             acquired = self._acquire(
-                registry, agent_id, t=api.t, description=description, cwd=cwd or parent.cwd,
+                registry, agent_id, description=description, cwd=cwd or parent.cwd,
                 parent_tool_call_id=parent_tool_call_id, job_id=job_id,
             )
             if isinstance(acquired, ToolResult):
@@ -202,36 +203,36 @@ class Subagents:
             details["related_errors"] = [cleanup_error]
 
         def failed(text: str) -> ToolResult:
-            text += _failure_progress(api.t, new_messages, details)
+            text += _failure_progress(new_messages, details)
             return ToolResult.error(f"{text}\n\n[agent_id: {name}]", details=details)
 
         try:
             if failure is not None or cleanup_error is not None:
-                return failed(api.t("features.agent.failed", error=details["error"]["message"]))
+                return failed(english("features.agent.failed", error=details["error"]["message"]))
             cancelled = (signal is not None and signal.is_set()) or (rt is not None and rt.agent.signal.is_set())
             stop_reason = last.stop_reason if last is not None else None
             if stop_reason == "aborted" or (cancelled and stop_reason not in ("error", "refusal")):
                 final_status = "aborted"
                 details.update(status="aborted", cancelled=True)
-                return failed(api.t("features.agent.aborted"))
+                return failed(english("features.agent.aborted"))
             if remaining <= 0 or (last is not None and last.stop_reason == "turn_limit"):
                 details["status"] = "turn_limit"
                 turns_left = max(0, total_limit - handle.assistant_turns())
                 details["remaining_turns"] = turns_left
                 if not turns_left:
-                    return failed(api.t("features.agent.total_turn_limit", turns=total_limit))
-                return failed(api.t("features.agent.turn_limit", turns=rt.agent.cfg.max_turns, remaining=turns_left))
+                    return failed(english("features.agent.total_turn_limit", turns=total_limit))
+                return failed(english("features.agent.turn_limit", turns=rt.agent.cfg.max_turns, remaining=turns_left))
             if last is None:
                 details["error"] = api.report_error(
-                    api.t("features.agent.no_answer"),
+                    english("features.agent.no_answer"),
                     phase="subagent.result",
                     store=owner,
                     context={"agent": name, "role": "subagent"},
                 )
-                return failed(api.t("features.agent.no_answer"))
+                return failed(english("features.agent.no_answer"))
             if last.stop_reason in ("error", "refusal"):
                 return failed(
-                    api.t(
+                    english(
                         "features.agent.failed",
                         error=safe_text(last.error_message or last.text() or last.stop_reason),
                     )
@@ -239,11 +240,11 @@ class Subagents:
             if last.stop_reason != "stop":
                 details["status"] = "incomplete"
                 reason = safe_text(last.error_message or last.text() or last.stop_reason)[:500]
-                return failed(api.t("features.agent.incomplete", reason=reason))
+                return failed(english("features.agent.incomplete", reason=reason))
             answer = rt.agent.last_text
             if not answer.strip():
                 details["status"] = "empty_answer"
-                return failed(api.t("features.agent.no_answer"))
+                return failed(english("features.agent.no_answer"))
             turns = sum(isinstance(m, AssistantMessage) for m in new_messages)
             final_status = "done"
             tag = f"[agent_id: {name}]"
@@ -275,7 +276,7 @@ def setup(api: ExtensionAPI) -> None:
         unknown = set(args) - allowed_keys
         if unknown:
             if unknown == {"background"} and not background_enabled:
-                return ToolResult.error(ctx.t("features.agent.background_disabled"))
+                return ToolResult.error(english("features.agent.background_disabled"))
             return ToolResult.error(f"Unexpected agent argument(s): {', '.join(sorted(unknown))}")
         runtime = api.runtime_for_context(ctx)
         if runtime is None and ctx.origin is None and ctx.agent == "main":
@@ -296,9 +297,9 @@ def setup(api: ExtensionAPI) -> None:
 
         if args.get("background"):
             if not background_enabled:
-                return ToolResult.error(ctx.t("features.agent.background_disabled"))
+                return ToolResult.error(english("features.agent.background_disabled"))
             registry = api.subagent_store_for(origin_parent.root)
-            acquired = subs._acquire(registry, agent_id, t=ctx.t, description=desc, cwd=ctx.cwd,
+            acquired = subs._acquire(registry, agent_id, description=desc, cwd=ctx.cwd,
                                      parent_tool_call_id=ctx.call_id)
             if isinstance(acquired, ToolResult):
                 return acquired
@@ -328,7 +329,7 @@ def setup(api: ExtensionAPI) -> None:
                 # Latch it before this tool returns and the parent can start a new run.
                 jobs.kill(job)
             return ToolResult.text(
-                ctx.t("features.agent.background", id=job.id, agent_id=handle.id, description=desc),
+                english("features.agent.background", id=job.id, agent_id=handle.id, description=desc),
                 details={
                     "agent": handle.id,
                     "agent_id": handle.id,
@@ -342,8 +343,6 @@ def setup(api: ExtensionAPI) -> None:
         return run(ctx.signal, agent_id=agent_id)
 
     def install_tools() -> None:
-        from ..i18n import Translator
-
         jobs = api.services.get("jobs")
         background_enabled = bool(jobs is not None and jobs.background_enabled)
         properties = {
@@ -354,17 +353,13 @@ def setup(api: ExtensionAPI) -> None:
         if background_enabled:
             properties["background"] = {"type": "boolean"}
 
-        def values(t):
-            return {"background": t("tools.agent.background") if background_enabled else ""}
-
-        english = Translator()
+        background = english("tools.agent.background") if background_enabled else ""
         tool = AgentTool.builtin(
             "agent", execute, properties,
             required=["description", "prompt"], additional_properties=False,
-            description=english("tools.agent.description", **values(english)),
+            description=english("tools.agent.description", background=background),
             side_effect="read",  # its own tool calls are permission-checked individually
             execution_scope="delegate",
-            i18n_values=values,
         )
         api.replace_tools("tool:agent", [(tool, ("main",))])
 

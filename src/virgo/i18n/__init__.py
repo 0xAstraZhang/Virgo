@@ -1,31 +1,19 @@
 """Session-scoped translations and the public language-pack registration API.
 
-Only human-readable text is translated. Command names, schema keys, enum values,
-stored events, user content and third-party responses remain unchanged.
+The session language controls interface text. Virgo-authored model instructions
+and tool feedback use the canonical English messages.
 """
 
 from __future__ import annotations
 
-import copy
 import importlib
 import re
 import threading
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import cache
 from string import Formatter
 from types import MappingProxyType
-from typing import Any, Protocol, TypeVar
-
-
-class _LocalizableTool(Protocol):
-    i18n_key: str
-    i18n_values: Any
-    label: str
-    description: str
-    parameters: dict
-
-
-_ToolT = TypeVar("_ToolT", bound=_LocalizableTool)
 
 DEFAULT_LANGUAGE = "en"
 _DOMAINS = ("core", "harness", "ui", "features", "tools")
@@ -87,6 +75,7 @@ def _register(pack: LanguagePack) -> None:
     _aliases.update({alias: pack.code for alias in aliases})
 
 
+@cache
 def _load_messages(locale: str) -> dict[str, str]:
     messages: dict[str, str] = {}
     for domain in _DOMAINS:
@@ -166,46 +155,6 @@ class Translator:
     text = __call__
 
 
-def localize_tool(tool: _ToolT, translator: Translator) -> _ToolT:
-    """Copy declared tool metadata, leaving shared tools and schema identifiers intact."""
-    source = getattr(tool, "_i18n_source", tool)
-    prefix = source.i18n_key
-    if not prefix:
-        return source
-    result = copy.copy(source)
-    result._i18n_source = source
-    english = Translator(DEFAULT_LANGUAGE)
-    values = source.i18n_values(translator) if callable(source.i18n_values) else source.i18n_values
-    default_values = source.i18n_values(english) if callable(source.i18n_values) else source.i18n_values
-    for field in ("label", "description"):
-        key = f"{prefix}.{field}"
-        current = getattr(source, field)
-        if translator.has(key) and (
-            not current or not english.has(key) or current == english(key, **default_values)
-        ):
-            setattr(result, field, translator(key, **values))
-
-    def schema(value, path):
-        if not isinstance(value, dict):
-            return copy.deepcopy(value)
-        out = {} if type(value) is dict else copy.deepcopy(value)
-        memo = {id(value): out}
-        for name, item in value.items():
-            if type(item) is str and name not in ("description", "title"):
-                out[name] = item  # Most schema fields are immutable identifiers.
-                continue
-            key = f"{path}.{name}"
-            if (name in ("description", "title") and isinstance(item, str) and translator.has(key)
-                    and (not english.has(key) or item == english(key))):
-                out[name] = translator(key)
-            elif name == "properties" and isinstance(item, dict):
-                out[name] = {k: schema(child, f"{key}.{k}") for k, child in item.items()}
-            elif name == "items":
-                out[name] = ([schema(child, f"{key}.{i}") for i, child in enumerate(item)]
-                             if isinstance(item, list) else schema(item, key))
-            else:
-                out[name] = copy.deepcopy(item, memo)
-        return out
-
-    result.parameters = schema(source.parameters, f"{prefix}.parameters")
-    return result
+def english(key: str, /, **values: object) -> str:
+    """Format Virgo-authored model text independently of the UI language."""
+    return _load_messages(DEFAULT_LANGUAGE)[key].format_map(values)

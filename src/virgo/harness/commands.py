@@ -15,7 +15,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from ..agent.types import AgentTool, ToolResult
-from ..i18n import Translator, available_languages
+from ..i18n import Translator, available_languages, english
 from .contracts import CommandHost
 from .preferences import configure_preference, effort_label
 from .ui import effort_levels
@@ -266,7 +266,7 @@ def register_builtins(session: CommandHost) -> None:
     def session_info(_args, ctx):
         runtime = session.runtime_for_context(ctx)
         if runtime is None or runtime.role != "main" or runtime.store is None:
-            return ToolResult.error(ctx.t("tools.session_info.unavailable"))
+            return ToolResult.error(english("tools.session_info.unavailable"))
         store = runtime.store
         location = {"session_id": store.id, "transcript_path": str(store.path) if store.path else None}
         return ToolResult.text(json.dumps(location, ensure_ascii=False))

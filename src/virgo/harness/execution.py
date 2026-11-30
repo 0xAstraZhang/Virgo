@@ -9,6 +9,7 @@ from threading import Event
 from ..agent import Block, ToolContext
 from ..execution import HostContext, SandboxExecutor
 from ..execution_policy import DEFAULT_MODES, HOST_MODE
+from ..i18n import english
 from ..tools.fs import EDIT, GLOB, GREP, PRESENT_FILE, READ, WRITE, make_file_tool
 from ..tools.output import make_read_output_tool
 from .high_risk import detect_high_risk_command
@@ -127,7 +128,7 @@ class ModeExecutionProvider(HostExecutionProvider):
             return None
 
         def deny(reason: str):
-            message = self.session.t(f"features.permission.high_risk_{reason}", risk=match.reason)
+            message = english(f"features.permission.high_risk_{reason}", risk=match.reason)
             boundary = base.describe()
             if base.provider != "host":
                 # The captured sandbox context describes mode defaults before grants.
@@ -156,11 +157,9 @@ class ModeExecutionProvider(HostExecutionProvider):
             revision = self.revision
         if not confirm:
             return None
-        question = (
-            f"High-risk command detected ({match.category}): {match.reason}\n"
-            f"Command: {command}\n"
-            f"Working directory: {Path(event.cwd).resolve()}\n"
-            "Approve executing this command once?"
+        question = self.session.t(
+            "ui.approval.high_risk", category=match.category, risk=match.reason,
+            command=command, cwd=Path(event.cwd).resolve(),
         )
         answer = caller(question, event.agent)
         with self.session.state_lock:
@@ -194,12 +193,8 @@ class ModeExecutionProvider(HostExecutionProvider):
             return None
         command = args.get("command", "") if isinstance(args, dict) else ""
         mode_name = self.mode_for(runtime).name
-        question = (
-            f"Native sandbox is unavailable: {error}\n"
-            f"Command: {command}\n"
-            f"Working directory: {Path(ctx.cwd).resolve()}\n"
-            f"Run this single command with No-Limit (Host) authority? "
-            f"(Session remains in {mode_name}; switch permanently with /permissions no-limit.)"
+        question = self.session.t(
+            "ui.approval.no_limit", error=error, command=command, cwd=Path(ctx.cwd).resolve(), mode=mode_name,
         )
         if self.session.ui.confirmation_handler(prefer_persistent=False)(question, ctx.agent) != "y":
             return None

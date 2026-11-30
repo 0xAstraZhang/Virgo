@@ -12,6 +12,7 @@ from virgo.agent import Agent, AgentTool, Block, Continue, ToolResult
 from virgo.ai.providers import faux
 from virgo.ai.types import AssistantMessage, ToolResultMessage, UserMessage
 from virgo.ai.validate import INVALID_ARGUMENTS
+from virgo.i18n import english
 
 from tests.support.agent import echo_tool, make_agent, run_agent
 
@@ -203,7 +204,7 @@ def test_length_stop_continues_with_a_prompt_for_the_visible_output(text, key):
     assert agent.last_text == text + "done"
     second = faux.CALLS["loop"][1]["messages"]
     assert second[-2]["stop_reason"] == "length"
-    assert second[-1]["kind"] == "continue" and second[-1]["content"] == agent.cfg.t(key)
+    assert second[-1]["kind"] == "continue" and second[-1]["content"] == english(key)
 
 
 def compact_before_continuations(agent):
@@ -287,7 +288,7 @@ def test_stalled_length_recovery_can_take_one_smaller_tool_step(recover):
     blank = faux.reply(thinking="private work", stop_reason="length")
 
     def respond(ctx):
-        if recover and ctx.messages[-1].text() == agent.cfg.t("core.agent.length_smaller_step"):
+        if recover and ctx.messages[-1].text() == english("core.agent.length_smaller_step"):
             return faux.reply(tools=[("echo", {"x": "checkpoint"})])
         return blank
 

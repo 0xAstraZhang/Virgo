@@ -81,6 +81,15 @@ def test_typed_answers(make_session, args, prompt, picks, typed, interactions, a
     assert ask_results(s)[0].text() == f"The user answered: {answer}"
 
 
+def test_chinese_picker_and_english_model_receipt_preserve_user_text(make_session):
+    ui = AskingUI(picks=[0])
+    args = {"question": "选择文件", "options": [{"label": "报告"}]}
+    make_session(("ask_user", args), "好", ui=ui, settings={"language": "zh-CN"}, first_prompt="继续")
+    assert ui.asks[0][1:3] == ("选择文件", ["A. 报告（推荐）", "B. 自行填写答案"])
+    receipt = calls()[-1]["messages"][-1]
+    assert receipt["content"][0]["text"] == "The user chose A: 报告"
+
+
 def test_fewer_options_move_the_custom_choice_up(make_session):
     ui = AskingUI(picks=[0])
     args = {"question": "Keep the old API?", "options": [{"label": "Yes"}]}
@@ -143,6 +152,7 @@ def test_runs_woken_by_notifications_time_out_without_an_answer(make_session):
     assert s.run_pending()
     picked, typed = ask_results(s)
     assert ui.asks[0][3] == 120 and ui.asks[1][3] == 120
+    assert "return answered=false" not in s.tool("ask_user").description
     assert "within 2 minutes" in picked.text()
     for result in (picked, typed):
         assert "did not answer" in result.text()

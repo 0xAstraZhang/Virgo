@@ -1,6 +1,17 @@
 """Terminal and command-line presentation messages."""
 
 MESSAGES = {
+    "ui.approval.operation": "Operation: {operation}",
+    "ui.approval.reason": "Reason: {reason}",
+    "ui.approval.cwd": "Working directory: {cwd}",
+    "ui.approval.project": "Project: {project}",
+    "ui.approval.external": "External tool: {tool}\nArguments: {arguments}\n"
+    "This trusted extension runs outside the native sandbox and may modify host state.",
+    "ui.approval.high_risk": "High-risk command detected ({category}): {risk}\nCommand: {command}\n"
+    "Working directory: {cwd}\nApprove executing this command once?",
+    "ui.approval.no_limit": "Native sandbox is unavailable: {error}\nCommand: {command}\n"
+    "Working directory: {cwd}\nRun this single command with No-Limit (Host) authority? "
+    "(Session remains in {mode}; switch permanently with /permissions no-limit.)",
     'ui.modes.read_paths': 'Read paths',
     'ui.modes.write_paths': 'Write paths',
     'ui.modes.network_allowed': 'Shell network',

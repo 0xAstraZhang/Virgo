@@ -14,7 +14,7 @@ Split outcomes where design choices or acceptance boundaries differ, not down to
 | **FR-A.2** | Return usable results to a noninteractive caller | **DP-A.2:** Print/text/JSON output adapters | Output uses the requested format; concurrent JSON records are complete and parseable |
 | **FR-A.3** | Route commands and ordinary user text to the intended operation | **DP-A.3:** Command parsing and session/runtime facade methods | Valid commands reach their handler; steering/follow-up text is not misclassified; invalid commands preserve the active session |
 | **FR-A.4** | Collect explicit decisions through an input adapter with declared capabilities | **DP-A.4:** Declared confirmation/input capabilities and adapter selection (`UI`) | With the same request and answer, supported adapters preserve the approval result; missing confirmation capability prevents interactive escalation |
-| **FR-A.5** | Present supported interface text in the selected language | **DP-A.5:** Session-scoped translator and locale resources | Tool/help/approval text uses the selected locale with matching placeholders; reply-language guidance still follows the user's request |
+| **FR-A.5** | Present supported interface text in the selected language | **DP-A.5:** Session-scoped translator and locale resources | Help and approval dialogs use the UI language. Virgo sends its own tool schemas, feedback, and reply-language guidance in English |
 | **FR-A.6** | Ask for a decision and distinguish an answer from refusal, timeout or cancellation | **DP-A.6:** `ask_user` options, interaction state and timeout policy | Answers preserve user intent; noninteractive operation reports no answer; cancelled or unattended questions do not fabricate a decision |
 
 ## B — Model interaction

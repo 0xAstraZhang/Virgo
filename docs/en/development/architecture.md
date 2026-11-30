@@ -18,7 +18,7 @@ Virgo organizes statically visible imports into package layers under `src/virgo/
 
 File grep and saved-output search share match context and bounded excerpts in `tools.output_text`. File permissions stay with the file tools. `tools.read_output` owns saved-record paging, byte ranges and continuation cursors. The runtime and fullscreen transcript share the persisted stream format in `harness.transcript_records`.
 
-Built-in tools with static descriptions use `AgentTool.builtin`. Their owning modules declare argument types, limits, required fields, and execution behavior. The English tools catalog supplies labels and descriptions, including nested property descriptions. A session translator uses the same keys when producing model-facing schemas.
+Built-in tools with static descriptions use `AgentTool.builtin`. Their owning modules declare argument types, limits, required fields, and execution behavior. The English tools catalog supplies labels and descriptions, including nested property descriptions. Each request receives a copy of the declared schema. Virgo writes its system instructions, recovery prompts, tool feedback, and job notifications in English. The session translator formats interface text, including the choices shown by `ask_user`.
 
 ### Dependency invariants
 

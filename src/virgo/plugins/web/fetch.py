@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from ...agent.types import ToolCallEvent
+from ...i18n import english
 from ...tools.web_fetch import FetchError, make_web_fetch
 from .access import WebAccess
 from .commands import register
@@ -30,9 +31,9 @@ class Fetch(WebAccess):
     def _prepare_client(self, context, model, backend=None):
         backend = backend or self.backend_for(model)
         if backend not in {"http", "deepseek"}:
-            raise ValueError(self.api.t("features.fetch.backend"))
+            raise ValueError(english("features.fetch.backend"))
         if not self.client_available(backend, model):
-            raise ValueError(self.api.t("features.fetch.key"))
+            raise ValueError(english("features.fetch.key"))
 
     def _redirect(self, url, ctx):
         ev = ToolCallEvent(

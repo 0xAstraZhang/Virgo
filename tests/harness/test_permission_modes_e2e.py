@@ -5,6 +5,7 @@ import pytest
 
 from virgo.ai.providers import faux
 from virgo.cli.console import ConsoleBroker, TerminalUI
+from virgo.i18n import english
 
 from tests.support.execution import child_runtime, profile_session
 from tests.support.harness import RecordingUI, calls, run_turn, tool_results
@@ -403,28 +404,13 @@ def test_execution_scope_validation_and_sandbox_layering():
                     assert "harness" not in alias.name, f"Reverse harness import in {path.name}: {alias.name}"
 
 
-def test_builtin_tool_localization_covers_read_output_and_request_permissions(broker_session):
-    from virgo.i18n import Translator
-
-    session = broker_session(preset="read-only")
-    zh = Translator("zh-CN")
-    en = Translator("en")
-
-    read_output = session.tool("read_output")
-    req_perm = session.tool("request_permissions")
-    assert read_output is not None and req_perm is not None
-    assert read_output.spec(zh).description != read_output.spec(en).description
-    assert "output_id" in read_output.spec(zh).description
-    assert req_perm.spec(zh).description != req_perm.spec(en).description
-    assert "权限" in req_perm.spec(zh).description
-    shell = session.services["shell"].current
-    assert shell is not None
-    shell_tool = session.tool(shell.tool_name)
-    assert shell_tool is not None
-    assert "read_output" in shell_tool.spec(en).description
-    assert "read_output" in shell_tool.spec(zh).description
-    assert "sed -n" not in en("tools.fs.long_line", line=1, max_kb=50, path="a.txt")
-    assert "sed -n" not in zh("tools.fs.long_line", line=1, max_kb=50, path="a.txt")
+def test_output_and_permission_guidance_in_chinese_ui(broker_session):
+    session = broker_session(preset="read-only", settings={"language": "zh-CN"})
+    specs = {tool.name: tool for tool in session.main.request_context([]).tools}
+    assert "output_id" in specs["read_output"].description
+    assert "network access" in specs["request_permissions"].description
+    assert "read_output" in specs[session.services["shell"].current.tool_name].description
+    assert "sed -n" not in english("tools.fs.long_line", line=1, max_kb=50, path="a.txt")
 
 
 def test_status_shows_session_and_granted_write_path(broker_session, tmp_path):

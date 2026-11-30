@@ -114,6 +114,7 @@ MESSAGES = {
     "features.skills.empty": "No skills found. Add <dir>/SKILL.md under ~/.virgo/skills or .virgo/skills.",
     "features.skills.none": "none",
     "features.skills.unknown": "Unknown skill {name!r}. Available: {available}",
+    "features.web.fallback": "[native {capability} unavailable for {model}; using builtin web_{capability}]",
     "features.web.client_disabled": "Web {operation} is provided by the selected native tool; client execution "
     "is disabled.",
     "features.web.combined": "combined capability disabled or explicitly assigned to a client backend",

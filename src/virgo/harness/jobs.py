@@ -24,6 +24,7 @@ from pathlib import Path
 from ..agent.types import AgentEvent, ToolResult
 from ..diagnostics import capture_error, error_summary, safe_text
 from ..execution import ExecutionCancelled, ExecutionFailed, ExecutionUnavailable, cleanup_process
+from ..i18n import english
 from ..tools.bash import kill_tree, spawn, wait_for_command
 from ..tools.output import open_output, read_output, save_output
 from ..tools.shell import Shell, sandbox_failure_details
@@ -293,7 +294,7 @@ class JobManager:
     ) -> Job:
         shell = shell or (self._default_shell() if self._default_shell is not None else None)
         if shell is None:
-            raise ValueError(self.session.t("features.jobs.no_shell"))
+            raise ValueError(english("features.jobs.no_shell"))
         with self.session.state_lock:
             owner = store if store is not None else self.current_store()
             runtime = self.session.runtime_for_store(owner)
@@ -339,7 +340,7 @@ class JobManager:
                 details = self._report(job, error, phase="background.watch",
                                        kind="fatal" if isinstance(error, ExecutionFailed) else None,
                                        code="EXECUTION_FAILED" if isinstance(error, ExecutionFailed) else None)
-                job.result = error_summary(details, t=self.session.t)
+                job.result = error_summary(details)
             finally:
                 # A cancellation request is not proof of process termination.
                 # Failed native teardown must remain a failed job.
@@ -360,7 +361,7 @@ class JobManager:
                             sample = read_output(job.log, max_bytes=4800, execution_context=job.execution_context).text
                         except Exception:
                             sample = ""
-                        hint = sandbox_failure_details(job.label, sample, job.boundary, t=self.session.t)
+                        hint = sandbox_failure_details(job.label, sample, job.boundary)
                         if hint is not None:
                             job.boundary["hint"] = hint.to_dict()
                     if timed_out or job.exit_code:
@@ -430,7 +431,7 @@ class JobManager:
                         self._report(job, related, phase="background.callable")
             except Exception as e:  # noqa: BLE001
                 details = self._report(job, e, phase="background.callable")
-                job.result = error_summary(details, t=self.session.t)
+                job.result = error_summary(details)
                 status = "killed" if job.signal.is_set() else "failed"
             finally:
                 # Callable/child execution has ended. Release outside the jobs
@@ -498,7 +499,7 @@ class JobManager:
                 if job.status != "killed":
                     job.status = "failed"
                 details = self._report(job, error, phase="background.output")
-                out = job.result or error_summary(details, t=self.session.t)
+                out = job.result or error_summary(details)
                 total, unit = len(out), "chars"
             truncated = total > _NOTIFICATION_PREVIEW_CHARS
             if job.kind == "agent":
@@ -507,28 +508,28 @@ class JobManager:
             else:
                 output = out[-_NOTIFICATION_PREVIEW_CHARS:]
             code = (
-                self.session.t("features.jobs.exit_code", code=job.exit_code)
+                english("features.jobs.exit_code", code=job.exit_code)
                 if job.exit_code is not None
                 else ""
             )
-            text = self.session.t(
+            text = english(
                 "features.jobs.notification",
                 id=job.id,
-                kind=self.session.t("features.jobs.kind." + job.kind),
+                kind=english("features.jobs.kind." + job.kind),
                 label=job.label[:80],
-                status=self.session.t("features.jobs.state." + job.status),
+                status=english("features.jobs.state." + job.status),
                 code=code,
                 elapsed=job.elapsed(),
-                heading=self.session.t(
+                heading=english(
                     "features.jobs.result" if job.kind == "agent" else "features.jobs.last_output"
                 ),
-                output=output or self.session.t("tools.output.empty"),
+                output=output or english("tools.output.empty"),
             )
             if truncated:
-                text += self.session.t(
+                text += english(
                     "features.jobs.more",
                     total=total,
-                    unit=self.session.t("features.jobs.unit." + unit),
+                    unit=english("features.jobs.unit." + unit),
                     id=job.id,
                 )
                 if job.log is not None:
@@ -537,7 +538,7 @@ class JobManager:
             if isinstance(hint, dict) and isinstance(hint.get("message"), str) and hint["message"]:
                 text += "\n" + hint["message"]
             if job.error_details is not None:
-                text += "\n" + error_summary(job.error_details, t=self.session.t)
+                text += "\n" + error_summary(job.error_details)
             evidence = ([job.error_details] if job.error_details is not None else []) + job.related_errors
             # Retain evidence before delivery, so a broken UI/notification path
             # cannot prevent the original lead from querying it on its next run.

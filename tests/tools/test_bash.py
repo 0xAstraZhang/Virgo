@@ -13,7 +13,7 @@ import pytest
 
 from virgo.agent.types import ToolContext
 from virgo.execution import HostContext
-from virgo.i18n import Translator
+from virgo.i18n import english
 from virgo.tools.output import MAX_LINES, CommandOutput
 from virgo.tools.shell import (
     Shell,
@@ -28,15 +28,11 @@ from tests.support.http import FixtureHandler, serve
 
 
 @pytest.mark.parametrize("kind", ["bash", "zsh", "powershell"])
-@pytest.mark.parametrize(("language", "guidance"), [
-    ("en", ("pipelines", "scripts", "fresh non-interactive process", "output_id", "read_output")),
-    ("zh_CN", ("管道", "脚本", "新的非交互进程", "output_id", "read_output")),
-])
-def test_shell_description_exposes_capabilities_and_result_boundary(kind, language, guidance):
+def test_shell_description_exposes_capabilities_and_result_boundary(kind):
     tool = make_shell_tool(Shell(kind, kind, ""))
-    description = tool.spec(Translator(language)).description
-    if language == "en":
-        assert tool.description == description
+    description = tool.spec().description
+    assert tool.description == description
+    guidance = ("pipelines", "scripts", "fresh non-interactive process", "output_id", "read_output")
     for phrase in guidance:
         assert phrase in description
 
@@ -251,7 +247,7 @@ def test_shell_result_preserves_native_denial(project, monkeypatch, workspace_bo
     assert result.is_error
     assert result.details["exit_code"] == 1
     assert result.details["boundary"] == workspace_boundary
-    assert result.as_text() == Translator()("tools.output.exit", text=_NATIVE_DENIAL_OUTPUT, code=1)
+    assert result.as_text() == english("tools.output.exit", text=_NATIVE_DENIAL_OUTPUT, code=1)
 
 
 @pytest.mark.parametrize(("command", "diagnostic"), [
@@ -355,7 +351,7 @@ def test_sandbox_hint_requires_write_evidence(command, diagnostic, workspace_bou
     (shlex.join(["python", "-c", "import os; os.makedirs('/etc/build')"]), "PermissionError: [Errno 13] EACCES: '/etc/build'", "write"),
 ])
 def test_sandbox_hint_uses_failed_write_destination(command, diagnostic, hint, workspace_boundary):
-    assert sandbox_failure_hint(command, diagnostic, workspace_boundary, t=str) == f"tools.output.sandbox_{hint}_hint"
+    assert sandbox_failure_hint(command, diagnostic, workspace_boundary) == english(f"tools.output.sandbox_{hint}_hint")
 
 
 @pytest.mark.parametrize("command", [
@@ -371,7 +367,7 @@ def test_sandbox_hint_uses_failed_write_destination(command, diagnostic, hint, w
 ])
 def test_windows_sandbox_hint_for_file_mutation(command, workspace_boundary):
     boundary = {**workspace_boundary, "backend": "windows-appcontainer"}
-    assert sandbox_failure_hint(command, "Access is denied.", boundary, t=str) == "tools.output.sandbox_windows_write_hint"
+    assert sandbox_failure_hint(command, "Access is denied.", boundary) == english("tools.output.sandbox_windows_write_hint")
 
 
 @pytest.mark.parametrize(("command", "diagnostic", "write"), [
@@ -395,8 +391,8 @@ def test_windows_sandbox_hint_for_file_mutation(command, workspace_boundary):
 ])
 def test_windows_sandbox_hint_for_resolved_path(command, diagnostic, write, workspace_boundary):
     boundary = {**workspace_boundary, "backend": "windows-appcontainer"}
-    expected = "tools.output.sandbox_windows_write_hint" if write else None
-    assert sandbox_failure_hint(command, diagnostic, boundary, t=str) == expected
+    expected = english("tools.output.sandbox_windows_write_hint") if write else None
+    assert sandbox_failure_hint(command, diagnostic, boundary) == expected
 
 
 _PATHLIB_OPEN_312 = ('  File "/usr/lib/python3.12/pathlib.py", line 1013, in open\n'
@@ -420,8 +416,8 @@ def denied_traceback(*frames):
 @pytest.mark.parametrize("underline", ["", "    ^^^^\n"], ids=["plain", "short-marker"])
 def test_python_traceback_uses_failing_statement(statement, write, underline, workspace_boundary):
     diagnostic = denied_traceback('  File "script.py", line 2, in <module>', f"    {statement}", *underline.splitlines())
-    expected = "tools.output.sandbox_tmp_hint" if write else None
-    assert sandbox_failure_hint("python script.py", diagnostic, workspace_boundary, t=str) == expected
+    expected = english("tools.output.sandbox_tmp_hint") if write else None
+    assert sandbox_failure_hint("python script.py", diagnostic, workspace_boundary) == expected
 
 
 @pytest.mark.parametrize("underline", ["", "    ~~~~^^^^^^\n"], ids=["plain", "caret"])
@@ -445,7 +441,7 @@ def test_python312_pathlib_write_text_traceback(workspace_boundary):
            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 PermissionError: [Errno 13] Permission denied: '/root/virgo-review-probe'"""
     command = shlex.join(["python3", "-c", source])
-    assert sandbox_failure_hint(command, diagnostic, workspace_boundary, t=str) == "tools.output.sandbox_write_hint"
+    assert sandbox_failure_hint(command, diagnostic, workspace_boundary) == english("tools.output.sandbox_write_hint")
 
 
 @pytest.mark.parametrize(("caller", "writer_frame", "mode"), [
@@ -456,8 +452,8 @@ PermissionError: [Errno 13] Permission denied: '/root/virgo-review-probe'"""
 def test_python_script_write_through_open(caller, writer_frame, mode, workspace_boundary):
     diagnostic = denied_traceback('  File "script.py", line 2, in <module>', f"    {caller}",
                                   f"  File {writer_frame}", f"    with self.open(mode='{mode}') as f:", _PATHLIB_OPEN_313)
-    hint = sandbox_failure_hint("python script.py", diagnostic, workspace_boundary, t=str)
-    assert hint == "tools.output.sandbox_tmp_hint"
+    hint = sandbox_failure_hint("python script.py", diagnostic, workspace_boundary)
+    assert hint == english("tools.output.sandbox_tmp_hint")
 
 
 @pytest.mark.parametrize(("method", "read_frame"), [
@@ -483,9 +479,9 @@ def test_pathlib_read_denial_after_same_path_write(method, read_frame, separator
 @pytest.mark.parametrize("prefix", ["", "cd /workspace && "])
 def test_python312_inline_frame_without_source(source, lineno, write, prefix, workspace_boundary):
     diagnostic = denied_traceback(f'  File "<string>", line {lineno}, in <module>', _PATHLIB_OPEN_312)
-    expected = "tools.output.sandbox_tmp_hint" if write else None
+    expected = english("tools.output.sandbox_tmp_hint") if write else None
     command = prefix + shlex.join(["python3", "-c", "from pathlib import Path; " + source])
-    assert sandbox_failure_hint(command, diagnostic, workspace_boundary, t=str) == expected
+    assert sandbox_failure_hint(command, diagnostic, workspace_boundary) == expected
 
 
 @pytest.mark.parametrize(("earlier", "failing", "write"), [
@@ -496,8 +492,8 @@ def test_python_traceback_highlights_failing_call(earlier, failing, write, works
     caret = "    " + " " * (len(earlier) + 2) + "^" * len(failing)
     diagnostic = denied_traceback('  File "script.py", line 2, in <module>', f"    {earlier}; {failing}", caret,
                                   _PATHLIB_OPEN_313)
-    expected = "tools.output.sandbox_tmp_hint" if write else None
-    assert sandbox_failure_hint("python script.py", diagnostic, workspace_boundary, t=str) == expected
+    expected = english("tools.output.sandbox_tmp_hint") if write else None
+    assert sandbox_failure_hint("python script.py", diagnostic, workspace_boundary) == expected
 
 
 @pytest.mark.parametrize(("statement", "write"), [
@@ -509,8 +505,8 @@ def test_python_traceback_command_fallback(statement, write, workspace_boundary)
     source = "from pathlib import Path; from script import save; Path('/tmp/out').write_text('ok'); save()"
     command = shlex.join(["python3", "-c", source])
     diagnostic = denied_traceback('  File "script.py", line 2, in save', f"    {statement}")
-    expected = "tools.output.sandbox_tmp_hint" if write else None
-    assert sandbox_failure_hint(command, diagnostic, workspace_boundary, t=str) == expected
+    expected = english("tools.output.sandbox_tmp_hint") if write else None
+    assert sandbox_failure_hint(command, diagnostic, workspace_boundary) == expected
 
 
 @pytest.mark.parametrize("expression", [
@@ -521,7 +517,7 @@ def test_python_traceback_command_fallback(statement, write, workspace_boundary)
 def test_python_mutation_permission_errors(expression, workspace_boundary):
     command = shlex.join(["python", "-c", "import io; from pathlib import Path; " + expression])
     diagnostic = "PermissionError: [Errno 13] Permission denied: '/tmp/out'"
-    assert sandbox_failure_hint(command, diagnostic, workspace_boundary, t=str) == "tools.output.sandbox_tmp_hint"
+    assert sandbox_failure_hint(command, diagnostic, workspace_boundary) == english("tools.output.sandbox_tmp_hint")
 
 
 @pytest.mark.parametrize(("code", "status"), [(0, "ok"), (1, "timeout"), (None, "aborted")])

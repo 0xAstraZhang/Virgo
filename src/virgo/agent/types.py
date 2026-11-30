@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -10,7 +11,6 @@ from typing import Any
 
 from ..ai.stream import EventStream, StreamEvent
 from ..ai.types import ImageContent, TextContent, ToolCall, ToolResultMessage, ToolSpec
-from ..i18n import Translator, localize_tool
 from ..i18n.locales.en.tools import MESSAGES as ENGLISH_TOOL_TEXT
 
 
@@ -42,11 +42,7 @@ class ToolContext:
     agent: str = "main"
     on_update: Callable[[str], None] | None = None
     origin: Any = None  # Bound task/runtime source, never the currently selected chat.
-    translator: Translator | None = field(default=None, kw_only=True)
     dispatch_event: ToolCallEvent | None = field(default=None, kw_only=True, repr=False, compare=False)
-
-    def t(self, key: str, /, **values: object) -> str:
-        return (self.translator or Translator())(key, **values)
 
 
 EXECUTION_SCOPES = frozenset({"file", "process", "web", "broker", "delegate", "external"})
@@ -63,8 +59,6 @@ class AgentTool:
     execution_scope: str = field(default="external", kw_only=True)  # trusted adapter contract, never inferred from command text
     sequential: bool = False  # force the whole batch to run sequentially
     prepare_arguments: Callable[[dict], dict] | None = None
-    i18n_key: str = field(default="", kw_only=True)
-    i18n_values: dict | Callable[[Translator], dict] | None = field(default=None, kw_only=True)
     config_fingerprint: str | None = field(default=None, kw_only=True)
 
     # Structural match order predates the keyword-only execution scope.
@@ -76,8 +70,6 @@ class AgentTool:
             raise ValueError("AgentTool.side_effect must be 'read' or 'write'")
         if self.execution_scope not in EXECUTION_SCOPES:
             raise ValueError(f"AgentTool.execution_scope must be one of {sorted(EXECUTION_SCOPES)}")
-        if self.i18n_values is None:
-            self.i18n_values = {}
 
     @classmethod
     def builtin(
@@ -105,15 +97,15 @@ class AgentTool:
             params["additionalProperties"] = additional_properties
         options.setdefault("description", ENGLISH_TOOL_TEXT[f"{prefix}.description"])
         options.setdefault("label", ENGLISH_TOOL_TEXT[f"{prefix}.label"])
-        return cls(name=name, parameters=params, execute=execute, i18n_key=prefix, **options)
+        return cls(name=name, parameters=params, execute=execute, **options)
 
     @property
     def read_only(self) -> bool:
         return self.side_effect == "read"
 
-    def spec(self, translator: Translator | None = None) -> ToolSpec:
-        tool = localize_tool(self, translator) if translator is not None else self
-        return ToolSpec(tool.name, tool.description, tool.parameters)
+    def spec(self) -> ToolSpec:
+        """Give request preparers their own copy of the declared schema."""
+        return ToolSpec(self.name, self.description, copy.deepcopy(self.parameters))
 
 
 @dataclass
@@ -181,10 +173,6 @@ class AgentConfig:
     project_tool_result: Callable[[ToolCall, ToolResult], list] | None = None
     # Optional upper-layer classifier mapping a returned error ToolResult to a diagnostic kind ("fatal" | "blocked" | None).
     classify_tool_error: Callable[[ToolResult, str | None], str | None] | None = None
-    translator: Translator | None = field(default=None, kw_only=True)
-
-    def t(self, key: str, /, **values: object) -> str:
-        return (self.translator or Translator())(key, **values)
 
 
 def image_result(data: str, mime: str, note: str = "") -> ToolResult:

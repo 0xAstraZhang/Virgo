@@ -21,6 +21,7 @@ from ..harness.diagnostic_view import (
 )
 from ..harness.extensions import ExtensionAPI
 from ..harness.jobs import Job, JobManager
+from ..i18n import english
 from ..tools.output import bound, display_output, read_output
 
 JOB_OUTPUT_PREVIEW_BYTES = 8 * 1024
@@ -76,11 +77,11 @@ def setup(api: ExtensionAPI) -> None:
             job
             if job
             else ToolResult.error(
-                api.t(
+                english(
                     "features.jobs.missing",
                     id=args["id"],
                     known=", ".join(j.id for j in jobs.jobs.values() if j.accounting_store is ctx.origin.root)
-                    or api.t("features.jobs.none"),
+                    or english("features.jobs.none"),
                 )
             )
         )
@@ -99,24 +100,24 @@ def setup(api: ExtensionAPI) -> None:
             job.done.wait(min(remaining, 0.2))
         status = job.status
         label = job.label if len(job.label) <= 300 else job.label[:300] + "…"
-        head = f"{job.id} [{ctx.t('features.jobs.state.' + status)}] {ctx.t('features.jobs.kind.' + job.kind)}: {label} ({job.elapsed()})"
+        head = f"{job.id} [{english('features.jobs.state.' + status)}] {english('features.jobs.kind.' + job.kind)}: {label} ({job.elapsed()})"
         details = {"job_id": job.id, "status": status, "exit_code": job.exit_code}
         if job.kind == "agent" and status == "running":
             activity = job.child_activity
-            summary = ctx.t("features.jobs.child_pending", count=activity.returned)
+            summary = english("features.jobs.child_pending", count=activity.returned)
             details.update(tool_results_returned=activity.returned, output_id=None, output_bytes=None, truncated=False)
             if activity.tool:
-                summary += " " + ctx.t("features.jobs.last_tool", tool=activity.tool,
-                                       event=ctx.t("features.jobs.tool_" + activity.event))
+                summary += " " + english("features.jobs.last_tool", tool=activity.tool,
+                                       event=english("features.jobs.tool_" + activity.event))
                 details.update(last_tool=activity.tool, last_tool_event=activity.event)
             return ToolResult.text(head + "\n" + summary, details)
         if job.exit_code is not None:
-            head += ctx.t("features.jobs.exit_code", code=job.exit_code)
+            head += english("features.jobs.exit_code", code=job.exit_code)
         if job.boundary is not None:
             details["boundary"] = job.boundary
         if job.error_details is not None:
             details.update(error=job.error_details, related_errors=job.related_errors)
-            head += "\n" + error_summary(job.error_details, t=api.t)
+            head += "\n" + error_summary(job.error_details)
         query_tool = runtime.diagnostic_query_tool_name() if runtime is not None else None
         capsules = _failed_job_capsules(
             job, details, query_tool=query_tool, budget=MAX_DIAGNOSTIC_BYTES * 2,
@@ -132,7 +133,7 @@ def setup(api: ExtensionAPI) -> None:
                     "target": error.target, "payload_started": False, "side_effects": "none",
                 }})
             if not captured.truncated:
-                head += "\n" + ctx.t("features.jobs.captured", count=captured.total_bytes, output_id=str(job.log))
+                head += "\n" + english("features.jobs.captured", count=captured.total_bytes, output_id=str(job.log))
         full_head = f"{head}\n{capsule_text}" if capsule_text else head
         heading = full_head.encode("utf-8")
         # A long diagnostic can use any space left after the output ID and tail are rendered.
@@ -146,10 +147,10 @@ def setup(api: ExtensionAPI) -> None:
         elif not captured.truncated and len(captured.text.encode("utf-8")) > body_bytes:
             captured = replace(captured, truncated=True)
         if (job.log is None or job.kind == "agent") and not captured.truncated:
-            displayed = captured.text or ctx.t("features.jobs.no_output")
+            displayed = captured.text or english("features.jobs.no_output")
         else:
             displayed = display_output(
-                captured, max_bytes=JOB_OUTPUT_PREVIEW_BYTES, reserved_bytes=reserved_bytes, t=ctx.t,
+                captured, max_bytes=JOB_OUTPUT_PREVIEW_BYTES, reserved_bytes=reserved_bytes,
             )
         heading_limit = JOB_OUTPUT_PREVIEW_BYTES - len(displayed.encode("utf-8")) - 1
         heading_cut = len(heading) > heading_limit
@@ -188,9 +189,9 @@ def setup(api: ExtensionAPI) -> None:
             return job
         jobs.kill(job)
         if job.status != "running":
-            return ToolResult.text(ctx.t("features.jobs.terminal", id=job.id,
-                                         state=ctx.t("features.jobs.state." + job.status)))
-        return ToolResult.text(ctx.t("features.jobs.stopping", id=job.id))
+            return ToolResult.text(english("features.jobs.terminal", id=job.id,
+                                         state=english("features.jobs.state." + job.status)))
+        return ToolResult.text(english("features.jobs.stopping", id=job.id))
 
     api.register_tool(AgentTool.builtin(
         "job_output", output, {"id": {"type": "string"}, "wait": {"type": "number"}},

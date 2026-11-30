@@ -7,6 +7,7 @@ import json
 import os
 
 from ...ai.web import deepseek_endpoint, endpoint, offers_for
+from ...i18n import english
 from .service import web_service
 
 
@@ -59,7 +60,7 @@ class WebAccess:
     def _runtime(self, ctx):
         runtime = self.api.runtime_for_context(ctx)
         if runtime is None:
-            raise ValueError(self.api.t("features.web.context", operation=self.operation))
+            raise ValueError(english("features.web.context", operation=self.operation))
         return runtime
 
     def consume(self, ctx):
@@ -118,18 +119,18 @@ class WebAccess:
             if state.backend_config.get(self.operation) == self.config and self.operation in state.backends:
                 backend = state.backends[self.operation]
                 if backend is None:
-                    raise ValueError(self.api.t("features.web.client_disabled", operation=self.operation))
+                    raise ValueError(english("features.web.client_disabled", operation=self.operation))
                 return backend
         return self.backend_for(model)
 
     def backend_for(self, model) -> str:
         if self.mode == "off":
-            raise ValueError(self.api.t('features.web.disabled', operation=self.operation))
+            raise ValueError(english('features.web.disabled', operation=self.operation))
         if self.mode != "builtin" and model.options.get("native" + self.operation.title()) is not False:
             for offer in offers_for(model):
                 if (offer.native and not offer.hosted and offer.capabilities == {self.operation}
                         and self.client_available(offer.backend, model)):
                     return offer.backend
         if self.mode == "native":
-            raise ValueError(self.api.t('features.web.native_client', operation=self.operation))
+            raise ValueError(english('features.web.native_client', operation=self.operation))
         return self.config.get("backend", self.default_backend)

@@ -26,7 +26,6 @@ from virgo.diagnostics import safe_text
 from virgo.execution import HostContext
 from virgo.extensions import mcp as mcp_ext
 from virgo.extensions.mcp import transport
-from virgo.i18n import Translator
 from virgo.output_store import OutputPipe
 from virgo.tools.output import MAX_BYTES, MAX_LINES
 
@@ -114,13 +113,14 @@ def test_mcp_each_large_block_uses_originating_subagent_store(report_session):
         resource = "資" * (MAX_BYTES // 3 + 1)
         set_report(session, {"type": "text", "text": lines},
                    {"type": "resource", "resource": {"uri": "file:///report", "text": resource}})
-        caller = context(child, translator=Translator("zh-CN"))
+        session.set_language("zh-CN", persist=False)
+        caller = context(child)
         result = session.tool(REPORT).execute({}, caller)
         assert not result.is_error
         store = child.execution_context.outputs
         identifiers = []
         for block, original in zip(result.content, (lines, resource), strict=True):
-            assert "输出已截断" in block.text
+            assert "Output truncated" in block.text
             identifier = output_id(block.text)
             identifiers.append(identifier)
             assert store.read(store.lookup(identifier), limit=len(original.encode()))[0] == original.encode()

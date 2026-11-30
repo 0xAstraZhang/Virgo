@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from ..agent import AgentTool, ToolContext, ToolResult
 from ..ai.types import TextContent
 from ..execution import FileAccessDenied
+from ..i18n import english
 from ..output_store import OutputRecord, OutputStore, leading_utf8_continuations
 from .output_text import (
     DEFAULT_OUTPUT_MATCHES,
@@ -103,17 +104,17 @@ class _SavedOutput:
     byte_limit: int
 
     def long_line_error(self, number):
-        return ToolResult.error(self.ctx.t("tools.read_output.long_line", line=number, limit=_limit_label(self.byte_limit)))
+        return ToolResult.error(english("tools.read_output.long_line", line=number, limit=_limit_label(self.byte_limit)))
 
     def search(self, pattern, *, fixed_strings, ignore_case, context_lines, max_matches, start_line):
         try:
             rx = compile_search(pattern, fixed_strings=fixed_strings, ignore_case=ignore_case)
         except re.error as error:
-            return ToolResult.error(self.ctx.t("tools.fs.regex", error=error))
+            return ToolResult.error(english("tools.fs.regex", error=error))
 
         footer_reserve = len(
             _encode(
-                self.ctx.t("tools.read_output.search_more", count=max_matches, line=999_999_999, next_line=1_000_000_000)
+                english("tools.read_output.search_more", count=max_matches, line=999_999_999, next_line=1_000_000_000)
             )
         ) + 2
         body_budget = self.byte_limit - footer_reserve if self.byte_limit > footer_reserve else self.byte_limit
@@ -149,7 +150,7 @@ class _SavedOutput:
                     raise _ScanCancelled
                 if line is None:
                     more = lineno + 1 if end < total_bytes else None
-                    notice = self.ctx.t("tools.read_output.search_gap", line=lineno, start=start, end=end)
+                    notice = english("tools.read_output.search_gap", line=lineno, start=start, end=end)
                     if more is not None:
                         notice += f" line_offset={more}"
                     if out and out_bytes + 1 + len(_encode(notice)) > self.byte_limit:
@@ -176,9 +177,9 @@ class _SavedOutput:
                     matches += 1
 
         if next_line is not None and gap is None:
-            out.append(self.ctx.t("tools.read_output.search_more", count=matches, line=next_line - 1, next_line=next_line))
+            out.append(english("tools.read_output.search_more", count=matches, line=next_line - 1, next_line=next_line))
         return ToolResult.text(
-            "\n".join(out) or self.ctx.t("tools.fs.no_matches"),
+            "\n".join(out) or english("tools.fs.no_matches"),
             details={
                 "output_id": self.record.id,
                 "mode": "search",
@@ -192,7 +193,7 @@ class _SavedOutput:
 
     def lines(self, start_line: int, max_lines: int):
         def footer(end: int) -> str:
-            return self.ctx.t("tools.read_output.lines_more", start=start_line, end=end, next_line=end + 1)
+            return english("tools.read_output.lines_more", start=start_line, end=end, next_line=end + 1)
 
         chunk: list[str] = []
         size = 0
@@ -200,12 +201,12 @@ class _SavedOutput:
             details = {"output_id": self.record.id, "mode": "lines", "lines": [0, 0],
                        "next_line_offset": None, "total_bytes": total}
             if not total:
-                return ToolResult.text(self.ctx.t("tools.output.empty"), details=details)
+                return ToolResult.text(english("tools.output.empty"), details=details)
             reached, eof_total = _skip_to_line(stream, start_line, self.ctx.signal)
             position = stream.tell()
             if not reached or position >= total:
                 total_lines = eof_total if not reached else start_line - 1
-                return ToolResult.error(self.ctx.t("tools.fs.offset", offset=start_line, total=total_lines))
+                return ToolResult.error(english("tools.fs.offset", offset=start_line, total=total_lines))
 
             has_more = False
             for number in range(start_line, start_line + max_lines):
@@ -265,7 +266,7 @@ class _SavedOutput:
             is_partial = partial_first and idx == 0
             needs_footer = lineno > 1 or is_partial
             footer = (
-                self.ctx.t("tools.read_output.tail_lines", start=lineno, end=total_lines, total=total_lines)
+                english("tools.read_output.tail_lines", start=lineno, end=total_lines, total=total_lines)
                 if needs_footer
                 else ""
             )
@@ -293,9 +294,9 @@ class _SavedOutput:
 
         last_no = total_lines if selected else 0
         first_no = last_no - len(selected) + 1 if selected else 0
-        text = "".join(reversed(selected)) or self.ctx.t("tools.output.empty")
+        text = "".join(reversed(selected)) or english("tools.output.empty")
         if first_no > 1 or clipped_single:
-            text += self.ctx.t("tools.read_output.tail_lines", start=first_no, end=last_no, total=total_lines)
+            text += english("tools.read_output.tail_lines", start=first_no, end=last_no, total=total_lines)
         return ToolResult.text(
             text,
             details={
@@ -334,7 +335,7 @@ class _SavedOutput:
         context, max_matches = args.get("context"), args.get("max_matches")
 
         def error(key):
-            return ToolResult.error(self.ctx.t("tools.read_output." + key))
+            return ToolResult.error(english("tools.read_output." + key))
 
         if pattern is not None:
             if not isinstance(pattern, str) or not pattern:
@@ -373,7 +374,7 @@ def make_reader(resolve_context):
             limit = _bounded(args.get("limit"), 1, MAX_BYTES, default=MAX_BYTES)
             return _SavedOutput(access.outputs, record, ctx, limit).read(args)
         except _ScanCancelled:
-            return ToolResult.error(ctx.t("tools.read_output.cancelled"), details={"cancelled": True})
+            return ToolResult.error(english("tools.read_output.cancelled"), details={"cancelled": True})
         except (FileAccessDenied, OSError, ValueError, TypeError) as error:
             return ToolResult.error(str(error))
 

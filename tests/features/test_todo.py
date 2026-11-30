@@ -368,4 +368,5 @@ def test_optional_step_null_explanation_coercion_and_language_ack(make_session):
     )
     zh_result, = tool_results(zh_session)
     assert not zh_result.is_error
-    assert zh_result.text() == "Todos 状态更新成功"
+    assert zh_result.text() == "Todos updated."
+    assert zh_result.details["todos"][0]["content"] == "中文任务"

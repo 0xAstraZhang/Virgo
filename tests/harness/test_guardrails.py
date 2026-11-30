@@ -280,10 +280,7 @@ def test_high_risk_denial_provenance_before_dispatch(broker_session, monkeypatch
     message = result.content[0].text.lower()
     if outcome == "declined":
         assert "git reset --hard" in message
-        if language == "en":
-            assert "user declined" in message and "did not start" in message and "retry" in message
-        else:
-            assert "用户拒绝" in message and "未启动" in message and "重试" in message
+        assert "user declined" in message and "did not start" in message and "retry" in message
     else:
         assert "user declined" not in message
         assert {"approval_disabled": "disabled", "confirmation_unavailable": "unavailable",

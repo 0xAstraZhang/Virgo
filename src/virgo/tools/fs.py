@@ -14,6 +14,7 @@ from pathlib import Path
 from ..agent.types import AgentTool, ToolContext, ToolResult, image_result
 from ..execution import FileAccessDenied, HostContext
 from ..file_access import IGNORE_DIRS, MAX_WALK_FILES, resolve_read_path, resolve_write_path
+from ..i18n import english
 from ..paths import file_lock
 from .output_text import MAX_BYTES, MAX_LINES, SearchContext, compile_search, file_line_window
 
@@ -48,32 +49,32 @@ def _read(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
         return ToolResult.error(str(error))
     access.check_read(p)
     if not p.exists():
-        return ToolResult.error(ctx.t("tools.fs.file_missing", path=args["path"]))
+        return ToolResult.error(english("tools.fs.file_missing", path=args["path"]))
     if p.is_dir():
-        return ToolResult.error(ctx.t("tools.fs.is_directory", path=args["path"]))
+        return ToolResult.error(english("tools.fs.is_directory", path=args["path"]))
     try:
         mime = IMAGE_TYPES.get(p.suffix.lower())
         if mime:
             limit = 5 * 1024 * 1024
             raw = access.read_bytes(p, max_bytes=limit)
             if raw is None or len(raw) > limit:
-                return ToolResult.error(ctx.t("tools.fs.large_image"))
-            return image_result(base64.b64encode(raw).decode(), mime, ctx.t("tools.fs.image", name=p.name))
+                return ToolResult.error(english("tools.fs.large_image"))
+            return image_result(base64.b64encode(raw).decode(), mime, english("tools.fs.image", name=p.name))
         raw = access.read_bytes(p)
     except FileNotFoundError:
-        return ToolResult.error(ctx.t("tools.fs.file_missing", path=args["path"]))
+        return ToolResult.error(english("tools.fs.file_missing", path=args["path"]))
     except IsADirectoryError:
-        return ToolResult.error(ctx.t("tools.fs.is_directory", path=args["path"]))
+        return ToolResult.error(english("tools.fs.is_directory", path=args["path"]))
     if b"\x00" in raw[:8192]:
-        return ToolResult.error(ctx.t("tools.fs.binary", path=args["path"]))
+        return ToolResult.error(english("tools.fs.binary", path=args["path"]))
     offset = max(1, int(args.get("offset") or 1))
     total, lines = file_line_window(raw, offset)
     limit = int(args.get("limit") or MAX_LINES)
     if offset > max(total, 1):
-        return ToolResult.error(ctx.t("tools.fs.offset", offset=offset, total=total))
+        return ToolResult.error(english("tools.fs.offset", offset=offset, total=total))
 
     def footer(end: int) -> str:
-        return ctx.t("tools.fs.page", offset=offset, end=end, total=total, next_offset=end + 1)
+        return english("tools.fs.page", offset=offset, end=end, total=total, next_offset=end + 1)
 
     footer_bytes = len(footer(total).encode("utf-8")) if total else 0
     chunk, size = [], 0
@@ -88,13 +89,13 @@ def _read(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
         size += line_bytes
         chunk.append(formatted)
     if not chunk and total:
-        return ToolResult.error(ctx.t("tools.fs.long_line", line=offset, max_kb=MAX_BYTES // 1024, path=args["path"]))
+        return ToolResult.error(english("tools.fs.long_line", line=offset, max_kb=MAX_BYTES // 1024, path=args["path"]))
     text = "".join(chunk)
     end = offset + len(chunk) - 1
     if end < total:
         text += footer(end)
     return ToolResult.text(
-        text or ctx.t("tools.fs.empty"), details={"path": str(p), "lines": [offset, end], "total": total}
+        text or english("tools.fs.empty"), details={"path": str(p), "lines": [offset, end], "total": total}
     )
 
 
@@ -115,13 +116,13 @@ def _present_file(args: dict, ctx: ToolContext, *, access) -> ToolResult:
     try:
         path = resolve_read_path(args["path"], ctx.cwd)
         if any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in str(path)):
-            return ToolResult.error(ctx.t("tools.present_file.control"))
+            return ToolResult.error(english("tools.present_file.control"))
         # A zero-byte budget still opens and checks the regular file, including empty files.
         access.read_bytes(path, max_bytes=0)
     except FileAccessDenied:
         raise
     except (OSError, ValueError) as error:
-        return ToolResult.error(ctx.t("tools.present_file.failed", error=error))
+        return ToolResult.error(english("tools.present_file.failed", error=error))
     return ToolResult.text(str(path), details={"presented_file": str(path)})
 
 
@@ -156,11 +157,11 @@ def _write(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
                 stream.truncate()
                 commit()
         except IsADirectoryError:
-            return ToolResult.error(ctx.t("tools.fs.is_directory", path=args["path"]))
+            return ToolResult.error(english("tools.fs.is_directory", path=args["path"]))
     n = len(data)
-    verb = ctx.t("tools.fs.overwrite") if existed else ctx.t("tools.fs.create")
+    verb = english("tools.fs.overwrite") if existed else english("tools.fs.create")
     return ToolResult.text(
-        ctx.t("tools.fs.written", verb=verb, path=_display(p, Path(ctx.cwd).resolve()), size=n),
+        english("tools.fs.written", verb=verb, path=_display(p, Path(ctx.cwd).resolve()), size=n),
         details={"path": str(p), "created": not existed},
     )
 
@@ -266,9 +267,9 @@ def _edit(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
                 access.open_mutation(p, create=False, max_read_bytes=MAX_EDIT_BYTES)
             )
         except FileNotFoundError:
-            return ToolResult.error(ctx.t("tools.fs.file_missing", path=args["path"]))
+            return ToolResult.error(english("tools.fs.file_missing", path=args["path"]))
         except IsADirectoryError:
-            return ToolResult.error(ctx.t("tools.fs.is_directory", path=args["path"]))
+            return ToolResult.error(english("tools.fs.is_directory", path=args["path"]))
         except ValueError as error:
             return ToolResult.error(str(error))
         raw = stream.read().decode("utf-8")
@@ -284,32 +285,32 @@ def _edit(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
             old = (e.get("old_text") or "").replace("\r\n", "\n")
             new = (e.get("new_text") or "").replace("\r\n", "\n")
             if not old:
-                return ToolResult.error(ctx.t("tools.fs.edit_empty", index=n))
+                return ToolResult.error(english("tools.fs.edit_empty", index=n))
             found, how = _locate(content, old)
             if not found:
-                return ToolResult.error(ctx.t("tools.fs.edit_missing", index=n, path=args["path"]))
+                return ToolResult.error(english("tools.fs.edit_missing", index=n, path=args["path"]))
             if len(found) > 1:
                 return ToolResult.error(
-                    ctx.t("tools.fs.edit_ambiguous", index=n, count=len(found), path=args["path"])
+                    english("tools.fs.edit_ambiguous", index=n, count=len(found), path=args["path"])
                 )
             start, end = found[0]
             if how != "exact":
                 first = content.count("\n", 0, start) + 1
                 last = first + content.count("\n", start, end - 1)
-                fallback_notes.append(ctx.t("tools.fs.edit_match_" + how, index=n, first=first, last=last))
+                fallback_notes.append(english("tools.fs.edit_match_" + how, index=n, first=first, last=last))
             spans.append((start, end, new))
         spans.sort()
         pieces = []
         previous_end = 0
         for start, end, replacement in spans:
             if start < previous_end:
-                return ToolResult.error(ctx.t("tools.fs.edit_overlap"))
+                return ToolResult.error(english("tools.fs.edit_overlap"))
             pieces.extend((content[previous_end:start], replacement))
             previous_end = end
         pieces.append(content[previous_end:])
         updated = "".join(pieces)
         if updated == content:
-            return ToolResult.error(ctx.t("tools.fs.edit_unchanged"))
+            return ToolResult.error(english("tools.fs.edit_unchanged"))
         final = updated.replace("\n", "\r\n") if crlf else updated
         final = (BOM if bom else "") + final
         stream.seek(0)
@@ -326,11 +327,11 @@ def _edit(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
         )
     )
     return ToolResult.text(
-        ctx.t(
+        english(
             "tools.fs.edited",
             path=_display(p, Path(ctx.cwd).resolve()),
             count=len(spans),
-            replacements=ctx.t("tools.fs.replacements" if len(spans) > 1 else "tools.fs.replacement"),
+            replacements=english("tools.fs.replacements" if len(spans) > 1 else "tools.fs.replacement"),
         ) + "".join("\n" + note for note in fallback_notes),
         details={"path": str(p), "diff": diff[:20000]},
     )
@@ -438,7 +439,7 @@ def _glob(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
         return ToolResult.error(str(error))
     access.check_read(base)
     if not base.is_dir():
-        return ToolResult.error(ctx.t("tools.fs.not_directory", path=args.get("path")))
+        return ToolResult.error(english("tools.fs.not_directory", path=args.get("path")))
     segments = _collapse_glob(args["pattern"])
     hits = [
         (path, info.st_mtime if info is not None else 0)
@@ -450,9 +451,9 @@ def _glob(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
     cwd = Path(ctx.cwd).resolve()
     lines = [_display(path, cwd) for path, _ in hits[:limit]]
     if not lines:
-        return ToolResult.text(ctx.t("tools.fs.no_matches"))
+        return ToolResult.text(english("tools.fs.no_matches"))
     if len(hits) > limit:
-        lines.append(ctx.t("tools.fs.more_matches", count=len(hits) - limit))
+        lines.append(english("tools.fs.more_matches", count=len(hits) - limit))
     return ToolResult.text("\n".join(lines), details={"count": len(hits)})
 
 
@@ -486,10 +487,10 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
         rx = compile_search(args["pattern"], fixed_strings=bool(args.get("fixed_strings")),
                             ignore_case=bool(args.get("ignore_case")))
     except re.error as e:
-        return ToolResult.error(ctx.t("tools.fs.regex", error=e))
+        return ToolResult.error(english("tools.fs.regex", error=e))
     mode = args.get("mode") or "content"
     if mode not in {"content", "files", "count"}:
-        return ToolResult.error(ctx.t("tools.fs.invalid_mode", mode=mode))
+        return ToolResult.error(english("tools.fs.invalid_mode", mode=mode))
     try:
         base = resolve_read_path(args.get("path") or ".", ctx.cwd)
     except ValueError as error:
@@ -497,7 +498,7 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
     access.check_read(base)
     base_is_dir = base.is_dir()
     if not base_is_dir and not base.exists():
-        return ToolResult.error(ctx.t("tools.fs.file_missing", path=args.get("path") or "."))
+        return ToolResult.error(english("tools.fs.file_missing", path=args.get("path") or "."))
     files = [base] if base.is_file() else (path for path, _ in _walk(access, base, args))
     cwd = Path(ctx.cwd).resolve()
     glob_segments = _collapse_glob(args["glob"]) if args.get("glob") else ()
@@ -553,19 +554,19 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
         if matches > limit:
             break
     if not out:
-        out.append(ctx.t("tools.fs.no_matches"))
+        out.append(english("tools.fs.no_matches"))
     if mode in {"files", "count"}:
         if file_hits > limit:
-            out.append(ctx.t("tools.fs.file_limit", limit=limit))
+            out.append(english("tools.fs.file_limit", limit=limit))
         details = {"files": min(file_hits, limit), "mode": mode}
         if mode == "count":
             details["matches"] = matches
     else:
         if matches > limit:
-            out.append(ctx.t("tools.fs.match_limit", limit=limit))
+            out.append(english("tools.fs.match_limit", limit=limit))
         details = {"matches": min(matches, limit), "mode": "content"}
     if skipped_large:
-        out.append(ctx.t("tools.fs.grep_skipped_large", count=skipped_large, mib=MAX_GREP_FILE_BYTES // (1024 * 1024)))
+        out.append(english("tools.fs.grep_skipped_large", count=skipped_large, mib=MAX_GREP_FILE_BYTES // (1024 * 1024)))
     return ToolResult.text("\n".join(out), details=details)
 
 

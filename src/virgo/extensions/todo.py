@@ -56,11 +56,6 @@ def saved_snapshot(message):
     return None
 
 
-def _ack(translator) -> str:
-    language = getattr(translator, "language", "en") or "en"
-    return "Todos 状态更新成功" if str(language).lower().startswith("zh") else "Todos updated."
-
-
 def setup(api):
     # Each live conversation owns its own immutable replacement and source call.
     states = WeakKeyDictionary()
@@ -79,7 +74,7 @@ def setup(api):
             return ToolResult.error(f"Todos not updated: {error}")
         # Publication happens on message_end in journal order, even when a batch
         # contains several concurrent calls. Only this acknowledgement is sent back.
-        return ToolResult.text(_ack(ctx.translator or api.translator), details=value)
+        return ToolResult.text("Todos updated.", details=value)
 
     api.register_tool(
         AgentTool(

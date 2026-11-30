@@ -41,6 +41,32 @@ def test_default_request_keeps_tool_definitions_without_duplicate_or_empty_secti
     assert str(session.cwd) in first.system and "<environment>" in first.system
 
 
+def test_switching_ui_language_preserves_main_and_child_model_requests(broker_session):
+    session = broker_session(preset="read-only")
+    child = session.create_runtime("worker", "subagent", parent=session.main)
+    try:
+        before = [rt.request_context([]) for rt in (session.main, child)]
+        session.set_language("zh-CN", persist=False)
+        assert session.ui.t("features.ask_user.recommended") == "（推荐）"
+        for rt, original in zip((session.main, child), before, strict=True):
+            current = rt.request_context([])
+            assert current.tools == original.tools
+            assert current.system == original.system
+    finally:
+        session.release_runtime(child)
+
+
+def test_chinese_ui_preserves_file_data_and_returns_english_errors(make_session, project):
+    (project / "报告.txt").write_text("你好", encoding="utf-8")
+    make_session(faux.reply(tools=[("read", {}), ("read", {"path": "缺失.txt"}), ("read", {"path": "报告.txt"})]),
+                 "完成", settings={"language": "zh-CN"}, first_prompt="读取文件")
+    results = [m["content"][0]["text"] for m in faux.CALLS["test"][-1]["messages"] if m["role"] == "toolResult"]
+    invalid, missing, read = results
+    assert invalid.startswith("Invalid arguments:") and "path" in invalid
+    assert missing.startswith("File not found: 缺失.txt")
+    assert read == "1|你好"
+
+
 def test_session_read_grant_keeps_mode_defaults_in_request_prefix(broker_session, project):
     approved = project.parent / "outside-approved.txt"
     sibling = project.parent / "outside-sibling.txt"
@@ -147,15 +173,12 @@ def test_sandbox_backend_service_guidance_in_request_prefix(broker_session, monk
         assert "/tmp" not in guidance and "/run" not in guidance and "Mach/XPC" not in guidance
 
 
-@pytest.mark.parametrize(("ui_language", "guidance"), [
-    ("en", "language of the user's message"),
-    ("zh-CN", "用户当前消息的语言"),
-], ids=["en", "zh-CN"])
-def test_response_language_follows_user_message_in_each_ui_locale(make_session, ui_language, guidance):
+@pytest.mark.parametrize("ui_language", ["en", "zh-CN"])
+def test_response_language_follows_user_message_in_each_ui_locale(make_session, ui_language):
     make_session("ok", settings={"language": ui_language}, first_prompt="¿Qué hace este proyecto?")
     request = faux.CALLS["test"][-1]
     language = request["system"].split("<language>")[1].split("</language>")[0]
-    assert guidance in language
+    assert "language of the user's message" in language
 
 
 def test_user_system_and_project_context_survive_for_their_roles(make_session, project, tmp_path):
