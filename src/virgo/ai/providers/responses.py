@@ -8,6 +8,7 @@ from __future__ import annotations
 import copy
 import json
 from collections.abc import Iterable
+from io import StringIO
 
 from ..observed_usage import responses_usage
 from ..stream import EventStream, StreamEvent, aborted_event
@@ -29,7 +30,7 @@ from ..validate import parse_tool_arguments
 from ..web import declarations, is_web_unsupported
 from ._errors import attach_error
 from ._http import ProviderError, sdk_stream
-from .openai import _client, classify_error
+from .openai import _client, classify_error, sdk_history
 from .reasoning import responses_effort
 
 
@@ -90,15 +91,12 @@ def convert_messages(messages: list, *, api: str = "openai-responses") -> list[d
                 items.pop()
             result.extend(items)
         elif isinstance(message, ToolResultMessage):
-            if any(isinstance(block, ImageContent) for block in message.content):
-                output = input_parts(message.content)
-            else:
-                output = message.text() or "(no output)"
+            parts, images = message.split_content()
             result.append(
                 {
                     "type": "function_call_output",
                     "call_id": message.tool_call_id.partition("|")[0],
-                    "output": output,
+                    "output": input_parts(message.content) if images else "\n".join(parts) or "(no output)",
                 }
             )
     return result
@@ -117,27 +115,22 @@ def convert_tools(tools: list) -> list[dict]:
     ]
 
 
+def common_params(model: Model, ctx: Context, opts: StreamOptions) -> dict:
+    params = {"model": model.id, "input": convert_messages(ctx.messages, api=model.api), "stream": True, "store": False}
+    if ctx.tools or ctx.web_tools:
+        params["tools"] = [*convert_tools(ctx.tools or []), *declarations(ctx)]
+    if model.reasoning and opts.effort:
+        params["reasoning"] = {"effort": responses_effort(model, opts.effort), "summary": "auto"}
+    return params
+
+
 def build_params(model: Model, ctx: Context, opts: StreamOptions) -> dict:
-    params = {
-        "model": model.id,
-        "input": convert_messages(ctx.messages, api=model.api),
-        "stream": True,
-        "store": False,
-        "max_output_tokens": max(16, opts.max_tokens or model.max_tokens),
-    }
+    params = common_params(model, ctx, opts)
+    params["max_output_tokens"] = max(16, opts.max_tokens or model.max_tokens)
     if ctx.system:
         params["instructions"] = ctx.system
-    if ctx.tools:
-        params["tools"] = convert_tools(ctx.tools)
-    for declaration in declarations(ctx):
-        params.setdefault("tools", []).append(declaration)
     if model.reasoning:
         params["include"] = ["reasoning.encrypted_content"]
-        if opts.effort:
-            params["reasoning"] = {
-                "effort": responses_effort(model, opts.effort),
-                "summary": "auto",
-            }
     return params
 
 
@@ -174,11 +167,19 @@ _RETRYABLE_ERROR_TYPES = frozenset({
 })
 
 
+def _offset_citation(annotation: dict, offset: int) -> dict:
+    citation = copy.deepcopy(annotation)
+    for key in ("start_index", "end_index"):
+        if isinstance(citation.get(key), int):
+            citation[key] += offset
+    return citation
+
+
 def parse_events(events: Iterable, model: Model, out: AssistantMessage, opts: StreamOptions, *, web_search: bool = False):
     """Convert SDK objects or decoded SSE dictionaries into Virgo stream events."""
     yield StreamEvent("start", out)
     slots: dict[int, int] = {}
-    buffers: dict[int, str] = {}
+    arguments: dict[int, str | StringIO] = {}
     finished: set[int] = set()
     reasoning_by_id: dict[str, ThinkingContent] = {}
     text_offsets: dict[tuple[int, int], int] = {}
@@ -192,11 +193,7 @@ def parse_events(events: Iterable, model: Model, out: AssistantMessage, opts: St
         text, citations = "", []
         for part in parts:
             for annotation in part.get("annotations") or []:
-                citation = copy.deepcopy(annotation)
-                for key in ("start_index", "end_index"):
-                    if isinstance(citation.get(key), int):
-                        citation[key] += len(text)
-                citations.append(citation)
+                citations.append(_offset_citation(annotation, len(text)))
             text += part.get("text") or part.get("refusal") or ""
         block.text = text
         if any("annotations" in part for part in parts):
@@ -239,7 +236,7 @@ def parse_events(events: Iterable, model: Model, out: AssistantMessage, opts: St
             call_id = item.get("call_id") or item.get("id") or f"call_{index}"
             item_id = item.get("id")
             block = ToolCall(f"{call_id}|{item_id}" if item_id else call_id, item.get("name", ""), {})
-            buffers[index] = item.get("arguments") or ""
+            arguments[index] = item.get("arguments") or ""
             event_kind = "toolcall_start"
         elif kind == "web_search_call":
             block, event_kind = RawContent(model.api, copy.deepcopy(item)), "native_tool_start"
@@ -248,11 +245,9 @@ def parse_events(events: Iterable, model: Model, out: AssistantMessage, opts: St
             return
         slots[index] = len(out.content)
         out.content.append(block)
-        if event_kind:
-            yield StreamEvent(event_kind, out, slots[index])
+        yield StreamEvent(event_kind, out, slots[index])
 
     def finish(index: int, item: dict):
-        nonlocal refusal
         yield from start(index, item)
         if index not in slots or index in finished:
             # Final response may contain the encryption omitted from item.done.
@@ -282,7 +277,11 @@ def parse_events(events: Iterable, model: Model, out: AssistantMessage, opts: St
             event_kind = "native_tool_end" if item.get("type") == "web_search_call" else None
         else:
             raw = item.get("arguments")
-            block.arguments = parse_tool_arguments(raw if isinstance(raw, str) else buffers.get(index, ""))
+            if not isinstance(raw, str):
+                raw = arguments.get(index, "")
+                if isinstance(raw, StringIO):
+                    raw = raw.getvalue()
+            block.arguments = parse_tool_arguments(raw)
             block.name = item.get("name") or block.name
             event_kind = "toolcall_end"
         finished.add(index)
@@ -319,12 +318,8 @@ def parse_events(events: Iterable, model: Model, out: AssistantMessage, opts: St
             yield from start(index, {"type": "message"})
             annotation = event.get("annotation")
             if isinstance(annotation, dict):
-                citation = copy.deepcopy(annotation)
                 offset = text_offsets.get((index, event.get("content_index", 0)), 0)
-                for key in ("start_index", "end_index"):
-                    if isinstance(citation.get(key), int):
-                        citation[key] += offset
-                out.content[slots[index]].citations.append(citation)
+                out.content[slots[index]].citations.append(_offset_citation(annotation, offset))
         elif kind in ("response.reasoning_summary_text.delta", "response.reasoning_text.delta"):
             yield from start(index, {"type": "reasoning"})
             ci = slots[index]
@@ -333,10 +328,15 @@ def parse_events(events: Iterable, model: Model, out: AssistantMessage, opts: St
             yield StreamEvent("thinking_delta", out, ci, delta)
         elif kind == "response.function_call_arguments.delta" and index in slots:
             delta = event.get("delta", "")
-            buffers[index] = buffers.get(index, "") + delta
+            buffer = arguments.get(index, "")
+            if not isinstance(buffer, StringIO):
+                arguments[index] = writer = StringIO()
+                writer.write(buffer)
+                buffer = writer
+            buffer.write(delta)
             yield StreamEvent("toolcall_delta", out, slots[index], delta)
-        elif kind == "response.function_call_arguments.done" and index in slots:
-            buffers[index] = event.get("arguments", buffers.get(index, ""))
+        elif kind == "response.function_call_arguments.done" and index in slots and "arguments" in event:
+            arguments[index] = event["arguments"]
         elif kind == "response.output_item.done":
             yield from finish(index, event["item"])
         elif kind in ("response.completed", "response.incomplete", "response.failed"):
@@ -400,6 +400,6 @@ def stream(model: Model, ctx: Context, opts: StreamOptions) -> EventStream:
 
     return sdk_stream(
         out, opts, lambda bridge: _client(model, bridge),
-        lambda client: client.responses.create(**opts.request_params(build_params(model, ctx, opts))),
+        lambda client: client.responses.create(**sdk_history(opts.request_params(build_params(model, ctx, opts)), "input")),
         parse, on_error,
     )

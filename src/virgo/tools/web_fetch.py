@@ -127,25 +127,13 @@ def validate_url(url, t=None):
 
 
 def _addresses(host, port, ctx, deadline):
-    """Bound DNS wait without modifying global resolvers used by concurrent tools."""
-    result = queue.Queue(maxsize=1)
-
-    def resolve():
-        try:
-            result.put(socket.getaddrinfo(host, port, type=socket.SOCK_STREAM))
-        except OSError as error:
-            result.put(error)
-
-    threading.Thread(target=resolve, daemon=True).start()
-    while True:
-        _check(ctx, deadline)
-        try:
-            records = result.get(timeout=min(0.1, max(0.001, deadline - time.monotonic())))
-            break
-        except queue.Empty:
-            continue
-    if isinstance(records, Exception):
-        raise FetchError(ctx.t("tools.fetch.dns")) from records
+    # The caller already runs _http in a cancellable worker. Check again after
+    # the OS resolver returns so a cancelled request cannot proceed to connect.
+    try:
+        records = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as error:
+        raise FetchError(ctx.t("tools.fetch.dns")) from error
+    _check(ctx, deadline)
     return list(dict.fromkeys(row[4][0] for row in records))
 
 

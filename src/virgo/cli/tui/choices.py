@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Self
@@ -13,7 +14,79 @@ from rich.text import Text
 from textual import on
 from textual.containers import Vertical
 from textual.widgets import OptionList, Static
-from textual.widgets.option_list import Option
+from textual.widgets.option_list import Option, OptionDoesNotExist
+
+from ..i18n import tr
+
+
+def relative_time(timestamp: float, *, now: float | None = None, owner=None) -> str:
+    seconds = max(0, int((time.time() if now is None else now) - timestamp))
+    for duration, unit in ((86400, "d"), (3600, "h"), (60, "m")):
+        if seconds >= duration:
+            return tr(
+                owner,
+                "ui.sessions.time_ago",
+                count=seconds // duration,
+                unit=tr(owner, "ui.sessions.unit." + unit),
+            )
+    return tr(owner, "ui.sessions.now")
+
+
+def _columns(width: int) -> tuple[int, int, int]:
+    """Keep useful title space on narrow terminals; dates remain visible."""
+    updated = min(10, max(1, width // 4))
+    status = 9 if width >= 48 else 0
+    return max(1, width - updated - status - (4 if status else 2)), status, updated
+
+
+def _cell(value: str, width: int, *, right: bool = False) -> Text:
+    cell = Text(
+        value.replace("\n", " ").replace("\r", " ").replace("\t", " "), no_wrap=True, overflow="ellipsis"
+    )
+    cell.truncate(width, overflow="ellipsis", pad=not right)
+    if right:
+        cell.pad_left(max(0, width - cell.cell_len))
+    return cell
+
+
+@dataclass(frozen=True)
+class PickerRow:
+    title: str
+    status: str
+    updated: str
+    selected: bool = False
+    heading: bool = False
+
+    def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
+        title_width, status_width, updated_width = _columns(max(1, options.max_width))
+        prefix = "  " if self.heading else ("› ○ " if self.selected else "  ○ ")
+        line = _cell(prefix + self.title, title_width)
+        if status_width:
+            line.append("  ")
+            line.append_text(_cell(self.status, status_width))
+        line.append("  ")
+        line.append_text(_cell(self.updated, updated_width, right=True))
+        yield line
+
+
+class PickerList(OptionList):
+    """Replace a browser's rows and retain the highlight by stable option ID."""
+
+    @property
+    def selected_id(self) -> str | None:
+        option = self.highlighted_option
+        return option.id if option is not None else None
+
+    def replace_rows(self, rows: list[Option], preferred_id: str | None) -> None:
+        self.set_options(rows)
+        self.display = bool(rows)
+        if preferred_id is not None:
+            try:
+                self.highlighted = self.get_option_index(preferred_id)
+                return
+            except OptionDoesNotExist:
+                pass
+        self.action_first()
 
 
 class PromptPanel(Vertical):

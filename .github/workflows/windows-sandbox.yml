@@ -58,12 +58,14 @@ jobs:
       PYTHONUTF8: '1'
       VIRGO_REQUIRE_SANDBOX_TESTS: '1'
     steps:
-      - name: Check out the exact requested revision
+      - &checkout-revision
+        name: Check out the exact requested revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - &setup-uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           version: '0.13.8'
           python-version: '3.13'
@@ -71,16 +73,19 @@ jobs:
             pyproject.toml
             uv.lock
       - run: uv sync --locked --dev
-      - name: Record exact revision and native environment
+      - &record-environment
+        name: Record exact revision and native environment
         shell: pwsh
         run: |
           git rev-parse HEAD
           Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, BuildNumber, OSArchitecture | Format-List
           $PSVersionTable | Format-List
           uv run --no-sync python -c "import platform,struct,sys; print(platform.platform()); print(sys.version); print(sys.executable); assert struct.calcsize('P') == 8"
-      - name: Verify stock unsupported Windows Server fallback before CI null-device alignment
+      - &verify-fallback
+        name: Verify stock unsupported Windows Server fallback before CI null-device alignment
         run: uv run --no-sync python ci/prepare_windows_null_device.py --verify-unsupported
-      - name: Align Windows Server runner null device with Win11 Feature 60692039
+      - &align-null-device
+        name: Align Windows Server runner null device with Win11 Feature 60692039
         run: uv run --no-sync python ci/prepare_windows_null_device.py
       - name: Exercise actual Windows security boundaries
         run: uv run --no-sync pytest -q -m native tests/harness/test_windows_sandbox_e2e.py --junitxml=windows-sandbox.xml
@@ -105,28 +110,11 @@ jobs:
       PYTHONUTF8: '1'
       VIRGO_REQUIRE_SANDBOX_TESTS: '1'
     steps:
-      - name: Check out the exact requested revision
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-        with:
-          version: '0.13.8'
-          python-version: '3.13'
-          cache-dependency-glob: |
-            pyproject.toml
-            uv.lock
+      - *checkout-revision
+      - *setup-uv
       - run: uv sync --locked --dev
-      - name: Record exact revision and native environment
-        shell: pwsh
-        run: |
-          git rev-parse HEAD
-          Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, BuildNumber, OSArchitecture | Format-List
-          $PSVersionTable | Format-List
-          uv run --no-sync python -c "import platform,struct,sys; print(platform.platform()); print(sys.version); print(sys.executable); assert struct.calcsize('P') == 8"
-      - name: Verify stock unsupported Windows Server fallback before CI null-device alignment
-        run: uv run --no-sync python ci/prepare_windows_null_device.py --verify-unsupported
+      - *record-environment
+      - *verify-fallback
       - name: Create pure non-Administrators Standard User and isolated workspace
         id: stduser
         shell: pwsh
@@ -155,8 +143,7 @@ jobs:
 
           icacls $work /grant 'virgo_std:(OI)(CI)F' /T /Q
           if ($LASTEXITCODE -ne 0) { throw "icacls grant failed: $LASTEXITCODE" }
-      - name: Align Windows Server runner null device with Win11 Feature 60692039
-        run: uv run --no-sync python ci/prepare_windows_null_device.py
+      - *align-null-device
       - name: Run Windows sandbox acceptance as pure Standard User
         shell: pwsh
         run: |

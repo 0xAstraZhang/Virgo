@@ -24,7 +24,6 @@ exposed dynamically whenever servers are configured.
 
 from __future__ import annotations
 
-import asyncio
 import fnmatch
 import hashlib
 import json
@@ -42,11 +41,13 @@ from concurrent.futures import TimeoutError as FutureTimeout
 from contextlib import AsyncExitStack, asynccontextmanager
 from copy import deepcopy
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 from urllib.parse import unquote, unquote_plus, urlsplit
 
-from virgo import __version__, diagnostics
+import virgo
+from virgo import diagnostics
 from virgo.agent import AgentTool, ToolResult
 from virgo.ai.types import ImageContent, TextContent
 from virgo.ai.validate import valid_schema
@@ -65,47 +66,6 @@ _STDERR_LIMIT = 8192
 _MESSAGE_LIMIT = 8 * 1024 * 1024
 _ENV_VAR = re.compile(r"\$\{(\w+)\}")
 _SECRET_NAME = re.compile(r"token|password|secret|credential|api[-_]?key|authorization", re.I)
-
-
-@dataclass(frozen=True)
-class _MCPSDK:
-    anyio: Any
-    client_session: Any
-    types: Any
-    mcp_error: Any
-    session_message: Any
-    implementation: Any
-    jsonrpc: Any
-
-
-_SDK_LOCK = threading.Lock()
-_SDK: _MCPSDK | None = None
-
-
-def _sdk() -> _MCPSDK:
-    """Import the MCP SDK on first actual server connection to keep cold starts fast."""
-    global _SDK
-    if _SDK is not None:
-        return _SDK
-    with _SDK_LOCK:
-        if _SDK is None:
-            import anyio
-            from mcp import ClientSession, types
-            from mcp.shared.exceptions import MCPError
-            from mcp.shared.message import SessionMessage
-            from mcp.types import Implementation
-            from pydantic import TypeAdapter
-
-            _SDK = _MCPSDK(
-                anyio=anyio,
-                client_session=ClientSession,
-                types=types,
-                mcp_error=MCPError,
-                session_message=SessionMessage,
-                implementation=Implementation,
-                jsonrpc=TypeAdapter(types.JSONRPCMessage),
-            )
-    return _SDK
 
 
 class MCPConnectionError(Exception):
@@ -455,9 +415,14 @@ class _StdioTransport:
     @asynccontextmanager
     async def _streams(self, disconnected):
         """Bounded newline JSON-RPC framing bridged over SandboxExecutor pipes."""
-        sdk = _sdk()
-        received, read = sdk.anyio.create_memory_object_stream(0)
-        write, outgoing = sdk.anyio.create_memory_object_stream(0)
+        import asyncio
+
+        import anyio
+        from mcp.shared.message import SessionMessage
+        from mcp.types import jsonrpc_message_adapter
+
+        received, read = anyio.create_memory_object_stream(0)
+        write, outgoing = anyio.create_memory_object_stream(0)
         process = self._process
         assert process is not None and process.stdin is not None and process.stdout is not None
 
@@ -474,13 +439,11 @@ class _StdioTransport:
                             line = bytes(pending[:end]).rstrip(b"\r")
                             del pending[: end + 1]
                             if line:
-                                await received.send(sdk.session_message(sdk.jsonrpc.validate_json(line)))
+                                await received.send(SessionMessage(jsonrpc_message_adapter.validate_json(line)))
                         if len(pending) > _MESSAGE_LIMIT:
                             raise MCPConnectionError("MCP response exceeded the message limit")
                     if pending:
                         raise MCPConnectionError("MCP server closed with an incomplete message")
-            except asyncio.CancelledError:
-                raise
             except Exception as error:
                 disconnected(error)
             else:
@@ -503,8 +466,6 @@ class _StdioTransport:
                         if len(data) > _MESSAGE_LIMIT:
                             raise MCPConnectionError("MCP request exceeded the message limit")
                         await asyncio.to_thread(send_bytes, data)
-            except asyncio.CancelledError:
-                raise
             except Exception as error:
                 disconnected(error)
                 await received.aclose()
@@ -621,6 +582,8 @@ class _Connection:
         self._stop = None
 
     def _run(self):
+        import asyncio
+
         try:
             with asyncio.Runner(loop_factory=asyncio.new_event_loop) as runner:
                 runner.run(self._serve())
@@ -636,19 +599,23 @@ class _Connection:
                 self._owner.cancel()
 
     async def _serve(self) -> None:
+        import asyncio
+
         try:
             self._loop = asyncio.get_running_loop()
             self._owner = asyncio.current_task()
             self._stop = asyncio.Event()
             if self._cancelled():
                 return
-            sdk = _sdk()
+            from mcp import ClientSession, types
+
+            client_info = types.Implementation(name="virgo", version=virgo.__version__)
             if self._stdio:
                 transport = self._stdio.open(self.name, self._cancel, self._disconnected)
             else:
                 transport = _url_transport(self.config, self._secrets, self._disconnected)
             async with transport as session_args:
-                session = sdk.client_session(**session_args, client_info=sdk.implementation(name="virgo", version=__version__))
+                session = ClientSession(**session_args, client_info=client_info)
                 async with session:
                     await session.initialize()
                     self.tools = await self._list_tools(session)
@@ -665,11 +632,12 @@ class _Connection:
 
     @staticmethod
     async def _list_tools(session: ClientSession) -> list:
-        sdk = _sdk()
+        from mcp.types import PaginatedRequestParams
+
         tools: list = []
         cursor = None
         for _ in range(MAX_TOOL_PAGES):
-            params = sdk.types.PaginatedRequestParams(cursor=cursor) if cursor else None
+            params = PaginatedRequestParams(cursor=cursor) if cursor else None
             page = await session.list_tools(params=params)
             tools.extend(page.tools)
             cursor = page.next_cursor
@@ -741,44 +709,45 @@ class _Connection:
         """Distinguish JSON-RPC application errors from broken transports."""
         if not self.ready:
             return True
-        sdk = _sdk()
-        if isinstance(error, sdk.mcp_error):
+        import anyio
+        from mcp import types
+        from mcp.shared.exceptions import MCPError
+
+        if isinstance(error, MCPError):
             err_data = getattr(error, "error", None)
             code = getattr(err_data, "code", None)
-            return code == sdk.types.CONNECTION_CLOSED or (
+            return code == types.CONNECTION_CLOSED or (
                 isinstance(self.config.endpoint, _URLEndpoint) and self.config.endpoint.transport == "streamable-http"
-                and code == sdk.types.INVALID_REQUEST and err_data.message == "Session terminated"
+                and code == types.INVALID_REQUEST and err_data.message == "Session terminated"
             )
         return isinstance(
             error,
             (
                 MCPConnectionError,
-                TimeoutError,
-                BrokenPipeError,
-                ConnectionError,
                 EOFError,
                 OSError,
-                sdk.anyio.ClosedResourceError,
-                sdk.anyio.BrokenResourceError,
-                sdk.anyio.EndOfStream,
+                anyio.ClosedResourceError,
+                anyio.BrokenResourceError,
+                anyio.EndOfStream,
             ),
         )
 
     def call(self, tool: str, arguments: dict, signal) -> types.CallToolResult:
+        import asyncio
+
         if signal is not None and signal.is_set():
             raise MCPCallCancelled(f"{self.name}: cancelled {tool}")
         with self._lock:
             if self._closed or self._done.is_set():
+                unavailable = "connection closed"
+            elif self.error is not None:
+                unavailable = safe_text(self.error, secrets=self._secrets)
+            else:
+                unavailable = None
+            if unavailable is not None:
                 raise MCPConnectionError(
-                    f"{self.name}: connection closed. Run /mcp reconnect to restart it.",
-                    stderr=self.stderr_tail(),
-                    boundary=self.boundary,
-                )
-            if self.error is not None:
-                raise MCPConnectionError(
-                    f"{self.name}: {safe_text(self.error, secrets=self._secrets)}. Run /mcp reconnect to restart it.",
-                    stderr=self.stderr_tail(),
-                    boundary=self.boundary,
+                    f"{self.name}: {unavailable}. Run /mcp reconnect to restart it.",
+                    stderr=self.stderr_tail(), boundary=self.boundary,
                 )
             if self.retired:
                 raise MCPConnectionError(
@@ -846,6 +815,18 @@ class _Connection:
             if should_close:
                 self.close()
 
+    @cached_property
+    def tool_catalog(self) -> list[tuple[types.Tool, str | None]]:
+        """The handshake owns this list for the connection's entire lifetime."""
+        catalog = []
+        for spec in self.tools:
+            if not spec.name or not _tool_allowed(self, spec.name):
+                continue
+            schema = spec.input_schema
+            supported = valid_schema(schema) and schema.get("type", "object") == "object"
+            catalog.append((spec, tool_name(self.name, spec.name) if supported else None))
+        return catalog
+
     def retire(self) -> None:
         with self._lock:
             self.retired = True
@@ -888,20 +869,12 @@ def _norm(value: str) -> str:
     return re.sub(r"[^A-Za-z0-9_-]", "_", value)
 
 
-def _short_hash(server: str, tool: str) -> str:
-    return hashlib.sha256(f"{server}\0{tool}".encode()).hexdigest()[:8]
-
-
-def _disambiguated_tool_name(server: str, tool: str) -> str:
+def tool_name(server: str, tool: str, *, disambiguate: bool = False) -> str:
     raw = f"mcp__{_norm(server)}__{_norm(tool)}"
-    return f"{raw[:55]}_{_short_hash(server, tool)}"
-
-
-def tool_name(server: str, tool: str) -> str:
-    raw = f"mcp__{_norm(server)}__{_norm(tool)}"
-    if len(raw) <= 64:
+    if len(raw) <= 64 and not disambiguate:
         return raw
-    return _disambiguated_tool_name(server, tool)
+    digest = hashlib.sha256(f"{server}\0{tool}".encode()).hexdigest()[:8]
+    return f"{raw[:55]}_{digest}"
 
 
 def _tool_allowed(connection: _Connection, raw_name: str) -> bool:
@@ -956,6 +929,50 @@ def _content(result: types.CallToolResult, cwd: Path, name: str, *, t, execution
     return converted
 
 
+def _agent_tool(api, connection: _Connection, spec, name: str) -> AgentTool:
+    raw_name = spec.name
+
+    def execute(args, ctx):
+        details = {"mcp": True, "server": connection.name, "tool": name}
+        try:
+            result = connection.call(raw_name, args, ctx.signal)
+        except MCPCallCancelled as error:
+            details.update(status="aborted", cancelled=True, boundary=connection.boundary)
+            return ToolResult.error(str(error), details=details)
+        except Exception as error:
+            message = f"{connection.name}: {safe_text(error, secrets=connection._secrets)}"
+            stderr = connection.stderr_tail() if not connection.ready else ""
+            if stderr and stderr not in message:
+                message += f"\n{stderr}"
+            details["boundary"] = connection.boundary
+            details["error"] = capture_error(
+                error, phase="tool.execute", secrets=connection._secrets, message=message,
+                context={
+                    "agent": ctx.agent, "tool_name": name, "tool_call_id": ctx.call_id, "server": connection.name,
+                },
+            )
+            if stderr:
+                details["stderr"] = stderr
+            return ToolResult.error(message, details=details)
+        runtime = api.runtime_for_context(ctx)
+        converted = _content(
+            result, ctx.cwd, name, t=ctx.translator or api.translator,
+            execution_context=runtime.execution_context if runtime is not None else None,
+            secrets=connection._secrets,
+        )
+        details["boundary"] = connection.boundary
+        converted.details = details
+        return converted
+
+    description = (spec.description or raw_name).strip()
+    read_only = getattr(getattr(spec, "annotations", None), "read_only_hint", None) is True
+    return AgentTool(
+        name, f"[MCP {connection.name}] {description}",
+        deepcopy(spec.input_schema or {"type": "object", "properties": {}}), execute,
+        side_effect="read" if read_only else "write", config_fingerprint=connection.fingerprint,
+    )
+
+
 class _Manager:
     def __init__(self, api):
         self.api = api
@@ -973,8 +990,6 @@ class _Manager:
         self._generation = 0
         self._closed = False
         self._startup_cancel: threading.Event | None = None
-        self._startup_done = threading.Event()
-        self._startup_done.set()
         self._startup_thread: threading.Thread | None = None
         self._status_published = False
         self._status_tool = AgentTool(
@@ -990,21 +1005,13 @@ class _Manager:
             execution_scope="broker",
         )
 
-    def _project_trusted(self) -> bool:
-        return bool(self.api.project_trusted)
-
-    def _host_context(self) -> HostContext:
-        return self.api.host_context()
-
-    def _read_servers_file(self, path: Path, *, from_settings: bool = False) -> dict:
+    def _read_servers_file(self, path: Path) -> dict:
         if not path.is_file():
             return {}
         try:
             data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_json_object)
             if not isinstance(data, dict):
                 raise ValueError("configuration must be a JSON object")
-            if from_settings and "mcpServers" not in data:
-                return {}
             listed = data.get("mcpServers", {})
             if listed is None:
                 return {}
@@ -1017,31 +1024,28 @@ class _Manager:
 
     def load_config(self) -> dict:
         servers: dict = {}
-        # Precedence: user mcp.json < user settings.json < trusted project mcp.json
-        # < trusted project settings.json < startup settings overrides.
-        servers.update(self._read_servers_file(self.api.paths.user / "mcp.json"))
-        servers.update(self._read_servers_file(self.api.paths.user / "settings.json", from_settings=True))
-        if not same_directory(self.api.paths.project, self.api.paths.user):
-            project_mcp = self.api.paths.project / "mcp.json"
-            # R5: Project-level .virgo/mcp.json and settings.json require explicit project trust.
-            if self._project_trusted():
-                servers.update(self._read_servers_file(project_mcp))
-                servers.update(
-                    self._read_servers_file(self.api.paths.project / "settings.json", from_settings=True)
-                )
-            elif project_mcp.is_file():
+
+        def read_directory(path: Path) -> None:
+            for filename in ("mcp.json", "settings.json"):
+                servers.update(self._read_servers_file(path / filename))
+
+        paths = self.api.paths
+        read_directory(paths.user)
+        if not same_directory(paths.project, paths.user):
+            if self.api.project_trusted:
+                read_directory(paths.project)
+            elif (paths.project / "mcp.json").is_file():
                 self.api.ui.print(
                     "[mcp: ignored untrusted project .virgo/mcp.json; add this directory to "
                     "extensions.trustedProjects or pass --trust-project-extensions]",
                     "warn",
                 )
         overrides = getattr(self.api.settings, "overrides", None)
-        if isinstance(overrides, dict) and "mcpServers" in overrides:
-            from_overrides = overrides.get("mcpServers")
-            if isinstance(from_overrides, dict):
-                servers.update(from_overrides)
-            elif from_overrides is not None:
-                self.api.ui.print("[mcp: invalid settings: mcpServers must be an object]", "error")
+        from_overrides = overrides.get("mcpServers") if isinstance(overrides, dict) else None
+        if isinstance(from_overrides, dict):
+            servers.update(from_overrides)
+        elif from_overrides is not None:
+            self.api.ui.print("[mcp: invalid settings: mcpServers must be an object]", "error")
         valid: dict = {}
         for name, config in servers.items():
             if not isinstance(config, dict):
@@ -1069,7 +1073,7 @@ class _Manager:
         failures = {}
         for name, fields in config.items():
             try:
-                pending.append(_Connection(name, fields, self._host_context(), signal=signal))
+                pending.append(_Connection(name, fields, self.api.host_context(), signal=signal))
             except Exception as error:
                 failures[name] = self._report_failure(name, error, _secrets(fields))
         return pending, failures
@@ -1088,141 +1092,59 @@ class _Manager:
                 for future in as_completed(futures):
                     yield future.result()
 
+    def _warn_collision(self, key, message: str) -> None:
+        if key not in self._warned_collisions:
+            self._warned_collisions.add(key)
+            self.api.ui.print(message, "warn")
+
     def _publish(self) -> None:
         with self._publish_lock:
             with self._lock:
                 if self._closed:
                     return
                 generation = self._generation
-                configured = list(self.configured)
-                ordered_names = list(dict.fromkeys([*configured, *sorted(self.connections)]))
+                ordered_names = dict.fromkeys([*self.configured, *sorted(self.connections)])
                 snapshot = [self.connections[name] for name in ordered_names if name in self.connections]
             if generation != self._warned_generation:
                 self._warned_collisions.clear()
                 self._warned_generation = generation
             # Pre-detect normalized server collisions from all configured servers so
             # handshake completion order or incremental startup never rebinds a name.
-            server_norm_counts = Counter(_norm(name) for name in dict.fromkeys([*configured, *(c.name for c in snapshot)]))
-            colliding_servers = {norm for norm, count in server_norm_counts.items() if count > 1}
-
-            candidates: list[tuple[_Connection, object, str]] = []
+            server_norm_counts = Counter(map(_norm, ordered_names))
+            candidates = []
             for connection in snapshot:
-                for spec in connection.tools:
-                    if not spec.name or not _tool_allowed(connection, spec.name):
-                        continue
-                    if (
-                        not valid_schema(spec.input_schema)
-                        or spec.input_schema.get("type", "object") != "object"
-                    ):
+                for spec, base in connection.tool_catalog:
+                    if base is None:
                         self.api.ui.print(
                             f"[mcp: {connection.name}/{spec.name} has an unsupported input schema; skipped]",
                             "warn",
                         )
-                        continue
-                    candidates.append((connection, spec, tool_name(connection.name, spec.name)))
+                    else:
+                        candidates.append((connection, spec, base))
 
             base_counts = Counter(base for _, _, base in candidates)
             entries = []
             seen: set[str] = set()
-            counts: dict[str, int] = {connection.name: 0 for connection in snapshot}
-            for connection, spec, base_name in candidates:
-                name = base_name
-                if _norm(connection.name) in colliding_servers or base_counts[base_name] > 1:
-                    alt = _disambiguated_tool_name(connection.name, spec.name)
-                    if alt != name:
-                        key = (connection.name, spec.name, alt)
-                        if key not in self._warned_collisions:
-                            self._warned_collisions.add(key)
-                            self.api.ui.print(
-                                f"[mcp: renamed colliding tool {connection.name}/{spec.name} "
-                                f"from {name!r} to {alt!r}]",
-                                "warn",
-                            )
-                        name = alt
-                if name in seen:
-                    key = (connection.name, spec.name, f"skip:{name}")
-                    if key not in self._warned_collisions:
-                        self._warned_collisions.add(key)
-                        self.api.ui.print(
-                            f"[mcp: skipped duplicate tool {connection.name}/{spec.name} ({name!r})]",
-                            "warn",
+            counts = dict.fromkeys((conn.name for conn in snapshot), 0)
+            for connection, spec, base in candidates:
+                server = connection.name
+                name = base
+                if server_norm_counts[_norm(server)] > 1 or base_counts[base] > 1:
+                    name = tool_name(server, spec.name, disambiguate=True)
+                    if name != base:
+                        self._warn_collision(
+                            (server, spec.name, name),
+                            f"[mcp: renamed colliding tool {server}/{spec.name} from {base!r} to {name!r}]",
                         )
+                if name in seen:
+                    self._warn_collision(
+                        (server, spec.name, f"skip:{name}"),
+                        f"[mcp: skipped duplicate tool {server}/{spec.name} ({name!r})]",
+                    )
                     continue
                 seen.add(name)
-                counts[connection.name] = counts.get(connection.name, 0) + 1
-                schema = deepcopy(spec.input_schema or {"type": "object", "properties": {}})
-
-                def execute(args, ctx, _connection=connection, _tool=spec.name, _name=name):
-                    try:
-                        result = _connection.call(_tool, args, ctx.signal)
-                    except MCPCallCancelled as error:
-                        return ToolResult.error(
-                            str(error),
-                            details={
-                                "mcp": True,
-                                "server": _connection.name,
-                                "tool": _name,
-                                "status": "aborted",
-                                "cancelled": True,
-                                "boundary": _connection.boundary,
-                            },
-                        )
-                    except Exception as error:
-                        detail = f"{_connection.name}: {safe_text(error, secrets=_connection._secrets)}"
-                        stderr = _connection.stderr_tail() if not _connection.ready else ""
-                        if stderr and stderr not in detail:
-                            detail += f"\n{stderr}"
-                        extra = {
-                            "mcp": True,
-                            "server": _connection.name,
-                            "tool": _name,
-                            "boundary": _connection.boundary,
-                            "error": capture_error(
-                                error,
-                                phase="tool.execute",
-                                context={
-                                    "agent": ctx.agent,
-                                    "tool_name": _name,
-                                    "tool_call_id": ctx.call_id,
-                                    "server": _connection.name,
-                                },
-                                secrets=_connection._secrets,
-                                message=detail,
-                            ),
-                        }
-                        if stderr:
-                            extra["stderr"] = stderr
-                        return ToolResult.error(detail, details=extra)
-                    runtime = self.api.runtime_for_context(ctx)
-                    converted = _content(
-                        result, ctx.cwd, _name, t=ctx.translator or self.api.translator,
-                        execution_context=runtime.execution_context if runtime is not None else None,
-                        secrets=_connection._secrets,
-                    )
-                    converted.details = {
-                        "mcp": True,
-                        "server": _connection.name,
-                        "tool": _name,
-                        "boundary": _connection.boundary,
-                    }
-                    return converted
-
-                description = (spec.description or spec.name).strip()
-                annotations = getattr(spec, "annotations", None)
-                read_only = getattr(annotations, "read_only_hint", None) is True
-                entries.append(
-                    (
-                        AgentTool(
-                            name,
-                            f"[MCP {connection.name}] {description}",
-                            schema,
-                            execute,
-                            side_effect="read" if read_only else "write",
-                            config_fingerprint=connection.fingerprint,
-                        ),
-                        ("main", "subagent"),
-                    )
-                )
+                counts[server] += 1
+                entries.append((_agent_tool(self.api, connection, spec, name), ("main", "subagent")))
             with self._lock:
                 if self._closed:
                     return
@@ -1268,7 +1190,6 @@ class _Manager:
             self._connecting = {conn.name for conn in pending}
             self._published_counts = {}
             self._startup_cancel = cancel
-            self._startup_done = done
 
         def worker() -> None:
             try:
@@ -1364,40 +1285,21 @@ class _Manager:
         rows = []
         for name in names:
             connection = connections.get(name)
+            row = {"server": name, "state": "connecting", "tools": 0, "error": None}
             if connection is not None and connection.ready:
-                rows.append(
-                    {
-                        "server": name,
-                        "state": "ready",
-                        "tools": published_counts.get(name, len(connection.tools)),
-                        "error": None,
-                        "boundary": connection.boundary,
-                    }
+                row.update(
+                    state="ready", tools=published_counts.get(name, len(connection.tools)),
+                    boundary=connection.boundary,
                 )
-                continue
-            if name in connecting:
-                rows.append(
-                    {
-                        "server": name,
-                        "state": "connecting",
-                        "tools": 0,
-                        "error": None,
-                    }
-                )
-                continue
-            error = failures.get(name)
-            if error is None and connection is not None and connection.error is not None:
-                error = safe_text(connection.error, secrets=connection._secrets)
-            row = {
-                "server": name,
-                "state": "unavailable",
-                "tools": 0,
-                "error": error or "not connected",
-            }
-            if connection is not None:
-                row["boundary"] = connection.boundary
-                if stderr := connection.stderr_tail():
-                    row["stderr"] = stderr
+            elif name not in connecting:
+                error = failures.get(name)
+                if error is None and connection is not None and connection.error is not None:
+                    error = safe_text(connection.error, secrets=connection._secrets)
+                row.update(state="unavailable", error=error or "not connected")
+                if connection is not None:
+                    row["boundary"] = connection.boundary
+                    if stderr := connection.stderr_tail():
+                        row["stderr"] = stderr
             rows.append(row)
         return rows
 

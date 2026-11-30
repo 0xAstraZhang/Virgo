@@ -12,6 +12,7 @@ from virgo.harness.origin_context import origin_key, source_for
 from virgo.harness.session import Runtime
 from virgo.harness.store import SessionStore
 
+from tests.support.execution import child_runtime
 from tests.support.harness import tool_call_event
 
 
@@ -72,16 +73,13 @@ def test_subagent_keeps_parent_task_and_marks_delegation(make_session):
     add(old_main, UserMessage("Original task."))
     source = old_main.origin
     session.new_session()
-    child = session.create_runtime("worker", "subagent", parent=old_main)
-    try:
+    with child_runtime(session, "worker", parent=old_main) as child:
         ev = event(session, child)
         assert source_for(session, ev).root is source.root
         assert source_for(session, ev).workspace == old_main.cwd
         assert child.origin.identity == source.identity
         assert child.origin.identity != session.main.origin.identity
         assert child.execution_context is old_main.execution_context
-    finally:
-        session.release_runtime(child)
 
 
 def test_origin_does_not_follow_a_new_branch(make_session):

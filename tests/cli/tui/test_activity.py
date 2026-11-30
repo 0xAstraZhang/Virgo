@@ -61,233 +61,209 @@ def live_turn(make_session, monkeypatch):
     return start
 
 
-def test_main_text_stall_shows_elapsed_then_clears_on_progress(live_turn):
-    async def scenario():
-        async with live_turn() as (app, pilot, clock):
-            header = app.transcript.activity_card.thought_header
+async def test_main_text_stall_shows_elapsed_then_clears_on_progress(live_turn):
+    async with live_turn() as (app, pilot, clock):
+        header = app.transcript.activity_card.thought_header
 
-            async def assert_header(label=None):
-                await pilot.pause()
-                assert header.display == header.has_class("active") == (label is not None)
-                lines = [strip.text for strip in app.screen._compositor.render_strips()]
-                if label is None:
-                    assert not any("Responding…" in line for line in lines)
-                else:
-                    assert label in header.content.plain
-                    assert label in lines[header.region.y]
+        async def assert_header(label=None):
+            await pilot.pause()
+            assert header.display == header.has_class("active") == (label is not None)
+            lines = [strip.text for strip in app.screen._compositor.render_strips()]
+            if label is None:
+                assert not any("Responding…" in line for line in lines)
+            else:
+                assert label in header.content.plain
+                assert label in lines[header.region.y]
 
-            clock.now = 101.0
-            await poll_events(app, stream_event("text_delta", TextContent("a"), delta="a"))
-            await assert_header()
-            clock.now = 102.0
-            await poll_events(app, stream_event("text_delta", TextContent("ab"), delta="b"))
-            clock.now = 103.99
+        clock.now = 101.0
+        await poll_events(app, stream_event("text_delta", TextContent("a"), delta="a"))
+        await assert_header()
+        clock.now = 102.0
+        await poll_events(app, stream_event("text_delta", TextContent("ab"), delta="b"))
+        clock.now = 103.99
+        await app.poll()
+        await assert_header()
+        clock.now = 104.0
+        await app.poll()
+        await assert_header("Responding… (4s)")
+        clock.now = 105.0
+        await app.poll()
+        await assert_header("Responding… (5s)")
+        await poll_events(app, stream_event("text_delta", TextContent("ab")))
+        await assert_header("Responding… (5s)")
+
+        # Consume directly so a later poll cannot mask a late hide.
+        await app.transcript.consume(stream_event("text_delta", TextContent("abc"), delta="c"))
+        await assert_header()
+        clock.now = 107.0
+        await app.poll()
+        await assert_header("Responding… (7s)")
+        # The bridge keeps only the last delta, which has no payload but a longer snapshot.
+        await poll_events(app, stream_event("text_delta", TextContent("abcd"), delta="d"),
+                          stream_event("text_delta", TextContent("abcd")))
+        await assert_header()
+        clock.now = 109.0
+        await app.poll()
+        await assert_header("Responding… (9s)")
+        await poll_events(app, AgentEvent("message_end", message=AssistantMessage([TextContent("abcd")])))
+        assert "Working… (9s)" in header.content.plain
+        app.transcript.finish_activity()
+        await assert_header()
+
+
+async def test_empty_text_start_keeps_first_token_indicator(live_turn):
+    async with live_turn() as (app, _, clock):
+        header = app.transcript.activity_card.thought_header
+        for kind in ("text_start", "text_delta"):
+            await poll_events(app, stream_event(kind, TextContent("")))
+            assert header.display and "Responding… (0s)" in header.content.plain
+        clock.now += 0.5
+        await poll_events(app, stream_event("text_delta", TextContent("first")))
+        assert not header.display
+        clock.now += 2
+        await app.poll()
+        assert header.display
+        # A nonempty payload also signals progress when the snapshot is unchanged.
+        await app.transcript.consume(stream_event("text_delta", TextContent("first"), delta="!"))
+        assert not header.display
+
+
+async def test_visible_event_headers_take_priority_over_stalled_text(live_turn):
+    async with live_turn() as (app, _, clock):
+        card = app.transcript.activity_card
+        text = TextContent("partial")
+        await poll_events(app, stream_event("text_start", text))
+        search = RawContent("openai-responses", {"type": "web_search_call", "id": "a", "status": "in_progress"})
+        server = RawContent("anthropic", {"type": "server_tool_use", "id": "b", "name": "web_search"})
+        await poll_events(app, stream_event("native_tool_start", text, search, index=1),
+                          stream_event("native_tool_start", text, search, server, index=2))
+        clock.now += 3
+        await app.poll()
+        assert {row.call_id for row in card.active_events if row.kind == "tool_call"} == {"a", "b"}
+        assert not card.thought_header.display
+        search.data["status"] = "completed"
+        await poll_events(app, stream_event("native_tool_end", text, search, server, index=1))
+        assert not card.thought_header.display
+        result = RawContent("anthropic", {"type": "web_search_tool_result", "tool_use_id": "b", "content": []})
+        await poll_events(app, stream_event("native_tool_end", text, search, server, result, index=3))
+        assert card.thought_header.display and "Responding… (3s)" in card.thought_header.content.plain
+
+        # Child agent events stay isolated from the main transcript.
+        child = TextContent("child text")
+        await poll_events(app, stream_event("text_delta", child, agent="explorer"))
+        assert card.thought_header.display
+        await poll_events(app, AgentEvent("message_end", agent="explorer", message=AssistantMessage([child])))
+        assert card.thought_header.display
+        await poll_events(app, stream_event("thinking_start", text, search, server, result,
+                                             ThinkingContent("checking"), index=4))
+        clock.now += 3
+        await app.poll()
+        assert not card.thought_header.display
+        assert {row.kind for row in card.active_events} == {"thinking"}
+
+
+async def test_waiting_overrides_fast_text(live_turn):
+    async with live_turn() as (app, _, clock):
+        header = app.transcript.activity_card.thought_header
+        await poll_events(app, stream_event("text_delta", TextContent("first")))
+        assert not header.display
+        for key in ("approval", "input", "closing"):
+            waiting = app.session.t("ui.state." + key)
+            app.activity.waiting = waiting
+            app.activity.tick()
+            app.transcript.show_activity(app.activity.content, waiting=waiting)
+            await app.transcript.consume(stream_event("text_delta", TextContent("first " + key), delta=key))
+            assert header.display and f"{waiting}… (0s)" in header.content.plain
+            clock.now += 0.1
             await app.poll()
-            await assert_header()
-            clock.now = 104.0
-            await app.poll()
-            await assert_header("Responding… (4s)")
-            clock.now = 105.0
-            await app.poll()
-            await assert_header("Responding… (5s)")
-            await poll_events(app, stream_event("text_delta", TextContent("ab")))
-            await assert_header("Responding… (5s)")
-
-            # Consume directly so a later poll cannot mask a late hide.
-            await app.transcript.consume(stream_event("text_delta", TextContent("abc"), delta="c"))
-            await assert_header()
-            clock.now = 107.0
-            await app.poll()
-            await assert_header("Responding… (7s)")
-            # The bridge keeps only the last delta, which has no payload but a longer snapshot.
-            await poll_events(app, stream_event("text_delta", TextContent("abcd"), delta="d"),
-                              stream_event("text_delta", TextContent("abcd")))
-            await assert_header()
-            clock.now = 109.0
-            await app.poll()
-            await assert_header("Responding… (9s)")
-            await poll_events(app, AgentEvent("message_end", message=AssistantMessage([TextContent("abcd")])))
-            assert "Working… (9s)" in header.content.plain
-            app.transcript.finish_activity()
-            await assert_header()
-
-    asyncio.run(scenario())
-
-
-def test_empty_text_start_keeps_first_token_indicator(live_turn):
-    async def scenario():
-        async with live_turn() as (app, _, clock):
-            header = app.transcript.activity_card.thought_header
-            for kind in ("text_start", "text_delta"):
-                await poll_events(app, stream_event(kind, TextContent("")))
-                assert header.display and "Responding… (0s)" in header.content.plain
-            clock.now += 0.5
-            await poll_events(app, stream_event("text_delta", TextContent("first")))
             assert not header.display
-            clock.now += 2
-            await app.poll()
-            assert header.display
-            # A nonempty payload also signals progress when the snapshot is unchanged.
-            await app.transcript.consume(stream_event("text_delta", TextContent("first"), delta="!"))
-            assert not header.display
-
-    asyncio.run(scenario())
-
-
-def test_visible_event_headers_take_priority_over_stalled_text(live_turn):
-    async def scenario():
-        async with live_turn() as (app, _, clock):
-            card = app.transcript.activity_card
-            text = TextContent("partial")
-            await poll_events(app, stream_event("text_start", text))
-            search = RawContent("openai-responses", {"type": "web_search_call", "id": "a", "status": "in_progress"})
-            server = RawContent("anthropic", {"type": "server_tool_use", "id": "b", "name": "web_search"})
-            await poll_events(app, stream_event("native_tool_start", text, search, index=1),
-                              stream_event("native_tool_start", text, search, server, index=2))
-            clock.now += 3
-            await app.poll()
-            assert {row.call_id for row in card.active_events if row.kind == "tool_call"} == {"a", "b"}
-            assert not card.thought_header.display
-            search.data["status"] = "completed"
-            await poll_events(app, stream_event("native_tool_end", text, search, server, index=1))
-            assert not card.thought_header.display
-            result = RawContent("anthropic", {"type": "web_search_tool_result", "tool_use_id": "b", "content": []})
-            await poll_events(app, stream_event("native_tool_end", text, search, server, result, index=3))
-            assert card.thought_header.display and "Responding… (3s)" in card.thought_header.content.plain
-
-            # Child agent events stay isolated from the main transcript.
-            child = TextContent("child text")
-            await poll_events(app, stream_event("text_delta", child, agent="explorer"))
-            assert card.thought_header.display
-            await poll_events(app, AgentEvent("message_end", agent="explorer", message=AssistantMessage([child])))
-            assert card.thought_header.display
-            await poll_events(app, stream_event("thinking_start", text, search, server, result,
-                                                 ThinkingContent("checking"), index=4))
-            clock.now += 3
-            await app.poll()
-            assert not card.thought_header.display
-            assert {row.kind for row in card.active_events} == {"thinking"}
-
-    asyncio.run(scenario())
-
-
-def test_waiting_overrides_fast_text(live_turn):
-    async def scenario():
-        async with live_turn() as (app, _, clock):
-            header = app.transcript.activity_card.thought_header
-            await poll_events(app, stream_event("text_delta", TextContent("first")))
-            assert not header.display
-            for key in ("approval", "input", "closing"):
-                waiting = app.session.t("ui.state." + key)
-                app.activity.waiting = waiting
-                app.activity.tick()
-                app.transcript.show_activity(app.activity.content, waiting=waiting)
-                await app.transcript.consume(stream_event("text_delta", TextContent("first " + key), delta=key))
-                assert header.display and f"{waiting}… (0s)" in header.content.plain
-                clock.now += 0.1
-                await app.poll()
-                assert not header.display
-
-    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("reason", ["aborted", "error"])
-def test_stalled_text_finishes_and_next_turn_starts_cleanly(live_turn, reason):
-    async def scenario():
-        async with live_turn() as (app, _, clock):
-            card = app.transcript.activity_card
-            text = TextContent("partial")
-            await poll_events(app, stream_event("text_delta", text))
-            clock.now += 2
-            await app.poll()
-            assert card.thought_header.display
-            await poll_events(app, AgentEvent("message_end", message=AssistantMessage([text], stop_reason=reason)))
+async def test_stalled_text_finishes_and_next_turn_starts_cleanly(live_turn, reason):
+    async with live_turn() as (app, _, clock):
+        card = app.transcript.activity_card
+        text = TextContent("partial")
+        await poll_events(app, stream_event("text_delta", text))
+        clock.now += 2
+        await app.poll()
+        assert card.thought_header.display
+        await poll_events(app, AgentEvent("message_end", message=AssistantMessage([text], stop_reason=reason)))
+        assert card._text_progress_at is None
+        app.ui.push("done", RunFinished(1))
+        await app.poll()
+        assert not card.thought_header.display and not card.active_events
+
+        app.activity.begin(clock.now, None)
+        await poll_events(app, AgentEvent("agent_start"), AgentEvent("turn_start"),
+                          stream_event("text_start", TextContent("")))
+        fresh = app.transcript.activity_card
+        assert fresh is not card and not card.thought_header.display
+        assert fresh.thought_header.display and "Responding… (0s)" in fresh.thought_header.content.plain
+        await poll_events(app, stream_event("text_delta", TextContent("recovered")))
+        assert not fresh.thought_header.display
+
+
+async def test_text_progress_clears_at_block_message_and_run_boundaries(live_turn):
+    async with live_turn() as (app, _, clock):
+        card = app.transcript.activity_card
+        text = TextContent("visible")
+        for end in (
+            stream_event("text_end", text),
+            stream_event("done", text, index=-1),
+            stream_event("error", text, index=-1),
+            stream_event("thinking_start", text, ThinkingContent("checking"), index=1),
+            AgentEvent("message_start", message=AssistantMessage()),
+        ):
+            await poll_events(app, stream_event("text_delta", text, delta="visible"))
+            assert card._text_progress_at == clock.now
+            await poll_events(app, end)
             assert card._text_progress_at is None
-            app.ui.push("done", RunFinished(1))
-            await app.poll()
-            assert not card.thought_header.display and not card.active_events
-
-            app.activity.begin(clock.now, None)
-            await poll_events(app, AgentEvent("agent_start"), AgentEvent("turn_start"),
-                              stream_event("text_start", TextContent("")))
-            fresh = app.transcript.activity_card
-            assert fresh is not card and not card.thought_header.display
-            assert fresh.thought_header.display and "Responding… (0s)" in fresh.thought_header.content.plain
-            await poll_events(app, stream_event("text_delta", TextContent("recovered")))
-            assert not fresh.thought_header.display
-
-    asyncio.run(scenario())
+        await poll_events(app, stream_event("text_delta", text))
+        app.transcript.finish_activity()
+        assert card._text_progress_at is None and not card.thought_header.display
 
 
-def test_text_progress_clears_at_block_message_and_run_boundaries(live_turn):
-    async def scenario():
-        async with live_turn() as (app, _, clock):
-            card = app.transcript.activity_card
-            text = TextContent("visible")
-            for end in (
-                stream_event("text_end", text),
-                stream_event("done", text, index=-1),
-                stream_event("error", text, index=-1),
-                stream_event("thinking_start", text, ThinkingContent("checking"), index=1),
-                AgentEvent("message_start", message=AssistantMessage()),
-            ):
-                await poll_events(app, stream_event("text_delta", text, delta="visible"))
-                assert card._text_progress_at == clock.now
-                await poll_events(app, end)
-                assert card._text_progress_at is None
-            await poll_events(app, stream_event("text_delta", text))
-            app.transcript.finish_activity()
-            assert card._text_progress_at is None and not card.thought_header.display
-
-    asyncio.run(scenario())
+async def test_replayed_stream_never_arms_text_stall():
+    async with TranscriptApp().run_test():
+        replay = Transcript()
+        replay._staged = []
+        await replay._replay([{
+            "type": "custom", "kind": "transcript_stream",
+            "data": {"stream_type": "text_delta", "index": 0, "block": {"type": "text", "text": "saved"}},
+        }], has_run_boundaries=True)
+        card = replay.activity_card
+        assert card.events[0].text == "saved"
+        # Inspect the staged partial before finish_activity can clear its state.
+        assert card._text_progress_at is None
+        assert not card.active_events and not card.thought_header.display
 
 
-def test_replayed_stream_never_arms_text_stall():
-    async def scenario():
-        async with TranscriptApp().run_test():
-            replay = Transcript()
-            replay._staged = []
-            await replay._replay([{
-                "type": "custom", "kind": "transcript_stream",
-                "data": {"stream_type": "text_delta", "index": 0, "block": {"type": "text", "text": "saved"}},
-            }], has_run_boundaries=True)
-            card = replay.activity_card
-            assert card.events[0].text == "saved"
-            # Inspect the staged partial before finish_activity can clear its state.
-            assert card._text_progress_at is None
-            assert not card.active_events and not card.thought_header.display
-
-    asyncio.run(scenario())
-
-
-def test_text_stall_preserves_narrow_screen_draft_and_manual_scroll(live_turn):
-    async def scenario():
-        async with live_turn(size=(40, 16)) as (app, pilot, clock):
-            text = "\n\n".join(f"Paragraph {i}" for i in range(35))
-            await poll_events(app, stream_event("text_delta", TextContent(text)))
-            app.editor.load_text("next message")
+async def test_text_stall_preserves_narrow_screen_draft_and_manual_scroll(live_turn):
+    async with live_turn(size=(40, 16)) as (app, pilot, clock):
+        text = "\n\n".join(f"Paragraph {i}" for i in range(35))
+        await poll_events(app, stream_event("text_delta", TextContent(text)))
+        app.editor.load_text("next message")
+        await pilot.pause()
+        await pilot.press("pageup")
+        await pilot.pause()
+        view = app.transcript
+        y = view.scroll_y
+        assert 0 < y < view.max_scroll_y and not view.follow_latest
+        header = view.activity_card.thought_header
+        for stalled in (True, False):
+            if stalled:
+                clock.now += 2
+                await app.poll()
+            else:
+                await poll_events(app, stream_event("text_delta", TextContent(text + "."), delta="."))
             await pilot.pause()
-            await pilot.press("pageup")
-            await pilot.pause()
-            view = app.transcript
-            y = view.scroll_y
-            assert 0 < y < view.max_scroll_y and not view.follow_latest
-            header = view.activity_card.thought_header
-            for stalled in (True, False):
-                if stalled:
-                    clock.now += 2
-                    await app.poll()
-                else:
-                    await poll_events(app, stream_event("text_delta", TextContent(text + "."), delta="."))
-                await pilot.pause()
-                assert header.display == stalled
-                if stalled:
-                    assert header.region.height == 1 and header.region.width <= 40
-                assert view.scroll_y == y and not view.follow_latest
-                assert app.editor.text == "next message"
-                assert app.editor.render_line(0).text.rstrip() == "› next message"
-
-    asyncio.run(scenario())
+            assert header.display == stalled
+            if stalled:
+                assert header.region.height == 1 and header.region.width <= 40
+            assert view.scroll_y == y and not view.follow_latest
+            assert app.editor.text == "next message"
+            assert app.editor.render_line(0).text.rstrip() == "› next message"
 
 
 def test_activity_tracks_main_phases_and_elapsed_time_across_retries(monkeypatch):
@@ -369,7 +345,7 @@ def test_activity_freezes_terminal_outcomes(reason, result, expected):
     assert not activity.display and activity.started_at is None
 
 
-def test_waiting_for_first_token_animates_and_concurrent_command_does_not_restart_it(make_session):
+async def test_waiting_for_first_token_animates_and_concurrent_command_does_not_restart_it(ui, make_session):
     entered, release = threading.Event(), threading.Event()
 
     def response(_context):
@@ -377,115 +353,102 @@ def test_waiting_for_first_token_animates_and_concurrent_command_does_not_restar
         assert release.wait(4), "Test did not release the model response"
         return faux.reply("Ready now.")
 
-    async def scenario():
-        ui = FullscreenUI()
-        session = make_session(response, ui=ui)
-        app = VirgoApp(session, ui, initial="Wait for the first token")
-        try:
-            async with app.run_test(size=(80, 24)) as pilot:
-                # The worker can enter the provider before the UI consumes agent_start.
-                await wait_for(pilot, lambda: entered.is_set() and app.transcript.activity_card is not None)
-                card = app.transcript.activity_card
-                await wait_for(pilot, lambda: "Thinking…" in str(card.thought_header.content))
-                assert app.activity.display and "Thinking…" in str(app.activity.content)
-                assert len(app.transcript.query(AssistantView)) == 1
-                assert card.thought_header.display
-                assert not card.thought_header.can_focus
-                assert not app.transcript.query(".speaker")
-                assert not app.query("#activity")
-                started_at = app.activity.started_at
-                first_frame = str(card.thought_header.content)[0]
-                await wait_for(pilot, lambda: str(card.thought_header.content)[0] != first_frame)
-                app.controller.submit("/help")
-                await wait_for(pilot, lambda: bool(app.transcript.query(".notice")))
-                assert app.activity.started_at == started_at
-                assert app.activity.display and not summaries(app)
-                release.set()
-                await wait_for(pilot, lambda: len(summaries(app)) == 1)
-                assert summaries(app)[0].startswith("✻ Worked for ")
-                assert not app.activity.display
-                finished = summaries(app)
-                await pilot.pause(0.2)
-                assert summaries(app) == finished
-        finally:
+    session = make_session(response, ui=ui)
+    app = VirgoApp(session, ui, initial="Wait for the first token")
+    try:
+        async with app.run_test(size=(80, 24)) as pilot:
+            # The worker can enter the provider before the UI consumes agent_start.
+            await wait_for(pilot, lambda: entered.is_set() and app.transcript.activity_card is not None)
+            card = app.transcript.activity_card
+            await wait_for(pilot, lambda: "Thinking…" in str(card.thought_header.content))
+            assert app.activity.display and "Thinking…" in str(app.activity.content)
+            assert len(app.transcript.query(AssistantView)) == 1
+            assert card.thought_header.display
+            assert not card.thought_header.can_focus
+            assert not app.transcript.query(".speaker")
+            assert not app.query("#activity")
+            started_at = app.activity.started_at
+            first_frame = str(card.thought_header.content)[0]
+            await wait_for(pilot, lambda: str(card.thought_header.content)[0] != first_frame)
+            app.controller.submit("/help")
+            await wait_for(pilot, lambda: bool(app.transcript.query(".notice")))
+            assert app.activity.started_at == started_at
+            assert app.activity.display and not summaries(app)
             release.set()
-
-    asyncio.run(scenario())
-
-
-def test_queued_runs_and_automatic_wake_get_separate_summaries_but_local_commands_do_not(make_session):
-    async def scenario():
-        ui = FullscreenUI()
-        session = make_session(faux.reply("first"), faux.reply("second"), faux.reply("notification"), ui=ui)
-        app = VirgoApp(session, ui)
-        async with app.run_test(size=(80, 24)) as pilot:
-            await pilot.pause()
-            app._poll_timer.pause()
-            app.controller.submit("first request")
-            await asyncio.to_thread(app.controller._worker.join, 1)
-            assert not app.controller._worker.is_alive()
-            assert app.controller.busy and not session.busy
-            # The completed worker is still busy until poll; this prompt queues.
-            app.controller.submit("second request")
-            assert app.controller.pending == ["after this run: second request"]
-            await app.poll()
-            app._poll_timer.resume()
-            await wait_for(pilot, lambda: len(summaries(app)) == 2 and not app.controller.busy)
-            order = []
-            for child in app.transcript.children:
-                if child.has_class("user-message"):
-                    order.append("user")
-                elif child.has_class("notice") and str(child.content).startswith("✻ "):
-                    order.append("summary")
-            assert order == ["user", "summary", "user", "summary"]
-            session.notify("background work finished")
-            await wait_for(pilot, lambda: len(summaries(app)) == 3 and not app.controller.busy)
-            assert all(summary.startswith("✻ Worked for ") for summary in summaries(app))
-            app.controller.submit("/model")
-            await wait_for(pilot, lambda: app.query_one("#preferences").display)
-            await pilot.press("escape")
-            # poll marks the worker idle before async transcript updates finish.
-            await wait_for(
-                pilot, lambda: not app.controller.busy and not app._polling and not app.activity.display
-            )
-            assert len(summaries(app)) == 3
-            assert not app.activity.display
-            assert len(faux.CALLS["test"]) == 3
-
-    asyncio.run(scenario())
-
-
-def test_failure_and_interruption_end_animation_and_next_run_starts_cleanly(make_session):
-    async def scenario():
-        ui = FullscreenUI()
-        session = make_session(
-            faux.error("offline"), faux.reply("cancel me", delay=4), faux.reply("recovered"), ui=ui
-        )
-        app = VirgoApp(session, ui, initial="request that fails")
-        async with app.run_test(size=(80, 24)) as pilot:
             await wait_for(pilot, lambda: len(summaries(app)) == 1)
-            assert summaries(app)[0].startswith("✻ Failed after ")
+            assert summaries(app)[0].startswith("✻ Worked for ")
             assert not app.activity.display
-            app.controller.submit("request to interrupt")
-            # Wait for the delayed model response to be claimed. The agent and
-            # activity start earlier; interrupting then leaves that reply queued
-            # for the recovery request.
-            await wait_for(pilot, lambda: len(faux.CALLS["test"]) == 2
-                           and session.main.agent.running and app.activity.display)
-            await pilot.press("escape")
-            await wait_for(pilot, lambda: len(summaries(app)) == 2)
-            assert summaries(app)[1].startswith("✻ Interrupted after ")
-            assert app.editor.prompt_marker == "›"
-            assert not app.activity.display
-            app.controller.submit("try again")
-            await wait_for(pilot, lambda: len(summaries(app)) == 3)
-            assert summaries(app)[2].startswith("✻ Worked for ")
-            assert not app.activity.display
-
-    asyncio.run(scenario())
+            finished = summaries(app)
+            await pilot.pause(0.2)
+            assert summaries(app) == finished
+    finally:
+        release.set()
 
 
-def test_activity_stays_in_message_on_narrow_screen_and_preserves_scroll_position(make_session):
+async def test_queued_runs_and_automatic_wake_get_separate_summaries_but_local_commands_do_not(run_app):
+    async with run_app(faux.reply("first"), faux.reply("second"), faux.reply("notification")) as (app, pilot):
+        session = app.session
+        await pilot.pause()
+        app._poll_timer.pause()
+        app.controller.submit("first request")
+        await asyncio.to_thread(app.controller._worker.join, 1)
+        assert not app.controller._worker.is_alive()
+        assert app.controller.busy and not session.busy
+        # The completed worker is still busy until poll; this prompt queues.
+        app.controller.submit("second request")
+        assert app.controller.pending == ["after this run: second request"]
+        await app.poll()
+        app._poll_timer.resume()
+        await wait_for(pilot, lambda: len(summaries(app)) == 2 and not app.controller.busy)
+        order = []
+        for child in app.transcript.children:
+            if child.has_class("user-message"):
+                order.append("user")
+            elif child.has_class("notice") and str(child.content).startswith("✻ "):
+                order.append("summary")
+        assert order == ["user", "summary", "user", "summary"]
+        session.notify("background work finished")
+        await wait_for(pilot, lambda: len(summaries(app)) == 3 and not app.controller.busy)
+        assert all(summary.startswith("✻ Worked for ") for summary in summaries(app))
+        app.controller.submit("/model")
+        await wait_for(pilot, lambda: app.query_one("#preferences").display)
+        await pilot.press("escape")
+        # poll marks the worker idle before async transcript updates finish.
+        await wait_for(
+            pilot, lambda: not app.controller.busy and not app._polling and not app.activity.display
+        )
+        assert len(summaries(app)) == 3
+        assert not app.activity.display
+        assert len(faux.CALLS["test"]) == 3
+
+
+async def test_failure_and_interruption_end_animation_and_next_run_starts_cleanly(ui, make_session):
+    session = make_session(
+        faux.error("offline"), faux.reply("cancel me", delay=4), faux.reply("recovered"), ui=ui
+    )
+    app = VirgoApp(session, ui, initial="request that fails")
+    async with app.run_test(size=(80, 24)) as pilot:
+        await wait_for(pilot, lambda: len(summaries(app)) == 1)
+        assert summaries(app)[0].startswith("✻ Failed after ")
+        assert not app.activity.display
+        app.controller.submit("request to interrupt")
+        # Wait for the delayed model response to be claimed. The agent and
+        # activity start earlier; interrupting then leaves that reply queued
+        # for the recovery request.
+        await wait_for(pilot, lambda: len(faux.CALLS["test"]) == 2
+                       and session.main.agent.running and app.activity.display)
+        await pilot.press("escape")
+        await wait_for(pilot, lambda: len(summaries(app)) == 2)
+        assert summaries(app)[1].startswith("✻ Interrupted after ")
+        assert app.editor.prompt_marker == "›"
+        assert not app.activity.display
+        app.controller.submit("try again")
+        await wait_for(pilot, lambda: len(summaries(app)) == 3)
+        assert summaries(app)[2].startswith("✻ Worked for ")
+        assert not app.activity.display
+
+
+async def test_activity_stays_in_message_on_narrow_screen_and_preserves_scroll_position(ui, make_session):
     entered, release = threading.Event(), threading.Event()
 
     def response(_context):
@@ -493,98 +456,89 @@ def test_activity_stays_in_message_on_narrow_screen_and_preserves_scroll_positio
         assert release.wait(5), "Test did not release the model response"
         return faux.reply("new answer")
 
-    async def scenario():
-        ui = FullscreenUI()
-        session = make_session(faux.reply("\n\n".join(f"Paragraph {i}." for i in range(40))), response, ui=ui)
-        app = VirgoApp(session, ui, initial="long answer")
-        try:
-            async with app.run_test(size=(80, 24)) as pilot:
-                await wait_for(pilot, lambda: len(summaries(app)) == 1)
-                await pilot.press("ctrl+home")
-                await wait_for(
-                    pilot, lambda: app.transcript.scroll_y == 0 and not app.transcript.follow_latest
-                )
-                app._poll_timer.pause()
-                app.editor.load_text("next answer")
-                await pilot.press("enter")
-                assert app.controller.busy and not app.activity.display
+    session = make_session(faux.reply("\n\n".join(f"Paragraph {i}." for i in range(40))), response, ui=ui)
+    app = VirgoApp(session, ui, initial="long answer")
+    try:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await wait_for(pilot, lambda: len(summaries(app)) == 1)
+            await pilot.press("ctrl+home")
+            await wait_for(
+                pilot, lambda: app.transcript.scroll_y == 0 and not app.transcript.follow_latest
+            )
+            app._poll_timer.pause()
+            app.editor.load_text("next answer")
+            await pilot.press("enter")
+            assert app.controller.busy and not app.activity.display
+            assert app.editor.render_line(0).text.startswith("› ")
+            assert "Esc interrupt" in app.query_one("#hints").render_line(0).text
+            app._poll_timer.resume()
+            await wait_for(pilot, lambda: entered.is_set() and app.activity.display)
+            for width, height in ((40, 16), (80, 24)):
+                await pilot.resize_terminal(width, height)
+                await pilot.pause(0.15)
+                header = app.transcript.activity_card.thought_header
+                assert header.region.height == 1
+                assert header.parent is app.transcript.activity_card
+                assert header.region.width <= width
+                assert app.query_one("#status").region.bottom <= height
+                status = app.query_one("#status")
+                assert "Thinking" not in status.render_line(0).text
+                first = str(header.content)[0]
+                await wait_for(pilot, lambda first=first, header=header: str(header.content)[0] != first)
                 assert app.editor.render_line(0).text.startswith("› ")
-                assert "Esc interrupt" in app.query_one("#hints").render_line(0).text
-                app._poll_timer.resume()
-                await wait_for(pilot, lambda: entered.is_set() and app.activity.display)
-                for width, height in ((40, 16), (80, 24)):
-                    await pilot.resize_terminal(width, height)
-                    await pilot.pause(0.15)
-                    header = app.transcript.activity_card.thought_header
-                    assert header.region.height == 1
-                    assert header.parent is app.transcript.activity_card
-                    assert header.region.width <= width
-                    assert app.query_one("#status").region.bottom <= height
-                    status = app.query_one("#status")
-                    assert "Thinking" not in status.render_line(0).text
-                    first = str(header.content)[0]
-                    await wait_for(pilot, lambda first=first, header=header: str(header.content)[0] != first)
-                    assert app.editor.render_line(0).text.startswith("› ")
-                    assert not app.query("#activity")
-                    assert app.transcript.scroll_y == 0
-                    assert not app.transcript.follow_latest
-                await pilot.click("#jump")
-                await wait_for(pilot, lambda: app.transcript.follow_latest and
-                               "Thinking" not in str(status.content))
-                assert header.display and "Thinking" in str(header.content)
-                await pilot.press("ctrl+home")
-                release.set()
-                await wait_for(pilot, lambda: len(summaries(app)) == 2)
-                await pilot.pause()
+                assert not app.query("#activity")
                 assert app.transcript.scroll_y == 0
                 assert not app.transcript.follow_latest
-                assert "Thinking" not in str(app.query_one("#status").content)
-        finally:
+            await pilot.click("#jump")
+            await wait_for(pilot, lambda: app.transcript.follow_latest and
+                           "Thinking" not in str(status.content))
+            assert header.display and "Thinking" in str(header.content)
+            await pilot.press("ctrl+home")
             release.set()
-
-    asyncio.run(scenario())
+            await wait_for(pilot, lambda: len(summaries(app)) == 2)
+            await pilot.pause()
+            assert app.transcript.scroll_y == 0
+            assert not app.transcript.follow_latest
+            assert "Thinking" not in str(app.query_one("#status").content)
+    finally:
+        release.set()
 
 
 @pytest.mark.parametrize("reasoning", [False, True], ids=["long-reply", "expanded-reasoning"])
-def test_draft_marker_stays_static_when_event_header_scrolls_away(make_session, reasoning):
-    async def scenario():
-        ui = FullscreenUI()
-        app = VirgoApp(make_session(ui=ui), ui)
-        async with app.run_test(size=(50, 16)) as pilot:
-            await pilot.pause()
-            app.activity.begin(activity_module.time.monotonic(), "high")
-            app.controller.busy = True
-            text = "\n\n".join(f"Paragraph {i}" for i in range(35))
-            message = AssistantMessage([ThinkingContent(text) if reasoning else TextContent(text)])
-            await app.transcript.consume(AgentEvent("message_start", message=message))
-            kind = "thinking_delta" if reasoning else "text_delta"
-            await app.transcript.consume(AgentEvent("message_update", stream_event=StreamEvent(kind, message, index=0)))
-            if reasoning:
-                await pilot.press("ctrl+t")
-            app.editor.load_text("下一条消息")
-            await pilot.pause()
-            row = app.transcript.activity_card.events[0]
-            assert row.header.region.bottom <= app.transcript.region.y
-            def visible_marker():
-                region = app.editor.content_region
-                return app.screen._compositor.render_strips()[region.y].crop(region.x, region.x + 1).text
+async def test_draft_marker_stays_static_when_event_header_scrolls_away(run_app, reasoning):
+    async with run_app(size=(50, 16)) as (app, pilot):
+        await pilot.pause()
+        app.activity.begin(activity_module.time.monotonic(), "high")
+        app.controller.busy = True
+        text = "\n\n".join(f"Paragraph {i}" for i in range(35))
+        message = AssistantMessage([ThinkingContent(text) if reasoning else TextContent(text)])
+        await app.transcript.consume(AgentEvent("message_start", message=message))
+        kind = "thinking_delta" if reasoning else "text_delta"
+        await app.transcript.consume(AgentEvent("message_update", stream_event=StreamEvent(kind, message, index=0)))
+        if reasoning:
+            await pilot.press("ctrl+t")
+        app.editor.load_text("下一条消息")
+        await pilot.pause()
+        row = app.transcript.activity_card.events[0]
+        assert row.header.region.bottom <= app.transcript.region.y
+        def visible_marker():
+            region = app.editor.content_region
+            return app.screen._compositor.render_strips()[region.y].crop(region.x, region.x + 1).text
 
-            assert visible_marker() == "›"
-            first = row.activity_frame
-            await wait_for(pilot, lambda: row.activity_frame != first)
-            assert visible_marker() == "›"
-            if reasoning:
-                title = row.header.content
-                assert title.plain.startswith(row.activity_frame + " Thinking")
-                assert str(title.spans[0].style) == app.theme_variables["accent"]
-            else:
-                assert not row.header.display
-            assert app.editor.render_line(0).text[2:].rstrip() == app.editor.text == "下一条消息"
-            app.controller.busy = False
-            app.activity.reset()
-            await wait_for(pilot, lambda: app.editor.render_line(0).text.startswith("› 下一条消息"))
-
-    asyncio.run(scenario())
+        assert visible_marker() == "›"
+        first = row.activity_frame
+        await wait_for(pilot, lambda: row.activity_frame != first)
+        assert visible_marker() == "›"
+        if reasoning:
+            title = row.header.content
+            assert title.plain.startswith(row.activity_frame + " Thinking")
+            assert str(title.spans[0].style) == app.theme_variables["accent"]
+        else:
+            assert not row.header.display
+        assert app.editor.render_line(0).text[2:].rstrip() == app.editor.text == "下一条消息"
+        app.controller.busy = False
+        app.activity.reset()
+        await wait_for(pilot, lambda: app.editor.render_line(0).text.startswith("› 下一条消息"))
 
 
 @pytest.mark.parametrize("spec,suffix,effort", [
@@ -592,25 +546,21 @@ def test_draft_marker_stays_static_when_event_header_scrolls_away(make_session, 
     ("kimi/kimi-k3.1-pro", "kimi-k3.1-pro · medium→default", "default"),
     ("faux/test", "  test", None),
 ])
-def test_footer_and_thinking_banner_follow_model_effort(make_session, spec, suffix, effort):
-    async def scenario():
-        ui = FullscreenUI()
-        session = make_session(ui=ui, settings={"effort": "medium"})
-        session.set_model(spec)
-        app = VirgoApp(session, ui)
-        async with app.run_test(size=(80, 24)) as pilot:
-            ui.push("run_start", 1)
-            ui.on_event(AgentEvent("agent_start"))
-            await wait_for(pilot, lambda: "Thinking…" in str(app.activity.content))
-            content = str(app.activity.content)
-            if effort is None:
-                assert "effort" not in content
-            else:
-                assert f"thinking with {effort} effort" in content
-            assert str(app.query_one("#status", Static).content).endswith(suffix)
-            if spec == "deepseek/deepseek-flash":
-                await pilot.resize_terminal(35, 16)
-                await pilot.pause()
-                assert str(app.query_one("#status", Static).content).endswith("deepseek-flash · high")
-
-    asyncio.run(scenario())
+async def test_footer_and_thinking_banner_follow_model_effort(ui, make_session, spec, suffix, effort):
+    session = make_session(ui=ui, settings={"effort": "medium"})
+    session.set_model(spec)
+    app = VirgoApp(session, ui)
+    async with app.run_test(size=(80, 24)) as pilot:
+        ui.push("run_start", 1)
+        ui.on_event(AgentEvent("agent_start"))
+        await wait_for(pilot, lambda: "Thinking…" in str(app.activity.content))
+        content = str(app.activity.content)
+        if effort is None:
+            assert "effort" not in content
+        else:
+            assert f"thinking with {effort} effort" in content
+        assert str(app.query_one("#status", Static).content).endswith(suffix)
+        if spec == "deepseek/deepseek-flash":
+            await pilot.resize_terminal(35, 16)
+            await pilot.pause()
+            assert str(app.query_one("#status", Static).content).endswith("deepseek-flash · high")

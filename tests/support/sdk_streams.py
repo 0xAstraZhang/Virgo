@@ -18,15 +18,22 @@ def api_name(provider):
     return "openai-responses" if provider == "responses" else provider
 
 
+def chat_chunk(delta=None, *, finish=None, usage=None, model="test", chunk_id="chat-1"):
+    """A Chat Completions chunk with a choice or the final usage-only chunk."""
+    choices = [] if delta is None else [{"index": 0, "delta": delta, "finish_reason": finish}]
+    chunk = {"id": chunk_id, "object": "chat.completion.chunk", "created": 1, "model": model, "choices": choices}
+    if usage is not None:
+        chunk["usage"] = usage
+    return chunk
+
+
 def text_reply(provider, text, *, count=1):
     """Return separately writable SSE bytes through the text delta(s) and through completion."""
     if provider == "openai":
-        chunk = {"id": "chat-1", "object": "chat.completion.chunk", "created": 1, "model": "test"}
-        choice = {"index": 0, "delta": {"content": text}, "finish_reason": None}
-        prefix = sse([{**chunk, "choices": [choice]}] * count, done=False)
+        prefix = sse([chat_chunk({"content": text})] * count, done=False)
         return prefix, sse([
-            {**chunk, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
-            {**chunk, "choices": [], "usage": {"prompt_tokens": 12, "completion_tokens": 4, "total_tokens": 16}},
+            chat_chunk({}, finish="stop"),
+            chat_chunk(usage={"prompt_tokens": 12, "completion_tokens": 4, "total_tokens": 16}),
         ])
     if provider == "anthropic":
         delta = {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}

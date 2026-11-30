@@ -41,9 +41,12 @@ def run_loop(
         messages.append(m)
         emit(AgentEvent("message_end", cfg.name, message=m))
 
+    def stop_with_notice(reason: str, text: str) -> None:
+        push(AssistantMessage(content=[TextContent(text)], stop_reason=reason))
+        emit(AgentEvent("turn_end", cfg.name))
+
     emit(AgentEvent("agent_start", cfg.name))
     pending = list(prompts)
-    need_call = True
     turns = 0
     native_continues = 0
     length_continues = 0
@@ -51,89 +54,81 @@ def run_loop(
     length_prompt = None
     try:
         while True:
-            while need_call or pending or length_prompt:
-                if signal.is_set():
-                    # Preserve accepted prompts even if run-start persistence failed.
-                    for m in pending:
-                        push(m)
-                    return
-                emit(AgentEvent("turn_start", cfg.name))
+            if signal.is_set():
+                # Preserve accepted prompts even if run-start persistence failed.
                 for m in pending:
                     push(m)
-                pending = []
-                if cfg.max_turns is not None and turns >= cfg.max_turns:
-                    push(
-                        AssistantMessage(
-                            content=[TextContent(cfg.t("core.agent.turn_limit", turns=cfg.max_turns))],
-                            stop_reason="turn_limit",
-                        )
-                    )
-                    emit(AgentEvent("turn_end", cfg.name))
-                    return
+                return
+            emit(AgentEvent("turn_start", cfg.name))
+            for m in pending:
+                push(m)
+            pending = []
+            if cfg.max_turns is not None and turns >= cfg.max_turns:
+                stop_with_notice("turn_limit", cfg.t("core.agent.turn_limit", turns=cfg.max_turns))
+                return
+            if signal.is_set() or (cfg.can_run is not None and not cfg.can_run()):
+                return
+            # Only put a recovery prompt in history once its turn can run.
+            recovery_used = length_prompt
+            length_prompt = None
+            if recovery_used:
+                push(UserMessage(cfg.t(recovery_used), kind="continue"))
                 if signal.is_set() or (cfg.can_run is not None and not cfg.can_run()):
                     return
-                # Only put a recovery prompt in history once its turn can run.
-                recovery_used = length_prompt
-                length_prompt = None
-                if recovery_used:
-                    push(UserMessage(cfg.t(recovery_used), kind="continue"))
-                    if signal.is_set() or (cfg.can_run is not None and not cfg.can_run()):
-                        return
-                    length_continues += 1
-                turns += 1
-                msg = _stream_assistant(messages, cfg, emit, signal)
-                messages.append(msg)
-                if msg.stop_reason in ("stop", "length") and not msg.tool_calls():
-                    answer_text = "".join((*length_fragments, msg.text()))
-                else:
-                    length_fragments.clear()
-                    answer_text = msg.text()
-                if on_answer is not None:
-                    on_answer(msg, answer_text)
-                emit(AgentEvent("message_end", cfg.name, message=msg))
-                if msg.stop_reason in ("error", "aborted", "refusal"):
-                    emit(AgentEvent("turn_end", cfg.name, message=msg))
-                    return
-                calls = msg.tool_calls()
-                # Harness capabilities can refresh at a model-call boundary.
-                # Each execution batch still uses one stable tool snapshot.
+                length_continues += 1
+            turns += 1
+            msg = _stream_assistant(messages, cfg, emit, signal)
+            messages.append(msg)
+            fragment = msg.text()
+            if msg.stop_reason not in ("stop", "length") or msg.tool_calls():
+                length_fragments.clear()
+            answer_text = "".join((*length_fragments, fragment)) if length_fragments else fragment
+            if on_answer is not None:
+                on_answer(msg, answer_text)
+            emit(AgentEvent("message_end", cfg.name, message=msg))
+            if msg.stop_reason in ("error", "aborted", "refusal"):
+                emit(AgentEvent("turn_end", cfg.name, message=msg))
+                return
+            calls = msg.tool_calls()
+            # Harness capabilities can refresh at a model-call boundary.
+            # Each execution batch still uses one stable tool snapshot.
+            results, terminate = ([], False)
+            if calls:
                 tools = {t.name: t for t in cfg.tools}
-                results, terminate = _execute(calls, msg, tools, cfg, emit, signal) if calls else ([], False)
-                for r in results:
-                    push(r)
-                emit(AgentEvent("turn_end", cfg.name, message=msg, tool_results=results))
-                if terminate:
+                results, terminate = _execute(calls, msg, tools, cfg, emit, signal)
+            for r in results:
+                push(r)
+            emit(AgentEvent("turn_end", cfg.name, message=msg, tool_results=results))
+            if terminate:
+                return
+            if msg.stop_reason == "pause_turn":
+                native_continues += 1
+                if native_continues > 3:
+                    stop_with_notice("search_paused", cfg.t("core.agent.search_paused"))
                     return
-                if msg.stop_reason == "pause_turn":
-                    native_continues += 1
-                    if native_continues > 3:
-                        push(AssistantMessage(
-                            content=[TextContent(cfg.t("core.agent.search_paused"))],
-                            stop_reason="search_paused",
-                        ))
-                        emit(AgentEvent("turn_end", cfg.name))
-                        return
-                else:
-                    native_continues = 0
-                need_call = bool(calls) or msg.stop_reason == "pause_turn"
-                if signal.is_set():
-                    return
-                truncated = msg.stop_reason == "length" and not calls
-                if truncated and cfg.max_turns is not None and turns >= cfg.max_turns:
-                    return
-                pending = steering()
-                if not truncated or pending:
-                    length_continues = 0
-                    length_fragments.clear()
-                elif length_continues < MAX_LENGTH_CONTINUES:
-                    fragment = msg.text()
-                    length_fragments.append(fragment)
-                    if fragment.strip():
-                        length_prompt = "core.agent.length_continue"
-                    elif recovery_used in (None, "core.agent.length_continue"):
-                        length_prompt = "core.agent.length_continue_empty"
-                    elif recovery_used == "core.agent.length_continue_empty" and cfg.tools:
-                        length_prompt = "core.agent.length_smaller_step"
+            else:
+                native_continues = 0
+            if signal.is_set():
+                return
+            needs_response = bool(calls) or msg.stop_reason == "pause_turn"
+            truncated = msg.stop_reason == "length" and not calls
+            if truncated and cfg.max_turns is not None and turns >= cfg.max_turns:
+                return
+            pending = steering()
+            if not truncated or pending:
+                length_continues = 0
+                length_fragments.clear()
+            elif length_continues < MAX_LENGTH_CONTINUES:
+                fragment = msg.text()
+                length_fragments.append(fragment)
+                if fragment.strip():
+                    length_prompt = "core.agent.length_continue"
+                elif recovery_used in (None, "core.agent.length_continue"):
+                    length_prompt = "core.agent.length_continue_empty"
+                elif recovery_used == "core.agent.length_continue_empty" and cfg.tools:
+                    length_prompt = "core.agent.length_smaller_step"
+            if needs_response or pending or length_prompt:
+                continue
             if signal.is_set():
                 return
             pending = follow_ups()

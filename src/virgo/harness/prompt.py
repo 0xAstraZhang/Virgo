@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import platform
 import re
+import stat
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -52,6 +53,7 @@ CONTEXT_FILES = ("AGENTS.md", "CLAUDE.md")
 _MAX_SNAPSHOT_ENTRIES = 30
 _MAX_GIT_HEAD_BYTES = 4096
 _COMMIT_SHA = re.compile(r"[0-9a-fA-F]{40,64}")
+_UNSAFE_SNAPSHOT_TEXT = re.compile(r"[\x00-\x1f\x7f-\x9f<>]")
 
 
 def _project_text(path: Path, workspace: Path, *, errors: str = "strict", access=None,
@@ -81,32 +83,29 @@ def _project_text(path: Path, workspace: Path, *, errors: str = "strict", access
 
 
 def _safe_snapshot_text(value: str, *, max_len: int = 120) -> str | None:
-    if not value or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in value) or "<" in value or ">" in value:
+    if not value or _UNSAFE_SNAPSHOT_TEXT.search(value):
         return None
     return value if len(value) <= max_len else value[:max_len] + "…"
 
 
 def _read_bounded_host(path: Path, max_bytes: int) -> bytes | None:
     try:
-        if path.is_symlink() or not path.is_file():
-            return None
-        if path.stat().st_size > max_bytes:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > max_bytes:
             return None
         return path.read_bytes()
     except OSError:
         return None
 
 
+def _ancestor_directories(start: Path, workspace: Path | None) -> list[Path]:
+    return [d for d in (start, *start.parents) if workspace is None or d.is_relative_to(workspace)]
+
+
 def _git_branch(cwd: Path, workspace: Path | None, access) -> str | None:
     """Read current Git branch/HEAD purely from files without invoking git."""
     if workspace is not None and access is None:
         return None
-    start = Path(cwd).resolve()
-    if workspace is not None and not start.is_relative_to(workspace):
-        return None
-    chain = [start, *start.parents]
-    if workspace is not None:
-        chain = [directory for directory in chain if directory.is_relative_to(workspace)]
 
     def read_small(path: Path) -> str | None:
         if workspace is not None:
@@ -115,7 +114,7 @@ def _git_branch(cwd: Path, workspace: Path | None, access) -> str | None:
         return raw.decode("utf-8", errors="replace") if raw is not None else None
 
     head_text: str | None = None
-    for directory in chain:
+    for directory in _ancestor_directories(Path(cwd).resolve(), workspace):
         marker = directory / ".git"
         try:
             if marker.is_symlink() or not marker.exists():
@@ -150,24 +149,22 @@ def _workspace_entries(cwd: Path, workspace: Path | None, access, *, limit: int 
     if workspace is not None and access is None:
         return None
     root = Path(cwd).resolve()
-    if workspace is not None and not root.is_relative_to(workspace):
+    policy = getattr(access, "policy", None)
+    restricted = policy is not None and not policy.unrestricted
+
+    def can_read(path: Path) -> bool:
+        return not restricted or (not policy.denied(path, "read") and policy.allows(path, "read"))
+
+    def can_descend(directory: Path) -> bool:
+        return (workspace is None or directory.is_relative_to(workspace)) and can_read(directory)
+
+    if not can_descend(root):
         return None
-    policy = getattr(access, "policy", None) if access is not None else None
-    if policy is not None and not policy.unrestricted:
-        if policy.denied(root, "read") or not policy.allows(root, "read"):
-            return None
 
     def read_ignore(file_path: Path) -> bytes | None:
         if access is not None:
             return access.read_bytes(file_path, max_bytes=MAX_GITIGNORE_BYTES)
         return _read_bounded_host(file_path, MAX_GITIGNORE_BYTES)
-
-    def can_descend(directory: Path) -> bool:
-        if workspace is not None and not directory.is_relative_to(workspace):
-            return False
-        if policy is not None and not policy.unrestricted:
-            return not policy.denied(directory, "read") and policy.allows(directory, "read")
-        return True
 
     scopes = load_ancestor_scopes(root, read_ignore, can_descend=can_descend, stop_root=workspace)
     dirs: list[str] = []
@@ -179,31 +176,22 @@ def _workspace_entries(cwd: Path, workspace: Path | None, access, *, limit: int 
                 if name == ".git":
                     continue
                 try:
-                    is_link = entry.is_symlink()
-                    is_dir = entry.is_dir(follow_symlinks=not is_link)
+                    is_dir = entry.is_dir(follow_symlinks=False)
+                    if is_dir and name in IGNORE_DIRS:
+                        continue
+                    child = Path(entry.path) if restricted or scopes else None
+                    if restricted and not can_read(child.resolve() if entry.is_symlink() else child):
+                        continue
                 except OSError:
                     continue
-                if is_dir and name in IGNORE_DIRS:
-                    continue
-                child = root / name
-                if policy is not None and not policy.unrestricted:
-                    if is_link and is_dir:
-                        continue
-                    try:
-                        target = child.resolve() if is_link else child
-                        if policy.denied(target, "read") or not policy.allows(target, "read"):
-                            continue
-                    except OSError:
-                        continue
                 if scopes and matches_scopes(child, is_dir, scopes):
                     continue
                 label = _safe_snapshot_text(name)
-                if label is None:
-                    continue
-                if is_dir:
-                    dirs.append(label + "/")
-                else:
-                    files.append(label)
+                if label is not None:
+                    if is_dir:
+                        dirs.append(label + "/")
+                    else:
+                        files.append(label)
     except OSError:
         return None
     dirs.sort(key=str.casefold)
@@ -217,28 +205,32 @@ def _workspace_entries(cwd: Path, workspace: Path | None, access, *, limit: int 
     return ", ".join(shown)
 
 
+def _host_text(path: Path, *, errors: str = "strict", on_warning=None) -> str | None:
+    if path.is_file():
+        try:
+            return path.read_text(encoding="utf-8", errors=errors)
+        except UnicodeDecodeError as error:
+            if on_warning is not None:
+                on_warning(f"Skipping {path}: invalid UTF-8 ({error})")
+    return None
+
+
 def context_files(cwd: Path, user_dir: Path, *, workspace: Path | None = None, access=None,
                   on_warning=None) -> list[tuple[Path, str]]:
     found: list[tuple[Path, str]] = []
     user_file = user_dir / "AGENTS.md"
-    if user_file.is_file():
-        try:
-            found.append((user_file, user_file.read_text(encoding="utf-8")))
-        except UnicodeDecodeError as error:
-            if on_warning is not None:
-                on_warning(f"Skipping {user_file}: invalid UTF-8 ({error})")
+    user_text = _host_text(user_file, on_warning=on_warning)
+    if user_text is not None:
+        found.append((user_file, user_text))
     start = Path(cwd).resolve()
     if workspace is not None and not start.is_relative_to(workspace):
         start = workspace
-    chain = [start, *start.parents]
-    if workspace is not None:
-        chain = [directory for directory in chain if directory.is_relative_to(workspace)]
-    for d in reversed(chain):
+    for d in reversed(_ancestor_directories(start, workspace)):
         for name in CONTEXT_FILES:
             f = d / name
             text = (_project_text(f, workspace, errors="replace", access=access, on_warning=on_warning)
                     if workspace is not None
-                    else f.read_text(encoding="utf-8", errors="replace") if f.is_file() else None)
+                    else _host_text(f, errors="replace"))
             if text is not None:
                 found.append((f, text))
                 break
@@ -251,15 +243,8 @@ def _first_file(paths: list[Path], *, workspace: Path | None = None, access=None
         p = paths[index]
         if workspace is not None and index > 0:
             text = _project_text(p, workspace, access=access, on_warning=on_warning)
-        elif p.is_file():
-            try:
-                text = p.read_text(encoding="utf-8")
-            except UnicodeDecodeError as error:
-                if on_warning is not None:
-                    on_warning(f"Skipping {p}: invalid UTF-8 ({error})")
-                text = None
         else:
-            text = None
+            text = _host_text(p, on_warning=on_warning)
         if text is not None:
             return text.strip()
     return None

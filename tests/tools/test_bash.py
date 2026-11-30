@@ -192,106 +192,39 @@ def test_bash_marks_child_processes(project, python_command):
 
 
 def test_sandbox_failure_hint_explains_tmp_and_write_boundary_denials():
-    seatbelt_boundary = {
-        "provider": "sandbox",
-        "backend": "seatbelt",
-        "effective": {
-            "native_process": {
-                "write_paths": ["/Users/alice/project"],
-                "unrestricted": False,
-            }
-        },
-    }
-    # macOS curl writing to /tmp under Seatbelt fails with exit 56 and cryptic callback error
-    curl_hint = sandbox_failure_hint(
-        'curl -sS "https://example.com/a.xml" -o /tmp/kv.xml',
-        "curl: (56) Failure writing output to destination, passed 1369 returned 4294967295",
-        seatbelt_boundary,
-    )
-    assert curl_hint is not None
-    assert "/tmp" in curl_hint and "$TMPDIR" in curl_hint
+    def boundary(backend, *write_paths):
+        native = {"write_paths": list(write_paths), "unrestricted": False}
+        return {"provider": "sandbox", "backend": backend, "effective": {"native_process": native}}
 
-    # Linux bwrap or macOS Seatbelt EPERM / EROFS on /tmp
-    erofs_hint = sandbox_failure_hint(
-        "echo hi > /tmp/out.txt",
-        "bash: /tmp/out.txt: Read-only file system",
-        {**seatbelt_boundary, "backend": "bubblewrap"},
-    )
-    assert erofs_hint is not None
-    assert "/tmp" in erofs_hint and "$TMPDIR" in erofs_hint
+    def expect_hint(command, diagnostic, policy, *required, absent=()):
+        hint = sandbox_failure_hint(command, diagnostic, policy)
+        assert hint is not None, (command, diagnostic)
+        for phrase in required:
+            assert phrase in hint, (command, phrase, hint)
+        for phrase in absent:
+            assert phrase not in hint, (command, phrase, hint)
 
-    # When /tmp is explicitly granted writable, do not claim /tmp is read-only
-    tmp_granted = {
-        "provider": "sandbox",
-        "backend": "seatbelt",
-        "effective": {"native_process": {"write_paths": ["/Users/alice/project", "/tmp"], "unrestricted": False}},
-    }
-    granted_hint = sandbox_failure_hint(
-        "touch /tmp/out.txt",
-        "touch: /tmp/out.txt: Permission denied",
-        tmp_granted,
-    )
-    assert granted_hint is not None
-    assert "Host /tmp is read-only" not in granted_hint
-    assert "write_paths" in granted_hint
+    workspace = "/Users/alice/project"
+    seatbelt = boundary("seatbelt", workspace)
+    expect_hint('curl -sS "https://example.com/a.xml" -o /tmp/kv.xml',
+                "curl: (56) Failure writing output to destination, passed 1369 returned 4294967295",
+                seatbelt, "/tmp", "$TMPDIR")
+    expect_hint("echo hi > /tmp/out.txt", "bash: /tmp/out.txt: Read-only file system",
+                boundary("bubblewrap", workspace), "/tmp", "$TMPDIR")
+    expect_hint("touch /tmp/out.txt", "touch: /tmp/out.txt: Permission denied",
+                boundary("seatbelt", workspace, "/tmp"), "write_paths", absent=("Host /tmp is read-only",))
+    expect_hint("touch a.txt", "touch: a.txt: Operation not permitted",
+                boundary("seatbelt"), "read-only", "$TMPDIR")
 
-    # Read-only sandbox mode (empty write_paths)
-    readonly_boundary = {
-        "provider": "sandbox",
-        "backend": "seatbelt",
-        "effective": {"native_process": {"write_paths": [], "unrestricted": False}},
-    }
-    ro_hint = sandbox_failure_hint("touch a.txt", "touch: a.txt: Operation not permitted", readonly_boundary)
-    assert ro_hint is not None
-    assert "read-only" in ro_hint and "$TMPDIR" in ro_hint
+    assert sandbox_failure_hint('curl -sS "https://example.com" -o /tmp/kv.xml',
+                                "curl: (52) Empty reply from server", seatbelt) is None
+    assert sandbox_failure_hint("cat /tmp/missing.txt", "cat: /tmp/missing.txt: No such file or directory", seatbelt) is None
+    assert sandbox_failure_hint("touch /tmp/x", "touch: /tmp/x: Permission denied", {"provider": "host"}) is None
 
-    # Non-write errors (e.g. network failure, missing file) must not emit false-positive hints
-    assert sandbox_failure_hint(
-        'curl -sS "https://example.com" -o /tmp/kv.xml',
-        "curl: (52) Empty reply from server",
-        seatbelt_boundary,
-    ) is None
-    assert sandbox_failure_hint(
-        "cat /tmp/missing.txt",
-        "cat: /tmp/missing.txt: No such file or directory",
-        seatbelt_boundary,
-    ) is None
-
-    # Host / No-Limit provider must never emit sandbox hints
-    assert sandbox_failure_hint(
-        "touch /tmp/x",
-        "touch: /tmp/x: Permission denied",
-        {"provider": "host"},
-    ) is None
-
-    # Native Windows AppContainer hints must use Windows temp variables and omit host /tmp
-    win_ro_boundary = {
-        "provider": "sandbox",
-        "backend": "windows-appcontainer",
-        "effective": {"native_process": {"write_paths": [], "unrestricted": False}},
-    }
-    win_ro_hint = sandbox_failure_hint(
-        "Set-Content a.txt hi",
-        "UnauthorizedAccessException: Access to the path is denied.",
-        win_ro_boundary,
-    )
-    assert win_ro_hint is not None
-    assert "$env:TMPDIR" in win_ro_hint and "$env:TEMP" in win_ro_hint and "%TEMP%" in win_ro_hint
-    assert "/tmp" not in win_ro_hint
-
-    win_rw_boundary = {
-        "provider": "sandbox",
-        "backend": "windows-appcontainer",
-        "effective": {"native_process": {"write_paths": ["C:\\work\\proj"], "unrestricted": False}},
-    }
-    win_rw_hint = sandbox_failure_hint(
-        "Set-Content C:\\outside.txt hi",
-        "Access is denied.",
-        win_rw_boundary,
-    )
-    assert win_rw_hint is not None
-    assert "$env:TMPDIR" in win_rw_hint and "$env:TEMP" in win_rw_hint and "write_paths" in win_rw_hint
-    assert "/tmp" not in win_rw_hint
+    expect_hint("Set-Content a.txt hi", "UnauthorizedAccessException: Access to the path is denied.",
+                boundary("windows-appcontainer"), "$env:TMPDIR", "$env:TEMP", "%TEMP%", absent=("/tmp",))
+    expect_hint(r"Set-Content C:\outside.txt hi", "Access is denied.", boundary("windows-appcontainer", r"C:\work\proj"),
+                "$env:TMPDIR", "$env:TEMP", "write_paths", absent=("/tmp",))
 
 
 _NATIVE_DENIAL_COMMAND = 'ps -p 21839 -o pid=,stat=,command=; status=$?; echo "ps status=$status"; wc -l < ledger.log'
@@ -469,6 +402,17 @@ def test_windows_sandbox_hint_for_resolved_path(command, diagnostic, write, work
     assert sandbox_failure_hint(command, diagnostic, boundary, t=str) == expected
 
 
+_PATHLIB_OPEN_312 = ('  File "/usr/lib/python3.12/pathlib.py", line 1013, in open\n'
+                     '    return io.open(self, mode, buffering, encoding, errors, newline)')
+_PATHLIB_OPEN_313 = ('  File "/usr/lib/python3.13/pathlib/_local.py", line 537, in open\n'
+                     '    return io.open(self, mode, buffering, encoding, errors, newline)')
+
+
+def denied_traceback(*frames):
+    return "\n".join(("Traceback (most recent call last):", *frames,
+                      "PermissionError: [Errno 13] Permission denied: '/tmp/out'"))
+
+
 @pytest.mark.parametrize(("statement", "write"), [
     ('(Path(d) / "out").write_text("hi")', True),
     ('self.dest.write_text("hi")', True),
@@ -478,10 +422,7 @@ def test_windows_sandbox_hint_for_resolved_path(command, diagnostic, write, work
 ])
 @pytest.mark.parametrize("underline", ["", "    ^^^^\n"], ids=["plain", "short-marker"])
 def test_python_traceback_uses_failing_statement(statement, write, underline, workspace_boundary):
-    diagnostic = (
-        'Traceback (most recent call last):\n  File "script.py", line 2, in <module>\n'
-        f"    {statement}\n{underline}PermissionError: [Errno 13] Permission denied: '/tmp/out'"
-    )
+    diagnostic = denied_traceback('  File "script.py", line 2, in <module>', f"    {statement}", *underline.splitlines())
     expected = "tools.output.sandbox_tmp_hint" if write else None
     assert sandbox_failure_hint("python script.py", diagnostic, workspace_boundary, t=str) == expected
 
@@ -489,10 +430,7 @@ def test_python_traceback_uses_failing_statement(statement, write, underline, wo
 @pytest.mark.parametrize("underline", ["", "    ~~~~^^^^^^\n"], ids=["plain", "caret"])
 def test_python_traceback_read_after_write(workspace_boundary, underline):
     command = shlex.join(["python", "-c", 'open("/tmp/out", "w").close()\nopen(path)'])
-    diagnostic = (
-        'Traceback (most recent call last):\n  File "<string>", line 2, in <module>\n'
-        f"    open(path)\n{underline}PermissionError: [Errno 13] Permission denied: '/tmp/out'"
-    )
+    diagnostic = denied_traceback('  File "<string>", line 2, in <module>', "    open(path)", *underline.splitlines())
     assert sandbox_failure_hint(command, diagnostic, workspace_boundary) is None
 
 
@@ -519,14 +457,8 @@ PermissionError: [Errno 13] Permission denied: '/root/virgo-review-probe'"""
     ("save_report(path)", '"writer.py", line 5, in save_report', "w"),
 ])
 def test_python_script_write_through_open(caller, writer_frame, mode, workspace_boundary):
-    diagnostic = f"""Traceback (most recent call last):
-  File "script.py", line 2, in <module>
-    {caller}
-  File {writer_frame}
-    with self.open(mode='{mode}') as f:
-  File "/usr/lib/python3.13/pathlib/_local.py", line 537, in open
-    return io.open(self, mode, buffering, encoding, errors, newline)
-PermissionError: [Errno 13] Permission denied: '/tmp/out'"""
+    diagnostic = denied_traceback('  File "script.py", line 2, in <module>', f"    {caller}",
+                                  f"  File {writer_frame}", f"    with self.open(mode='{mode}') as f:", _PATHLIB_OPEN_313)
     hint = sandbox_failure_hint("python script.py", diagnostic, workspace_boundary, t=str)
     assert hint == "tools.output.sandbox_tmp_hint"
 
@@ -543,12 +475,7 @@ def test_pathlib_read_denial_after_same_path_write(method, read_frame, separator
     frames = [f'  File "<string>", line {len(statements)}, in <module>', f"    {statements[-1]}"]
     if read_frame:
         frames.extend([f'  File "/usr/lib/python3.12/pathlib.py", line 1020, in {method}', read_frame])
-    diagnostic = "\n".join([
-        "Traceback (most recent call last):", *frames,
-        '  File "/usr/lib/python3.12/pathlib.py", line 1013, in open',
-        "    return io.open(self, mode, buffering, encoding, errors, newline)",
-        "PermissionError: [Errno 13] Permission denied: '/tmp/out'",
-    ])
+    diagnostic = denied_traceback(*frames, _PATHLIB_OPEN_312)
     assert sandbox_failure_hint(shlex.join(["python3", "-c", source]), diagnostic, workspace_boundary) is None
 
 
@@ -558,11 +485,7 @@ def test_pathlib_read_denial_after_same_path_write(method, read_frame, separator
 ])
 @pytest.mark.parametrize("prefix", ["", "cd /workspace && "])
 def test_python312_inline_frame_without_source(source, lineno, write, prefix, workspace_boundary):
-    diagnostic = f"""Traceback (most recent call last):
-  File "<string>", line {lineno}, in <module>
-  File "/usr/lib/python3.12/pathlib.py", line 1013, in open
-    return io.open(self, mode, buffering, encoding, errors, newline)
-PermissionError: [Errno 13] Permission denied: '/tmp/out'"""
+    diagnostic = denied_traceback(f'  File "<string>", line {lineno}, in <module>', _PATHLIB_OPEN_312)
     expected = "tools.output.sandbox_tmp_hint" if write else None
     command = prefix + shlex.join(["python3", "-c", "from pathlib import Path; " + source])
     assert sandbox_failure_hint(command, diagnostic, workspace_boundary, t=str) == expected
@@ -573,13 +496,9 @@ PermissionError: [Errno 13] Permission denied: '/tmp/out'"""
     ("path.write_text('ok')", "load_report(path)", False),
 ])
 def test_python_traceback_highlights_failing_call(earlier, failing, write, workspace_boundary):
-    diagnostic = f"""Traceback (most recent call last):
-  File "script.py", line 2, in <module>
-    {earlier}; {failing}
-    {' ' * (len(earlier) + 2)}{'^' * len(failing)}
-  File "/usr/lib/python3.13/pathlib/_local.py", line 537, in open
-    return io.open(self, mode, buffering, encoding, errors, newline)
-PermissionError: [Errno 13] Permission denied: '/tmp/out'"""
+    caret = "    " + " " * (len(earlier) + 2) + "^" * len(failing)
+    diagnostic = denied_traceback('  File "script.py", line 2, in <module>', f"    {earlier}; {failing}", caret,
+                                  _PATHLIB_OPEN_313)
     expected = "tools.output.sandbox_tmp_hint" if write else None
     assert sandbox_failure_hint("python script.py", diagnostic, workspace_boundary, t=str) == expected
 
@@ -592,10 +511,7 @@ PermissionError: [Errno 13] Permission denied: '/tmp/out'"""
 def test_python_traceback_command_fallback(statement, write, workspace_boundary):
     source = "from pathlib import Path; from script import save; Path('/tmp/out').write_text('ok'); save()"
     command = shlex.join(["python3", "-c", source])
-    diagnostic = f"""Traceback (most recent call last):
-  File "script.py", line 2, in save
-    {statement}
-PermissionError: [Errno 13] Permission denied: '/tmp/out'"""
+    diagnostic = denied_traceback('  File "script.py", line 2, in save', f"    {statement}")
     expected = "tools.output.sandbox_tmp_hint" if write else None
     assert sandbox_failure_hint(command, diagnostic, workspace_boundary, t=str) == expected
 

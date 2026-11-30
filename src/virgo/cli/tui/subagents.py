@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-
-from rich.console import Console, ConsoleOptions, RenderResult
 from rich.text import Text
 from textual import on
 from textual.app import ComposeResult
@@ -16,26 +13,9 @@ from textual.widgets.option_list import Option
 
 from ...agent.types import AgentEvent
 from ..i18n import tr
+from .choices import PickerList, PickerRow, relative_time
 from .selection import SelectionScreenMixin
-from .sessions import _cell, _columns, relative_time
 from .transcript import Transcript, update_static
-
-
-@dataclass(frozen=True)
-class SubagentRow:
-    title: str
-    status: str
-    updated: str
-
-    def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
-        title_width, status_width, updated_width = _columns(max(1, options.max_width))
-        line = _cell("  ○ " + self.title, title_width)
-        if status_width:
-            line.append("  ")
-            line.append_text(_cell(self.status, status_width))
-        line.append("  ")
-        line.append_text(_cell(self.updated, updated_width, right=True))
-        yield line
 
 
 class SubagentPicker(SelectionScreenMixin, ModalScreen[str | None]):
@@ -71,20 +51,19 @@ class SubagentPicker(SelectionScreenMixin, ModalScreen[str | None]):
 
     BINDINGS = [
         Binding("escape", "dismiss(None)", show=False),
-        Binding("up,k", "move(-1)", show=False),
-        Binding("down,j", "move(1)", show=False),
-        Binding("enter", "choose", show=False),
+        Binding("up,k", "list_key('cursor_up')", show=False),
+        Binding("down,j", "list_key('cursor_down')", show=False),
+        Binding("enter", "list_key('select')", show=False),
     ]
 
     def __init__(self, items: list[dict]) -> None:
         super().__init__()
         self._items = list(items)
-        self._ids: list[str] = []
 
     def compose(self) -> ComposeResult:
         with Vertical(id="subagent-box"):
             yield Static(tr(self, "ui.subagent.picker_title"), id="subagent-title", markup=False)
-            yield OptionList(id="subagent-list")
+            yield PickerList(id="subagent-list")
             yield Static(tr(self, "features.agent.list_empty"), id="subagent-empty", markup=False)
             yield Static(tr(self, "ui.subagent.picker_hints"), id="subagent-hints", markup=False)
 
@@ -97,21 +76,8 @@ class SubagentPicker(SelectionScreenMixin, ModalScreen[str | None]):
             self._populate()
 
     def _populate(self) -> None:
-        options = self.query_one("#subagent-list", OptionList)
-        empty = self.query_one("#subagent-empty", Static)
-        previous_id = (
-            self._ids[options.highlighted]
-            if options.highlighted is not None and 0 <= options.highlighted < len(self._ids)
-            else None
-        )
-        options.clear_options()
-        self._ids = []
-        if not self._items:
-            options.display = False
-            empty.display = True
-            return
-        options.display = True
-        empty.display = False
+        options = self.query_one(PickerList)
+        rows = []
         for item in self._items:
             agent_id = item["id"]
             desc = item.get("description") or tr(self, "ui.subagent.no_description")
@@ -119,33 +85,21 @@ class SubagentPicker(SelectionScreenMixin, ModalScreen[str | None]):
             title = f"{agent_id} · {desc}" if runs <= 1 else f"{agent_id} ({runs}×) · {desc}"
             status = tr(self, f"ui.subagent.state.{item.get('status', 'done')}")
             updated = relative_time(item.get("updated_at", 0.0), owner=self)
-            self._ids.append(agent_id)
-            options.add_option(Option(SubagentRow(title, status, updated), id=agent_id))
-        if previous_id in self._ids:
-            options.highlighted = self._ids.index(previous_id)
-        else:
-            options.highlighted = 0
-        options.focus()
+            rows.append(Option(PickerRow(title, status, updated), id=agent_id))
+        options.replace_rows(rows, options.selected_id)
+        self.query_one("#subagent-empty").display = not rows
+        if rows:
+            options.focus()
 
-    def action_move(self, direction: int) -> None:
-        options = self.query_one("#subagent-list", OptionList)
-        if not self._ids:
-            return
-        if direction < 0:
-            options.action_cursor_up()
-        else:
-            options.action_cursor_down()
-
-    def action_choose(self) -> None:
-        options = self.query_one("#subagent-list", OptionList)
-        if options.highlighted is not None and 0 <= options.highlighted < len(self._ids):
-            self.dismiss(self._ids[options.highlighted])
+    async def action_list_key(self, action: str) -> None:
+        await self.app.run_action(action, self.query_one(PickerList))
 
     @on(OptionList.OptionSelected, "#subagent-list")
     def option_selected(self, event: OptionList.OptionSelected) -> None:
         event.stop()
-        if 0 <= event.option_index < len(self._ids):
-            self.dismiss(self._ids[event.option_index])
+        options = self.query_one(PickerList)
+        if event.option_index < options.option_count:
+            self.dismiss(options.get_option_at_index(event.option_index).id)
 
 
 class SubagentTraceScreen(SelectionScreenMixin, ModalScreen[None]):

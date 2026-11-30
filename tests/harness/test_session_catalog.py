@@ -13,7 +13,7 @@ from virgo.ai.types import UserMessage
 from virgo.harness.settings import Paths
 from virgo.harness.store import SessionStore, _session_info
 
-from tests.support.harness import TORN_MESSAGE, write_legacy_session
+from tests.support.harness import TORN_MESSAGE, write_legacy_session, write_session_records
 
 
 def test_global_catalog_sorts_updates_and_keeps_workspace_creation_order(tmp_path):
@@ -41,6 +41,11 @@ def test_global_catalog_sorts_updates_and_keeps_workspace_creation_order(tmp_pat
     updated_items = SessionStore.list_all(root)
     assert [row["path"] for row in updated_items] == [paths[2], paths[0], paths[1]]
     assert updated_items[0]["workspace_created_at"] == items[0]["workspace_created_at"]
+
+    # Rewriting a file in place can preserve both its size and its modification time.
+    paths[2].write_bytes(paths[2].read_bytes().replace(b"third task", b"newer task"))
+    os.utime(paths[2], (400, 400))
+    assert SessionStore.list_all(root)[0]["title"] == "newer task"
 
 
 def test_new_store_registers_workspace_before_first_message_and_keeps_marker(tmp_path):
@@ -155,8 +160,7 @@ def test_cleanup_removes_header_only_and_model_only_records(tmp_path):
         ("leaf", [{"type": "leaf", "id": "move", "parent_id": None, "target": None}]),
     ]:
         path = tmp_path / f"{suffix}.jsonl"
-        header = {"type": "session", "version": 1, "id": suffix, "cwd": str(tmp_path)}
-        path.write_text("\n".join(json.dumps(row) for row in [header, *entries]) + "\n")
+        write_session_records(path, tmp_path, *entries)
         store = SessionStore.load(path)
         assert store.discard_if_empty()
         assert not path.exists()
@@ -175,12 +179,9 @@ def test_cleanup_rechecks_file_for_another_instances_messages(tmp_path):
 
 def test_cleanup_preserves_legacy_workspace_creation_when_oldest_record_is_empty(tmp_path):
     directory = tmp_path / "sessions"
-    directory.mkdir()
     empty = directory / "empty.jsonl"
     created = "2020-01-01T00:00:00"
-    empty.write_text(json.dumps({
-        "type": "session", "version": 1, "id": "empty", "cwd": str(tmp_path), "timestamp": created,
-    }) + "\n")
+    write_session_records(empty, tmp_path, timestamp=created)
     write_legacy_session(directory / "later.jsonl", tmp_path, "2025-01-01T00:00:00")
     expected = datetime.fromisoformat(created).timestamp()
     assert SessionStore.list(directory)[0]["workspace_created_at"] == expected

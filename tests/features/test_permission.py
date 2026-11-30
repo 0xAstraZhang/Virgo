@@ -1,25 +1,16 @@
 """Explicit authorization checks retain workspace, origin and execution boundaries."""
 from __future__ import annotations
 
-import threading
 from pathlib import Path
 
 import pytest
 
-from virgo.agent.types import Block, ToolContext
+from virgo.agent.types import Block
 from virgo.ai.providers import faux
 from virgo.execution_policy import APPROVAL_POLICIES, normalize_approval_policy
 
+from tests.support.execution import child_runtime, request_permission
 from tests.support.harness import RecordingUI, tool_call_event, tool_results
-
-
-def request(session, tool, arguments, *, permissions=None, call_id="request"):
-    context = ToolContext(call_id, session.cwd, threading.Event(), origin=session.main.origin)
-    return session.tool("request_permissions").execute({
-        "tool": tool, "arguments": arguments,
-        "permissions": permissions or {"write_paths": [arguments["path"]]},
-        "reason": "Run this exact operation outside the default boundary",
-    }, context)
 
 
 def test_public_modes_and_legacy_config_aliases():
@@ -78,17 +69,15 @@ def test_session_approval_persists_across_edits_until_revoked_and_isolates_sibli
 def test_children_inherit_permission_ceilings_without_task_instructions(broker_session):
     session = broker_session()
     session.services["execution"].select_mode("read-only")
-    child = session.create_runtime("child", "subagent", parent=session.main)
-    grandchild = session.create_runtime("grandchild", "subagent", parent=child)
-    try:
+    with (
+        child_runtime(session, "child", parent=session.main) as child,
+        child_runtime(session, "grandchild", parent=child) as grandchild,
+    ):
         for runtime in (child, grandchild):
             assert runtime.execution_context is session.main.execution_context
             event = tool_call_event(session, "write", {"path": "a.txt", "content": "x"}, agent=runtime.name)
             event.origin = runtime.origin
             assert isinstance(session._before_tool(event), Block)
-    finally:
-        session.release_runtime(grandchild)
-        session.release_runtime(child)
 
 
 def test_unattended_review_fallback_is_denied(broker_session, tmp_path):
@@ -98,7 +87,7 @@ def test_unattended_review_fallback_is_denied(broker_session, tmp_path):
 
     session = broker_session(ui=Headless())
     args = {"path": str(tmp_path / "x"), "content": ""}
-    result = request(session, "write", args)
+    result = request_permission(session, "write", args)
     assert result.is_error and "not granted" in result.content[0].text
     assert isinstance(session._before_tool(tool_call_event(session, "write", args)), Block)
     assert not (tmp_path / "x").exists()
@@ -113,7 +102,7 @@ def test_review_and_human_approval_recheck_changed_mode(broker_session, tmp_path
         return "y"
 
     monkeypatch.setattr(session.ui, "confirm", confirm)
-    result = request(session, "write", args)
+    result = request_permission(session, "write", args)
     assert result.is_error and "expired" in result.content[0].text
     assert not session.main.execution_context.resources.write_paths
     assert isinstance(session._before_tool(tool_call_event(session, "write", args)), Block)

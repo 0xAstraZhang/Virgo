@@ -10,6 +10,7 @@ import json
 import time
 from collections.abc import Callable
 from dataclasses import replace
+from itertools import islice
 
 from ..ai.transform import strip_thinking
 from ..ai.types import (
@@ -117,45 +118,33 @@ def replay_compaction_context(
     created_at: Callable[[dict, float], float],
 ) -> tuple[list, list]:
     """Rebuild model-visible messages and entry IDs from a session branch path."""
-    comp_i = max(
-        (i for i, e in enumerate(path) if e["type"] == "compaction" and e.get("mode", "summary") == "summary"),
-        default=None,
-    )
-    pruned_map: dict[str, str] = {}
-    for entry in path:
-        if entry["type"] == "compaction" and entry.get("mode") == "prune":
-            pruned_map.update(entry.get("pruned", {}))
+    start = 0
+    pruned: dict[str, str] = {}
+    for i, entry in enumerate(path):
+        if entry["type"] == "compaction":
+            if entry.get("mode") == "prune":
+                pruned.update(entry.get("pruned", {}))
+            elif entry.get("mode", "summary") == "summary":
+                start = i + 1
 
-    def maybe_prune(msg: Message, entry_id: str) -> Message:
-        if isinstance(msg, ToolResultMessage) and entry_id in pruned_map:
-            return compacted_message(replace(msg, content=[TextContent(pruned_map[entry_id])]))
-        return msg
+    messages, ids = [], []
 
-    if comp_i is None:
-        pairs = [
-            (message_from_dict(e["message"]), e["id"])
-            for e in path
-            if e["type"] == "message"
-        ]
-        messages = [m for m, _ in pairs]
-        ids = [i for _, i in pairs]
-        if not pruned_map:
-            return messages, ids
-        return [maybe_prune(m, eid) for m, eid in zip(messages, ids, strict=True)], ids
+    def append(message: Message, entry_id: str):
+        if entry_id in pruned and isinstance(message, ToolResultMessage):
+            message = compacted_message(replace(message, content=[TextContent(pruned[entry_id])]))
+        messages.append(message)
+        ids.append(entry_id)
 
-    comp = path[comp_i]
-    timestamp = comp.get("summary_timestamp", created_at(comp, 0.0))
-    messages = [summary_message(comp["summary"], timestamp=timestamp, user_notes=summary_user_notes(comp))]
-    ids = [comp["id"]]
-    for entry_id in comp.get("kept_ids", []):
-        entry = by_id.get(entry_id)
-        if not entry or entry["type"] != "message":
-            continue
-        for msg in strip_thinking([message_from_dict(entry["message"])]):
-            messages.append(maybe_prune(compacted_message(msg), entry_id))
-            ids.append(entry_id)
-    for entry in path[comp_i + 1 :]:
+    if start:
+        comp = path[start - 1]
+        timestamp = comp["summary_timestamp"] if "summary_timestamp" in comp else created_at(comp, 0.0)
+        append(summary_message(comp["summary"], timestamp=timestamp, user_notes=summary_user_notes(comp)), comp["id"])
+        for entry_id in comp.get("kept_ids", []):
+            entry = by_id.get(entry_id)
+            if entry and entry["type"] == "message":
+                for msg in strip_thinking([message_from_dict(entry["message"])]):
+                    append(compacted_message(msg), entry_id)
+    for entry in islice(path, start, None):
         if entry["type"] == "message":
-            messages.append(maybe_prune(message_from_dict(entry["message"]), entry["id"]))
-            ids.append(entry["id"])
+            append(message_from_dict(entry["message"]), entry["id"])
     return messages, ids

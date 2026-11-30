@@ -8,26 +8,12 @@ import threading
 from virgo.agent.types import ToolContext
 from virgo.diagnostics import capture_error
 from virgo.harness.diagnostic_access import MAX_RECORD_BYTES, DiagnosticAccess
-from virgo.harness.extensions import ExtensionAPI
-from virgo.plugins.diagnostic_get import setup
 
 
 def record(error_id, message="backend unavailable", **context):
     result = capture_error(message, phase="mcp.read", context=context)
     result["error_id"] = error_id
     return result
-
-
-def collection(runtime):
-    if not isinstance(getattr(runtime, "diagnostic_access", None), DiagnosticAccess):
-        runtime.diagnostic_access = DiagnosticAccess()
-    return runtime.diagnostic_access
-
-
-def diagnostic_tool(session):
-    if session.tool("diagnostic_get") is None:
-        setup(ExtensionAPI(session, "diagnostics"))
-    return session.tool("diagnostic_get")
 
 
 def query(tool, runtime, error_id, **args):
@@ -40,29 +26,27 @@ def query(tool, runtime, error_id, **args):
 
 def test_shared_accounting_store_does_not_grant_child_or_sibling_evidence(make_session):
     session = make_session(refresh_models=False)
-    tool = diagnostic_tool(session)
+    tool = session.tool("diagnostic_get")
     child = session.create_runtime("worker", "subagent", tools=[])
     sibling = session.create_runtime("other-worker", "subagent", tools=[])
     private = record("child-error", "child-only-evidence", session_id=session.store.id, agent=child.name)
-    collection(child).remember(private)
-    collection(session.main)
-    collection(sibling)
+    child.diagnostic_access.remember(private)
 
     assert query(tool, child, "child-error")["status"] == "ok"
     assert query(tool, session.main, "child-error")["status"] == "not_found"
     assert query(tool, sibling, "child-error")["status"] == "not_found"
-    collection(session.main).remember(private)  # Explicit propagation, not accounting ownership.
+    session.main.diagnostic_access.remember(private)  # Explicit propagation, not accounting ownership.
     assert "child-only-evidence" in query(tool, session.main, "child-error")["text"]
     assert query(tool, sibling, "child-error")["status"] == "not_found"
 
 
 def test_query_uses_bound_runtime_after_ui_session_switch(make_session):
     session = make_session(refresh_models=False)
-    tool = diagnostic_tool(session)
+    tool = session.tool("diagnostic_get")
     original = session.main
-    collection(original).remember(record("original-error", "original-evidence"))
+    original.diagnostic_access.remember(record("original-error", "original-evidence"))
     session.new_session()
-    collection(session.main).remember(record("new-error", "new-evidence"))
+    session.main.diagnostic_access.remember(record("new-error", "new-evidence"))
 
     assert "original-evidence" in query(tool, original, "original-error")["text"]
     assert query(tool, original, "new-error")["status"] == "not_found"
@@ -72,13 +56,13 @@ def test_query_uses_bound_runtime_after_ui_session_switch(make_session):
 
 def test_tool_rejects_missing_or_foreign_runtime_without_looking_at_active_session(make_session, project):
     session = make_session(refresh_models=False)
-    tool = diagnostic_tool(session)
-    collection(session.main).remember(record("known"))
+    tool = session.tool("diagnostic_get")
+    session.main.diagnostic_access.remember(record("known"))
     no_source = tool.execute({"error_id": "known"}, ToolContext("call", project, threading.Event()))
     assert json.loads(no_source.as_text())["status"] == "denied"
 
     foreign = make_session(refresh_models=False)
-    collection(foreign.main).remember(record("known", "foreign-private-evidence"))
+    foreign.main.diagnostic_access.remember(record("known", "foreign-private-evidence"))
     result = query(tool, foreign.main, "known")
     assert result["status"] == "denied"
     assert "foreign-private-evidence" not in json.dumps(result)
@@ -194,8 +178,8 @@ def test_related_reference_does_not_grant_access_and_copies_cannot_mutate_scope(
 
 def test_broken_lookup_returns_unavailable_without_recursive_failure(make_session, monkeypatch):
     session = make_session(refresh_models=False)
-    tool = diagnostic_tool(session)
-    access = collection(session.main)
+    tool = session.tool("diagnostic_get")
+    access = session.main.diagnostic_access
     access.remember(record("original-error", "original-evidence"))
     emergency = []
     monkeypatch.setattr("virgo.plugins.diagnostic_get.emergency_write", emergency.append)

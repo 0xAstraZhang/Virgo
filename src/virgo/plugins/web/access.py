@@ -14,6 +14,40 @@ class WebAccess:
     operation: str
     default_backend: str
 
+    def validate_settings(self):
+        if self.mode not in {"auto", "native", "builtin", "off"}:
+            raise ValueError(self.api.t(f"features.{self.operation}.mode"))
+        limit = self.max_uses
+        if limit is not None and (type(limit) is not int or limit < 1):
+            raise ValueError(self.api.t(f"features.{self.operation}.max_uses"))
+
+    @property
+    def config(self) -> dict:
+        return self.api.settings.get(self.operation, {})
+
+    @property
+    def selection(self) -> str:
+        return self.config.get("backend", self.default_backend) if self.mode == "builtin" else self.mode
+
+    def set_selection(self, choice: str) -> None:
+        self._save_selection(choice)
+
+    def _save_selection(self, choice: str, **extra) -> None:
+        if choice not in {"auto", self.default_backend, "deepseek", "off"}:
+            raise ValueError(self.api.t(f"features.{self.operation}.selection"))
+        if choice == "deepseek" and not self.deepseek_key(self.api.model):
+            raise ValueError(self.api.t(f"features.{self.operation}.key"))
+        builtin = choice not in {"auto", "off"}
+        self.api.settings.save_user({self.operation: {
+            "mode": "builtin" if builtin else choice,
+            "backend": choice if builtin else self.default_backend,
+            **extra,
+        }})
+        web_service(self.api).clear()
+
+    def client_available(self, backend, model):
+        return backend == self.default_backend or backend == "deepseek" and bool(self.deepseek_key(model))
+
     @property
     def mode(self) -> str:
         return self.config.get("mode", "auto")
@@ -77,16 +111,15 @@ class WebAccess:
 
     def execution_backend(self, ctx):
         runtime = self._runtime(ctx)
-        model = self._model_for(ctx)
+        model = runtime.model
         state = web_service(self.api).state_for(runtime)
-        binding = state.models if state is not None else None
-        backends = state.backends if state is not None else {}
-        config = state.backend_config if state is not None else {}
-        if binding and binding[0] is runtime.model and config.get(self.operation) == self.config and self.operation in backends:
-            backend = backends[self.operation]
-            if backend is None:
-                raise ValueError(self.api.t("features.web.client_disabled", operation=self.operation))
-            return backend
+        if state is not None and state.models[0] is runtime.model:
+            model = state.models[1]
+            if state.backend_config.get(self.operation) == self.config and self.operation in state.backends:
+                backend = state.backends[self.operation]
+                if backend is None:
+                    raise ValueError(self.api.t("features.web.client_disabled", operation=self.operation))
+                return backend
         return self.backend_for(model)
 
     def backend_for(self, model) -> str:

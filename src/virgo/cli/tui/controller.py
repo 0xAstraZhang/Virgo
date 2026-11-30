@@ -22,6 +22,15 @@ if TYPE_CHECKING:
     from .editor import InputHistory
 
 
+def saved_workspace(path: Path | str, owner: AgentSession | RunController) -> Path | None:
+    """Validate the selected journal before starting another workspace's services."""
+    cwd = SessionStore.catalog_item(Path(path))["cwd"]
+    if cwd.is_dir():
+        return cwd
+    owner.ui.warn(tr(owner, "ui.session.missing_workspace", path=cwd))
+    return None
+
+
 class RunController:
     """All methods except worker closures run on the UI thread.
 
@@ -87,21 +96,18 @@ class RunController:
         def open_saved() -> None:
             previous = self.session
             target = previous.live_store(path)
-            if target is None:
-                target = SessionStore.load(Path(path))
-                if not target.cwd.is_dir():
-                    self.ui.warn(tr(self, "ui.session.missing_workspace", path=target.cwd))
-                    return
-                target.build_context()  # Validate before starting another workspace's services.
-            if target.cwd.resolve() == previous.cwd:
+            cwd = target.cwd if target is not None else saved_workspace(path, self)
+            if cwd is None:
+                return
+            if cwd.resolve() == previous.cwd:
                 if self.closing:
                     return
                 previous.open_session(path)
                 self.ui.push("session_changed", previous)
             else:
                 candidate = AgentSession(
-                    target.cwd, ui=StagedFullscreenUI(self.ui), session=path,
-                    **previous.clone_options(target.cwd),
+                    cwd, ui=StagedFullscreenUI(self.ui), session=path,
+                    **previous.clone_options(cwd),
                 )
                 with self._lifecycle_lock:
                     closing = self.closing

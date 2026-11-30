@@ -3,47 +3,17 @@
 from __future__ import annotations
 
 import threading
-import time
 from dataclasses import replace
-from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 
-from virgo import ai
-from virgo.agent import Agent, AgentConfig, AgentTool, Block, Continue, ToolResult
+from virgo.agent import Agent, AgentTool, Block, Continue, ToolResult
 from virgo.ai.providers import faux
 from virgo.ai.types import AssistantMessage, ToolResultMessage, UserMessage
 from virgo.ai.validate import INVALID_ARGUMENTS
 
-
-def make_agent(tools, *responses, **cfg) -> tuple[Agent, list]:
-    faux.script("loop", *responses)
-    model = ai.resolve_model("faux/loop")
-    events = []
-
-    def call(msgs, sig):
-        return ai.stream(
-            model, ai.Context("sys", msgs, [t.spec() for t in tools]), ai.StreamOptions(signal=sig)
-        )
-
-    agent = Agent(AgentConfig(tools=tools, call_model=call, cwd=Path.cwd(), **cfg))
-    agent.subscribe(events.append)
-    return agent, events
-
-
-def echo_tool(name="echo", delay=0.0, sequential=False, log=None):
-    def run(args, ctx):
-        if log is not None:
-            log.append(("start", name))
-        time.sleep(delay)
-        if log is not None:
-            log.append(("end", name))
-        return f"{name}:{args.get('x', '')}"
-
-    return AgentTool(
-        name, "echo", {"type": "object", "properties": {"x": {"type": "string"}}}, run, sequential=sequential
-    )
+from tests.support.agent import echo_tool, make_agent, run_agent
 
 
 def test_parallel_by_default_and_sequential_flag():
@@ -54,22 +24,20 @@ def test_parallel_by_default_and_sequential_flag():
         barrier.wait()
         return "met"
 
-    agent, _ = make_agent(
+    agent, _ = run_agent(
         [AgentTool("a", "a", {"type": "object"}, meet), AgentTool("b", "b", {"type": "object"}, meet)],
         faux.reply(tools=[("a", {}), ("b", {})]),
         faux.reply("ok"),
     )
-    agent.prompt("go")
     results = [m for m in agent.messages if isinstance(m, ToolResultMessage)]
     assert [(r.text(), r.is_error) for r in results] == [("met", False), ("met", False)]
 
     log = []
-    agent2, _ = make_agent(
+    agent2, _ = run_agent(
         [echo_tool("a", 0.05, sequential=True, log=log), echo_tool("b", 0.05, log=log)],
         faux.reply(tools=[("a", {}), ("b", {})]),
         faux.reply("ok"),
     )
-    agent2.prompt("go")
     assert [kind for kind, _ in log] == ["start", "end", "start", "end"]  # never overlapped
 
 
@@ -175,12 +143,11 @@ def test_external_abort_completes_both_active_parallel_calls():
 
 
 def test_preflight_failures_are_emitted_before_preparing_the_next_call():
-    agent, events = make_agent(
+    agent, events = run_agent(
         [echo_tool("valid")],
         faux.reply(tools=[("missing", {}, "bad-id"), ("valid", {}, "valid-id")]),
         faux.reply("done"),
     )
-    agent.prompt("go")
     assert [(event.type, event.tool_call_id) for event in events if event.type.startswith("tool_execution_")] == [
         ("tool_execution_start", "bad-id"),
         ("tool_execution_end", "bad-id"),
@@ -193,12 +160,11 @@ def test_preflight_failures_are_emitted_before_preparing_the_next_call():
 
 
 def test_errors_become_tool_results():
-    agent, _ = make_agent(
+    agent, _ = run_agent(
         [echo_tool("a"), AgentTool("boom", "x", {"type": "object"}, lambda a, c: 1 / 0)],
         faux.reply(tools=[("nope", {}), ("a", {"x": 5}), ("boom", {}), ("a", {"x": {"bad": 1}})]),
         faux.reply("recovered"),
     )
-    agent.prompt("go")
     results = [m for m in agent.messages if isinstance(m, ToolResultMessage)]
     assert results[0].is_error and "Unknown tool" in results[0].text()
     assert not results[1].is_error and results[1].text() == "a:5"  # number coerced to string
@@ -209,20 +175,18 @@ def test_errors_become_tool_results():
 
 def test_non_object_tool_arguments_become_an_error_result():
     # A provider sent `null` as the arguments: the model is told, the run goes on.
-    agent, _ = make_agent(
+    agent, _ = run_agent(
         [echo_tool("a")], faux.reply(tools=[("a", {INVALID_ARGUMENTS: "null"})]), faux.reply("recovered")
     )
-    agent.prompt("go")
     res = next(m for m in agent.messages if isinstance(m, ToolResultMessage))
     assert res.is_error and "JSON object" in res.text()
     assert agent.last_text == "recovered"
 
 
 def test_length_stop_rejects_possibly_truncated_tool_calls():
-    agent, _ = make_agent(
+    agent, _ = run_agent(
         [echo_tool("a")], faux.reply(tools=[("a", {})], stop_reason="length"), faux.reply("again")
     )
-    agent.prompt("go")
     res = next(m for m in agent.messages if isinstance(m, ToolResultMessage))
     assert res.is_error and "truncated" in res.text()
 
@@ -271,8 +235,7 @@ def test_length_continuation_survives_compaction(continuations):
 
 
 def test_last_text_uses_current_history_after_post_run_compaction():
-    agent, _ = make_agent([], faux.reply("first ", stop_reason="length"), faux.reply("last"))
-    agent.prompt("go")
+    agent, _ = run_agent([], faux.reply("first ", stop_reason="length"), faux.reply("last"))
     assert Agent(agent.cfg, messages=list(agent.messages)).last_text == "first last"
 
     summary = UserMessage("Earlier progress", kind="summary")
@@ -298,10 +261,9 @@ def test_compacted_length_continuation_discards_fragments_on_interruption(reason
 
 def test_length_stop_exhausts_two_continuations_without_running_stop_hooks():
     should_stop = Mock(return_value=Continue("keep going"))
-    agent, _ = make_agent([], *(faux.reply(part, stop_reason="length") for part in ("a", "b", "c")),
+    agent, _ = run_agent([], *(faux.reply(part, stop_reason="length") for part in ("a", "b", "c")),
                           faux.error("unexpected fourth call"),
                           should_stop=should_stop)
-    agent.prompt("go")
     assert len(faux.CALLS["loop"]) == 3
     assert [m.kind for m in agent.messages if isinstance(m, UserMessage)] == [None, "continue", "continue"]
     assert agent.messages[-1].stop_reason == "length"
@@ -309,13 +271,12 @@ def test_length_stop_exhausts_two_continuations_without_running_stop_hooks():
 
 
 def test_length_stop_recovers_into_tool_use():
-    agent, _ = make_agent(
+    agent, _ = run_agent(
         [echo_tool()],
         faux.reply("", thinking="reasoning", stop_reason="length"),
         faux.reply(tools=[("echo", {"x": "ok"})]),
         faux.reply("finished"),
     )
-    agent.prompt("go")
     results = [m for m in agent.messages if isinstance(m, ToolResultMessage)]
     assert len(results) == 1 and results[0].text() == "echo:ok"
     assert agent.messages[-1].stop_reason == "stop" and agent.last_text == "finished"
@@ -453,9 +414,8 @@ def test_abort_at_length_continuation_boundary_leaves_no_prompt(abort_event):
 @pytest.mark.parametrize("limit", [1, 2])
 def test_length_stop_respects_turn_limit_without_an_orphaned_prompt(limit):
     should_stop = Mock(return_value=Continue("keep going"))
-    agent, _ = make_agent([], *[faux.reply("part", stop_reason="length")] * limit, max_turns=limit,
+    agent, _ = run_agent([], *[faux.reply("part", stop_reason="length")] * limit, max_turns=limit,
                           should_stop=should_stop)
-    agent.prompt("go")
     assert len(faux.CALLS["loop"]) == limit
     assert [m.kind for m in agent.messages if isinstance(m, UserMessage)] == [None] + ["continue"] * (limit - 1)
     assert agent.messages[-1].stop_reason == "length"
@@ -465,10 +425,9 @@ def test_length_stop_respects_turn_limit_without_an_orphaned_prompt(limit):
 
 @pytest.mark.parametrize("reason", ["turn_limit", "error", "aborted", "refusal", "search_paused"])
 def test_length_continuation_ending_without_an_answer_keeps_only_terminal_text(reason):
-    agent, _ = make_agent(
+    agent, _ = run_agent(
         [], faux.reply("partial answer", stop_reason="length"), faux.reply("terminal", stop_reason=reason)
     )
-    agent.prompt("go")
     assert agent.last_text == "terminal"
 
 
@@ -479,13 +438,12 @@ def test_before_tool_call_can_block_and_mutate():
         ev.args["x"] = ev.args.get("x", "") + "!"
         return None
 
-    agent, _ = make_agent(
+    agent, _ = run_agent(
         [echo_tool("a")],
         faux.reply(tools=[("a", {"x": "bad"}), ("a", {"x": "ok"})]),
         faux.reply("fin"),
         before_tool_call=before,
     )
-    agent.prompt("go")
     res = [m for m in agent.messages if isinstance(m, ToolResultMessage)]
     assert res[0].is_error and res[0].text() == "nope"
     assert res[1].text() == "a:ok!"
@@ -549,13 +507,11 @@ def test_abort_stops_streaming():
 
 
 def test_max_turns():
-    agent, _ = make_agent([echo_tool("a")], *[faux.reply(tools=[("a", {})]) for _ in range(5)], max_turns=2)
-    agent.prompt("go")
+    agent, _ = run_agent([echo_tool("a")], *[faux.reply(tools=[("a", {})]) for _ in range(5)], max_turns=2)
     assert "turn limit" in agent.last_text
 
 
 def test_provider_error_ends_run_without_crash():
-    agent, events = make_agent([], faux.error("kaput"))
-    agent.prompt("go")
+    agent, events = run_agent([], faux.error("kaput"))
     assert agent.messages[-1].stop_reason == "error"
     assert events[-1].type == "agent_end"

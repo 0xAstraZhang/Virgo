@@ -105,7 +105,7 @@ class Runtime:
         self.parent = origin_parent.runtime if origin_parent is not None else None
         self.approval_policy = normalize_approval_policy(approval_policy) if approval_policy is not None else None
         if origin_parent is not None:
-            origin_parent.root.entries()  # Capture the task branch before a child can be queued or switched away.
+            origin_parent.root.capture()  # Capture the task branch before a child can be queued or switched away.
             self.accounting_store = origin_parent.root
         self.construction_context = RuntimeContext(role, self.cwd, store, self.accounting_store, origin_parent)
         self.ids: list = list(ids or [])
@@ -672,17 +672,12 @@ class Runtime:
                 if outcome == "cancelled":
                     yield aborted_event(AssistantMessage())
                     return
-                if outcome == "pruned":
+                overflow_summarized = outcome != "pruned"
+                if outcome in ("pruned", "summarized"):
                     overflow_pruned = True
                     record_call(self.accounting_store, request_model, failed, purpose="retry",
                                 started=self._call_started, duration=duration, effort=opts.effort, agent=self.name)
                     continue
-                if outcome == "summarized":
-                    overflow_summarized = True
-                    record_call(self.accounting_store, request_model, failed, purpose="retry",
-                                started=self._call_started, duration=duration, effort=opts.effort, agent=self.name)
-                    continue
-                overflow_summarized = True
             elif failed.error_kind == "retryable" and retries < max_retries and not signal.is_set():
                 retries += 1
                 text = (failed.error_message or "").lower()

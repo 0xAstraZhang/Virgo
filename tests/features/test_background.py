@@ -34,6 +34,18 @@ def test_background_job_notifies_idle_session(make_session, python_command):
     assert "job1" in note and "completed" in note and "built" in note
 
 
+def test_wait_idle_handles_notification_arriving_during_pending_check(make_session):
+    session = make_session(faux.reply("received"))
+
+    def deliver(_session):
+        unsubscribe()
+        session.notify("ready", source="jobs")
+
+    unsubscribe = session.bus.on("pending_work", deliver)
+    session.wait_idle(timeout=0.08)
+    assert session.main.agent.last_text == "received"
+
+
 def pending_work(session) -> bool:
     return any(session.bus.emit("pending_work", session))
 

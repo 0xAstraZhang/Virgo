@@ -93,15 +93,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          uv run --no-sync python ci/checks/resolution.py & pid_res=$!
-          uv run --no-sync python ci/checks/parallel.py & pid_par=$!
-          uv run --no-sync python ci/checks/comparison.py & pid_cmp=$!
-          uv run --no-sync python ci/checks/powershell_cache.py & pid_ps=$!
+          checks=(resolution parallel comparison powershell_cache)
+          pids=()
+          for check in "${checks[@]}"; do
+            uv run --no-sync python "ci/checks/$check.py" &
+            pids+=("$!")
+          done
           status=0
-          wait "$pid_res" || status=1
-          wait "$pid_par" || status=1
-          wait "$pid_cmp" || status=1
-          wait "$pid_ps" || status=1
+          for pid in "${pids[@]}"; do wait "$pid" || status=1; done
           exit "$status"
 
   test:
@@ -115,21 +114,24 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
-      - name: Check out CI tools
+      - &checkout-ci-tools
+        name: Check out CI tools
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           path: ci-config
           sparse-checkout: ci
           persist-credentials: false
-      - name: Check out tested revision
+      - &checkout-candidate
+        name: Check out tested revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ needs.resolve.outputs.head_repository }}
           ref: ${{ needs.resolve.outputs.head_sha }}
           path: candidate
           persist-credentials: false
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - &setup-candidate-uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           version: '0.13.8'
           python-version: '3.13'
@@ -140,25 +142,16 @@ jobs:
       - name: Install Linux shell dependencies
         if: runner.os == 'Linux'
         shell: bash
-        run: |
-          missing=()
-          command -v zsh >/dev/null 2>&1 || missing+=(zsh)
-          command -v curl >/dev/null 2>&1 || missing+=(curl)
-          command -v bwrap >/dev/null 2>&1 || missing+=(bubblewrap)
-          if [ "${#missing[@]}" -gt 0 ]; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq --no-install-recommends "${missing[@]}"
-          fi
-          if sysctl kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          fi
-      - name: Install locked project dependencies
+        run: bash ci-config/ci/setup_linux_runner.sh zsh curl
+      - &install-candidate
+        name: Install locked project dependencies
         working-directory: candidate
         run: uv sync --locked --dev
       - name: Record environment
         working-directory: candidate
         run: uv run --no-sync python -c "import os, platform, shutil, sys; print(sys.version); print(platform.platform(), 'cpus=', os.cpu_count()); print({s:shutil.which(s) for s in ('bash','zsh','pwsh','powershell','curl')})"
-      - name: Align Windows Server runner null device with Win11 Feature 60692039
+      - &align-null-device
+        name: Align Windows Server runner null device with Win11 Feature 60692039
         if: runner.os == 'Windows'
         working-directory: candidate
         run: uv run --no-sync python ../ci-config/ci/prepare_windows_null_device.py
@@ -219,46 +212,15 @@ jobs:
     env:
       VIRGO_REQUIRE_SANDBOX_TESTS: '1'
     steps:
-      - name: Check out CI tools
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          path: ci-config
-          sparse-checkout: ci
-          persist-credentials: false
-      - name: Check out tested revision
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ needs.resolve.outputs.head_repository }}
-          ref: ${{ needs.resolve.outputs.head_sha }}
-          path: candidate
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-        with:
-          version: '0.13.8'
-          python-version: '3.13'
-          working-directory: candidate
-          cache-dependency-glob: |
-            pyproject.toml
-            uv.lock
+      - *checkout-ci-tools
+      - *checkout-candidate
+      - *setup-candidate-uv
       - name: Install Linux sandbox requirements
         if: runner.os == 'Linux'
         shell: bash
-        run: |
-          if ! command -v bwrap >/dev/null 2>&1; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq --no-install-recommends bubblewrap
-          fi
-          if sysctl kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          fi
-      - name: Install locked project dependencies
-        working-directory: candidate
-        run: uv sync --locked --dev
-      - name: Align Windows Server runner null device with Win11 Feature 60692039
-        if: runner.os == 'Windows'
-        working-directory: candidate
-        run: uv run --no-sync python ../ci-config/ci/prepare_windows_null_device.py
+        run: bash ci-config/ci/setup_linux_runner.sh
+      - *install-candidate
+      - *align-null-device
       - name: Run required native sandbox suite
         id: suite
         continue-on-error: true

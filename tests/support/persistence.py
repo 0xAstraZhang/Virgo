@@ -10,34 +10,48 @@ from pathlib import Path
 
 
 @contextmanager
-def fail_session_write(monkeypatch, path, *, partial=False, containing=""):
-    original = builtins.open
+def fail_session_write(monkeypatch, path, *, failure="write", containing=""):
+    """Fail one append stage; 'serialize' targets the run-start record before opening a file."""
+    original_open = builtins.open
+    original_dumps = json.dumps
 
     class FailedAppend:
         def __enter__(self):
-            self.file = original(path, "a+b")
+            self.file = original_open(path, "a+b")
             return self
 
         def __getattr__(self, name):
             return getattr(self.file, name)
 
-        def write(self, text):
-            if containing and containing.encode("utf-8") not in text:
-                return self.file.write(text)
-            if partial:
-                self.file.write(text[:10])
+        def write(self, data):
+            if failure == "close" or (containing and containing.encode() not in data):
+                return self.file.write(data)
+            if failure == "partial":
+                self.file.write(data[:10])
             raise OSError("session disk unavailable")
 
         def __exit__(self, *args):
             self.file.close()
+            if failure == "close":
+                raise OSError("flush unavailable")
 
-    def open_file(target, *args, **kwargs):
-        if Path(target) == path and (args[0] if args else kwargs.get("mode")) == "a+b":
+    def open_file(target, mode="r", *args, **kwargs):
+        if Path(target) == path and mode == "a+b":
+            if failure == "open":
+                raise OSError("disk unavailable")
             return FailedAppend()
-        return original(target, *args, **kwargs)
+        return original_open(target, mode, *args, **kwargs)
+
+    def dumps(value, *args, **kwargs):
+        if isinstance(value, dict) and value.get("kind") == "transcript_run_start":
+            raise ValueError("serialization unavailable")
+        return original_dumps(value, *args, **kwargs)
 
     with monkeypatch.context() as patch:
-        patch.setattr(builtins, "open", open_file)
+        if failure == "serialize":
+            patch.setattr(json, "dumps", dumps)
+        else:
+            patch.setattr(builtins, "open", open_file)
         yield
 
 

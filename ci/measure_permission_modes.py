@@ -313,82 +313,71 @@ def evaluate_scale_budgets(
     if violations:
         return {"passed": False, "violations": violations}
 
-    small_cold = statistics.median(s["cold_start_ms"] for s in small_samples)
-    large_cold = statistics.median(s["cold_start_ms"] for s in large_samples)
-    small_read = statistics.median(s["read_median_ms"] for s in small_samples)
-    large_read = statistics.median(s["read_median_ms"] for s in large_samples)
+    groups = (small_samples, large_samples)
+    metrics = {}
 
-    if small_cold > max_cold_start_ms:
-        violations.append(f"Small workspace cold_start_ms {small_cold:.1f}ms exceeds {max_cold_start_ms:.1f}ms")
-    if large_cold > max_cold_start_ms:
-        violations.append(f"Realistic workspace cold_start_ms {large_cold:.1f}ms exceeds {max_cold_start_ms:.1f}ms")
-    if large_read > max_read_ms:
-        violations.append(f"Realistic workspace read_median_ms {large_read:.1f}ms exceeds {max_read_ms:.1f}ms")
-    scaling_ceiling = max(small_read * 3.0, small_read + 50.0)
-    if large_read > scaling_ceiling:
-        violations.append(
-            f"Per-Read latency scaled with workspace size: small={small_read:.1f}ms, "
-            f"realistic={large_read:.1f}ms (ceiling {scaling_ceiling:.1f}ms)"
-        )
+    def medians(name, values):
+        small, large = (statistics.median(group) for group in values)
+        metrics[f"small_{name}_median_ms"] = round(small, 2)
+        metrics[f"realistic_{name}_median_ms"] = round(large, 2)
+        return small, large
 
-    extra: dict[str, float] = {}
-    small_first_vals = [float(s["first_command_ms"]) for s in small_samples if isinstance(s.get("first_command_ms"), (int, float))]
-    large_first_vals = [float(s["first_command_ms"]) for s in large_samples if isinstance(s.get("first_command_ms"), (int, float))]
-    if small_first_vals and large_first_vals:
-        small_first = statistics.median(small_first_vals)
-        large_first = statistics.median(large_first_vals)
-        extra["small_first_command_median_ms"] = round(small_first, 2)
-        extra["realistic_first_command_median_ms"] = round(large_first, 2)
-        if large_first > max_cold_start_ms:
+    def limit(label, value, maximum):
+        if value > maximum:
+            violations.append(f"{label} {value:.1f}ms exceeds {maximum:.1f}ms")
+
+    def scaling(label, small, large, allowance):
+        ceiling = max(small * 3.0, small + allowance)
+        if large > ceiling:
             violations.append(
-                f"Realistic workspace first_command_ms {large_first:.1f}ms exceeds {max_cold_start_ms:.1f}ms"
+                f"{label} scaled with workspace size: small={small:.1f}ms, "
+                f"realistic={large:.1f}ms (ceiling {ceiling:.1f}ms)"
             )
 
-    small_repeat_vals = _repeat_command_latencies(small_samples)
-    large_repeat_vals = _repeat_command_latencies(large_samples)
-    if small_repeat_vals and large_repeat_vals:
-        small_repeat = statistics.median(small_repeat_vals)
-        large_repeat = statistics.median(large_repeat_vals)
-        extra["small_repeat_command_median_ms"] = round(small_repeat, 2)
-        extra["realistic_repeat_command_median_ms"] = round(large_repeat, 2)
-        extra["max_repeat_cmd_ms"] = max_repeat_cmd_ms
-        if large_repeat > max_repeat_cmd_ms:
-            violations.append(
-                f"Realistic workspace repeat command latency {large_repeat:.1f}ms exceeds {max_repeat_cmd_ms:.1f}ms"
-            )
-        repeat_ceiling = max(small_repeat * 3.0, small_repeat + 300.0)
-        if large_repeat > repeat_ceiling:
-            violations.append(
-                f"Repeat command latency scaled with workspace size: small={small_repeat:.1f}ms, "
-                f"realistic={large_repeat:.1f}ms (ceiling {repeat_ceiling:.1f}ms)"
-            )
+    cold = medians("cold_start", ([s["cold_start_ms"] for s in group] for group in groups))
+    read = medians("read", ([s["read_median_ms"] for s in group] for group in groups))
+    limit("Small workspace cold_start_ms", cold[0], max_cold_start_ms)
+    limit("Realistic workspace cold_start_ms", cold[1], max_cold_start_ms)
+    limit("Realistic workspace read_median_ms", read[1], max_read_ms)
+    scaling("Per-Read latency", *read, 50.0)
+    metrics.update(max_cold_start_ms=max_cold_start_ms, max_read_ms=max_read_ms)
 
-    return {
-        "passed": not violations,
-        "violations": violations,
-        "small_cold_start_median_ms": round(small_cold, 2),
-        "realistic_cold_start_median_ms": round(large_cold, 2),
-        "small_read_median_ms": round(small_read, 2),
-        "realistic_read_median_ms": round(large_read, 2),
-        "max_cold_start_ms": max_cold_start_ms,
-        "max_read_ms": max_read_ms,
-        **extra,
-    }
+    first = [[float(s["first_command_ms"]) for s in group if isinstance(s.get("first_command_ms"), (int, float))]
+             for group in groups]
+    if all(first):
+        _, large_first = medians("first_command", first)
+        limit("Realistic workspace first_command_ms", large_first, max_cold_start_ms)
+
+    repeats = [_repeat_command_latencies(group) for group in groups]
+    if all(repeats):
+        repeat = medians("repeat_command", repeats)
+        metrics["max_repeat_cmd_ms"] = max_repeat_cmd_ms
+        limit("Realistic workspace repeat command latency", repeat[1], max_repeat_cmd_ms)
+        scaling("Repeat command latency", *repeat, 300.0)
+
+    return {"passed": not violations, "violations": violations, **metrics}
 
 
-def _collect_budget_samples(command, count, expected_operations):
+def collect_samples(args, workspace_files, read_repeats, *, stopped=False, on_progress=None):
+    command = [sys.executable, str(Path(__file__).resolve()), '--worker', '--mode', args.mode,
+               '--repeat', str(args.repeat), '--workspace-files', str(workspace_files),
+               '--read-repeats', str(read_repeats)]
     samples = []
-    stopped = False
-    for idx in range(count):
-        record = run_worker(command, expected_operations)
-        samples.append({**record, 'sample': idx})
-        if record.get('cleanup') == 'unknown':
-            stopped = True
-            samples.extend(
-                {'sample': remaining, 'status': 'not_run', 'success': None,
-                 'reason': 'Previous worker cleanup unconfirmed'}
-                for remaining in range(idx + 1, count)
-            )
+    for index in range(args.samples):
+        if not stopped:
+            record = run_worker(command, args.repeat + 1)
+            samples.append({**record, 'sample': index})
+            stopped = record.get('cleanup') == 'unknown'
+        if stopped:
+            samples.extend({'sample': i, 'status': 'not_run', 'success': None,
+                            'reason': 'Previous worker cleanup unconfirmed'}
+                           for i in range(len(samples), args.samples))
+        if on_progress is not None:
+            status = 'finished' if len(samples) == args.samples else 'running'
+            if stopped:
+                status = 'stopped'
+            on_progress(samples, status)
+        if stopped:
             break
     return samples, stopped
 
@@ -416,24 +405,8 @@ def main():
         return
     if args.check_budgets:
         read_repeats = max(args.read_repeats, 10)
-        base_cmd = [
-            sys.executable, str(Path(__file__).resolve()), '--worker',
-            '--mode', args.mode,
-            '--repeat', str(args.repeat), '--read-repeats', str(read_repeats),
-        ]
-        small_samples, stopped = _collect_budget_samples(
-            [*base_cmd, '--workspace-files', '0'], args.samples, args.repeat + 1
-        )
-        if stopped:
-            large_samples = [
-                {'sample': idx, 'status': 'not_run', 'success': None,
-                 'reason': 'Previous worker cleanup unconfirmed'}
-                for idx in range(args.samples)
-            ]
-        else:
-            large_samples, stopped = _collect_budget_samples(
-                [*base_cmd, '--workspace-files', str(args.realistic_files)], args.samples, args.repeat + 1
-            )
+        small_samples, stopped = collect_samples(args, 0, read_repeats)
+        large_samples, stopped = collect_samples(args, args.realistic_files, read_repeats, stopped=stopped)
         budget = evaluate_scale_budgets(
             small_samples, large_samples,
             max_cold_start_ms=args.max_cold_start_ms,
@@ -449,9 +422,6 @@ def main():
             checkpoint(args.output, summary)
         print(json.dumps(summary, indent=2))
         return 0 if (not stopped and budget['passed']) else 1
-    command = [sys.executable, str(Path(__file__).resolve()), '--worker', '--mode', args.mode,
-               '--repeat', str(args.repeat), '--workspace-files', str(args.workspace_files),
-               '--read-repeats', str(args.read_repeats)]
     head = subprocess.run(['git', 'rev-parse', 'HEAD'], capture_output=True, text=True, check=True).stdout.strip()
     diff = subprocess.run(['git', 'diff', '--binary', 'HEAD'], capture_output=True, check=True).stdout
     report = {'revision': head, 'tracked_diff_sha256': hashlib.sha256(diff).hexdigest(),
@@ -463,20 +433,13 @@ def main():
               'status': 'running', 'samples': []}
     if args.output:
         checkpoint(args.output, report)
-    for index in range(args.samples):
-        record = run_worker(command, args.repeat + 1)
-        report['samples'].append({**record, 'sample': index})
-        if record.get('cleanup') == 'unknown':
-            report['status'] = 'stopped'
-            report['samples'].extend({'sample': remaining, 'status': 'not_run', 'success': None,
-                                      'reason': 'Previous worker cleanup unconfirmed'}
-                                     for remaining in range(index + 1, args.samples))
-        elif index == args.samples - 1:
-            report['status'] = 'finished'
+
+    def update_report(samples, status):
+        report.update(samples=samples, status=status)
         if args.output:
             checkpoint(args.output, report)
-        if report['status'] == 'stopped':
-            break
+
+    collect_samples(args, args.workspace_files, args.read_repeats, on_progress=update_report)
     if not args.output:
         print(json.dumps(report, indent=2))
     return 0 if all(r['success'] for r in report['samples']) else 1

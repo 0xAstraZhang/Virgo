@@ -191,6 +191,9 @@ def localize_tool(tool: _ToolT, translator: Translator) -> _ToolT:
         out = {} if type(value) is dict else copy.deepcopy(value)
         memo = {id(value): out}
         for name, item in value.items():
+            if type(item) is str and name not in ("description", "title"):
+                out[name] = item  # Most schema fields are immutable identifiers.
+                continue
             key = f"{path}.{name}"
             if (name in ("description", "title") and isinstance(item, str) and translator.has(key)
                     and (not english.has(key) or item == english(key))):

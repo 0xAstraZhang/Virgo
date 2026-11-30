@@ -78,15 +78,21 @@ def test_compaction_retains_queryable_evidence_and_adds_one_checkpoint(make_sess
     assert wire_text(calls()[-1]).count("Retained diagnostic references") == 1
 
 
-def test_background_failure_targets_original_runtime_after_switch(make_session):
+@pytest.fixture
+def saved_task(make_session):
     session = make_session(faux.reply("initial"), persist=True, refresh_models=False)
     session.prompt("original task")
-    original, entered, release = session.main, threading.Event(), threading.Event()
+    return session
+
+
+def fail_after_switch(session, reason):
+    original = session.main
+    entered, release = threading.Event(), threading.Event()
 
     def work(_signal):
         entered.set()
         assert release.wait(5)
-        raise OSError("background owner evidence")
+        raise OSError(reason)
 
     job = session.services["jobs"].start_callable("fixture", work)
     try:
@@ -96,40 +102,30 @@ def test_background_failure_targets_original_runtime_after_switch(make_session):
         release.set()
     assert job.done.wait(5)
     assert not session.wakeups
-    assert session.main.diagnostic_access.get(job.error_details["error_id"]) is None
-    assert original.diagnostic_access.get(job.error_details["error_id"]) is not None
-    session.open_session(original.store.path)
+    return original, job
+
+
+def test_background_failure_targets_original_runtime_after_switch(saved_task):
+    original, job = fail_after_switch(saved_task, "background owner evidence")
+    error_id = job.error_details["error_id"]
+    assert saved_task.main.diagnostic_access.get(error_id) is None
+    assert original.diagnostic_access.get(error_id) is not None
+    saved_task.open_session(original.store.path)
     faux.push("test", faux.reply("checked failure"))
-    assert session.run_pending()
-    assert job.error_details["error_id"] in wire_text(calls()[-1])
-    assert "background owner evidence" in wire_text(calls()[-1])
+    assert saved_task.run_pending()
+    evidence = wire_text(calls()[-1])
+    assert error_id in evidence and "background owner evidence" in evidence
 
 
-def test_notification_failure_retains_evidence_without_waking_another_runtime(make_session, monkeypatch):
-    session = make_session(faux.reply("initial"), persist=True, refresh_models=False)
-    session.prompt("original task")
-    original, entered, release = session.main, threading.Event(), threading.Event()
-
-    def work(_signal):
-        entered.set()
-        assert release.wait(5)
-        raise OSError("delivery-independent evidence")
-
+def test_notification_failure_retains_evidence_without_waking_another_runtime(saved_task, monkeypatch):
     def broken_notify(*_args, **_kwargs):
         raise RuntimeError("notification unavailable")
 
-    monkeypatch.setattr(session, "notify", broken_notify)
-    job = session.services["jobs"].start_callable("fixture", work)
-    try:
-        assert entered.wait(5)
-        session.new_session()
-    finally:
-        release.set()
-    assert job.done.wait(5)
-    assert not session.wakeups
-    session.open_session(original.store.path)
+    monkeypatch.setattr(saved_task, "notify", broken_notify)
+    original, _job = fail_after_switch(saved_task, "delivery-independent evidence")
+    saved_task.open_session(original.store.path)
     faux.push("test", faux.reply("inspected"))
-    session.prompt("continue")
+    saved_task.prompt("continue")
     assert "delivery-independent evidence" in wire_text(calls()[-1])
 
 

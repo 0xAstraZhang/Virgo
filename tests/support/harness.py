@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import queue
 import threading
 import time
+from pathlib import Path
 
 from virgo import ai
 from virgo.agent.types import ToolCallEvent
@@ -132,12 +134,27 @@ def install_responses(monkeypatch, *messages) -> list[tuple]:
     return seen
 
 
-def write_legacy_session(path, cwd, created, title="saved") -> None:
-    """Write a version-1 session file, as saved before the global session catalog existed."""
+def write_session_records(path, cwd, *entries, **header_fields):
+    """Write literal v1 records without passing through the current store's encoder."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    header = {"type": "session", "version": 1, "id": path.stem, "cwd": str(cwd), "timestamp": created}
-    entries = [{"type": "message", "id": "user", "parent_id": None, "message": {"role": "user", "content": title}}]
-    path.write_text("\n".join(json.dumps(row) for row in [header, *entries]) + "\n")
+    header = {"type": "session", "version": 1, "id": path.stem, "cwd": str(cwd), **header_fields}
+    body = "\n".join(json.dumps(row) for row in [header, *entries]) + "\n"
+    path.write_text(body)
+    return body
+
+
+def write_legacy_session(path, cwd, created, title="saved") -> None:
+    message = {"type": "message", "id": "user", "parent_id": None, "message": {"role": "user", "content": title}}
+    write_session_records(path, cwd, message, timestamp=created)
 
 
 TORN_MESSAGE = b'{"type":"message","id":"trunc-1","parent_id":"ae4d615c","message":{"role":"assistan'
+
+
+def configure_settings(project, *, local, user=None):
+    """Write settings to the project and the user directory isolated by the test fixture."""
+    if user is not None:
+        (Path(os.environ["VIRGO_HOME"]) / "settings.json").write_text(json.dumps(user))
+    directory = project / ".virgo"
+    directory.mkdir(exist_ok=True)
+    (directory / "settings.json").write_text(json.dumps(local))

@@ -9,15 +9,13 @@ from virgo.agent.types import AgentEvent
 from virgo.ai.providers import faux
 from virgo.ai.stream import StreamEvent
 from virgo.ai.types import AssistantMessage, TextContent, ToolResultMessage, UserMessage
-from virgo.cli.tui.bridge import FullscreenUI
 from virgo.cli.tui.controller import RunController
 
 from tests.support.harness import wait_until
 from tests.support.tui import pump
 
 
-def test_bridge_snapshots_partial_message_before_provider_mutates_it():
-    ui = FullscreenUI()
+def test_bridge_snapshots_partial_message_before_provider_mutates_it(ui):
     message = AssistantMessage(content=[TextContent("first")])
     stream = StreamEvent("text_delta", message, 0, "first")
     ui.on_event(AgentEvent("message_update", message=message, stream_event=stream))
@@ -29,15 +27,9 @@ def test_bridge_snapshots_partial_message_before_provider_mutates_it():
     assert event.stream_event.partial.text() == "first"
 
 
-def test_concurrent_approvals_can_be_answered_independently_and_only_once():
-    ui = FullscreenUI()
-    answers = {}
-    workers = [
-        threading.Thread(target=lambda name=name: answers.update({name: ui.confirm(f"Allow {name}?", name)}))
-        for name in ("main", "helper")
-    ]
-    for worker in workers:
-        worker.start()
+def test_concurrent_approvals_can_be_answered_independently_and_only_once(ui, ui_workers):
+    start, answers = ui_workers
+    workers = [start(name, ui.confirm, f"Allow {name}?", name) for name in ("main", "helper")]
     requests = []
 
     def both_arrived():
@@ -54,8 +46,7 @@ def test_concurrent_approvals_can_be_answered_independently_and_only_once():
     assert answers == {"helper": "a", "main": "n"}
 
 
-def test_stream_frames_coalesce_without_crossing_retry_or_agent_boundaries():
-    ui = FullscreenUI()
+def test_stream_frames_coalesce_without_crossing_retry_or_agent_boundaries(ui):
 
     def update(text, agent="main", kind="text_delta"):
         message = AssistantMessage(content=[TextContent(text)])
@@ -82,35 +73,30 @@ def test_stream_frames_coalesce_without_crossing_retry_or_agent_boundaries():
     ]
 
 
-def test_shared_cancel_signal_releases_subagent_approval():
-    ui = FullscreenUI()
+def test_shared_cancel_signal_releases_subagent_approval(ui, ui_workers):
     signal = threading.Event()
     ui.bind_signal("explore#1", signal)
-    answers = []
-    worker = threading.Thread(target=lambda: answers.append(ui.confirm("Allow?", "explore#1")))
-    worker.start()
+    start, answers = ui_workers
+    worker = start("explore#1", ui.confirm, "Allow?", "explore#1")
     wait_until(lambda: bool(ui._waiting))
     signal.set()
     worker.join(1)
-    assert answers == [None]
+    assert answers == {"explore#1": None}
     assert ui.confirm("Allow another?", "explore#1") is None
     assert any(update.kind == "confirmation_cancelled" for update in ui.drain())
 
 
-def test_close_releases_waiters_and_refuses_new_requests():
-    ui = FullscreenUI()
-    answers = []
-    worker = threading.Thread(target=lambda: answers.append(ui.confirm("Allow?")))
-    worker.start()
+def test_close_releases_waiters_and_refuses_new_requests(ui, ui_workers):
+    start, answers = ui_workers
+    worker = start("main", ui.confirm, "Allow?")
     wait_until(lambda: bool(ui._waiting))
     ui.close()
     worker.join(1)
-    assert answers == [None]
+    assert answers == {"main": None}
     assert ui.confirm("New request") is None
 
 
-def test_fast_initial_prompt_keeps_reset_history_separate(make_session):
-    ui = FullscreenUI()
+def test_fast_initial_prompt_keeps_reset_history_separate(ui, make_session):
     session = make_session(faux.reply("hello"), ui=ui)
     ui.print("startup extension output")
     controller = RunController(session, ui)
@@ -122,11 +108,8 @@ def test_fast_initial_prompt_keeps_reset_history_separate(make_session):
     assert [message.text() for message in ended] == ["hi", "hello"]
 
 
-def test_busy_input_steers_commands_defer_and_readonly_commands_continue(make_session):
-    ui = FullscreenUI()
-    session = make_session(faux.reply("first", delay=0.12), faux.reply("steered"), ui=ui)
-    controller = RunController(session, ui)
-    controller.start("start")
+def test_busy_input_steers_commands_defer_and_readonly_commands_continue(start_controller):
+    session, controller = start_controller(faux.reply("first", delay=0.12), faux.reply("steered"), initial="start")
     wait_until(lambda: session.main.agent.running)
     controller.submit("also read this")
     controller.submit("/model faux/next")
@@ -142,7 +125,7 @@ def test_busy_input_steers_commands_defer_and_readonly_commands_continue(make_se
     assert len(faux.CALLS["test"]) == 2
 
 
-def test_cancel_pending_preserves_current_run_and_notifications(make_session):
+def test_cancel_pending_preserves_current_run_and_notifications(start_controller):
     entered, release = threading.Event(), threading.Event()
 
     def response(_):
@@ -150,10 +133,7 @@ def test_cancel_pending_preserves_current_run_and_notifications(make_session):
         assert release.wait(4)
         return faux.reply("current result")
 
-    ui = FullscreenUI()
-    session = make_session(response, faux.reply("notification handled"), ui=ui)
-    controller = RunController(session, ui)
-    controller.start("current task")
+    session, controller = start_controller(response, faux.reply("notification handled"), initial="current task")
     try:
         assert entered.wait(2)
         controller.submit("cancel this queued steering")
@@ -171,7 +151,7 @@ def test_cancel_pending_preserves_current_run_and_notifications(make_session):
     assert session.model.spec == "faux/test"
 
 
-def test_cancel_pending_removes_unconsumed_input_after_worker_finishes(make_session):
+def test_cancel_pending_removes_unconsumed_input_after_worker_finishes(start_controller):
     entered, release = threading.Event(), threading.Event()
 
     def response(_):
@@ -179,10 +159,7 @@ def test_cancel_pending_removes_unconsumed_input_after_worker_finishes(make_sess
         assert release.wait(4)
         return faux.reply("interrupted result")
 
-    ui = FullscreenUI()
-    session = make_session(response, faux.reply("notification handled"), ui=ui)
-    controller = RunController(session, ui)
-    controller.start("current task")
+    session, controller = start_controller(response, faux.reply("notification handled"), initial="current task")
     try:
         assert entered.wait(2)
         controller.submit("cancel this queued instruction")
@@ -204,11 +181,8 @@ def test_cancel_pending_removes_unconsumed_input_after_worker_finishes(make_sess
     assert any(message.kind == "notification" and "keep this notification" in message.text() for message in users)
 
 
-def test_input_after_worker_finished_before_poll_is_scheduled(make_session):
-    ui = FullscreenUI()
-    session = make_session(faux.reply("first answer"), faux.reply("second answer"), ui=ui)
-    controller = RunController(session, ui)
-    controller.start("first")
+def test_input_after_worker_finished_before_poll_is_scheduled(start_controller):
+    session, controller = start_controller(faux.reply("first answer"), faux.reply("second answer"), initial="first")
     controller._worker.join(timeout=2)
     assert controller.busy and not session.busy and not session.main.agent.running
     controller.submit("second")
@@ -218,8 +192,7 @@ def test_input_after_worker_finished_before_poll_is_scheduled(make_session):
     assert not controller.pending and not session.main.agent.drain_queues()
 
 
-def test_input_before_run_starts_is_processed_as_a_later_prompt(make_session):
-    ui = FullscreenUI()
+def test_input_before_run_starts_is_processed_as_a_later_prompt(ui, make_session):
     session = make_session(faux.reply("first answer"), faux.reply("second answer"), ui=ui)
     entered, release = threading.Event(), threading.Event()
     inputs = []
@@ -244,11 +217,8 @@ def test_input_before_run_starts_is_processed_as_a_later_prompt(make_session):
     assert not controller.pending and not session.main.agent.drain_queues()
 
 
-def test_input_during_new_session_command_preserves_fifo_after_reset(make_session, monkeypatch):
-    ui = FullscreenUI()
-    session = make_session(faux.reply("old answer"), faux.reply("new answer"), ui=ui)
-    controller = RunController(session, ui)
-    controller.start("old question")
+def test_input_during_new_session_command_preserves_fifo_after_reset(start_controller, monkeypatch):
+    session, controller = start_controller(faux.reply("old answer"), faux.reply("new answer"), initial="old question")
     pump(controller)
     entered, release = threading.Event(), threading.Event()
     new_command = session.commands.get("new").fn
@@ -277,11 +247,8 @@ def test_input_during_new_session_command_preserves_fifo_after_reset(make_sessio
     assert not controller.pending and not session.main.agent.drain_queues()
 
 
-def test_background_notification_wakes_idle_session(make_session):
-    ui = FullscreenUI()
-    session = make_session(faux.reply("notification received"), ui=ui)
-    controller = RunController(session, ui)
-    controller.start()
+def test_background_notification_wakes_idle_session(start_controller):
+    session, controller = start_controller(faux.reply("notification received"))
     session.notify("a task finished", source="test")
     updates = pump(controller)
     assert session.main.agent.last_text == "notification received"
@@ -289,9 +256,8 @@ def test_background_notification_wakes_idle_session(make_session):
     assert any(u.kind == "event" and u.payload.type == "message_end" for u in updates)
 
 
-def test_abort_during_permission_does_not_ask_for_remaining_tools(broker_session, project):
+def test_abort_during_permission_does_not_ask_for_remaining_tools(ui, broker_session, project):
     first, second = project / "one.txt", project / "two.txt"
-    ui = FullscreenUI()
     session = broker_session(
         faux.reply(
             tools=[
@@ -316,8 +282,7 @@ def test_abort_during_permission_does_not_ask_for_remaining_tools(broker_session
     assert "aborted" in results[1].text().lower()
 
 
-def test_interrupt_before_agent_starts_survives_signal_reset(make_session):
-    ui = FullscreenUI()
+def test_interrupt_before_agent_starts_survives_signal_reset(ui, make_session):
     session = make_session(ui=ui)
     entered, release = threading.Event(), threading.Event()
 
@@ -335,11 +300,8 @@ def test_interrupt_before_agent_starts_survives_signal_reset(make_session):
     assert not faux.CALLS["test"]
 
 
-def test_shutdown_is_nonblocking_once_and_prevents_further_work(make_session):
-    ui = FullscreenUI()
-    session = make_session(ui=ui)
-    controller = RunController(session, ui)
-    controller.start()
+def test_shutdown_is_nonblocking_once_and_prevents_further_work(start_controller, ui):
+    session, controller = start_controller()
     entered, release = threading.Event(), threading.Event()
     shutdowns = []
 
@@ -366,11 +328,8 @@ def test_shutdown_is_nonblocking_once_and_prevents_further_work(make_session):
     assert sum(u.kind == "closed" for u in updates) == 1
 
 
-def test_new_session_resets_transcript_and_worker_error_is_visible(make_session):
-    ui = FullscreenUI()
-    session = make_session(faux.reply("first answer"), ui=ui)
-    controller = RunController(session, ui)
-    controller.start("first question")
+def test_new_session_resets_transcript_and_worker_error_is_visible(start_controller):
+    session, controller = start_controller(faux.reply("first answer"), initial="first question")
     pump(controller)
     controller.submit("/new")
     updates = pump(controller)

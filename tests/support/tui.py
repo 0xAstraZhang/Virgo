@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from contextlib import asynccontextmanager
 
 from textual.app import App, ComposeResult
 
@@ -18,6 +19,14 @@ async def wait_for(pilot, predicate, *, timeout: float = 4) -> None:
     while not predicate():
         assert time.monotonic() < deadline, "UI did not reach the expected state"
         await pilot.pause(0.01)
+
+
+def post_mouse(app, event_type, x, y, *, widget=None, delta_x=0, delta_y=0):
+    """Queue a primary-button event at a screen coordinate without waiting for a refresh."""
+    app.post_message(event_type(
+        widget, x=x, y=y, screen_x=x, screen_y=y,
+        delta_x=delta_x, delta_y=delta_y, button=1, shift=False, meta=False, ctrl=False,
+    ))
 
 
 def pump(controller, predicate=lambda c: not c.busy) -> list:
@@ -54,6 +63,13 @@ class TranscriptApp(App):
 
     def compose(self) -> ComposeResult:
         yield Transcript(id="transcript")
+
+
+@asynccontextmanager
+async def mounted_transcript(**options):
+    """Mount a real Transcript in isolation and return its Textual pilot."""
+    async with TranscriptApp().run_test(**options) as pilot:
+        yield pilot.app.query_one(Transcript), pilot
 
 
 def saved_entry(message) -> dict:

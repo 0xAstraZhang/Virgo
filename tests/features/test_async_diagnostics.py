@@ -12,13 +12,9 @@ from virgo.ai.providers import faux
 from virgo.ai.types import AssistantMessage
 from virgo.harness import jobs as supervision
 
+from tests.support.diagnostics import chained_error, session_records
 from tests.support.harness import calls, tool_results
-from tests.support.persistence import diagnostic_records
 from tests.support.shell import selected
-
-
-def records(session):
-    return diagnostic_records(session.diagnostics.path)
 
 
 def test_background_failure_and_failed_notification_keep_original_session(make_session, monkeypatch):
@@ -29,10 +25,7 @@ def test_background_failure_and_failed_notification_keep_original_session(make_s
     def broken(signal):
         entered.set()
         assert release.wait(5)
-        try:
-            raise OSError("storage unavailable")
-        except OSError as cause:
-            raise RuntimeError("background operation failed") from cause
+        raise chained_error("background operation failed", OSError("storage unavailable"))
 
     def broken_notify(*args, **kwargs):
         raise RuntimeError("notification queue unavailable")
@@ -55,7 +48,7 @@ def test_background_failure_and_failed_notification_keep_original_session(make_s
     notification = next(item for item in job.related_errors if item["phase"] == "background.notify")
     assert notification["context"]["related_error_id"] == root["error_id"]
     assert notification["context"]["session_id"] == owner.id
-    assert "private description" not in json.dumps(records(session))
+    assert "private description" not in json.dumps(session_records(session))
     result = session.tool("job_output").execute({"id": job.id}, ToolContext(
         "read-job", session.cwd, threading.Event(), origin=session.runtime_for_store(owner).origin))
     assert result.details["error"]["error_id"] == root["error_id"]
@@ -114,7 +107,7 @@ def test_command_watcher_failures_finish_and_report(make_session, monkeypatch, p
     assert failure + " unavailable" in job.error_details["message"]
     assert job.error_details["context"]["job_id"] == job.id
     assert job.error_details["traceback"]
-    assert "private command" not in json.dumps(records(session))
+    assert "private command" not in json.dumps(session_records(session))
 
 
 def test_cleanup_failure_does_not_replace_watcher_failure(make_session, monkeypatch, project):
@@ -140,7 +133,7 @@ def test_start_cleanup_cannot_mask_spawn_error(make_session, monkeypatch, projec
         jobs.start_command("private command", project)
     assert not jobs.jobs and not jobs.unreported()
     assert caught.value._virgo_error_details["phase"] == "background.start"
-    assert {record["message"] for record in records(session)} >= {"spawn root cause", "close unavailable"}
+    assert {record["message"] for record in session_records(session)} >= {"spawn root cause", "close unavailable"}
 
 
 def test_cancelled_callable_is_killed_without_a_fatal_error(make_session):
@@ -159,7 +152,7 @@ def test_cancelled_callable_is_killed_without_a_fatal_error(make_session):
     assert job.done.wait(5)
     assert job.status == "killed" and job.reported
     assert job.error_details["kind"] == "aborted"
-    assert not any(record["kind"] == "fatal" for record in records(session))
+    assert not any(record["kind"] == "fatal" for record in session_records(session))
 
 
 def test_cancelled_callable_result_does_not_emit_error(make_session):
@@ -169,7 +162,7 @@ def test_cancelled_callable_result_does_not_emit_error(make_session):
     )
     assert job.done.wait(5)
     assert job.status == "killed" and job.error_details is None
-    assert not records(session)
+    assert not session_records(session)
 
 
 def test_shell_background_call_uses_bound_tool_source_after_session_switch(make_session, monkeypatch, project):
@@ -197,7 +190,7 @@ def test_subagent_failure_reaches_parent_tool_with_same_error_id(make_session):
     result = tool_results(session)[0]
     assert result.is_error and result.details["error"]["message"] == "child provider unavailable"
     error_id = result.details["error"]["error_id"]
-    child_records = [row for row in records(session) if row["error_id"] == error_id]
+    child_records = [row for row in session_records(session) if row["error_id"] == error_id]
     assert len(child_records) == 1 and child_records[0]["context"]["agent"].startswith("subagent-")
     assert session.store.custom("model_call")[0]["error_details"]["error_id"] == error_id
     assert "private label" not in json.dumps(child_records) and "private child prompt" not in json.dumps(child_records)
@@ -219,7 +212,7 @@ def test_subagent_cancellation_before_first_call_or_tools_is_not_a_fault(make_se
     assert result.is_error and result.as_text() == "Sub-agent was aborted.\n\n[agent_id: subagent-1]"
     assert result.details["status"] == "aborted" and "error" not in result.details
     assert len(calls()) == int(before_tools)
-    assert not records(session)
+    assert not session_records(session)
 
 
 def test_subagent_cancellation_does_not_hide_an_actual_model_error(make_session):
@@ -246,8 +239,8 @@ def test_background_subagent_preserves_child_error_in_job(make_session):
     assert job.status == "failed" and job.error_details["message"] == "background child unavailable"
     error_id = job.error_details["error_id"]
     assert session.store.custom("model_call")[0]["error_details"]["error_id"] == error_id
-    assert len([row for row in records(session) if row["error_id"] == error_id]) == 1
-    link = next(row for row in records(session) if row["code"] == "BACKGROUND_ERROR_LINK")
+    assert len([row for row in session_records(session) if row["error_id"] == error_id]) == 1
+    link = next(row for row in session_records(session) if row["code"] == "BACKGROUND_ERROR_LINK")
     assert link["context"]["related_error_id"] == error_id
     assert link["context"]["job_id"] == job.id and link["context"]["tool_call_id"] == "agent-origin"
 

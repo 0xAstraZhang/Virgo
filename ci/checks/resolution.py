@@ -12,7 +12,10 @@ from pathlib import Path
 
 import yaml
 
-RUNNER = Path(__file__).resolve().parents[1] / "compare_tests.py"
+if __package__:
+    from .cli import RUNNER, cli
+else:
+    from cli import RUNNER, cli
 
 
 def main():
@@ -62,8 +65,7 @@ def main():
                    "GITHUB_REPOSITORY": "owner/project", "GITHUB_EVENT_NAME": event_name,
                    "GITHUB_EVENT_PATH": str(event), "GITHUB_OUTPUT": str(root / "outputs"),
                    "GITHUB_SHA": payload.get("after", "") if payload else "", "PR_NUMBER": number}
-            result = subprocess.run([sys.executable, str(RUNNER), "resolve"], cwd=root,
-                                    env=env, text=True, capture_output=True, check=False)
+            result = cli("resolve", cwd=root, env=env)
             actual_calls = (root / "api_calls").read_text().splitlines() if (root / "api_calls").exists() else []
             assert actual_calls == calls, (event_name, actual_calls, calls)
             if expected is None:
@@ -160,10 +162,8 @@ def main():
             target_file.write_text(json.dumps(target))
             outputs = root / "outputs"
             outputs.unlink(missing_ok=True)
-            result = subprocess.run([sys.executable, str(RUNNER), "classify", *(windows_options if windows else []),
-                                     "--target", str(target_file),
-                                     "--project", str(repo)], env={**os.environ, "GITHUB_OUTPUT": str(outputs)},
-                                    capture_output=True, text=True)
+            result = cli("classify", *(windows_options if windows else []), "--target", target_file,
+                         "--project", repo, env={**os.environ, "GITHUB_OUTPUT": str(outputs)})
             assert result.returncode == 0, result.stderr
             classified = json.loads(target_file.read_text())
             assert classified["run_tests"] is expected, classified

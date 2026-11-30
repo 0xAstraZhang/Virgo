@@ -19,7 +19,8 @@ from virgo.ai.types import (
 )
 from virgo.harness.diagnostic_view import project_tool_result
 
-from .test_loop import echo_tool, make_agent
+from tests.support.agent import echo_tool, make_agent, run_agent
+from tests.support.diagnostics import chained_error, inject_tool_failure
 
 
 def _result(agent):
@@ -53,10 +54,7 @@ def test_projection_sees_final_hooks_and_recorded_evidence_once_in_provider_cont
     rendered = []
 
     def failure(*_):
-        try:
-            raise FileNotFoundError("required project file missing")
-        except FileNotFoundError as cause:
-            raise RuntimeError("operation could not finish") from cause
+        raise chained_error("operation could not finish", FileNotFoundError("required project file missing"))
 
     def hook(*_):
         raise LookupError("result hook failed")
@@ -104,16 +102,8 @@ def test_execution_facts_distinguish_failure_boundaries(stage):
         return "created"
 
     tool = AgentTool("work", "", {"type": "object"}, run, side_effect="read")
-    config = {}
-    if stage == "prepare":
-        tool.prepare_arguments = fail
-    elif stage == "execute":
-        tool.execute = fail
-    else:
-        config[{"preflight": "before_tool_call", "permission": "before_tool_execute",
-                "result_hook": "after_tool_call"}[stage]] = fail
-    agent, _ = make_agent([tool], faux.reply(tools=[("work", {})]), faux.reply("next"), **config)
-    agent.prompt("go")
+    config = inject_tool_failure(tool, stage, fail)
+    agent, _ = run_agent([tool], faux.reply(tools=[("work", {})]), faux.reply("next"), **config)
     facts = _result(agent).details["execution"]
     if stage in {"prepare", "preflight", "permission"}:
         assert not calls
@@ -126,11 +116,10 @@ def test_execution_facts_distinguish_failure_boundaries(stage):
 
 
 def test_permission_block_cannot_supply_forged_execution_or_dispatch():
-    agent, _ = make_agent([echo_tool()], faux.reply(tools=[("echo", {})]), faux.reply("next"),
+    agent, _ = run_agent([echo_tool()], faux.reply(tools=[("echo", {})]), faux.reply("next"),
                           before_tool_execute=lambda _: Block("denied", details={
                               "execution": {"started": True, "outcome": "returned_success"},
                           }))
-    agent.prompt("go")
     result = _result(agent)
     assert result.details["execution"]["outcome"] == "not_started"
     assert result.details["execution"]["started"] is False
@@ -149,10 +138,9 @@ def test_hooks_cannot_erase_or_override_execution_and_adapter_facts():
             "boundary": {"payload_started": False},
         })
 
-    agent, _ = make_agent([AgentTool("remote", "", {"type": "object"}, run, side_effect="read")],
+    agent, _ = run_agent([AgentTool("remote", "", {"type": "object"}, run, side_effect="read")],
                           faux.reply(tools=[("remote", {})]), faux.reply("done"),
                           after_tool_call=recover, project_tool_result=project_tool_result)
-    agent.prompt("go")
     result = _result(agent)
     assert not result.is_error and result.text() == "recovered"
     assert result.details["execution"] == {
@@ -170,9 +158,8 @@ def test_successful_extension_list_details_keep_their_payload_contract():
         return result
 
     tool = AgentTool("extension", "", {"type": "object"}, lambda *_: ToolResult.text("done", details=payload))
-    agent, events = make_agent([tool], faux.reply(tools=[("extension", {})]), faux.reply("finished"),
+    agent, events = run_agent([tool], faux.reply(tools=[("extension", {})]), faux.reply("finished"),
                                after_tool_call=hook, project_tool_result=project_tool_result)
-    agent.prompt("go")
     result = _result(agent)
     event = next(event for event in events if event.type == "tool_execution_end")
     assert result.details is payload and event.result.details is payload
@@ -182,9 +169,8 @@ def test_successful_extension_list_details_keep_their_payload_contract():
 @pytest.mark.parametrize("bad_return", [None, "wrong", [object()]])
 def test_invalid_projection_keeps_original_result(bad_return):
     reports = []
-    agent, _ = make_agent([echo_tool()], faux.reply(tools=[("echo", {"x": "original"})]), faux.reply("done"),
+    agent, _ = run_agent([echo_tool()], faux.reply(tools=[("echo", {"x": "original"})]), faux.reply("done"),
                           project_tool_result=lambda *_: bad_return, on_error=reports.append)
-    agent.prompt("go")
     result = _result(agent)
     assert result.text() == "echo:original" and not result.is_error
     assert len(reports) == 1 and reports[0]["phase"] == "tool.projection"
@@ -211,10 +197,9 @@ def test_mutating_failed_projection_cannot_change_output_images_or_termination(m
 
     monkeypatch.setattr("virgo.agent.loop.emergency_write",
                         lambda details, reporting_error=None: emergency.append((details, reporting_error)))
-    agent, _ = make_agent([AgentTool("render", "", {"type": "object"}, lambda *_: original)],
+    agent, _ = run_agent([AgentTool("render", "", {"type": "object"}, lambda *_: original)],
                           faux.reply(tools=[("render", {"value": "original"}, "render-call")]),
                           project_tool_result=project, on_error=report)
-    agent.prompt("go")
     result = _result(agent)
     assert projected == ["render-call"] and len(faux.CALLS["loop"]) == 1
     assert result.content == [TextContent("original"), image] and not result.is_error
@@ -251,9 +236,8 @@ def test_tool_refresh_applies_to_next_batch_without_replacing_inflight_tools():
             tools[:] = [echo_tool("new")]
         return result
 
-    agent, _ = make_agent(tools, faux.reply(tools=[("first", {}), ("old", {})]),
+    agent, _ = run_agent(tools, faux.reply(tools=[("first", {}), ("old", {})]),
                           faux.reply(tools=[("new", {})]), faux.reply("done"), after_tool_call=refresh)
-    agent.prompt("go")
     results = [message for message in agent.messages if isinstance(message, ToolResultMessage)]
     assert [message.text() for message in results] == ["first:", "old:", "new:"]
     assert all(not message.is_error for message in results)

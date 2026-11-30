@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from pathlib import Path
 
 import pytest
@@ -12,7 +11,9 @@ from textual.app import App
 from textual.widgets import OptionList, Static
 
 from virgo.cli.tui.app import VirgoApp, terminal_theme
-from virgo.cli.tui.sessions import SessionPicker, SessionRow, relative_time
+from virgo.cli.tui.choices import PickerRow, relative_time
+from virgo.cli.tui.sessions import SessionPicker
+from virgo.i18n import Translator
 
 
 class PickerApp(App):
@@ -49,169 +50,166 @@ def row_ids(picker):
 
 
 @pytest.mark.parametrize("grouped", [True, False])
-def test_current_path_missing_from_list_selects_first_session(grouped):
-    async def scenario():
-        picker = SessionPicker([
-            saved("/older", "/workspace", 100, 10),
-            saved("/newer", "/workspace", 200, 10),
-        ], current_path=Path("/missing"), grouped=grouped)
-        app = PickerApp(picker)
-        async with app.run_test() as pilot:
-            assert picker.selected_path == Path("/newer")
-            await pilot.press("enter")
-            assert app.result == Path("/newer")
-
-    asyncio.run(scenario())
+async def test_current_path_missing_from_list_selects_first_session(grouped):
+    picker = SessionPicker([
+        saved("/older", "/workspace", 100, 10),
+        saved("/newer", "/workspace", 200, 10),
+    ], current_path=Path("/missing"), grouped=grouped)
+    app = PickerApp(picker)
+    async with app.run_test() as pilot:
+        assert picker.selected_path == Path("/newer")
+        await pilot.press("enter")
+        assert app.result == Path("/newer")
 
 
-def test_grouping_sorts_by_workspace_creation_then_update_and_keeps_selection():
-    async def scenario():
-        picker = SessionPicker([
-            saved("/old/first", "/old", 400, 10),
-            saved("/new/first", "/new", 100, 20),
-            saved("/new/second", "/new", 300, 20),
-        ])
-        app = PickerApp(picker)
-        async with app.run_test(size=(80, 24)) as pilot:
-            assert row_ids(picker) == [str(Path(p)) for p in ("/new/second", "/new/first", "/old/first")]
-            highlight = picker.query_one(OptionList).get_component_rich_style("option-list--option-highlighted")
-            assert highlight.color.triplet == (255, 255, 255)
-            assert highlight.bgcolor.triplet == (124, 58, 237)
-            assert highlight.bold and not highlight.reverse
-            assert picker.selected_path == Path("/new/second")
-            await pilot.press("down")
-            assert picker.selected_path == Path("/new/first")
-            await pilot.press("g")
-            assert not picker.grouped
-            assert row_ids(picker) == [str(Path(p)) for p in ("/old/first", "/new/second", "/new/first")]
-            assert not any(option.disabled for option in picker.query_one(OptionList).options)
-            assert picker.selected_path == Path("/new/first")
-            await pilot.press("g")
-            assert picker.grouped
-            assert row_ids(picker) == [str(Path(p)) for p in ("/new/second", "/new/first", "/old/first")]
-            assert picker.selected_path == Path("/new/first")
-            await pilot.press("down", "enter")
-            assert app.result == Path("/old/first")
-
-    asyncio.run(scenario())
+async def test_grouping_sorts_by_workspace_creation_then_update_and_keeps_selection():
+    picker = SessionPicker([
+        saved("/old/first", "/old", 400, 10),
+        saved("/new/first", "/new", 100, 20),
+        saved("/new/second", "/new", 300, 20),
+    ])
+    app = PickerApp(picker)
+    async with app.run_test(size=(80, 24)) as pilot:
+        assert row_ids(picker) == [str(Path(p)) for p in ("/new/second", "/new/first", "/old/first")]
+        highlight = picker.query_one(OptionList).get_component_rich_style("option-list--option-highlighted")
+        assert highlight.color.triplet == (255, 255, 255)
+        assert highlight.bgcolor.triplet == (124, 58, 237)
+        assert highlight.bold and not highlight.reverse
+        assert picker.selected_path == Path("/new/second")
+        await pilot.press("down")
+        assert picker.selected_path == Path("/new/first")
+        await pilot.press("g")
+        assert not picker.grouped
+        assert row_ids(picker) == [str(Path(p)) for p in ("/old/first", "/new/second", "/new/first")]
+        assert not any(option.disabled for option in picker.query_one(OptionList).options)
+        assert picker.selected_path == Path("/new/first")
+        await pilot.press("g")
+        assert picker.grouped
+        assert row_ids(picker) == [str(Path(p)) for p in ("/new/second", "/new/first", "/old/first")]
+        assert picker.selected_path == Path("/new/first")
+        await pilot.press("down", "enter")
+        assert app.result == Path("/old/first")
 
 
 @pytest.mark.parametrize(("key", "result"), [("escape", None), ("n", "new")])
 @pytest.mark.parametrize("empty", [False, True])
-def test_cancel_and_new_work_with_or_without_saved_sessions(key, result, empty):
-    async def scenario():
-        picker = SessionPicker([] if empty else [saved("/one", "/workspace", 100, 10)])
-        app = PickerApp(picker)
-        async with app.run_test(size=(80, 24)) as pilot:
-            assert picker.query_one("#session-empty").display == empty
-            await pilot.press("g", key)
-            assert app.result == result
-
-    asyncio.run(scenario())
+async def test_cancel_and_new_work_with_or_without_saved_sessions(key, result, empty):
+    picker = SessionPicker([] if empty else [saved("/one", "/workspace", 100, 10)])
+    app = PickerApp(picker)
+    async with app.run_test(size=(80, 24)) as pilot:
+        assert picker.query_one("#session-empty").display == empty
+        await pilot.press("g", key)
+        assert app.result == result
 
 
 @pytest.mark.parametrize("grouped", [False, True])
-def test_delete_requests_selected_path_and_success_selects_adjacent_session(grouped):
-    async def scenario():
-        picker = SessionPicker([
-            saved("/old/first", "/old", 400, 10),
-            saved("/new/first", "/new", 100, 20),
-            saved("/new/second", "/new", 300, 20),
-        ], grouped=grouped)
-        app = PickerApp(picker)
-        async with app.run_test(size=(80, 24)) as pilot:
-            original = row_ids(picker)
-            await pilot.press("down", "ctrl+x")
-            deleted = Path(original[1])
-            assert app.deletions == [deleted]
-            assert picker.selected_path == deleted
-            assert row_ids(picker) == original
-            assert app.result == "pending"
+async def test_delete_requests_selected_path_and_success_selects_adjacent_session(grouped):
+    picker = SessionPicker([
+        saved("/old/first", "/old", 400, 10),
+        saved("/new/first", "/new", 100, 20),
+        saved("/new/second", "/new", 300, 20),
+    ], grouped=grouped)
+    app = PickerApp(picker)
+    async with app.run_test(size=(80, 24)) as pilot:
+        original = row_ids(picker)
+        await pilot.press("down", "ctrl+x")
+        deleted = Path(original[1])
+        assert app.deletions == [deleted]
+        assert picker.selected_path == deleted
+        assert row_ids(picker) == original
+        assert app.result == "pending"
 
-            picker.remove_session(deleted)
-            await pilot.pause()
-            assert row_ids(picker) == [original[0], original[2]]
-            assert picker.selected_path == Path(original[2])
-            assert not picker.query("#session-heading, #session-summary")
-            assert picker.grouped == grouped
-            assert picker.query_one(OptionList).get_option(original[2]).prompt.selected
+        picker.remove_session(deleted)
+        await pilot.pause()
+        assert row_ids(picker) == [original[0], original[2]]
+        assert picker.selected_path == Path(original[2])
+        assert not picker.query("#session-heading, #session-summary")
+        assert picker.grouped == grouped
+        assert picker.query_one(OptionList).get_option(original[2]).prompt.selected
 
-            picker.remove_session(picker.selected_path)
-            await pilot.pause()
-            assert picker.selected_path == Path(original[0])
-            assert not picker.query("#session-heading, #session-summary")
-            assert len(picker.query_one(OptionList).options) == (2 if grouped else 1)
+        picker.remove_session(picker.selected_path)
+        await pilot.pause()
+        assert picker.selected_path == Path(original[0])
+        assert not picker.query("#session-heading, #session-summary")
+        assert len(picker.query_one(OptionList).options) == (2 if grouped else 1)
 
-            picker.remove_session(picker.selected_path)
-            await pilot.pause()
-            assert picker.selected_path is None
-            assert row_ids(picker) == []
-            assert not picker.query("#session-heading, #session-summary")
-            assert picker.query_one("#session-empty").display
-            assert not picker.query_one("#session-list").display
-            assert not picker.query_one("#session-columns").display
-            await pilot.press("ctrl+x")
-            assert app.deletions == [deleted]
-            await pilot.press("g", "n")
-            assert app.result == "new"
-
-    asyncio.run(scenario())
+        picker.remove_session(picker.selected_path)
+        await pilot.pause()
+        assert picker.selected_path is None
+        assert row_ids(picker) == []
+        assert not picker.query("#session-heading, #session-summary")
+        assert picker.query_one("#session-empty").display
+        assert not picker.query_one("#session-list").display
+        assert not picker.query_one("#session-columns").display
+        await pilot.press("ctrl+x")
+        assert app.deletions == [deleted]
+        await pilot.press("g", "n")
+        assert app.result == "new"
 
 
-def test_removing_another_session_preserves_selection():
-    async def scenario():
-        picker = SessionPicker([
-            saved("/first", "/workspace", 200, 10),
-            saved("/second", "/workspace", 100, 10),
-        ])
-        app = PickerApp(picker)
-        async with app.run_test(size=(80, 24)) as pilot:
-            picker.remove_session(Path("/second"))
-            await pilot.pause()
-            assert picker.selected_path == Path("/first")
+async def test_closed_pane_reverts_to_saved_and_archive_badges_follow_language():
+    item = saved("/project/chat", "/project", 100, 10)
+    picker = SessionPicker([item])
+    async with PickerApp(picker).run_test():
+        choices = picker.query_one(OptionList)
+        key = str(item["path"])
+        picker.set_statuses({key: "Waiting"})
+        assert choices.get_option(key).prompt.status == "Waiting"
+        picker.set_statuses({})
+        assert choices.get_option(key).prompt.status == "Saved"
+        picker.translator = Translator("zh-CN")
+        picker.set_statuses({})
+        assert choices.get_option(key).prompt.status == "已保存"
 
-    asyncio.run(scenario())
+
+async def test_removing_another_session_preserves_selection():
+    picker = SessionPicker([
+        saved("/first", "/workspace", 200, 10),
+        saved("/second", "/workspace", 100, 10),
+    ])
+    app = PickerApp(picker)
+    async with app.run_test(size=(80, 24)) as pilot:
+        picker.remove_session(Path("/second"))
+        await pilot.pause()
+        assert picker.selected_path == Path("/first")
 
 
-def test_paging_resize_and_chinese_title_stay_within_browser():
-    async def scenario():
-        rows = [saved(f"/workspace/{i}", "/workspace", i, 10) for i in range(60)]
-        rows[0]["title"] = "查看中文会话" * 50 + "\n第二行"
-        picker = SessionPicker(rows, current_path=Path("/workspace/0"))
-        app = PickerApp(picker)
-        async with app.run_test(size=(80, 24)) as pilot:
-            choices = picker.query_one(OptionList)
-            assert choices.region.height >= 14
-            await pilot.press("pagedown")
-            assert picker.selected_path != Path("/workspace/59")
-            await pilot.press("end")
-            assert picker.selected_path == Path("/workspace/0")
-            assert choices.scroll_y > 0
-            option = choices.get_option(str(Path("/workspace/0")))
-            assert option.prompt.status == "Ready"
-            assert option.prompt.selected
-            await pilot.resize_terminal(36, 14)
-            await pilot.pause()
-            assert picker.selected_path == Path("/workspace/0")
-            assert choices.region.right <= 36
-            footer = picker.query_one("#session-footer", Static)
-            assert footer.region.bottom <= 14
-            assert choices.region.bottom <= footer.region.y
-            assert "Ctrl+X Move to trash" in str(footer.content)
-            console = Console(width=footer.content_region.width)
-            assert len(console.render_lines(footer.content, console.options)) <= footer.content_region.height
-            await pilot.press("home")
-            assert picker.selected_path == Path("/workspace/59")
-            await pilot.press("pageup")
-            assert picker.selected_path == Path("/workspace/59")
-
-    asyncio.run(scenario())
+async def test_paging_resize_and_chinese_title_stay_within_browser():
+    rows = [saved(f"/workspace/{i}", "/workspace", i, 10) for i in range(60)]
+    rows[0]["title"] = "查看中文会话" * 50 + "\n第二行"
+    picker = SessionPicker(rows, current_path=Path("/workspace/0"))
+    app = PickerApp(picker)
+    async with app.run_test(size=(80, 24)) as pilot:
+        choices = picker.query_one(OptionList)
+        assert choices.region.height >= 14
+        await pilot.press("pagedown")
+        assert picker.selected_path != Path("/workspace/59")
+        await pilot.press("end")
+        assert picker.selected_path == Path("/workspace/0")
+        assert choices.scroll_y > 0
+        option = choices.get_option(str(Path("/workspace/0")))
+        assert option.prompt.status == "Ready"
+        assert option.prompt.selected
+        await pilot.resize_terminal(36, 14)
+        await pilot.pause()
+        assert picker.selected_path == Path("/workspace/0")
+        assert choices.region.right <= 36
+        footer = picker.query_one("#session-footer", Static)
+        assert footer.region.bottom <= 14
+        assert choices.region.bottom <= footer.region.y
+        assert "Ctrl+X Move to trash" in str(footer.content)
+        console = Console(width=footer.content_region.width)
+        assert len(console.render_lines(footer.content, console.options)) <= footer.content_region.height
+        await pilot.press("home")
+        assert picker.selected_path == Path("/workspace/59")
+        await pilot.press("pageup")
+        assert picker.selected_path == Path("/workspace/59")
 
 
 @pytest.mark.parametrize("width", [24, 36, 80])
 def test_row_truncates_by_terminal_cells_without_wrapping(width):
     console = Console(width=width, color_system=None)
-    row = SessionRow("中文" * 100 + "\nnext", "Saved", "10d ago", selected=True)
+    row = PickerRow("中文" * 100 + "\nnext", "Saved", "10d ago", selected=True)
     lines = console.render_lines(row, console.options)
     assert len(lines) == 1
     assert sum(segment.cell_length for segment in lines[0]) == width

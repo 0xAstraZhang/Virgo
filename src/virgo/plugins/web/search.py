@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import copy
 
-from ...harness.extensions import ROLES_ALL
 from ...tools.web import make_web_search
 from .access import WebAccess
-from .service import web_service
+from .commands import register
 
 
 class Search(WebAccess):
@@ -22,10 +21,7 @@ class Search(WebAccess):
             self.api.settings.set("search.backend", "duckduckgo")
             self.api.settings.set("search.apiKeyEnv", None)
             self.api.ui.print(self.api.t("features.search.legacy"), "warn")
-        if self.mode not in {"auto", "native", "builtin", "off"}:
-            raise ValueError(self.api.t("features.search.mode"))
-        if self.max_uses is not None and (type(self.max_uses) is not int or self.max_uses < 1):
-            raise ValueError(self.api.t("features.search.max_uses"))
+        self.validate_settings()
         self.tool = make_web_search(
             self.config,
             resolve_backend=self.execution_backend,
@@ -33,31 +29,10 @@ class Search(WebAccess):
             before_search=self.consume,
         )
 
-    @property
-    def config(self) -> dict:
-        return self.api.settings.get("search", {})
-
-    @property
-    def selection(self) -> str:
-        return self.config.get("backend", "duckduckgo") if self.mode == "builtin" else self.mode
-
     def set_selection(self, choice: str) -> None:
-        if choice not in {"auto", "duckduckgo", "deepseek", "off"}:
-            raise ValueError(self.api.t("features.search.selection"))
-        if choice == "deepseek" and not self.deepseek_key(self.api.model):
-            raise ValueError(self.api.t("features.search.key"))
-        patch = {
-            "mode": choice if choice in {"auto", "off"} else "builtin",
-            "backend": choice if choice in {"duckduckgo", "deepseek"} else "duckduckgo",
-        }
-        if self._legacy_backend:
-            patch["apiKeyEnv"] = None
-        self.api.settings.save_user({"search": patch})
+        migration = {"apiKeyEnv": None} if self._legacy_backend else {}
+        self._save_selection(choice, **migration)
         self._legacy_backend = False
-        web_service(self.api).clear()
-
-    def client_available(self, backend, model):
-        return backend == "duckduckgo" or backend == "deepseek" and bool(self.deepseek_key(model))
 
     def _prepare_client(self, context, model, backend=None) -> None:
         backend = backend or self.backend_for(model)
@@ -72,19 +47,9 @@ class Search(WebAccess):
                 )
 
 
-def setup(api) -> None:
-    from .commands import configure_search
-
-    search = Search(api)
-    api.services["search"] = search
-    web_service(api)
-    # Keep the tool in runtime registries so /search can enable an initially
-    # disabled service; prepare() controls what each model request can see.
-    api.register_tool(search.tool, roles=ROLES_ALL)
-    api.register_command(
-        "search",
-        lambda _session, args: configure_search(api, args),
+def setup(api):
+    register(
+        Search(api),
         "choose search backend (/search [auto|duckduckgo|deepseek|off])",
         argument_hint="[auto|duckduckgo|deepseek|off]",
-        description_key="features.commands.search",
     )

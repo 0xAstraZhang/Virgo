@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 from ...agent.types import ToolCallEvent
-from ...harness.extensions import ROLES_ALL
 from ...tools.web_fetch import FetchError, make_web_fetch
 from .access import WebAccess
-from .service import web_service
+from .commands import register
 
 
 class Fetch(WebAccess):
@@ -15,10 +14,7 @@ class Fetch(WebAccess):
 
     def __init__(self, api):
         self.api = api
-        if self.mode not in {"auto", "native", "builtin", "off"}:
-            raise ValueError(self.api.t("features.fetch.mode"))
-        if self.max_uses is not None and (type(self.max_uses) is not int or self.max_uses < 1):
-            raise ValueError(self.api.t("features.fetch.max_uses"))
+        self.validate_settings()
         tokens = self.config.get("maxContentTokens", 8000)
         if type(tokens) is not int or not 1 <= tokens <= 100000:
             raise ValueError(self.api.t("features.fetch.max_tokens"))
@@ -31,38 +27,12 @@ class Fetch(WebAccess):
             execution_context=api.services["execution"].for_context,
         )
 
-    @property
-    def config(self):
-        return self.api.settings.get("fetch", {})
-
-    @property
-    def selection(self):
-        return self.config.get("backend", "http") if self.mode == "builtin" else self.mode
-
-    def client_available(self, backend, model):
-        return backend == "http" or backend == "deepseek" and bool(self.deepseek_key(model))
-
     def _prepare_client(self, context, model, backend=None):
         backend = backend or self.backend_for(model)
         if backend not in {"http", "deepseek"}:
             raise ValueError(self.api.t("features.fetch.backend"))
         if not self.client_available(backend, model):
             raise ValueError(self.api.t("features.fetch.key"))
-
-    def set_selection(self, choice):
-        if choice not in {"auto", "http", "deepseek", "off"}:
-            raise ValueError(self.api.t("features.fetch.selection"))
-        if choice == "deepseek" and not self.deepseek_key(self.api.model):
-            raise ValueError(self.api.t("features.fetch.key"))
-        self.api.settings.save_user(
-            {
-                "fetch": {
-                    "mode": choice if choice in {"auto", "off"} else "builtin",
-                    "backend": choice if choice in {"http", "deepseek"} else "http",
-                }
-            }
-        )
-        web_service(self.api).clear()
 
     def _redirect(self, url, ctx):
         ev = ToolCallEvent(
@@ -82,15 +52,4 @@ class Fetch(WebAccess):
 
 
 def setup(api):
-    from .commands import configure_fetch
-
-    fetch = Fetch(api)
-    api.services["fetch"] = fetch
-    web_service(api)
-    api.register_tool(fetch.tool, roles=ROLES_ALL)
-    api.register_command(
-        "fetch",
-        lambda _session, args: configure_fetch(api, args),
-        "choose page reader (/fetch [auto|http|deepseek|off])",
-        description_key="features.commands.fetch",
-    )
+    register(Fetch(api), "choose page reader (/fetch [auto|http|deepseek|off])")

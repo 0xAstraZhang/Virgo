@@ -13,6 +13,7 @@ from virgo.ai.types import AssistantMessage, TextContent, Usage, UserMessage
 from virgo.harness.session import Runtime
 from virgo.harness.store import SessionStore
 
+from tests.support.execution import request_permission
 from tests.support.harness import RecordingUI, tool_call_event
 
 
@@ -86,11 +87,10 @@ def test_aborted_summary_keeps_context_and_counts_usage(make_session):
     "ask-allow", "ask-deny", "ask-always", "never-deny",
 ])
 def test_permission_audit_records_review_and_final_decision(broker_session, tmp_path, approval, answer, decision):
-    from tests.features.test_permission import request
     ui = RecordingUI(answers=[answer])
     session = broker_session(ui=ui, approval=approval, persist=True)
     args = {"path": str(tmp_path / "outside"), "content": "private payload"}
-    result = request(session, "write", args)
+    result = request_permission(session, "write", args)
     assert result.is_error is (decision == "deny")
     audit = session.store.custom("permission_request")
     assert len(audit) == (1 if approval == "ask" else 0)

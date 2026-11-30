@@ -84,6 +84,7 @@ def search_scope(cwd: Path, query: str) -> tuple[SearchScope, str]:
 class PathChoice:
     path: Path
     is_dir: bool
+    relative: str
 
 
 @dataclass(frozen=True)
@@ -126,8 +127,8 @@ def scan_paths(scope: SearchScope, cwd: Path, user_dir: Path, cancel: Event) -> 
             scanned += 1
             if info is None or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
                 continue
-            visible = scope.directory / path.relative_to(root)
-            entries.append(PathChoice(visible, stat.S_ISDIR(info.st_mode)))
+            relative = path.relative_to(root)
+            entries.append(PathChoice(scope.directory / relative, stat.S_ISDIR(info.st_mode), relative.as_posix()))
         return ScanResult(tuple(entries), limited=scanned >= MAX_WALK_FILES)
     except (OSError, ValueError, RuntimeError):
         return ScanResult(available=False)
@@ -144,7 +145,7 @@ def matching_paths(result: ScanResult, scope: SearchScope, query: str) -> list[P
     needle = query.casefold()
 
     def score(choice: PathChoice):
-        relative = choice.path.relative_to(scope.directory).as_posix()
+        relative = choice.relative
         name = choice.path.name.casefold()
         path = relative.casefold()
         if not needle:
@@ -165,12 +166,12 @@ def matching_paths(result: ScanResult, scope: SearchScope, query: str) -> list[P
             quality = 6
         else:
             return None
-        return (quality, len(choice.path.relative_to(scope.directory).parts), len(path), path, relative)
+        return (quality, relative.count("/"), len(path), path, relative)
 
     scored = ((rank, choice) for choice in result.entries if (rank := score(choice)) is not None)
     matches = [choice for _, choice in heapq.nsmallest(MAX_CHOICES, scored, key=lambda item: item[0])]
     if not needle and not scope.recursive:
-        matches.insert(0, PathChoice(scope.directory, True))
+        matches.insert(0, PathChoice(scope.directory, True, "."))
     return matches
 
 

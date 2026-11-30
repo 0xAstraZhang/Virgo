@@ -37,11 +37,27 @@ def test_trash_preserves_complete_file_and_stops_later_writes(tmp_path, trash):
     assert len(trash) == 1
 
 
-def test_trash_failure_keeps_active_session_and_all_cached_stores(make_session, monkeypatch):
+def saved_conversation(make_session, text):
     session = make_session(persist=True)
-    first = session.store
-    first.append_message(UserMessage("keep this conversation"))
-    path = first.path
+    store = session.store
+    store.append_message(UserMessage(text))
+    return session, store, store.path
+
+
+def assert_late_writes_stay_detached(session, path, stores, *, shutdown=False):
+    assert session.store.path is not None and session.store.path != path
+    assert all(store.path is None for store in stores)
+    for store in stores:
+        store.append("custom", kind="late", data={})
+    session.store.append_message(UserMessage("new conversation"))
+    if shutdown:
+        session.shutdown()
+    assert not path.exists()
+    assert SessionStore.load(session.store.path).build_context()[0][0].text() == "new conversation"
+
+
+def test_trash_failure_keeps_active_session_and_all_cached_stores(make_session, monkeypatch):
+    session, first, path = saved_conversation(make_session, "keep this conversation")
     session.open_session(path)
     second, runtime = session.store, session.main
     original = path.read_bytes()
@@ -49,7 +65,7 @@ def test_trash_failure_keeps_active_session_and_all_cached_stores(make_session, 
     def fail(_path):
         raise PermissionError("Trash is unavailable")
 
-    monkeypatch.setattr("virgo.harness.store.send2trash", fail)
+    monkeypatch.setattr("send2trash.send2trash", fail)
     with pytest.raises(PermissionError, match="Trash is unavailable"):
         session.trash_session(path)
 
@@ -61,10 +77,8 @@ def test_trash_failure_keeps_active_session_and_all_cached_stores(make_session, 
 
 
 def test_replacement_runtime_failure_keeps_current_session_out_of_trash(make_session, monkeypatch, trash):
-    session = make_session(persist=True)
-    store, runtime = session.store, session.main
-    store.append_message(UserMessage("keep this conversation"))
-    path = store.path
+    session, store, path = saved_conversation(make_session, "keep this conversation")
+    runtime = session.main
     original = path.read_bytes()
 
     def fail_prepare(_replacement):
@@ -81,10 +95,7 @@ def test_replacement_runtime_failure_keeps_current_session_out_of_trash(make_ses
 
 
 def test_absolute_delete_matches_session_reopened_with_relative_path(make_session, monkeypatch, trash):
-    session = make_session(persist=True)
-    first = session.store
-    first.append_message(UserMessage("relative-path conversation"))
-    path = first.path
+    session, first, path = saved_conversation(make_session, "relative-path conversation")
     monkeypatch.chdir(path.parent)
     session.open_session(Path(path.name))
     second, runtime = session.store, session.main
@@ -93,23 +104,14 @@ def test_absolute_delete_matches_session_reopened_with_relative_path(make_sessio
     session.trash_session(path)
 
     assert len(trash) == 1 and trash[0][0] == path
-    assert first.path is None and second.path is None
     assert session.store is not second and session.main is not runtime
-    assert session.store.path is not None and session.store.path != path
     assert not session.main.messages
-    for store in (first, second):
-        store.append("custom", kind="late", data={})
-    session.store.append_message(UserMessage("new conversation"))
-    assert not path.exists()
-    assert SessionStore.load(session.store.path).build_context()[0][0].text() == "new conversation"
+    assert_late_writes_stay_detached(session, path, (first, second))
 
 
 @pytest.mark.parametrize("current", [True, False])
 def test_trashing_reopened_session_detaches_all_visited_stores(make_session, trash, current):
-    session = make_session(persist=True)
-    first = session.store
-    first.append_message(UserMessage("old conversation"))
-    path = first.path
+    session, first, path = saved_conversation(make_session, "old conversation")
     session.open_session(path)
     second = session.store
     if not current:
@@ -118,21 +120,14 @@ def test_trashing_reopened_session_detaches_all_visited_stores(make_session, tra
 
     session.trash_session(path)
 
-    assert first.path is None and second.path is None
     assert len(trash) == 1 and trash[0][0] == path
     assert session.cwd == first.cwd
-    assert session.store.path is not None and session.store.path != path
     if current:
         assert session.store is not previous and session.main is not runtime
         assert not session.main.messages
     else:
         assert session.store is previous and session.main is runtime
-    for store in (first, second):
-        store.append("custom", kind="late", data={})
-    session.store.append_message(UserMessage("new conversation"))
-    session.shutdown()
-    assert not path.exists()
-    assert SessionStore.load(session.store.path).build_context()[0][0].text() == "new conversation"
+    assert_late_writes_stay_detached(session, path, (first, second), shutdown=True)
 
 
 def test_trashing_unsaved_current_session_keeps_new_session_persistent(make_session, trash):

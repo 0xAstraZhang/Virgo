@@ -94,8 +94,26 @@ class PtyClient:
         if notify:
             self.process.send_signal(signal.SIGWINCH)
 
-    def send(self, data: bytes) -> None:
+    def send(self, data: bytes) -> int:
+        """Send keys and return the output offset for this interaction."""
+        start = len(self.output)
         os.write(self.master, data)
+        return start
+
+    def send_and_expect(self, keys: bytes, *phrases: str) -> bytes:
+        """Wait for all phrases in new output after sending the keys."""
+        start = self.send(keys)
+
+        def matches(data):
+            text = plain(data)
+            return all(phrase in text for phrase in phrases)
+
+        return self.wait_for(matches, start=start)
+
+    def exit_cleanly(self, keys: bytes = b"\x04") -> None:
+        self.send(keys)
+        assert self.finish() == 0
+        self.assert_restored()
 
     def pump(self, duration: float) -> None:
         deadline = time.monotonic() + duration

@@ -22,29 +22,13 @@ class GitIgnoreRule:
     anchored: bool
 
 
-def _strip_trailing_spaces(line: str) -> str:
-    end = len(line)
-    while end > 0 and line[end - 1] == " ":
-        slashes = 0
-        idx = end - 2
-        while idx >= 0 and line[idx] == "\\":
-            slashes += 1
-            idx -= 1
-        if slashes % 2 == 1:
-            break
-        end -= 1
-    return line[:end]
+def _escaped_after(text: str) -> bool:
+    """Whether a character following the trailing backslashes would be escaped."""
+    return (len(text) - len(text.rstrip("\\"))) % 2 == 1
 
 
-def _ends_with_unescaped_slash(line: str) -> bool:
-    if not line.endswith("/"):
-        return False
-    slashes = 0
-    idx = len(line) - 2
-    while idx >= 0 and line[idx] == "\\":
-        slashes += 1
-        idx -= 1
-    return slashes % 2 == 0
+_GLOBSTAR = re.compile(r"\*{2,}(?:/\*{2,})*(?=/|$)")
+_STARS = re.compile(r"\*+")
 
 
 def _compile_glob(pattern: str) -> re.Pattern[str] | None:
@@ -59,45 +43,18 @@ def _compile_glob(pattern: str) -> re.Pattern[str] | None:
             i += 2
             continue
         if ch == "*":
-            # Check for directory-spanning double-star forms: **/, /**/, /**, or standalone **.
-            if i + 1 < n and pattern[i + 1] == "*":
-                at_start = i == 0 or pattern[i - 1] == "/"
-                j = i + 2
-                while j < n and pattern[j] == "*":
-                    j += 1
-                at_end = j == n or pattern[j] == "/"
-                if at_start and at_end:
-                    # Collapse any consecutive `**/` segments into one.
-                    while j + 2 < n and pattern[j] == "/" and pattern[j + 1 : j + 3] == "**":
-                        k = j + 3
-                        while k < n and pattern[k] == "*":
-                            k += 1
-                        if k == n or pattern[k] == "/":
-                            j = k
-                        else:
-                            break
-                    if i == 0 and j == n:
-                        out.append(".*")
-                        i = j
-                        continue
-                    if i == 0 and j < n and pattern[j] == "/":
-                        out.append("(?:.+/)?")
-                        i = j + 1
-                        continue
-                    if i > 0 and j == n:
-                        # Preceding `/` was already emitted; match anything inside that dir.
-                        out.append(".+")
-                        i = j
-                        continue
-                    if i > 0 and j < n and pattern[j] == "/":
-                        # Preceding `/` was already emitted; match zero or more subdirectories.
-                        out.append("(?:.+/)?")
-                        i = j + 1
-                        continue
-            # Regular wildcard(s) within one path segment.
-            while i < n and pattern[i] == "*":
-                i += 1
-            out.append("[^/]*")
+            # Only entire ** segments span directories. Collapse successive ones
+            # so a long chain cannot introduce nested optional path matches.
+            globstar = _GLOBSTAR.match(pattern, i) if i == 0 or pattern[i - 1] == "/" else None
+            if globstar is None:
+                out.append("[^/]*")
+                i = _STARS.match(pattern, i).end()
+            elif globstar.end() == n:
+                out.append(".*" if i == 0 else ".+")
+                i = n
+            else:
+                out.append("(?:.+/)?")
+                i = globstar.end() + 1
             continue
         if ch == "?":
             out.append("[^/]")
@@ -154,29 +111,20 @@ def parse_gitignore(text: str) -> tuple[GitIgnoreRule, ...]:
     """Parse the contents of a .gitignore or .git/info/exclude file."""
     rules: list[GitIgnoreRule] = []
     for raw in text.splitlines():
-        line = _strip_trailing_spaces(raw)
+        line = raw.rstrip(" ")
+        if len(line) < len(raw) and _escaped_after(line):
+            line += " "
         if not line or line.startswith("#"):
             continue
-        negated = False
-        if line.startswith("!"):
-            negated = True
-            line = line[1:]
-            if not line:
-                continue
-        dir_only = False
-        if _ends_with_unescaped_slash(line):
-            dir_only = True
+        negated = line.startswith("!")
+        line = line.removeprefix("!")
+        dir_only = line.endswith("/") and not _escaped_after(line[:-1])
+        if dir_only:
             line = line[:-1]
-            if not line:
-                continue
-        anchored = False
-        if line.startswith("/"):
-            anchored = True
-            line = line[1:]
-            if not line:
-                continue
-        elif "/" in line:
-            anchored = True
+        anchored = "/" in line
+        line = line.removeprefix("/")
+        if not line:
+            continue
         regex = _compile_glob(line)
         if regex is not None:
             rules.append(GitIgnoreRule(regex=regex, negated=negated, dir_only=dir_only, anchored=anchored))

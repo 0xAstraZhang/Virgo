@@ -14,6 +14,8 @@ import re
 import threading
 import uuid
 import zlib
+from collections import OrderedDict
+from itertools import islice
 
 from ..diagnostics import capture_error, emergency_write, sanitize
 
@@ -125,17 +127,15 @@ class DiagnosticAccess:
         self._lock = threading.RLock()
         self._closed = False
         self._version = 0
-        self._next_seq = 0
-        self._pending_sequence = 0
         self._instance_id = uuid.uuid4().hex[:8]
         # error_id -> (seq, call_key, payload_json)
         self._by_id: dict[str, tuple[int, str, str]] = {}
-        # seq -> error_id
-        self._by_seq: dict[int, str] = {}
+        self._ids: list[str] = []  # insertion order; cursors use one-based positions
         # call_key -> sorted list of seq
         self._by_call_key: dict[str, list[int]] = {}
-        # error_id -> {"recorded": bool, "presented": bool, "pending": int | None}
-        self._delivery: dict[str, dict[str, int | bool | None]] = {}
+        self._recorded: set[str] = set()
+        self._presented: set[str] = set()
+        self._pending: OrderedDict[str, None] = OrderedDict()
 
     def _ensure_open(self) -> None:
         if self._closed:
@@ -143,9 +143,11 @@ class DiagnosticAccess:
 
     def _clear(self) -> None:
         self._by_id.clear()
-        self._by_seq.clear()
+        self._ids.clear()
         self._by_call_key.clear()
-        self._delivery.clear()
+        self._recorded.clear()
+        self._presented.clear()
+        self._pending.clear()
 
     def close(self) -> None:
         try:
@@ -168,25 +170,19 @@ class DiagnosticAccess:
             self._ensure_open()
             existing = self._by_id.get(error_id)
             if existing is None:
-                self._next_seq += 1
-                seq = self._next_seq
-                self._by_id[error_id] = (seq, call_key, payload)
-                self._by_seq[seq] = error_id
+                self._ids.append(error_id)
+                seq = len(self._ids)
                 self._by_call_key.setdefault(call_key, []).append(seq)
-                self._version += 1
             else:
-                seq, old_call_key, old_payload = existing
-                if old_payload != payload or old_call_key != call_key:
-                    if old_call_key != call_key:
-                        old_list = self._by_call_key.get(old_call_key)
-                        if old_list is not None:
-                            idx = bisect.bisect_left(old_list, seq)
-                            if idx < len(old_list) and old_list[idx] == seq:
-                                old_list.pop(idx)
-                        new_list = self._by_call_key.setdefault(call_key, [])
-                        bisect.insort(new_list, seq)
-                    self._by_id[error_id] = (seq, call_key, payload)
-                    self._version += 1
+                seq, old_key, old_payload = existing
+                if old_payload == payload:
+                    return view
+                if old_key != call_key:
+                    old_seqs = self._by_call_key[old_key]
+                    old_seqs.pop(bisect.bisect_left(old_seqs, seq))
+                    bisect.insort(self._by_call_key.setdefault(call_key, []), seq)
+            self._by_id[error_id] = (seq, call_key, payload)
+            self._version += 1
         return view
 
     def get(self, error_id: str) -> dict | None:
@@ -200,10 +196,8 @@ class DiagnosticAccess:
     def recent(self, limit: int = 100) -> list[dict]:
         with self._lock:
             self._ensure_open()
-            if not self._by_seq or limit <= 0:
-                return []
-            seqs = list(self._by_seq.keys())[-limit:]
-            return [json.loads(self._by_id[self._by_seq[seq]][2]) for seq in seqs]
+            ids = self._ids[-limit:] if limit > 0 else ()
+            return [json.loads(self._by_id[error_id][2]) for error_id in ids]
 
     def mark(self, error_id: str, action: str) -> bool:
         """Delivery bookkeeping; cannot create evidence grants."""
@@ -211,38 +205,27 @@ class DiagnosticAccess:
             return False
         with self._lock:
             self._ensure_open()
-            state = self._delivery.setdefault(
-                error_id, {"recorded": False, "presented": False, "pending": None},
-            )
-            if action == "record":
-                if state["recorded"]:
+            if action == "pending":
+                if error_id in self._presented or error_id in self._pending:
                     return False
-                state["recorded"] = True
+                self._pending[error_id] = None
                 return True
             if action == "presented":
-                if state["presented"]:
-                    return False
-                state["presented"] = True
-                state["pending"] = None
-                return True
-            if action == "pending":
-                if state["presented"] or state["pending"] is not None:
-                    return False
-                self._pending_sequence += 1
-                state["pending"] = self._pending_sequence
-                return True
-            raise ValueError("Unknown diagnostic delivery action")
+                self._pending.pop(error_id, None)
+                seen = self._presented
+            elif action == "record":
+                seen = self._recorded
+            else:
+                raise ValueError("Unknown diagnostic delivery action")
+            if error_id in seen:
+                return False
+            seen.add(error_id)
+            return True
 
     def pending(self, limit: int = 3) -> list[str]:
         with self._lock:
             self._ensure_open()
-            items = [
-                (int(state["pending"]), err_id)
-                for err_id, state in self._delivery.items()
-                if state["pending"] is not None
-            ]
-            items.sort(key=lambda pair: pair[0])
-            return [err_id for _, err_id in items[: max(0, limit)]]
+            return list(islice(self._pending, min(len(self._pending), max(0, limit))))
 
     @staticmethod
     def _summary(record: dict) -> dict:
@@ -273,8 +256,9 @@ class DiagnosticAccess:
             if position == 0:
                 yield 0, '{"scope":"retained_authorized_failures","records":['
             start_idx = bisect.bisect_left(seq_list, max(1, position))
-            for seq in seq_list[start_idx:]:
-                payload = self._by_id[self._by_seq[seq]][2]
+            for index in range(start_idx, len(seq_list)):
+                seq = seq_list[index]
+                payload = self._by_id[self._ids[seq - 1]][2]
                 yield seq, ("" if seq == first else ",") + _json(self._summary(json.loads(payload)))
         else:
             if position == 0:
@@ -329,13 +313,14 @@ class DiagnosticAccess:
             while segment is not None:
                 position, body = segment
                 low, high = offset, min(len(body), offset + self.page_bytes)
+                end = high  # Most records fit in the remaining page in one piece.
                 while low < high:
-                    end = (low + high + 1) // 2
                     token = self._token(error_id, section, position, end)
                     if len(_json(page(text + body[offset:end], token)).encode("utf-8")) <= self.page_bytes:
                         low = end
                     else:
                         high = end - 1
+                    end = (low + high + 1) // 2
                 text += body[offset:low]
                 if low < len(body):
                     return page(text, self._token(error_id, section, position, low))

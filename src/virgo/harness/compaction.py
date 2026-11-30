@@ -23,7 +23,7 @@ import random
 import re
 import time
 import uuid
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, fields, replace
 from typing import Any, Literal, Protocol
 
 from .. import ai
@@ -145,12 +145,10 @@ _FILE_BLOCK = re.compile(r"<(read-files|modified-files)>(.*?)</\1>", re.DOTALL)
 
 def _text_tokens(text: str) -> int:
     """Estimate tokens with ASCII (~4 chars/tok) and non-ASCII (~1.5 chars/tok) weighting."""
-    if not text:
-        return 0
     char_len = len(text)
-    utf8_len = len(text.encode("utf-8", errors="ignore"))
-    if utf8_len == char_len:
+    if text.isascii():
         return char_len // 4
+    utf8_len = len(text.encode("utf-8", errors="ignore"))
     non_ascii = min(char_len, (utf8_len - char_len) // 2)
     ascii_chars = char_len - non_ascii
     return ascii_chars // 4 + (non_ascii * 2) // 3
@@ -197,10 +195,18 @@ def estimate_tokens(
         return reported
     # Reported usage already includes the system prompt and tool definitions.
     # Add them only when no valid usage exists (new, legacy or compacted context).
+    def schema_fields(value):
+        return {field.name: getattr(value, field.name) for field in fields(value)}
+
     overhead = _text_tokens(system) + sum(
-        _text_tokens(json.dumps(asdict(tool), ensure_ascii=False)) for tool in tools or []
+        _text_tokens(json.dumps(tool, ensure_ascii=False, default=schema_fields)) for tool in tools or []
     )
     return overhead + sum(_message_tokens(m) for m in messages)
+
+
+def _keep_recent_tokens(rt: CompactionHost, window: int) -> int:
+    keep = int(rt.session.settings.get("compaction.keepRecentTokens", 20000))
+    return min(max(0, keep), window // 4) if window > 0 else keep
 
 
 def find_cut(messages: list, keep_tokens: int) -> int:
@@ -247,16 +253,13 @@ def serialize(messages: list) -> str:
             label = {"notification": "Notification", "continue": "Harness"}.get(m.kind or "", "User")
             out.append(f"[{label}]: {m.text()}")
         elif isinstance(m, AssistantMessage):
-            if m.text():
-                out.append(f"[Assistant]: {m.text()}")
+            if text := m.text():
+                out.append(f"[Assistant]: {text}")
             for c in m.tool_calls():
                 args = json.dumps(c.arguments, ensure_ascii=False, default=str)
                 out.append(f"[Assistant tool call]: {c.name}({args})")
         elif isinstance(m, ToolResultMessage):
-            t = m.text()
-            out.append(
-                f"[Tool result: {m.tool_name}{' (error)' if m.is_error else ''}]: {t}"
-            )
+            out.append(f"[Tool result: {m.tool_name}{' (error)' if m.is_error else ''}]: {m.text()}")
     text = "\n\n".join(out)
     if len(text) > MAX_INPUT_CHARS:
         marker = "\n\n[... middle of transcript omitted ...]\n\n"
@@ -373,8 +376,7 @@ def _clip(value: str, limit: int = 80) -> str:
     return single if len(single) <= limit else single[: limit - 1] + "…"
 
 
-def _prune_stub(msg: ToolResultMessage, call: ToolCall | None) -> str:
-    raw = msg.text()
+def _prune_stub(msg: ToolResultMessage, call: ToolCall | None, raw: str) -> str:
     raw_bytes = len(raw.encode("utf-8", errors="ignore"))
     size_kb = max(1, round(raw_bytes / 1024))
     lines = raw.count("\n") + (1 if raw else 0)
@@ -406,13 +408,9 @@ def _prune_stub(msg: ToolResultMessage, call: ToolCall | None) -> str:
     return f"{PRUNE_PREFIX} {msg.tool_name}{target}, {lines} lines (~{size_kb}KB){status}. {hint}]"
 
 
-def _is_pruned(msg: ToolResultMessage) -> bool:
-    return msg.text().startswith(PRUNE_PREFIX)
-
-
 @dataclass
 class _PrunePlan:
-    candidates: list[tuple[int, ToolResultMessage, str]]
+    updates: list[tuple[int, str]]
     reclaimed: int
 
 
@@ -422,9 +420,7 @@ def _plan_prune_tool_results(rt: CompactionHost, *, model, aggressive: bool = Fa
     if not messages:
         return None
     window = model.context_window
-    keep = int(rt.session.settings.get("compaction.keepRecentTokens", 20000))
-    if window > 0:
-        keep = min(max(0, keep), window // 4)
+    keep = _keep_recent_tokens(rt, window)
     if aggressive:
         keep = min(keep // 4, 2000)
 
@@ -449,32 +445,31 @@ def _plan_prune_tool_results(rt: CompactionHost, *, model, aggressive: bool = Fa
                 calls_by_id[c.id] = c
 
     min_chars = AGGRESSIVE_PRUNE_MIN_CHARS if aggressive else PRUNE_MIN_CHARS
-    candidates: list[tuple[int, ToolResultMessage, str]] = []
+    updates: list[tuple[int, str]] = []
     reclaimed = 0
     for i in range(protect_from):
         m = messages[i]
-        if not isinstance(m, ToolResultMessage) or _is_pruned(m):
+        if not isinstance(m, ToolResultMessage):
             continue
         raw = m.text()
-        if len(raw) < min_chars:
+        if len(raw) < min_chars or raw.startswith(PRUNE_PREFIX):
             continue
-        stub = _prune_stub(m, calls_by_id.get(m.tool_call_id))
+        stub = _prune_stub(m, calls_by_id.get(m.tool_call_id), raw)
         saved = _message_tokens(m) - _text_tokens(stub)
         if saved <= 0:
             continue
-        candidates.append((i, m, stub))
+        updates.append((i, stub))
         reclaimed += saved
 
     min_reclaim = 1 if aggressive else (min(10_000, max(512, window // 10)) if window > 0 else 2048)
     if reclaimed < min_reclaim:
         return None
-    return _PrunePlan(candidates, reclaimed)
+    return _PrunePlan(updates, reclaimed)
 
 
 def _apply_prune_plan(rt: CompactionHost, plan: _PrunePlan, *, reason: str) -> dict:
     tokens_before = rt.context_tokens()
-    updates = [(i, stub) for i, _m, stub in plan.candidates]
-    return rt.commit_prune(updates, tokens_before=tokens_before, reclaimed=plan.reclaimed, reason=reason)
+    return rt.commit_prune(plan.updates, tokens_before=tokens_before, reclaimed=plan.reclaimed, reason=reason)
 
 
 def prune_tool_results(rt: CompactionHost, *, model, reason: str = "auto", aggressive: bool = False) -> dict | None:
@@ -538,7 +533,6 @@ def _in_context_summarize(
     )
     max_retries = min(2, max(0, int(session.settings.get("retry.maxRetries", 3))))
     wait_budget = max(0.0, float(session.settings.get("retry.maxWaitSeconds", 120)))
-    retries = 0
     attempt = 0
     model_call_id = uuid.uuid4().hex
     while True:
@@ -552,55 +546,33 @@ def _in_context_summarize(
         msg = ai.stream(model, ctx, opts).result()
         msg.request_metadata = ai.completion_request_metadata(model, effort, limit)
 
-        # Fallback triggers: overflow, unsupported request-extension features, or unexpected tool/native use.
-        if (
-            msg.stop_reason == "tool_use"
-            or msg.native_started
-            or (
-                msg.stop_reason == "error"
-                and (msg.error_kind == "overflow" or rt.matches_request_fallback(ctx, msg))
-            )
-        ):
-            record_call(
-                rt.accounting_store, model, msg, purpose="compaction", started=started,
-                effort=effort, agent=rt.name, request_metadata=msg.request_metadata,
-            )
-            return msg, True
-
-        if msg.stop_reason == "error" and msg.error_kind == "retryable" and not rt.agent.signal.is_set():
-            if retries < max_retries:
-                retries += 1
-                delay = min(8.0, 0.5 * 2**retries) * (1 + random.random() * 0.25)
-                minimum_delay = retry_after_seconds(msg.error_details)
-                if minimum_delay is not None:
-                    delay = max(delay, minimum_delay)
-                if delay <= wait_budget:
-                    wait_budget -= delay
-                    record_call(
-                        rt.accounting_store, model, msg, purpose="retry", started=started,
-                        effort=effort, agent=rt.name, request_metadata=msg.request_metadata,
-                    )
-                    if rt.agent.signal.wait(delay):
-                        msg.stop_reason = "aborted"
-                        return msg, False
-                    continue
-            record_call(
-                rt.accounting_store, model, msg, purpose="compaction", started=started,
-                effort=effort, agent=rt.name, request_metadata=msg.request_metadata,
-            )
-            return msg, True
-
-        rt.record_model_error(msg, purpose="compaction", notify=True, context={
-            "model": model.spec, "api": msg.api or model.api,
-            "model_call_id": model_call_id, "attempt": attempt,
-            "run_id": rt.run_id if rt.agent.running else None,
-            "duration": round(time.monotonic() - started, 6),
-        })
-        record_call(
-            rt.accounting_store, model, msg, purpose="compaction", started=started,
-            effort=effort, agent=rt.name, request_metadata=msg.request_metadata,
+        fallback = msg.stop_reason == "tool_use" or msg.native_started or (
+            msg.stop_reason == "error" and (msg.error_kind == "overflow" or rt.matches_request_fallback(ctx, msg))
         )
-        return msg, False
+        retry = msg.stop_reason == "error" and msg.error_kind == "retryable" and not rt.agent.signal.is_set()
+        delay = None
+        if not fallback and retry and attempt <= max_retries:
+            backoff = min(8.0, 0.5 * 2**attempt) * (1 + random.random() * 0.25)
+            wait = max(backoff, retry_after_seconds(msg.error_details) or 0)
+            if wait <= wait_budget:
+                delay = wait
+                wait_budget -= wait
+        if not fallback and not retry:
+            rt.record_model_error(msg, purpose="compaction", notify=True, context={
+                "model": model.spec, "api": msg.api or model.api,
+                "model_call_id": model_call_id, "attempt": attempt,
+                "run_id": rt.run_id if rt.agent.running else None,
+                "duration": round(time.monotonic() - started, 6),
+            })
+        record_call(
+            rt.accounting_store, model, msg, purpose="retry" if delay is not None else "compaction",
+            started=started, effort=effort, agent=rt.name, request_metadata=msg.request_metadata,
+        )
+        if delay is None:
+            return msg, fallback or retry
+        if rt.agent.signal.wait(delay):
+            msg.stop_reason = "aborted"
+            return msg, False
 
 
 def _serialized_summarize(
@@ -635,11 +607,8 @@ def summarize_context(
     session = rt.session
     messages = rt.messages
     window = model.context_window
-    keep = int(session.settings.get("compaction.keepRecentTokens", 20000))
-    window_cap = SUMMARY_TOKENS
-    if window > 0:
-        keep = min(max(0, keep), window // 4)
-        window_cap = min(SUMMARY_TOKENS, max(256, window // 32))
+    keep = _keep_recent_tokens(rt, window)
+    window_cap = min(SUMMARY_TOKENS, max(256, window // 32)) if window > 0 else SUMMARY_TOKENS
     if reason == "overflow":
         keep //= 2
     cut = find_cut(messages, keep)
@@ -796,9 +765,7 @@ class CompactionController:
         ):
             baseline = message.usage.input_total
             window = self._model_key[1]
-            keep = int(self.rt.session.settings.get("compaction.keepRecentTokens", 20000))
-            if window > 0:
-                keep = min(max(0, keep), window // 4)
+            keep = _keep_recent_tokens(self.rt, window)
             growth = max(1, keep, min(baseline // 4, 2048))
             self._auto_floor = self.cap_floor(baseline + growth, window)
             self._awaiting_usage = False

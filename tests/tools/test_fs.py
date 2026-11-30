@@ -74,6 +74,22 @@ def test_read_line_numbered_output_stays_within_byte_budget(project):
     assert "Use offset=" in result.as_text()
 
 
+def test_read_late_unicode_page_bounds_decoded_memory(project):
+    import tracemalloc
+
+    path = project / "late.txt"
+    path.write_bytes("行🚀\r\n".encode() * 180_000 + b"last")
+    tracemalloc.start()
+    try:
+        result = READ.execute({"path": "late.txt", "offset": 180_000}, ctx(project))
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert result.as_text() == "180000|行🚀\r\n180001|last"
+    assert result.details["total"] == 180_001
+    assert peak < 8 * 1024 * 1024
+
+
 def test_read_first_line_near_budget_with_following_lines_never_exceeds_max_bytes(project):
     from virgo.tools.output import MAX_BYTES
 
@@ -223,6 +239,13 @@ def test_glob_and_grep(project):
         "b.txt:1:hello world"
         in GREP.execute({"pattern": "HELLO", "ignore_case": True}, ctx(project)).as_text()
     )
+
+
+def test_grep_context_crosses_chunk_and_unicode_line_boundaries(project):
+    data = b"pad\n" * 4095 + b"pre\r\n" + "needle\u2028next".encode() + b"\xff\r\n"
+    (project / "mixed").write_bytes(data)
+    result = GREP.execute({"pattern": "needle", "path": "mixed", "context": 1}, ctx(project))
+    assert result.as_text().splitlines() == ["mixed-4096-pre", "mixed:4097:needle", "mixed-4098-next�"]
 
 
 def test_glob_patterns_respect_path_segments(project):

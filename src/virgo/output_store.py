@@ -39,31 +39,24 @@ def _harden_dir(path: Path) -> None:
             pass
 
 
+_UTF8_CONTINUATIONS = re.compile(rb"[\x80-\xbf]*")
+
+
+def leading_utf8_continuations(data: bytes, limit: int = 3) -> int:
+    """Count continuation bytes at the beginning of a sliced UTF-8 sequence."""
+    return _UTF8_CONTINUATIONS.match(data, 0, limit).end()
+
+
+# The last one to three bytes may be the start of an unfinished code point.
+_INCOMPLETE_UTF8 = re.compile(
+    rb"(?:[\xc0-\xdf]|[\xe0-\xef][\x80-\xbf]?|[\xf0-\xf7][\x80-\xbf]{0,2})\Z"
+)
+
+
 def _trim_incomplete_utf8_tail(data: bytes) -> bytes:
-    """Drop an incomplete trailing UTF-8 multibyte sequence when splitting mid-file."""
-    if not data:
-        return data
-    # Walk back up to 3 bytes looking for a multibyte lead byte (0b11xxxxxx).
-    length = len(data)
-    for back in range(1, min(4, length) + 1):
-        byte = data[length - back]
-        if byte < 0x80:
-            return data  # ASCII ends cleanly.
-        if (byte & 0xC0) != 0x80:
-            # Found a UTF-8 lead byte at index `length - back`.
-            if (byte & 0xE0) == 0xC0:
-                expected = 2
-            elif (byte & 0xF0) == 0xE0:
-                expected = 3
-            elif (byte & 0xF8) == 0xF0:
-                expected = 4
-            else:
-                return data  # Invalid byte; leave for replacement decoding.
-            if back < expected:
-                trimmed = data[: length - back]
-                return trimmed if trimmed else data
-            return data
-    return data
+    """Trim a cut sequence when at least one earlier byte fits in this page."""
+    suffix = _INCOMPLETE_UTF8.search(data, max(1, len(data) - 3))
+    return data[:suffix.start()] if suffix else data
 
 
 @dataclass(frozen=True)
@@ -248,30 +241,18 @@ class OutputStore:
     def read(self, record: OutputRecord, *, offset: int = 0, limit: int = 50 * 1024,
              tail: bool = False, align_utf8: bool = False) -> tuple[bytes, int, int]:
         with self.open_read(record) as (stream, total):
-            if tail:
-                start = max(0, total - limit)
-                stream.seek(start)
-                data = stream.read(limit)
-                if align_utf8 and start > 0:
-                    skip = 0
-                    while skip < len(data) and skip < 3 and (data[skip] & 0xC0) == 0x80:
-                        skip += 1
-                    if skip:
-                        start += skip
-                        data = data[skip:]
-                return data, total, start
-            start = min(max(0, offset), total)
+            start = max(0, total - limit) if tail else min(max(0, offset), total)
             stream.seek(start)
-            if align_utf8 and start > 0 and start < total:
-                # Skip up to 3 UTF-8 continuation bytes so paging starts on a codepoint boundary.
-                peek = stream.read(3)
-                skip = 0
-                while skip < len(peek) and (peek[skip] & 0xC0) == 0x80:
-                    skip += 1
-                start += skip
+            if align_utf8 and not tail and 0 < start < total:
+                # Forward pages start at a character boundary and keep their limit.
+                start += leading_utf8_continuations(stream.read(3))
                 stream.seek(start)
             data = stream.read(limit)
-            if align_utf8 and start + len(data) < total:
+            if align_utf8 and tail and start > 0:
+                # Tail pages keep their fixed end.
+                skip = leading_utf8_continuations(data)
+                return data[skip:], total, start + skip
+            if align_utf8 and not tail and start + len(data) < total:
                 trimmed = _trim_incomplete_utf8_tail(data)
                 if trimmed:
                     data = trimmed

@@ -37,16 +37,7 @@ jobs:
       - name: Install Linux sandbox requirements on the test host
         if: runner.os == 'Linux'
         shell: bash
-        run: |
-          missing=()
-          command -v bwrap >/dev/null 2>&1 || missing+=(bubblewrap)
-          if [ "${#missing[@]}" -gt 0 ]; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq --no-install-recommends "${missing[@]}"
-          fi
-          if sysctl kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          fi
+        run: bash ci/setup_linux_runner.sh
       - run: uv sync --locked --dev
       - name: Exercise real native boundaries without capability skips
         run: uv run --no-sync pytest -q -m native ${{ matrix.suites }} --junitxml=native-sandbox.xml

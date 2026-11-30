@@ -12,19 +12,16 @@ from virgo.ai.types import ImageContent, TextContent, ToolCall
 from virgo.diagnostics import capture_error
 from virgo.harness.diagnostic_view import MAX_DIAGNOSTIC_BYTES, diagnostic_summary, project_tool_result
 
+from tests.support.diagnostics import chained_error
+
 
 def _payload(capsule):
     return json.loads(capsule.split("\n", 1)[1].rsplit("\n", 1)[0])
 
 
 def _failure():
-    try:
-        try:
-            raise FileNotFoundError("missing required config file")
-        except FileNotFoundError as cause:
-            raise RuntimeError("could not initialize") from cause
-    except RuntimeError as error:
-        return capture_error(error, phase="tool.execute", context={"tool_name": "read"})
+    error = chained_error("could not initialize", FileNotFoundError("missing required config file"))
+    return capture_error(error, phase="tool.execute", context={"tool_name": "read"})
 
 
 def test_root_evidence_is_added_without_mutating_text_images_or_details():

@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import os
 import re
-import threading
+from io import StringIO
 
 from ..observed_usage import chat_usage
 from ..stream import EventStream, StreamEvent
@@ -36,11 +36,7 @@ _OVERFLOW = re.compile(
     r"context.length|maximum context|too many tokens|context_length_exceeded|prompt is too long", re.I
 )
 
-_clients: dict = {}
-_clients_lock = threading.Lock()
-
-
-def _client(model: Model, bridge=None):
+def _client(model: Model, bridge):
     import openai
 
     env = model.api_key_env or ("OPENAI_API_KEY" if model.provider == "openai" else None)
@@ -53,12 +49,7 @@ def _client(model: Model, bridge=None):
         kwargs["default_headers"] = headers
     if base:
         kwargs["base_url"] = base
-    if bridge is not None:
-        return bridge.client(("openai", *ck), openai, openai.AsyncOpenAI, kwargs)
-    with _clients_lock:
-        if ck not in _clients:
-            _clients[ck] = openai.OpenAI(**kwargs)
-        return _clients[ck]
+    return bridge.client(("openai", *ck), openai, openai.AsyncOpenAI, kwargs)
 
 
 def convert_messages(system: str, messages: list, send_reasoning: bool = False) -> list[dict]:
@@ -107,12 +98,12 @@ def convert_messages(system: str, messages: list, send_reasoning: bool = False) 
                     msg["reasoning_content"] = reasoning
             out.append(msg)
         elif isinstance(m, ToolResultMessage):
-            text = m.text()
-            images = [image_part(b) for b in m.content if isinstance(b, ImageContent)]
+            parts, images = m.split_content()
+            text = "\n".join(parts)
             if images:
                 label = "Image" if len(images) == 1 else "Images"
                 attachments.append({"type": "text", "text": f"{label} from tool call {m.tool_call_id}."})
-                attachments.extend(images)
+                attachments.extend(image_part(b) for b in images)
                 text = text or "Image attached."
             out.append({"role": "tool", "tool_call_id": m.tool_call_id, "content": text or "(no output)"})
     if attachments:
@@ -161,11 +152,17 @@ def classify_error(e: Exception) -> tuple[str, str]:
     return "fatal", text
 
 
+def sdk_history(params: dict, field: str) -> dict:
+    # History already contains wire JSON. The SDK otherwise tries each item against
+    # every member of its input union. Supply the required field, then overlay its JSON.
+    return {**params, field: [], "extra_body": {field: params[field], **(params.get("extra_body") or {})}}
+
+
 def stream(model: Model, ctx: Context, opts: StreamOptions) -> EventStream:
     out = AssistantMessage(api="openai", provider=model.provider, model=model.id)
     return sdk_stream(
         out, opts, lambda bridge: _client(model, bridge),
-        lambda client: client.chat.completions.create(**opts.request_params(build_params(model, ctx, opts))),
+        lambda client: client.chat.completions.create(**sdk_history(opts.request_params(build_params(model, ctx, opts)), "messages")),
         lambda items, request: _events(items, out),
         lambda error, request: _stream_error(error, request, model, out),
     )
@@ -175,7 +172,7 @@ def _events(items, out: AssistantMessage):
     yield StreamEvent("start", out)
     text_i: int | None = None
     think_i: int | None = None
-    calls: dict[int, tuple[int, str]] = {}  # openai index -> (content index, json buffer)
+    calls: dict[int, tuple[int, StringIO]] = {}  # wire index -> (content index, argument JSON)
     finish = None
     for chunk in items:
         if getattr(chunk, "usage", None):
@@ -213,21 +210,21 @@ def _events(items, out: AssistantMessage):
                 out.content.append(
                     ToolCall(tc.id or f"call_{tc.index}", (tc.function and tc.function.name) or "", {})
                 )
-                calls[tc.index] = (len(out.content) - 1, "")
+                calls[tc.index] = (len(out.content) - 1, StringIO())
                 yield StreamEvent("toolcall_start", out, calls[tc.index][0])
-            ci, buf = calls[tc.index]
+            ci, argument_json = calls[tc.index]
             if tc.function and tc.function.name and not out.content[ci].name:
                 out.content[ci].name = tc.function.name
             piece = (tc.function and tc.function.arguments) or ""
-            calls[tc.index] = (ci, buf + piece)
             if piece:
+                argument_json.write(piece)
                 yield StreamEvent("toolcall_delta", out, ci, piece)
         if ch.finish_reason:
             finish = ch.finish_reason
     if think_i is not None:
         yield StreamEvent("thinking_end", out, think_i)
-    for ci, buf in calls.values():
-        out.content[ci].arguments = parse_tool_arguments(buf)
+    for ci, argument_json in calls.values():
+        out.content[ci].arguments = parse_tool_arguments(argument_json.getvalue())
         yield StreamEvent("toolcall_end", out, ci)
     if text_i is not None:
         yield StreamEvent("text_end", out, text_i)

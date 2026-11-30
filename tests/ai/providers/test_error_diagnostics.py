@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import importlib
 import json
-import threading
 
 import httpx
 import pytest
@@ -15,6 +14,7 @@ from virgo.ai.types import AssistantMessage, Context, Model, StreamOptions, User
 
 from tests.support.anthropic import ANTHROPIC_EVENTS
 from tests.support.http import sse
+from tests.support.sdk_streams import chat_chunk
 
 ADAPTERS = [
     (anthropic, "anthropic"), (openai, "openai"), (responses, "openai-responses"),
@@ -68,13 +68,8 @@ def test_network_failure_retains_original_cause(monkeypatch, adapter, api):
         try:
             raise OSError("DNS lookup failed at transport")
         except OSError as cause:
-            if api in {"openai", "openai-responses"}:
-                import openai as sdk
-
-                raise sdk.APIConnectionError(request=request) from cause
-            if api == "anthropic":
-                import anthropic as sdk
-
+            if adapter is not codex:
+                sdk = importlib.import_module("anthropic" if adapter is anthropic else "openai")
                 raise sdk.APIConnectionError(request=request) from cause
             raise httpx.ConnectError("Provider connection failed", request=request) from cause
 
@@ -94,10 +89,7 @@ def test_clean_eof_without_provider_terminal_is_a_failure(server, adapter, api):
     if api == "anthropic":
         server["body"] = sse(ANTHROPIC_EVENTS[:7], named=True)
     else:
-        server["body"] = sse([{
-            "id": "chat-1", "object": "chat.completion.chunk", "created": 1, "model": "test",
-            "choices": [{"index": 0, "delta": {"content": "Partial"}, "finish_reason": None}],
-        }], done=False)
+        server["body"] = sse([chat_chunk({"content": "Partial"})], done=False)
     result = adapter.stream(model_for(api, server["url"]), Context("", [UserMessage("hi")]), StreamOptions()).result()
     assert result.stop_reason == "error" and result.error_kind == "retryable"
     assert result.text() and "ended before" in result.error_message
@@ -114,10 +106,8 @@ def test_malformed_sse_keeps_request_and_parser_cause(server):
 
 
 @pytest.mark.parametrize("adapter,api", ADAPTERS)
-def test_user_cancellation_is_not_reported_as_fatal(adapter, api):
-    signal = threading.Event()
-    signal.set()
-    result = adapter.stream(model_for(api), Context("", []), StreamOptions(signal=signal)).result()
+def test_user_cancellation_is_not_reported_as_fatal(adapter, api, cancelled_signal):
+    result = adapter.stream(model_for(api), Context("", []), StreamOptions(signal=cancelled_signal)).result()
     assert result.stop_reason == "aborted"
     assert result.error_details is None and result.error_kind != "fatal"
 
