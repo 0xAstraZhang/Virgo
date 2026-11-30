@@ -11,6 +11,7 @@ from typing import Any
 from ..ai.stream import EventStream, StreamEvent
 from ..ai.types import ImageContent, TextContent, ToolCall, ToolSpec
 from ..i18n import Translator, localize_tool
+from ..i18n.locales.en.tools import MESSAGES as ENGLISH_TOOL_TEXT
 
 
 @dataclass
@@ -100,6 +101,34 @@ class AgentTool:
         self.i18n_key = i18n_key
         self.i18n_values = {} if i18n_values is None else i18n_values
         self.config_fingerprint = config_fingerprint
+
+    @classmethod
+    def builtin(
+        cls, name: str, execute: Callable[[dict, ToolContext], ToolResult | str], properties: dict,
+        *, required=(), additional_properties: bool | None = None, **options,
+    ) -> AgentTool:
+        """Attach canonical English text to a built-in tool's fresh parameter declarations."""
+        prefix = f"tools.{name}"
+
+        def describe(schema: dict, path: str) -> None:
+            key = f"{path}.description"
+            if key in ENGLISH_TOOL_TEXT:
+                # An explicit placeholder keeps descriptions in their original wire order.
+                schema["description"] = ENGLISH_TOOL_TEXT[key]
+            for field_name, child in schema.get("properties", {}).items():
+                describe(child, f"{path}.properties.{field_name}")
+            if "items" in schema:
+                describe(schema["items"], f"{path}.items")
+
+        params = {"type": "object", "properties": properties}
+        describe(params, f"{prefix}.parameters")
+        if required:
+            params["required"] = list(required)
+        if additional_properties is not None:
+            params["additionalProperties"] = additional_properties
+        options.setdefault("description", ENGLISH_TOOL_TEXT[f"{prefix}.description"])
+        return cls(name=name, parameters=params, execute=execute, label=ENGLISH_TOOL_TEXT[f"{prefix}.label"],
+                   i18n_key=prefix, **options)
 
     @property
     def read_only(self) -> bool:

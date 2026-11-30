@@ -24,13 +24,21 @@ from virgo.cli.tui.app import VirgoApp
 from virgo.cli.tui.bridge import FullscreenUI
 from virgo.harness.session import Runtime
 
-from tests.support.harness import calls
-from tests.support.shell import invoke, result, selected
+from tests.support.harness import calls, run_turn, tool_reply, wait_until
+from tests.support.shell import invoke, python_command, result, selected
 from tests.support.tui import wait_for
 
 # On Windows, bash.exe can be the WSL launcher rather than a local interpreter.
 SHELLS = [name for name in ("bash", "zsh", "sh", "dash", "pwsh", "powershell")
           if shutil.which(name) and (os.name != "nt" or name in {"pwsh", "powershell"})]
+
+
+@pytest.fixture(name="session")
+def selected_shell_session(make_session, name):
+    session = make_session()
+    session.prompt(f"/shell {name}")
+    assert selected(session) is not None and selected(session).kind == name, session.ui.text
+    return session
 
 
 @pytest.mark.skipif(os.name == "nt", reason="uses a POSIX executable fixture")
@@ -233,10 +241,7 @@ def test_environment_and_project_precedence_on_restart(make_session, project, mo
 
 
 @pytest.mark.parametrize("name", SHELLS)
-def test_error_timeout_and_truncation_through_agent_loop(make_session, name):
-    session = make_session()
-    session.prompt(f"/shell {name}")
-    assert selected(session) is not None and selected(session).kind == name, session.ui.text
+def test_error_timeout_and_truncation_through_agent_loop(session):
     shell = selected(session)
     failed = invoke(session, "exit 7")
     assert failed.is_error and failed.details["exit_code"] == 7
@@ -251,10 +256,7 @@ def test_error_timeout_and_truncation_through_agent_loop(make_session, name):
 
 
 @pytest.mark.parametrize("name", [n for n in SHELLS if n in ("pwsh", "powershell")])
-def test_powershell_failure_and_permission_boundaries(make_session, name):
-    session = make_session()
-    session.prompt(f"/shell {name}")
-    assert selected(session) is not None and selected(session).kind == name, session.ui.text
+def test_powershell_failure_and_permission_boundaries(session):
     res = invoke(session, "Write-Error 'failure'; Set-Content -LiteralPath unexpected -Value bad")
     assert res.is_error and not (session.cwd / "unexpected").exists()
     with pytest.raises(ValueError, match="retired"):
@@ -270,12 +272,9 @@ def test_powershell_failure_and_permission_boundaries(make_session, name):
 
 
 @pytest.mark.parametrize("name", [n for n in SHELLS if n in ("pwsh", "powershell")])
-def test_powershell_native_exit_and_background(make_session, name):
+def test_powershell_native_exit_and_background(session):
     import sys
     exe = sys.executable.replace("'", "''")
-    session = make_session()
-    session.prompt(f"/shell {name}")
-    assert selected(session) is not None and selected(session).kind == name, session.ui.text
     assert invoke(session, f"& '{exe}' -c 'import sys; sys.exit(9)'").is_error
     invoke(session, "Start-Sleep -Milliseconds 100; Write-Output '后台完成'", background=True)
     job = next(iter(session.services["jobs"].jobs.values()))
@@ -297,15 +296,9 @@ def test_busy_switch_is_rejected_without_changing_settings(make_session):
 
 
 @pytest.mark.parametrize("name", SHELLS)
-def test_background_kill_stops_descendant_processes(make_session, name):
-    import base64
-    import shlex
-    import sys
+def test_background_kill_stops_descendant_processes(session):
     import time
 
-    session = make_session()
-    session.prompt(f"/shell {name}")
-    assert selected(session) is not None and selected(session).kind == name, session.ui.text
     shell = selected(session)
     # A real child writes a delayed sentinel if killing only the interpreter leaves it behind.
     child = "import time; from pathlib import Path; time.sleep(2); Path('orphan').write_text('alive')"
@@ -314,20 +307,11 @@ def test_background_kill_stops_descendant_processes(make_session, name):
         f"p=subprocess.Popen([sys.executable,'-c',{child!r}]); "
         "Path('started').write_text(str(p.pid)); time.sleep(30)"
     )
-    payload = base64.b64encode(parent.encode()).decode()
-    code = f"import base64;exec(base64.b64decode('{payload}'))"
-    if shell.tool_name == "powershell":
-        command = "& '" + sys.executable.replace("'", "''") + "' -c '" + code.replace("'", "''") + "'"
-    else:
-        command = shlex.join([sys.executable, "-c", code])
+    command = python_command(shell, parent)
     invoke(session, command, background=True)
-    deadline = time.monotonic() + 10
-    while not (session.cwd / "started").exists():
-        assert time.monotonic() < deadline
-        time.sleep(0.02)
+    wait_until((session.cwd / "started").exists, timeout=10)
     job = next(iter(session.services["jobs"].jobs.values()))
-    faux.push("test", faux.reply(tools=[("job_kill", {"id": job.id})]), faux.reply("stopped"))
-    session.prompt("Stop the job")
+    run_turn(session, "Stop the job", tool_reply("job_kill", {"id": job.id}), "stopped")
     deadline = time.monotonic() + 5
     while not job.reported and time.monotonic() < deadline:
         time.sleep(0.02)
@@ -338,11 +322,8 @@ def test_background_kill_stops_descendant_processes(make_session, name):
 
 
 @pytest.mark.parametrize("name", [n for n in SHELLS if n == "pwsh"])
-def test_modern_powershell_native_failure_stops_following_write(make_session, name):
+def test_modern_powershell_native_failure_stops_following_write(session):
     import sys
-    session = make_session()
-    session.prompt(f"/shell {name}")
-    assert selected(session) is not None and selected(session).kind == name, session.ui.text
     if not selected(session).native_errors:
         pytest.skip("native fail-fast requires 7.4+")
     exe = sys.executable.replace("'", "''")
@@ -351,23 +332,16 @@ def test_modern_powershell_native_failure_stops_following_write(make_session, na
 
 
 @pytest.mark.parametrize("name", SHELLS)
-def test_foreground_abort_uses_bound_shell_and_rejects_midrun_switch(make_session, name):
+def test_foreground_abort_uses_bound_shell_and_rejects_midrun_switch(session):
     import threading
-    import time
 
-    session = make_session()
-    session.prompt(f"/shell {name}")
-    assert selected(session) is not None and selected(session).kind == name, session.ui.text
     shell = selected(session)
     command = ("Set-Content -LiteralPath started -Value ready; Start-Sleep -Seconds 20; Set-Content unexpected bad"
                if shell.tool_name == "powershell" else "echo ready > started; sleep 20; echo bad > unexpected")
     worker = threading.Thread(target=lambda: invoke(session, command), daemon=True)
     worker.start()
     try:
-        deadline = time.monotonic() + 10
-        while not (session.cwd / "started").exists():
-            assert time.monotonic() < deadline
-            time.sleep(0.02)
+        wait_until((session.cwd / "started").exists, timeout=10)
         session.prompt("/shell auto")
         assert selected(session) == shell and "running" in session.ui.text
     finally:

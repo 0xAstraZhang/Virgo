@@ -7,7 +7,7 @@ from virgo.ai.providers import faux
 from virgo.cli.console import ConsoleBroker, TerminalUI
 
 from tests.support.execution import child_runtime, profile_session
-from tests.support.harness import RecordingUI, calls, tool_results
+from tests.support.harness import RecordingUI, calls, run_turn, tool_results
 
 
 def request(tool="write", arguments=None, **flags):
@@ -318,14 +318,12 @@ def test_next_preset_selected_after_admission_applies_to_next_task(broker_sessio
         yield
 
     monkeypatch.setattr(session.ui, "command_suspended", admitted)
-    faux.push("test", faux.reply("done"))
-    session.prompt("Inspect the workspace")
+    run_turn(session, "Inspect the workspace", "done")
     status = json.loads(session.ui.lines[-1].split("\n", 1)[1])
     assert status["current_mode"] == "Read-Only" and status["shell_network"] is False
     assert status["next_mode"] == "Workspace-Edit" and status["web_allowed"] is True
     assert session.main.permission_snapshot.mode.id == "read-only"
-    faux.push("test", faux.reply("done"))
-    session.prompt("Continue with the selected preset")
+    run_turn(session, "Continue with the selected preset", "done")
     assert session.main.permission_snapshot.mode.id == "workspace-edit"
 
 

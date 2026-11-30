@@ -11,8 +11,8 @@ from functools import partial
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.containers import Vertical, VerticalScroll
-from textual.events import Click, MouseDown
-from textual.geometry import Offset, Size
+from textual.events import Click
+from textual.geometry import Size
 from textual.layout import DockArrangeResult
 from textual.message import Message
 from textual.widget import Widget
@@ -35,7 +35,7 @@ from ...ai.types import (
 from ...ai.web import native_event
 from ...diagnostics import safe_text
 from ..i18n import tr, translator_for
-from .folding import Foldable, FoldHeader
+from .folding import ActionLabel, Foldable, FoldHeader
 
 # Saved runs replayed at a time: when a session opens, then whenever the
 # reader scrolls within OLDER_MARGIN screens of the first replayed run.
@@ -264,10 +264,9 @@ class EventView(Foldable):
         return self.kind != "text" and super()._owns_fold_gesture(widget)
 
 
-class TraceLink(Static, can_focus=True):
+class TraceLink(ActionLabel):
     """Clickable and keyboard-activatable action row to inspect a sub-agent trace."""
 
-    ALLOW_SELECT = False
     BINDINGS = [("enter,space", "open_trace", "Open trace")]
     DEFAULT_CSS = """
     TraceLink {
@@ -283,22 +282,12 @@ class TraceLink(Static, can_focus=True):
             self.link = link
             super().__init__()
 
-    def __init__(self, *args, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
-        self._mouse_down: Offset | None = None
-
-    def on_mouse_down(self, event: MouseDown) -> None:
-        self._mouse_down = event.screen_offset if event.button == 1 else None
-
     def action_open_trace(self) -> None:
         self.post_message(self.Activated(self))
 
     def on_click(self, event: Click) -> None:
-        if event.button == 1:
-            event.stop()
-            start, self._mouse_down = self._mouse_down, None
-            if event.chain == 1 and (start is None or start == event.screen_offset):
-                self.action_open_trace()
+        if self.activation_click(event):
+            self.action_open_trace()
 
 
 class ToolView(EventView):

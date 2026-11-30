@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from http.server import BaseHTTPRequestHandler
 
 import pytest
 
@@ -11,7 +10,7 @@ from virgo.ai.catalog import CatalogModel
 from virgo.harness.session import AgentSession
 
 from tests.support.harness import RecordingUI
-from tests.support.http import bypass_proxies, serve, sse
+from tests.support.http import FixtureHandler, bypass_proxies, serve, sse
 
 
 @pytest.mark.parametrize("metadata,expected", [
@@ -23,21 +22,16 @@ def test_login_model_effort(project, monkeypatch, metadata, expected):
     row = {"id": "deepseek-flash", **metadata}
     requests = []
 
-    class Handler(BaseHTTPRequestHandler):
+    class Handler(FixtureHandler):
         def do_GET(self):  # noqa: N802
             assert self.path == "/models"
-            self.send_response(200)
-            self.end_headers()
-            self.wfile.write(json.dumps({"data": [row]}).encode())
+            self.send_body(json.dumps({"data": [row]}).encode())
 
         def do_POST(self):  # noqa: N802
-            requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            requests.append(self.read_json())
             body = sse([{"id": "1", "object": "chat.completion.chunk", "created": 1, "model": row["id"],
                          "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": "stop"}]}])
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.end_headers()
-            self.wfile.write(body)
+            self.send_body(body, content_type="text/event-stream")
 
     with serve(Handler) as url:
         ui = RecordingUI()

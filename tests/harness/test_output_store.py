@@ -17,14 +17,13 @@ from virgo.output_store import OutputStore
 from virgo.tools import output
 from virgo.tools.output import MAX_BYTES, MAX_LINES, CommandOutput, budget, display_output, save_output
 
-from tests.support.harness import tool_results
+from tests.support.harness import run_turn, tool_results
 from tests.support.sandbox import python_command, run
 
 
 def read_outputs(session, *queries):
     calls = [("read_output", arguments) for arguments in queries]
-    faux.script("test", faux.reply(tools=calls), faux.reply("done"))
-    session.prompt("inspect saved output")
+    run_turn(session, "inspect saved output", faux.reply(tools=calls), "done", reset=True)
     return tool_results(session)[-len(calls):]
 
 
@@ -178,8 +177,7 @@ def test_read_output_survives_session_resume(make_session, project):
         session_path = first.store.path
         assert session_path is not None
         # Ensure the session file is non-empty so shutdown retains it.
-        faux.script("test", faux.reply("saved"))
-        first.prompt("keep session")
+        run_turn(first, "keep session", "saved", reset=True)
     finally:
         first.shutdown()
 

@@ -95,6 +95,22 @@ def calls(model_id: str = "test") -> list[dict]:
     return faux.CALLS[model_id]
 
 
+def faux_replies(responses):
+    return [faux.reply(response) if isinstance(response, str) else response for response in responses]
+
+
+def run_turn(session, prompt, *responses, reset=False):
+    """Drive one user turn. Reset also clears the faux provider's request history."""
+    enqueue = faux.script if reset else faux.push
+    enqueue("test", *faux_replies(responses))
+    session.prompt(prompt)
+
+
+def tool_reply(name, arguments):
+    """A model turn requesting one tool."""
+    return faux.reply(tools=[(name, arguments)])
+
+
 def last_message_text(request: dict) -> str:
     """The content of the newest message in a recorded faux request."""
     return str(request["messages"][-1]["content"])

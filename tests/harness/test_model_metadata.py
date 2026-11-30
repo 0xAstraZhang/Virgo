@@ -23,8 +23,7 @@ def test_startup_catalog_cache_and_restart(tmp_path, monkeypatch, mode):
             catalog["providers"]["local"]["models"] = {"grok-4.7": {"contextWindow": 250000}}
         expected = 250000 if mode == "override" else 500000 if mode in {"missing", "unavailable"} else 600000
         ui = PickerUI()
-        session = catalog_session(tmp_path, catalog, ui)
-        try:
+        with catalog_session(tmp_path, catalog, ui) as session:
             assert not session.models.refresh_done.is_set(), "Startup must not wait for a slow directory."
             assert session.model.context_window == (250000 if mode == "override" else 500000)
             wait_until(lambda: len(catalog["requests"]) == 2)
@@ -40,9 +39,6 @@ def test_startup_catalog_cache_and_restart(tmp_path, monkeypatch, mode):
             else:
                 assert not ui.requests
             assert len(catalog["requests"]) == 2, "/model must never fetch."
-        finally:
-            catalog["gate"].set()
-            session.shutdown()
 
         cached = list((session.paths.user / "model-metadata").glob("*.json"))
         assert len(cached) == (0 if mode == "unavailable" else 2)
@@ -60,8 +56,7 @@ def test_startup_catalog_cache_and_restart(tmp_path, monkeypatch, mode):
         if mode == "empty":
             catalog["models"] = []
         catalog["gate"].clear()
-        restarted = catalog_session(tmp_path, catalog, PickerUI())
-        try:
+        with catalog_session(tmp_path, catalog, PickerUI()) as restarted:
             value = 500000 if mode in {"corrupt", "invalid", "endpoint"} else expected
             assert restarted.model.context_window == value
             catalog["gate"].set()
@@ -79,16 +74,12 @@ def test_startup_catalog_cache_and_restart(tmp_path, monkeypatch, mode):
             assert len(catalog["requests"]) == 4
             if mode == "endpoint":
                 assert catalog["requests"].count("/v1/different/models") == 1
-        finally:
-            catalog["gate"].set()
-            restarted.shutdown()
 
 
 def test_status_shows_available_capacity_while_directory_is_pending(tmp_path, monkeypatch):
     with model_catalog(monkeypatch) as catalog:
         ui = PickerUI()
-        session = catalog_session(tmp_path, catalog, ui)
-        try:
+        with catalog_session(tmp_path, catalog, ui) as session:
             wait_until(lambda: "/v1/models" in catalog["requests"])
             with ThreadPoolExecutor(max_workers=1) as pool:
                 try:
@@ -99,25 +90,21 @@ def test_status_shows_available_capacity_while_directory_is_pending(tmp_path, mo
             assert session.models.refresh_done.wait(3)
             session.prompt("/status")
             assert "600,000" in ui.lines[-1]
-        finally:
-            catalog["gate"].set()
-            session.shutdown()
 
 
 def test_abort_while_waiting_for_directory_sends_no_prompt(tmp_path, monkeypatch):
     with model_catalog(monkeypatch) as catalog:
-        session = catalog_session(tmp_path, catalog, PickerUI())
-        admitted = threading.Event()
-        waiting = threading.Event()
-        wait_for_catalog = session.models.wait_for_catalog
+        with catalog_session(tmp_path, catalog, PickerUI()) as session:
+            admitted = threading.Event()
+            waiting = threading.Event()
+            wait_for_catalog = session.models.wait_for_catalog
 
-        def wait(model):
-            waiting.set()
-            return wait_for_catalog(model)
+            def wait(model):
+                waiting.set()
+                return wait_for_catalog(model)
 
-        monkeypatch.setattr(session.models, "wait_for_catalog", wait)
-        monkeypatch.setattr(session.main.agent, "prompt", lambda prompts: admitted.set())
-        try:
+            monkeypatch.setattr(session.models, "wait_for_catalog", wait)
+            monkeypatch.setattr(session.main.agent, "prompt", lambda prompts: admitted.set())
             with ThreadPoolExecutor(max_workers=1) as pool:
                 run = pool.submit(session.prompt, "cancel me")
                 try:
@@ -129,5 +116,3 @@ def test_abort_while_waiting_for_directory_sends_no_prompt(tmp_path, monkeypatch
                     catalog["gate"].set()
             session.prompt("next prompt")
             assert admitted.is_set()
-        finally:
-            session.shutdown()

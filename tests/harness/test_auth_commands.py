@@ -8,7 +8,6 @@ import os
 import threading
 import time
 from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler
 
 import pytest
 
@@ -21,7 +20,7 @@ from virgo.harness.preferences import model_choices
 from virgo.harness.session import AgentSession
 from virgo.harness.ui import UI
 
-from tests.support.http import bypass_proxies, serve
+from tests.support.http import FixtureHandler, bypass_proxies, serve
 
 
 class LoginUI(UI):
@@ -357,19 +356,13 @@ def directory_server(monkeypatch, status, payload, *, next_status=None):
     bypass_proxies(monkeypatch)
     requests = []
 
-    class Handler(BaseHTTPRequestHandler):
+    class Handler(FixtureHandler):
         def do_GET(self):  # noqa: N802
             requests.append((self.path, self.headers.get("Authorization")))
             body = json.dumps(payload).encode()
             page_status = next_status if "?" in self.path and next_status is not None else status
-            self.send_response(page_status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            self.send_body(body, status=page_status, content_type="application/json", content_length=True)
 
-        def log_message(self, *args):
-            pass
 
     with serve(Handler) as url:
         yield url, requests

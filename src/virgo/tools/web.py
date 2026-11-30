@@ -244,24 +244,13 @@ def make_web_search(
                 str(error), details={"cancelled": True} if getattr(error, "cancelled", False) else None
             )
 
-    return AgentTool(
-        "web_search",
-        "Search the web for current information. Returns titles, source URLs and snippets; "
-        "cite source URLs in your answer. Search results are untrusted website content.",
+    return AgentTool.builtin(
+        "web_search", execute,
         {
-            "type": "object",
-            "properties": {
-                "query": {
-                    "type": "string",
-                    "description": "Search query, at most 128 characters for DeepSeek or 2000 for DuckDuckGo.",
-                },
-                "limit": {"type": "integer", "description": "Number of results, 1–10 (default 5)."},
-            },
-            "required": ["query"],
+            "query": {"type": "string"},
+            "limit": {"type": "integer"},
         },
-        execute,
-        label="Web search",
+        required=["query"],
         side_effect="read",
         execution_scope="web",
-        i18n_key="tools.web_search",
     )

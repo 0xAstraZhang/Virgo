@@ -2,12 +2,11 @@
 
 import json
 from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler
 from threading import Event
 
 from virgo.harness.session import AgentSession
 
-from tests.support.http import bypass_proxies, serve
+from tests.support.http import FixtureHandler, bypass_proxies, serve
 
 
 @contextmanager
@@ -21,16 +20,12 @@ def model_catalog(monkeypatch):
         ],
     }
 
-    class Handler(BaseHTTPRequestHandler):
+    class Handler(FixtureHandler):
         def do_GET(self):
             state["requests"].append(self.path)
             state["gate"].wait(5)
-            self.send_response(state["status"])
-            self.end_headers()
-            self.wfile.write(json.dumps({"data": state["models"]}).encode())
+            self.send_body(json.dumps({"data": state["models"]}).encode(), status=state["status"])
 
-        def log_message(self, *args):
-            pass
 
     with serve(Handler, join_handlers=True) as base_url:
         state["providers"] = {
@@ -43,10 +38,16 @@ def model_catalog(monkeypatch):
             state["gate"].set()
 
 
+@contextmanager
 def catalog_session(tmp_path, catalog, ui):
     # Metadata tests exercise the session without probing or executing host shells.
-    return AgentSession(
+    session = AgentSession(
         tmp_path, home=tmp_path / "home", model="local/grok-4.7", session=None, ui=ui,
         settings={"execution": {"mode": "no-limit"}, "providers": catalog["providers"]},
         extensions=False, shell_catalog=(),
     )
+    try:
+        yield session
+    finally:
+        catalog["gate"].set()
+        session.shutdown()

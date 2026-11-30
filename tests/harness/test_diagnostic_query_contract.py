@@ -13,7 +13,7 @@ from virgo.ai.providers import faux
 from virgo.ai.types import ToolResultMessage
 from virgo.harness.extensions import ExtensionAPI
 
-from tests.support.harness import calls, tool_results
+from tests.support.harness import calls, run_turn, tool_reply, tool_results
 
 
 def capsules(text):
@@ -97,8 +97,7 @@ def test_compaction_checkpoint_uses_the_declared_query_name(make_session):
     record = session.main.report_error("retained observation", phase="fixture.retained", notify=False)
     faux.push("test", faux.reply("## Goal & Constraints\nContinue the fixture investigation."))
     assert session.compact() is not None
-    faux.push("test", faux.reply("continued"))
-    session.prompt("Continue")
+    run_turn(session, "Continue", "continued")
 
     checkpoint = next(message.text() for message in session.main.messages
                       if getattr(message, "kind", None) == "notification"
@@ -114,8 +113,7 @@ def test_background_failure_uses_the_calling_runtime_query_name(make_session):
     replace_query(session)
     job = session.services["jobs"].start_callable("fixture", fail)
     assert job.done.wait(5) and job.status == "failed"
-    faux.push("test", faux.reply(tools=[("job_output", {"id": job.id})]), faux.reply("inspected"))
-    session.prompt("Inspect the background result")
+    run_turn(session, "Inspect the background result", tool_reply("job_output", {"id": job.id}), "inspected")
 
     output = next(result for result in tool_results(session) if result.tool_name == "job_output")
     reference = capsules(output.text())[-1]["evidence"]

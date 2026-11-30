@@ -13,7 +13,7 @@ from virgo.ai.providers import faux
 from virgo.execution import ExecutionUnavailable
 
 from tests.support.execution import profile_session
-from tests.support.harness import RecordingUI, tool_results
+from tests.support.harness import RecordingUI, run_turn, tool_reply, tool_results
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX metadata symlink")
@@ -28,9 +28,9 @@ def test_claude_md_symlink_to_agents_md_and_single_file_edit(broker_session, pro
     external_rc.write_text("export FOO=1\n")
 
     session = broker_session(ui=RecordingUI(["y", "n"]))
-    faux.script(
-        "test",
-        faux.reply(tools=[("read", {"path": "CLAUDE.md"})]),
+    run_turn(
+        session, "Read CLAUDE.md, update AGENTS.md, edit approved external file twice, and decline .virgo write",
+        tool_reply("read", {"path": "CLAUDE.md"}),
         faux.reply(tools=[
             ("write", {"path": "AGENTS.md", "content": "updated instructions"}),
             ("edit", {"path": str(external_rc), "edits": [{"old_text": "FOO=1", "new_text": "FOO=2"}]}),
@@ -39,9 +39,9 @@ def test_claude_md_symlink_to_agents_md_and_single_file_edit(broker_session, pro
             ("edit", {"path": str(external_rc), "edits": [{"old_text": "FOO=2", "new_text": "FOO=3"}]}),
             ("write", {"path": ".virgo/settings.json", "content": "{}"}),
         ]),
-        faux.reply("done"),
+        "done",
+        reset=True,
     )
-    session.prompt("Read CLAUDE.md, update AGENTS.md, edit approved external file twice, and decline .virgo write")
     read_res, agents_write, edit1_res, edit2_res, virgo_write = tool_results(session)
     assert not read_res.is_error and "project instructions" in read_res.text()
     assert not agents_write.is_error and agents.read_text() == "updated instructions"
@@ -72,17 +72,17 @@ def test_posix_home_as_workspace_carves_out_private_dir(make_session, tmp_path, 
         extensions=False, refresh_models=False,
     )
     try:
-        faux.script(
-            "test",
+        run_turn(
+            session, "Work inside $HOME while private .virgo stays carved out",
             faux.reply(tools=[
                 ("read", {"path": "notes.txt"}),
                 ("read", {"path": ".virgo/auth.json"}),
                 ("write", {"path": "created.txt", "content": "ok"}),
                 ("glob", {"pattern": "**/*"}),
             ]),
-            faux.reply("done"),
+            "done",
+            reset=True,
         )
-        session.prompt("Work inside $HOME while private .virgo stays carved out")
         read_ok, read_priv, write_ok, glob_ok = tool_results(session)
         assert not read_ok.is_error and "hello home" in read_ok.text()
         assert read_priv.is_error and read_priv.details["status"] == "resource_denied"

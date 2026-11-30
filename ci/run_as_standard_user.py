@@ -13,212 +13,89 @@ import json
 import os
 import subprocess
 import sys
+from contextlib import ExitStack
 from ctypes import wintypes as w
 from pathlib import Path
 
 if sys.platform != "win32":  # pragma: no cover - Windows CI helper
     raise SystemExit("ci/run_as_standard_user.py requires Windows")
 
-HANDLE = ctypes.c_void_p
-PSID = ctypes.c_void_p
-DWORD = ctypes.c_uint32
-BOOL = ctypes.c_int32
+import win32api
+import win32con
+import win32event
+import win32job
+import win32process
+import win32security
+from win32com.shell import shell
 
-LOGON_WITH_PROFILE = 0x00000001
-CREATE_NO_WINDOW = 0x08000000
-CREATE_SUSPENDED = 0x00000004
-JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
-JobObjectExtendedLimitInformation = 9
-WAIT_OBJECT_0 = 0x00000000
-WAIT_TIMEOUT = 0x00000102
-
-TOKEN_QUERY = 0x0008
-TOKEN_GROUPS_CLASS = 2
-TOKEN_ELEVATION_TYPE_CLASS = 18
-TOKEN_ELEVATION_CLASS = 20
-TOKEN_ELEVATION_TYPE_DEFAULT = 1
+LOGON_WITH_PROFILE = 1
 ADMINISTRATORS_SID = "S-1-5-32-544"
-
-
-class _SidAndAttributes(ctypes.Structure):
-    _fields_ = [("Sid", PSID), ("Attributes", DWORD)]
-
-
-class _TokenGroups(ctypes.Structure):
-    _fields_ = [("GroupCount", DWORD), ("Groups", _SidAndAttributes * 1)]
 
 
 class _StartupInfoW(ctypes.Structure):
     _fields_ = [
-        ("cb", DWORD),
+        ("cb", w.DWORD),
         ("lpReserved", w.LPWSTR),
         ("lpDesktop", w.LPWSTR),
         ("lpTitle", w.LPWSTR),
-        ("dwX", DWORD),
-        ("dwY", DWORD),
-        ("dwXSize", DWORD),
-        ("dwYSize", DWORD),
-        ("dwXCountChars", DWORD),
-        ("dwYCountChars", DWORD),
-        ("dwFillAttribute", DWORD),
-        ("dwFlags", DWORD),
+        ("dwX", w.DWORD),
+        ("dwY", w.DWORD),
+        ("dwXSize", w.DWORD),
+        ("dwYSize", w.DWORD),
+        ("dwXCountChars", w.DWORD),
+        ("dwYCountChars", w.DWORD),
+        ("dwFillAttribute", w.DWORD),
+        ("dwFlags", w.DWORD),
         ("wShowWindow", w.WORD),
         ("cbReserved2", w.WORD),
         ("lpReserved2", ctypes.c_void_p),
-        ("hStdInput", HANDLE),
-        ("hStdOutput", HANDLE),
-        ("hStdError", HANDLE),
+        ("hStdInput", w.HANDLE),
+        ("hStdOutput", w.HANDLE),
+        ("hStdError", w.HANDLE),
     ]
 
 
 class _ProcessInformation(ctypes.Structure):
     _fields_ = [
-        ("hProcess", HANDLE),
-        ("hThread", HANDLE),
-        ("dwProcessId", DWORD),
-        ("dwThreadId", DWORD),
+        ("hProcess", w.HANDLE),
+        ("hThread", w.HANDLE),
+        ("dwProcessId", w.DWORD),
+        ("dwThreadId", w.DWORD),
     ]
 
 
-class _JobBasicLimits(ctypes.Structure):
-    _fields_ = [
-        ("PerProcessUserTimeLimit", ctypes.c_int64),
-        ("PerJobUserTimeLimit", ctypes.c_int64),
-        ("LimitFlags", DWORD),
-        ("MinimumWorkingSetSize", ctypes.c_size_t),
-        ("MaximumWorkingSetSize", ctypes.c_size_t),
-        ("ActiveProcessLimit", DWORD),
-        ("Affinity", ctypes.c_size_t),
-        ("PriorityClass", DWORD),
-        ("SchedulingClass", DWORD),
-    ]
-
-
-class _IoCounters(ctypes.Structure):
-    _fields_ = [
-        ("ReadOperationCount", ctypes.c_uint64),
-        ("WriteOperationCount", ctypes.c_uint64),
-        ("OtherOperationCount", ctypes.c_uint64),
-        ("ReadTransferCount", ctypes.c_uint64),
-        ("WriteTransferCount", ctypes.c_uint64),
-        ("OtherTransferCount", ctypes.c_uint64),
-    ]
-
-
-class _JobExtendedLimits(ctypes.Structure):
-    _fields_ = [
-        ("BasicLimitInformation", _JobBasicLimits),
-        ("IoInfo", _IoCounters),
-        ("ProcessMemoryLimit", ctypes.c_size_t),
-        ("JobMemoryLimit", ctypes.c_size_t),
-        ("PeakProcessMemoryUsed", ctypes.c_size_t),
-        ("PeakJobMemoryUsed", ctypes.c_size_t),
-    ]
-
-
-_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 _advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
-_shell32 = ctypes.WinDLL("shell32", use_last_error=True)
-
-_kernel32.GetCurrentProcess.argtypes = []
-_kernel32.GetCurrentProcess.restype = HANDLE
-_kernel32.CloseHandle.argtypes = [HANDLE]
-_kernel32.CloseHandle.restype = BOOL
-_kernel32.LocalFree.argtypes = [ctypes.c_void_p]
-_kernel32.LocalFree.restype = ctypes.c_void_p
-_kernel32.WaitForSingleObject.argtypes = [HANDLE, DWORD]
-_kernel32.WaitForSingleObject.restype = DWORD
-_kernel32.GetExitCodeProcess.argtypes = [HANDLE, ctypes.POINTER(DWORD)]
-_kernel32.GetExitCodeProcess.restype = BOOL
-_kernel32.TerminateProcess.argtypes = [HANDLE, w.UINT]
-_kernel32.TerminateProcess.restype = BOOL
-_kernel32.ResumeThread.argtypes = [HANDLE]
-_kernel32.ResumeThread.restype = DWORD
-_kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, w.LPCWSTR]
-_kernel32.CreateJobObjectW.restype = HANDLE
-_kernel32.SetInformationJobObject.argtypes = [HANDLE, ctypes.c_int, ctypes.c_void_p, DWORD]
-_kernel32.SetInformationJobObject.restype = BOOL
-_kernel32.AssignProcessToJobObject.argtypes = [HANDLE, HANDLE]
-_kernel32.AssignProcessToJobObject.restype = BOOL
-_kernel32.TerminateJobObject.argtypes = [HANDLE, w.UINT]
-_kernel32.TerminateJobObject.restype = BOOL
-
-_advapi32.OpenProcessToken.argtypes = [HANDLE, DWORD, ctypes.POINTER(HANDLE)]
-_advapi32.OpenProcessToken.restype = BOOL
-_advapi32.GetTokenInformation.argtypes = [
-    HANDLE,
-    ctypes.c_int,
-    ctypes.c_void_p,
-    DWORD,
-    ctypes.POINTER(DWORD),
-]
-_advapi32.GetTokenInformation.restype = BOOL
-_advapi32.ConvertSidToStringSidW.argtypes = [PSID, ctypes.POINTER(w.LPWSTR)]
-_advapi32.ConvertSidToStringSidW.restype = BOOL
 _advapi32.CreateProcessWithLogonW.argtypes = [
     w.LPCWSTR,
     w.LPCWSTR,
     w.LPCWSTR,
-    DWORD,
+    w.DWORD,
     w.LPCWSTR,
     w.LPWSTR,
-    DWORD,
+    w.DWORD,
     ctypes.c_void_p,
     w.LPCWSTR,
     ctypes.POINTER(_StartupInfoW),
     ctypes.POINTER(_ProcessInformation),
 ]
-_advapi32.CreateProcessWithLogonW.restype = BOOL
-
-_shell32.IsUserAnAdmin.argtypes = []
-_shell32.IsUserAnAdmin.restype = BOOL
-
-
-def _token_info(token: HANDLE, info_class: int) -> ctypes.Array[ctypes.c_char]:
-    size = DWORD()
-    _advapi32.GetTokenInformation(token, info_class, None, 0, ctypes.byref(size))
-    if not size.value:
-        raise ctypes.WinError(ctypes.get_last_error())
-    buf = ctypes.create_string_buffer(size.value)
-    if not _advapi32.GetTokenInformation(token, info_class, buf, len(buf), ctypes.byref(size)):
-        raise ctypes.WinError(ctypes.get_last_error())
-    return buf
-
-
-def _sid_to_str(sid_ptr: PSID) -> str:
-    out = w.LPWSTR()
-    if not _advapi32.ConvertSidToStringSidW(sid_ptr, ctypes.byref(out)):
-        raise ctypes.WinError(ctypes.get_last_error())
-    try:
-        return out.value
-    finally:
-        _kernel32.LocalFree(out)
+_advapi32.CreateProcessWithLogonW.restype = w.BOOL
 
 
 def inspect_current_token() -> dict[str, object]:
-    """Return elevation status and Administrators group membership for the current process."""
-    token = HANDLE()
-    if not _advapi32.OpenProcessToken(_kernel32.GetCurrentProcess(), TOKEN_QUERY, ctypes.byref(token)):
-        raise ctypes.WinError(ctypes.get_last_error())
+    """Include deny-only Administrators membership when checking a split token."""
+    token = win32security.OpenProcessToken(win32api.GetCurrentProcess(), win32con.TOKEN_QUERY)
     try:
-        elev = DWORD.from_buffer(_token_info(token, TOKEN_ELEVATION_CLASS)).value
-        elev_type = DWORD.from_buffer(_token_info(token, TOKEN_ELEVATION_TYPE_CLASS)).value
-        groups_buf = _token_info(token, TOKEN_GROUPS_CLASS)
-        count = DWORD.from_buffer(groups_buf).value
-        if count > 0:
-            entries = (_SidAndAttributes * count).from_buffer(groups_buf, _TokenGroups.Groups.offset)
-            group_sids = [_sid_to_str(entries[i].Sid) for i in range(count)]
-        else:
-            group_sids = []
+        groups = win32security.GetTokenInformation(token, win32security.TokenGroups)
+        admins = win32security.ConvertStringSidToSid(ADMINISTRATORS_SID)
         return {
             "username": os.environ.get("USERNAME"),
-            "is_user_an_admin": bool(_shell32.IsUserAnAdmin()),
-            "token_elevation": int(elev),
-            "token_elevation_type": int(elev_type),
-            "has_administrators_sid": ADMINISTRATORS_SID in group_sids,
+            "is_user_an_admin": bool(shell.IsUserAnAdmin()),
+            "token_elevation": int(win32security.GetTokenInformation(token, win32security.TokenElevation)),
+            "token_elevation_type": win32security.GetTokenInformation(token, win32security.TokenElevationType),
+            "has_administrators_sid": any(sid == admins for sid, _ in groups),
         }
     finally:
-        _kernel32.CloseHandle(token)
+        token.Close()
 
 
 def assert_standard_user() -> int:
@@ -229,9 +106,9 @@ def assert_standard_user() -> int:
         failures.append("IsUserAnAdmin() must be False")
     if info["token_elevation"] != 0:
         failures.append(f"TokenElevation must be 0, got {info['token_elevation']}")
-    if info["token_elevation_type"] != TOKEN_ELEVATION_TYPE_DEFAULT:
+    if info["token_elevation_type"] != win32security.TokenElevationTypeDefault:
         failures.append(
-            f"TokenElevationType must be {TOKEN_ELEVATION_TYPE_DEFAULT} (pure Standard User), "
+            f"TokenElevationType must be {win32security.TokenElevationTypeDefault} (pure Standard User), "
             f"got {info['token_elevation_type']}"
         )
     if info["has_administrators_sid"]:
@@ -257,64 +134,37 @@ def launch_as_user(
     startup.cb = ctypes.sizeof(startup)
     proc_info = _ProcessInformation()
 
-    job = _kernel32.CreateJobObjectW(None, None)
-    if not job:
-        raise ctypes.WinError(ctypes.get_last_error())
-    limits = _JobExtendedLimits()
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-    if not _kernel32.SetInformationJobObject(
-        job, JobObjectExtendedLimitInformation, ctypes.byref(limits), ctypes.sizeof(limits)
-    ):
-        err = ctypes.get_last_error()
-        _kernel32.CloseHandle(job)
-        raise ctypes.WinError(err)
+    with ExitStack() as handles:
+        job = win32job.CreateJobObject(None, None)
+        handles.callback(job.Close)
+        info_class = win32job.JobObjectExtendedLimitInformation
+        limits = win32job.QueryInformationJobObject(job, info_class)
+        limits["BasicLimitInformation"]["LimitFlags"] |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        win32job.SetInformationJobObject(job, info_class, limits)
 
-    ok = _advapi32.CreateProcessWithLogonW(
-        username,
-        domain,
-        password,
-        LOGON_WITH_PROFILE,
-        None,
-        cmd_buf,
-        CREATE_NO_WINDOW | CREATE_SUSPENDED,
-        None,  # Let Windows construct the target user's own profile environment block.
-        str(cwd),
-        ctypes.byref(startup),
-        ctypes.byref(proc_info),
-    )
-    if not ok:
-        err = ctypes.get_last_error()
-        _kernel32.CloseHandle(job)
-        raise ctypes.WinError(err)
-
-    try:
-        if not _kernel32.AssignProcessToJobObject(job, proc_info.hProcess):
-            err = ctypes.get_last_error()
-            _kernel32.TerminateProcess(proc_info.hProcess, 1)
-            raise ctypes.WinError(err)
-        if _kernel32.ResumeThread(proc_info.hThread) == 0xFFFFFFFF:
-            err = ctypes.get_last_error()
-            _kernel32.TerminateJobObject(job, 1)
-            raise ctypes.WinError(err)
-
-        wait_ms = max(1, int(timeout_s * 1000))
-        status = _kernel32.WaitForSingleObject(proc_info.hProcess, wait_ms)
-        if status == WAIT_TIMEOUT:
-            _kernel32.TerminateJobObject(job, 124)
-            _kernel32.WaitForSingleObject(proc_info.hProcess, 5000)
-            rc = 124
-        elif status == WAIT_OBJECT_0:
-            code = DWORD()
-            if not _kernel32.GetExitCodeProcess(proc_info.hProcess, ctypes.byref(code)):
-                raise ctypes.WinError(ctypes.get_last_error())
-            rc = int(code.value)
-        else:
+        if not _advapi32.CreateProcessWithLogonW(
+            username, domain, password, LOGON_WITH_PROFILE, None, cmd_buf,
+            subprocess.CREATE_NO_WINDOW | win32con.CREATE_SUSPENDED,
+            None, str(cwd), ctypes.byref(startup), ctypes.byref(proc_info),
+        ):
             raise ctypes.WinError(ctypes.get_last_error())
-    finally:
-        _kernel32.TerminateJobObject(job, 1)
-        _kernel32.CloseHandle(job)
-        _kernel32.CloseHandle(proc_info.hThread)
-        _kernel32.CloseHandle(proc_info.hProcess)
+        process, thread = proc_info.hProcess, proc_info.hThread
+        handles.callback(win32api.CloseHandle, process)
+        handles.callback(win32api.CloseHandle, thread)
+        try:
+            win32job.AssignProcessToJobObject(job, process)
+        except Exception:
+            win32process.TerminateProcess(process, 1)
+            raise
+        win32process.ResumeThread(thread)
+        status = win32event.WaitForSingleObject(process, max(1, int(timeout_s * 1000)))
+        if status == win32event.WAIT_TIMEOUT:
+            win32job.TerminateJobObject(job, 124)
+            win32event.WaitForSingleObject(process, 5000)
+            rc = 124
+        else:
+            rc = win32process.GetExitCodeProcess(process)
+        win32job.TerminateJobObject(job, 1)
 
     if log_file is not None and log_file.exists():
         sys.stdout.write(log_file.read_text(encoding="utf-8", errors="replace"))

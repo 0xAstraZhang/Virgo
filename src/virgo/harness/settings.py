@@ -5,7 +5,6 @@ from __future__ import annotations
 import copy
 import json
 import os
-import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -14,7 +13,7 @@ from ..execution import default_execution_mode
 from ..execution_policy import DEFAULT_MODES, normalize_approval_policy
 from ..file_access import same_directory
 from ..i18n import DEFAULT_LANGUAGE
-from ..paths import Paths, read_settings, startup_language
+from ..paths import Paths, atomic_text_writer, read_settings, startup_language
 
 PLUGIN_IDS = (
     "diagnostic_get", "skills", "ask_user", "subagent", "background", "web",
@@ -355,14 +354,9 @@ class Settings:
                 candidate.setdefault("providers", {}).setdefault(provider, {}).update(inherited)
         _validate(candidate)
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        fd, name = tempfile.mkstemp(prefix=".settings-", suffix=".tmp", dir=path.parent)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(data, handle, ensure_ascii=False, indent=2)
-                handle.write("\n")
-            os.replace(name, path)
-        finally:
-            Path(name).unlink(missing_ok=True)
+        with atomic_text_writer(path, prefix=".settings-") as handle:
+            json.dump(data, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
         self.data = candidate
         self.migration_warnings = list(dict.fromkeys([*self.migration_warnings, *notices]))
 

@@ -17,13 +17,18 @@ modes. This CI helper exists solely to:
 from __future__ import annotations
 
 import argparse
-import ctypes
 import os
 import struct
 import sys
 import tempfile
-from ctypes import wintypes as w
+from contextlib import contextmanager
+from ctypes import c_int32
 from pathlib import Path
+from unittest.mock import patch
+
+if sys.platform == "win32":
+    import win32file
+    import win32security
 
 DEVICE_PATH = r"\\?\GLOBALROOT\Device\Null"
 READ_CONTROL = 0x00020000
@@ -39,78 +44,20 @@ NULL_REQUIRED_MASK = 0x0012019F  # FILE_GENERIC_READ | FILE_GENERIC_WRITE
 TARGET_SIDS = ("S-1-15-2-1", "S-1-15-2-2")
 
 
-def _init_win32():
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
-
-    handle_t = ctypes.c_void_p
-    psid_t = ctypes.c_void_p
-    pacl_t = ctypes.c_void_p
-    psd_t = ctypes.c_void_p
-    dword_t = ctypes.c_uint32
-    word_t = ctypes.c_uint16
-    bool_t = ctypes.c_int32
-
-    def api(dll, name, argtypes, restype=bool_t):
-        fn = getattr(dll, name)
-        fn.argtypes = argtypes
-        fn.restype = restype
-        return fn
-
-    return {
-        "HANDLE": handle_t,
-        "PSID": psid_t,
-        "PACL": pacl_t,
-        "DWORD": dword_t,
-        "WORD": word_t,
-        "BOOL": bool_t,
-        "INVALID_HANDLE": ctypes.c_void_p(-1).value,
-        "CreateFileW": api(
-            kernel32,
-            "CreateFileW",
-            [w.LPCWSTR, dword_t, dword_t, ctypes.c_void_p, dword_t, dword_t, handle_t],
-            handle_t,
-        ),
-        "CloseHandle": api(kernel32, "CloseHandle", [handle_t]),
-        "LocalFree": api(kernel32, "LocalFree", [ctypes.c_void_p], ctypes.c_void_p),
-        "ConvertStringSidToSidW": api(advapi32, "ConvertStringSidToSidW", [w.LPCWSTR, ctypes.POINTER(psid_t)]),
-        "IsValidSid": api(advapi32, "IsValidSid", [psid_t]),
-        "GetLengthSid": api(advapi32, "GetLengthSid", [psid_t], dword_t),
-        "GetKernelObjectSecurity": api(
-            advapi32,
-            "GetKernelObjectSecurity",
-            [handle_t, dword_t, psd_t, dword_t, ctypes.POINTER(dword_t)],
-        ),
-        "SetKernelObjectSecurity": api(advapi32, "SetKernelObjectSecurity", [handle_t, dword_t, psd_t]),
-        "GetSecurityDescriptorDacl": api(
-            advapi32,
-            "GetSecurityDescriptorDacl",
-            [psd_t, ctypes.POINTER(bool_t), ctypes.POINTER(pacl_t), ctypes.POINTER(bool_t)],
-        ),
-        "GetSecurityDescriptorControl": api(
-            advapi32,
-            "GetSecurityDescriptorControl",
-            [psd_t, ctypes.POINTER(word_t), ctypes.POINTER(dword_t)],
-        ),
-        "InitializeSecurityDescriptor": api(advapi32, "InitializeSecurityDescriptor", [psd_t, dword_t]),
-        "SetSecurityDescriptorDacl": api(advapi32, "SetSecurityDescriptorDacl", [psd_t, bool_t, pacl_t, bool_t]),
-        "SetSecurityDescriptorControl": api(advapi32, "SetSecurityDescriptorControl", [psd_t, word_t, word_t]),
-    }
+# Self-relative SECURITY_DESCRIPTOR offsets are relative to the beginning of the buffer.
+# Keep ACEs as bytes: PyACL.AddAccessAllowedAce reorders unrelated entries and
+# PyACL.GetAce cannot represent every callback and object ACE we must preserve.
+_SD_HEADER = struct.Struct("<BBHLLLL")
+_ACL_HEADER = struct.Struct("<BBHHH")
 
 
-def _sid_bytes(win, sid_str: str) -> bytes:
-    ptr = win["PSID"]()
-    if not win["ConvertStringSidToSidW"](sid_str, ctypes.byref(ptr)):
-        raise ctypes.WinError(ctypes.get_last_error())
+@contextmanager
+def _open_null(access):
+    handle = win32file.CreateFile(DEVICE_PATH, access, 0x7, None, win32file.OPEN_EXISTING, 0, None)
     try:
-        if not win["IsValidSid"](ptr):
-            raise ValueError(f"Invalid SID: {sid_str}")
-        length = win["GetLengthSid"](ptr)
-        if not length:
-            raise ctypes.WinError(ctypes.get_last_error())
-        return ctypes.string_at(ptr, length)
+        yield handle
     finally:
-        win["LocalFree"](ptr)
+        handle.Close()
 
 
 def _ace_sid(ace: bytes) -> bytes | None:
@@ -130,29 +77,13 @@ def _ace_sid(ace: bytes) -> bytes | None:
     return ace[offset:end] if end <= len(ace) else None
 
 
-def _read_null_dacl(win, handle):
-    needed = win["DWORD"]()
-    win["GetKernelObjectSecurity"](handle, DACL_SECURITY_INFORMATION, None, 0, ctypes.byref(needed))
-    if not needed.value:
-        raise ctypes.WinError(ctypes.get_last_error())
-    buf = ctypes.create_string_buffer(needed.value)
-    if not win["GetKernelObjectSecurity"](handle, DACL_SECURITY_INFORMATION, buf, len(buf), ctypes.byref(needed)):
-        raise ctypes.WinError(ctypes.get_last_error())
-    present = win["BOOL"]()
-    defaulted = win["BOOL"]()
-    acl_ptr = win["PACL"]()
-    if not win["GetSecurityDescriptorDacl"](
-        buf, ctypes.byref(present), ctypes.byref(acl_ptr), ctypes.byref(defaulted)
-    ):
-        raise ctypes.WinError(ctypes.get_last_error())
-    control = win["WORD"]()
-    sd_rev = win["DWORD"]()
-    if not win["GetSecurityDescriptorControl"](buf, ctypes.byref(control), ctypes.byref(sd_rev)):
-        raise ctypes.WinError(ctypes.get_last_error())
-    if not present.value or not acl_ptr.value:
-        return None, control.value, bool(defaulted.value), []
-    acl_rev, _, acl_size, ace_count, _ = struct.unpack("<BBHHH", ctypes.string_at(acl_ptr.value, 8))
-    raw = ctypes.string_at(acl_ptr.value, acl_size)
+def _read_null_dacl(handle):
+    raw_sd = bytes(win32security.GetKernelObjectSecurity(handle, DACL_SECURITY_INFORMATION))
+    _, _, control, _, _, _, offset = _SD_HEADER.unpack_from(raw_sd)
+    if not offset:
+        return None, control, []
+    revision, _, size, ace_count, _ = _ACL_HEADER.unpack_from(raw_sd, offset)
+    raw = raw_sd[offset:offset + size]
     aces: list[bytes] = []
     pos = 8
     for _ in range(ace_count):
@@ -163,10 +94,10 @@ def _read_null_dacl(win, handle):
             raise OSError("Malformed ACE on \\Device\\Null")
         aces.append(raw[pos : pos + size])
         pos += size
-    return acl_rev, control.value, bool(defaulted.value), aces
+    return revision, control, aces
 
 
-def _has_aap_access(win, aces: list[bytes], sid_raw: bytes) -> bool:
+def _has_aap_access(aces: list[bytes], sid_raw: bytes) -> bool:
     for ace in aces:
         if ace[0] == ACCESS_ALLOWED_ACE_TYPE and not (ace[1] & 0x08) and _ace_sid(ace) == sid_raw:
             mask = struct.unpack_from("<I", ace, 4)[0]
@@ -176,32 +107,20 @@ def _has_aap_access(win, aces: list[bytes], sid_raw: bytes) -> bool:
 
 
 def check_null_device() -> bool:
-    win = _init_win32()
-    handle = win["CreateFileW"](DEVICE_PATH, READ_CONTROL, 0x7, None, 3, 0, None)
-    if not handle or handle == win["INVALID_HANDLE"]:
-        raise ctypes.WinError(ctypes.get_last_error())
-    try:
-        acl_rev, _, _, aces = _read_null_dacl(win, handle)
-        if acl_rev is None:
-            return True
-        aap = _sid_bytes(win, "S-1-15-2-1")
-        return _has_aap_access(win, aces, aap)
-    finally:
-        win["CloseHandle"](handle)
+    with _open_null(READ_CONTROL) as handle:
+        revision, _, aces = _read_null_dacl(handle)
+        sid = bytes(win32security.ConvertStringSidToSid(TARGET_SIDS[0]))
+        return revision is None or _has_aap_access(aces, sid)
 
 
 def prepare_null_device() -> None:
-    win = _init_win32()
-    handle = win["CreateFileW"](DEVICE_PATH, READ_CONTROL | WRITE_DAC, 0x7, None, 3, 0, None)
-    if not handle or handle == win["INVALID_HANDLE"]:
-        raise ctypes.WinError(ctypes.get_last_error())
-    try:
-        acl_rev, control, defaulted, aces = _read_null_dacl(win, handle)
+    with _open_null(READ_CONTROL | WRITE_DAC) as handle:
+        acl_rev, control, aces = _read_null_dacl(handle)
         if acl_rev is None:
             print(r"\Device\Null has a NULL DACL; no change needed.")
             return
-        target_bytes = [_sid_bytes(win, sid) for sid in TARGET_SIDS]
-        if all(_has_aap_access(win, aces, raw) for raw in target_bytes):
+        target_bytes = [bytes(win32security.ConvertStringSidToSid(sid)) for sid in TARGET_SIDS]
+        if all(_has_aap_access(aces, raw) for raw in target_bytes):
             print(r"\Device\Null already grants S-1-15-2-1 and S-1-15-2-2 (Win11 Feature 60692039 parity).")
             return
         target_set = set(target_bytes)
@@ -212,32 +131,26 @@ def prepare_null_device() -> None:
         ]
         new_aces = retained + added
         total_len = 8 + sum(len(ace) for ace in new_aces)
-        acl_buf = ctypes.create_string_buffer(
-            struct.pack("<BBHHH", acl_rev, 0, total_len, len(new_aces), 0) + b"".join(new_aces)
-        )
-        sd_buf = ctypes.create_string_buffer(64)
-        if not win["InitializeSecurityDescriptor"](sd_buf, 1):
-            raise ctypes.WinError(ctypes.get_last_error())
-        if not win["SetSecurityDescriptorDacl"](sd_buf, True, acl_buf, defaulted):
-            raise ctypes.WinError(ctypes.get_last_error())
-        if not win["SetSecurityDescriptorControl"](sd_buf, 0x1500, control & 0x1500):
-            raise ctypes.WinError(ctypes.get_last_error())
+        acl = _ACL_HEADER.pack(acl_rev, 0, total_len, len(new_aces), 0) + b"".join(new_aces)
+        # Set only the DACL. Preserve defaulted, auto-inheritance, and protection flags.
+        sd_control = 0x8004 | (control & 0x1508)  # SE_SELF_RELATIVE | SE_DACL_PRESENT
+        header = _SD_HEADER.pack(1, 0, sd_control, 0, 0, 0, _SD_HEADER.size)
+        descriptor = win32security.SECURITY_DESCRIPTOR(header + acl)
         protection = (
             PROTECTED_DACL_SECURITY_INFORMATION
             if (control & SE_DACL_PROTECTED)
             else UNPROTECTED_DACL_SECURITY_INFORMATION
         )
-        if not win["SetKernelObjectSecurity"](handle, DACL_SECURITY_INFORMATION | protection, sd_buf):
-            raise ctypes.WinError(ctypes.get_last_error())
-        _, _, _, verified = _read_null_dacl(win, handle)
-        if not all(_has_aap_access(win, verified, raw) for raw in target_bytes):
+        # pywin32 accepts a signed Win32 LONG for the security-information bitmask.
+        info = c_int32(DACL_SECURITY_INFORMATION | protection).value
+        win32security.SetKernelObjectSecurity(handle, info, descriptor)
+        _, _, verified = _read_null_dacl(handle)
+        if not all(_has_aap_access(verified, raw) for raw in target_bytes):
             raise RuntimeError(r"Failed to verify S-1-15-2-1 / S-1-15-2-2 ACEs on \Device\Null")
         print(
             r"Prepared \Device\Null with Microsoft null.sys 10.0.26100.9818 ACEs "
             "(S-1-15-2-1 and S-1-15-2-2, mask 0x001201BF)."
         )
-    finally:
-        win["CloseHandle"](handle)
 
 
 def verify_unsupported_fallback() -> None:
@@ -270,42 +183,20 @@ def verify_unsupported_fallback() -> None:
         workspace = root / "proj"
         home.mkdir()
         workspace.mkdir()
-        previous = os.environ.get("VIRGO_HOME")
-        os.environ["VIRGO_HOME"] = str(home)
-        try:
-            ui = _CaptureUI()
-            session = AgentSession(
-                workspace,
-                home=home,
-                ui=ui,
-                model="faux/test",
-                session=None,
-                extensions=False,
-                refresh_models=False,
-            )
-            try:
-                assert session.services["execution"].selected_mode_id == "no-limit"
-                notice = "\n".join(ui.lines)
-                assert "WSL2" in notice, notice
-                assert "No-Limit" in notice, notice
-                assert "Update Windows" in notice, notice
-            finally:
-                session.shutdown()
-
-            ui2 = _CaptureUI()
-            second = AgentSession(
-                workspace,
-                home=home,
-                ui=ui2,
-                model="faux/test",
-                session=None,
-                extensions=False,
-                refresh_models=False,
-            )
-            try:
-                assert not any("WSL2" in line for line in ui2.lines), ui2.lines
-            finally:
-                second.shutdown()
+        with patch.dict(os.environ, VIRGO_HOME=str(home)):
+            for first_start in (True, False):
+                ui = _CaptureUI()
+                session = AgentSession(workspace, home=home, ui=ui, model="faux/test", session=None,
+                                       extensions=False, refresh_models=False)
+                try:
+                    if first_start:
+                        assert session.services["execution"].selected_mode_id == "no-limit"
+                        notice = "\n".join(ui.lines)
+                        assert all(word in notice for word in ("WSL2", "No-Limit", "Update Windows")), notice
+                    else:
+                        assert not any("WSL2" in line for line in ui.lines), ui.lines
+                finally:
+                    session.shutdown()
 
             try:
                 precheck_windows_sandbox()
@@ -315,11 +206,6 @@ def verify_unsupported_fallback() -> None:
                 assert "WSL2" in text and "No-Limit" in text and "Update Windows" in text, text
             else:
                 raise AssertionError("Expected precheck_windows_sandbox() to fail closed on stock Windows Server")
-        finally:
-            if previous is None:
-                os.environ.pop("VIRGO_HOME", None)
-            else:
-                os.environ["VIRGO_HOME"] = previous
     print("Verified real unsupported-Windows fallback (default no-limit, 3-option notice, and fail-closed precheck).")
 
 

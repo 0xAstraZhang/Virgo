@@ -14,17 +14,12 @@ from __future__ import annotations
 from ..agent.types import AgentTool, ToolContext, ToolResult
 from ..harness.extensions import ExtensionAPI
 from ..harness.ui import TIMED_OUT
+from ..i18n.locales.en.tools import MESSAGES
 
 LETTERS = "ABCD"
 MAX_OPTIONS = 3
 DEFAULT_UNATTENDED_TIMEOUT = 300.0
-
-DESCRIPTION = (
-    "Ask one question and wait for the user. Offer up to 3 options (the first is shown as recommended), "
-    "or omit options for free text. A custom-answer choice is always available. "
-    "Answers are saved in the conversation; do not request secrets. "
-    "Timeout, dismissal and non-interactive sessions return answered=false without an answer."
-)
+DESCRIPTION = MESSAGES["tools.ask_user.description"]
 
 
 def _timeout(api: ExtensionAPI) -> float:
@@ -134,42 +129,29 @@ def setup(api: ExtensionAPI) -> None:
         )
 
     api.register_tool(
-        AgentTool(execution_scope="broker",
-            name="ask_user",
-            label="Ask user",
-            description=DESCRIPTION,
-            parameters={
-                "type": "object",
-                "properties": {
-                    "question": {
-                        "type": "string",
-                        "minLength": 1,
-                        "description": "The complete question, understandable on its own",
-                    },
-                    "options": {
-                        "type": "array",
-                        "maxItems": MAX_OPTIONS,
-                        "description": "Optional choices, recommended first. A free-text choice is added automatically.",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "label": {
-                                    "type": "string",
-                                    "minLength": 1,
-                                    "description": "Short choice text",
-                                },
-                                "description": {"type": "string", "description": "What choosing it means"},
-                            },
-                            "required": ["label"],
+        AgentTool.builtin(
+            "ask_user", execute,
+            {
+                "question": {"type": "string", "minLength": 1},
+                "options": {
+                    "type": "array",
+                    "maxItems": MAX_OPTIONS,
+                    "description": None,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "label": {"type": "string", "minLength": 1},
+                            "description": {"type": "string"},
                         },
+                        "required": ["label"],
                     },
                 },
-                "required": ["question"],
             },
-            execute=execute,
+            required=["question"],
+            description=DESCRIPTION,
+            execution_scope="broker",
             side_effect="read",
             sequential=True,
-            i18n_key="tools.ask_user",
         ),
         roles=("main",),
     )

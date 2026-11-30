@@ -2,7 +2,7 @@ from pathlib import Path
 
 from virgo.ai.providers import faux
 
-from tests.support.harness import tool_results
+from tests.support.harness import run_turn, tool_reply, tool_results
 
 
 def test_present_verified_path_and_refuse_typo_or_directory(broker_session, project):
@@ -23,8 +23,7 @@ def test_present_verified_path_and_refuse_typo_or_directory(broker_session, proj
 def test_present_file_obeys_protected_reads(broker_session):
     session = broker_session()
     target = session.paths.user / "auth.json"
-    faux.push("test", faux.reply(tools=[("present_file", {"path": str(target)})]), faux.reply("Done"))
-    session.prompt("Present this file.")
+    run_turn(session, "Present this file.", tool_reply("present_file", {"path": str(target)}), "Done")
     result, = tool_results(session)
     assert result.is_error
     assert result.details["boundary"]["dimension"] == "protected_path"

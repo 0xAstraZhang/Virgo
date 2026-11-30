@@ -5,13 +5,13 @@ from __future__ import annotations
 import copy
 import json
 import os
-import tempfile
 import threading
 import time
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
+from ..paths import atomic_text_writer
 from .types import Model
 
 try:
@@ -52,16 +52,11 @@ class AuthStore:
                         fcntl.flock(handle, fcntl.LOCK_UN)
 
     def _write(self, data: dict) -> None:
-        fd, name = tempfile.mkstemp(prefix=".auth-", suffix=".tmp", dir=self.path.parent)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(data, handle, ensure_ascii=False, indent=2)
-                handle.write("\n")
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(name, self.path)
-        finally:
-            Path(name).unlink(missing_ok=True)
+        with atomic_text_writer(self.path, prefix=".auth-") as handle:
+            json.dump(data, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
 
     def set(self, provider: str, credential: dict) -> None:
         with self.locked():

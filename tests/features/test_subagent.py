@@ -7,7 +7,7 @@ import pytest
 from virgo.ai.providers import faux
 from virgo.ai.types import ToolResultMessage
 
-from tests.support.harness import tool_results
+from tests.support.harness import run_turn, tool_reply, tool_results
 
 
 def test_subagent_fresh_context_and_no_recursion(make_session):
@@ -233,12 +233,11 @@ def test_subagent_rejects_unknown_and_busy_agent_id(make_session):
     release = threading.Event()
 
     session = make_session()
-    faux.push(
-        "test",
-        faux.reply(tools=[("agent", {"description": "bad", "prompt": "hi", "agent_id": "subagent-99"})]),
-        faux.reply("main handled unknown"),
+    run_turn(
+        session, "bad reuse",
+        tool_reply("agent", {"description": "bad", "prompt": "hi", "agent_id": "subagent-99"}),
+        "main handled unknown",
     )
-    session.prompt("bad reuse")
     unknown_result = tool_results(session)[-1]
     assert unknown_result.is_error
     assert "subagent-99" in unknown_result.text()
@@ -281,13 +280,12 @@ def test_subagent_traces_removed_when_session_trashed(make_session):
     session = make_session(persist=True)
     session_path = session.store.path
     trace_dir = session.subagent_store_for().directory
-    faux.push(
-        "test",
-        faux.reply(tools=[("agent", {"description": "inspect", "prompt": "Check files"})]),
-        faux.reply("child done"),
-        faux.reply("main done"),
+    run_turn(
+        session, "go",
+        tool_reply("agent", {"description": "inspect", "prompt": "Check files"}),
+        "child done",
+        "main done",
     )
-    session.prompt("go")
     assert trace_dir.is_dir()
     session.trash_session(session_path)
     assert not trace_dir.exists()

@@ -53,6 +53,8 @@ def ask_results(s) -> list[ToolResultMessage]:
 def test_options_put_the_recommendation_first_and_add_a_custom_choice(make_session):
     ui = AskingUI(picks=[1])
     s = make_session(faux.reply(tools=[("ask_user", ASK)]), faux.reply("ok"), ui=ui)
+    option_schema = s.tool("ask_user").parameters["properties"]["options"]["items"]
+    assert option_schema["properties"]["description"]["type"] == "string"
     s.prompt("set up storage")
     (kind, question, options, timeout), = ui.asks
     assert kind == "select" and question == ASK["question"] and timeout is None

@@ -12,7 +12,6 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlsplit
@@ -30,8 +29,8 @@ from virgo.output_store import OutputPipe
 from virgo.tools.output import MAX_BYTES, MAX_LINES
 
 from tests.support import SUPPORT
-from tests.support.harness import RecordingUI, calls, tool_results, wait_until
-from tests.support.http import LoopbackHTTPServer, bypass_proxies
+from tests.support.harness import RecordingUI, calls, run_turn, tool_reply, tool_results, wait_until
+from tests.support.http import FixtureHandler, LoopbackHTTPServer, bypass_proxies
 from tests.support.terminal import PtyClient
 
 SERVER = SUPPORT / "mcp_echo_server.py"
@@ -89,8 +88,7 @@ def test_mcp_bounds_mixed_error_result_before_session_hook(report_session):
                isError=True)
     observed = []
     session.bus.on("tool_result", lambda res, *_: observed.append(list(res.content)))
-    faux.script("test", faux.reply(tools=[(REPORT, {})]), faux.reply("done"))
-    session.prompt("get the report")
+    run_turn(session, "get the report", tool_reply(REPORT, {}), "done", reset=True)
     [result] = tool_results(session)
     [blocks] = observed
     assert result.is_error and result.details["mcp"] and result.details["server"] == "echo"
@@ -524,8 +522,7 @@ def test_mcp_always_allow_bound_to_server_config_fingerprint(broker_session):
     # Change server env -> config fingerprint changes -> reconnected tool must prompt again (and "n" blocks it).
     configure(cfg_path, args=[str(SERVER)], env={"SERVER_TAG": "v2"})
     session.prompt("/mcp reconnect")
-    faux.push("test", faux.reply(tools=[("mcp__echo__add", {"a": 5, "b": 6})]), faux.reply("done"))
-    session.prompt("Add after config change")
+    run_turn(session, "Add after config change", tool_reply("mcp__echo__add", {"a": 5, "b": 6}), "done")
     latest = tool_results(session)[-1]
     assert latest.is_error
     assert len(ui.questions) == 2
@@ -764,12 +761,10 @@ def test_mcp_peer_binds_without_name_resolution(monkeypatch):
         assert peer.server_port > 0
 
 
-class _MCPHandler(BaseHTTPRequestHandler):
+class _MCPHandler(FixtureHandler):
     protocol_version = "HTTP/1.1"
     server: _MCPPeer
 
-    def log_message(self, *_):
-        pass
 
     def handle(self):
         self.server.connections.add(self.connection)
@@ -832,7 +827,7 @@ class _MCPHandler(BaseHTTPRequestHandler):
             self.wfile.write(b": waiting\n\n")
 
     def do_POST(self):
-        req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        req = self.read_json()
         method = req["method"]
         self.server.requests.append((method, self.path, {k.lower(): v for k, v in self.headers.items()}))
         if "id" not in req:
@@ -1094,8 +1089,7 @@ def test_mcp_url_mutating_approval_tracks_endpoint_and_expanded_headers(mcp_peer
     session = broker_session(ui=ui, extensions=True)
 
     def call():
-        faux.push("test", faux.reply(tools=[("mcp__remote__update", {})]), faux.reply("done"))
-        session.prompt("Update the remote record")
+        run_turn(session, "Update the remote record", tool_reply("mcp__remote__update", {}), "done")
         return tool_results(session)[-1]
 
     assert not call().is_error

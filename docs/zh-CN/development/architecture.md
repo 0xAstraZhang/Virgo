@@ -16,6 +16,8 @@ Virgo 在 `src/virgo/` 下按包层级组织静态可见的导入关系。这些
 | **4. 能力扩展层** | `plugins`、`extensions` | 通过 `setup(api)` 加载的 6 个内置插件（`diagnostic_get`、`skills`、`ask_user`、`subagent`、`background`、`web`）与 2 个内置扩展（`mcp`、`todo`） |
 | **5. 交互呈现层** | `cli`、`__main__` | 命令行入口（`virgo.cli.main:main`）、逐行 REPL、Textual 全屏 TUI（`cli/tui/`）及非交互/JSON 输出界面 |
 
+使用静态说明的内置工具通过 `AgentTool.builtin` 构造。工具所属模块声明参数类型、限制、必填字段和执行行为。英文工具词条提供标签和说明，包括嵌套参数的说明。会话生成发给模型的工具声明时，使用相同的键进行翻译。
+
 ### 依赖边界约束
 
 通过 `tests/test_architecture_matrix.py` 及 `tests/harness/test_permission_modes_e2e.py` 的 AST 校验强制执行。导入提取覆盖 `Import` 和 `ImportFrom`，包括函数局部与 `TYPE_CHECKING` 语句，不解析动态导入、回调或共享状态依赖：

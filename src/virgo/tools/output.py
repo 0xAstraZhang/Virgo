@@ -652,79 +652,23 @@ def make_read_output_tool(resolve_context):
             ))
         return result
 
-    return AgentTool(
-        name="read_output",
-        label="Read output",
+    return AgentTool.builtin(
+        "read_output", execute,
+        {
+            "output_id": {"type": "string"},
+            "offset": {"type": "integer", "minimum": 0},
+            "limit": {"type": "integer", "minimum": 1, "maximum": MAX_BYTES},
+            "tail": {"type": "boolean"},
+            "line_offset": {"type": "integer", "minimum": 1},
+            "line_limit": {"type": "integer", "minimum": 1, "maximum": MAX_LINES},
+            "pattern": {"type": "string", "minLength": 1},
+            "fixed_strings": {"type": "boolean"},
+            "ignore_case": {"type": "boolean"},
+            "context": {"type": "integer", "minimum": 0, "maximum": MAX_OUTPUT_CONTEXT},
+            "max_matches": {"type": "integer", "minimum": 1, "maximum": MAX_OUTPUT_MATCHES},
+        },
+        required=["output_id"],
+        additional_properties=False,
         execution_scope="broker",
         side_effect="read",
-        description=(
-            "Inspect a saved output_id from this session. Byte pages use offset (0-based) and limit. "
-            "A partial byte page starts with its actual range [offset, end_offset), total_bytes and "
-            "next_offset (null at EOF). Line pages use line_offset (1-based) and line_limit. "
-            "tail=true returns the last bytes or lines. pattern searches lines and accepts line_offset and max_matches."
-        ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "output_id": {
-                    "type": "string",
-                    "description": "Opaque output_id from a background job or a saved tool result.",
-                },
-                "offset": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "description": "0-based byte offset to start reading from.",
-                },
-                "limit": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": MAX_BYTES,
-                    "description": "Byte budget for the body (default 50 KiB). A page can complete one UTF-8 character beyond a tiny limit.",
-                },
-                "tail": {
-                    "type": "boolean",
-                    "description": "Read from the end of the output (last limit bytes, or last line_limit lines).",
-                },
-                "line_offset": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "description": "1-based line number to start reading or searching from.",
-                },
-                "line_limit": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": MAX_LINES,
-                    "description": "Maximum number of lines to return.",
-                },
-                "pattern": {
-                    "type": "string",
-                    "minLength": 1,
-                    "description": "Search output lines with a Python regular expression (or literal string with fixed_strings=true).",
-                },
-                "fixed_strings": {
-                    "type": "boolean",
-                    "description": "Treat pattern as a literal string instead of a regular expression.",
-                },
-                "ignore_case": {
-                    "type": "boolean",
-                    "description": "Perform case-insensitive pattern matching.",
-                },
-                "context": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "maximum": MAX_OUTPUT_CONTEXT,
-                    "description": "Lines of context before and after each match.",
-                },
-                "max_matches": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": MAX_OUTPUT_MATCHES,
-                    "description": "Maximum number of matches to return when searching with pattern (default 100).",
-                },
-            },
-            "required": ["output_id"],
-            "additionalProperties": False,
-        },
-        execute=execute,
-        i18n_key="tools.read_output",
     )

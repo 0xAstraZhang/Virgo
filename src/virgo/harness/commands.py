@@ -271,11 +271,12 @@ def register_builtins(session: CommandHost) -> None:
         location = {"session_id": store.id, "transcript_path": str(store.path) if store.path else None}
         return ToolResult.text(json.dumps(location, ensure_ascii=False))
 
-    session.register_tool(AgentTool(
-        name="session_info", label="Current session",
-        description="Return the current session ID and authoritative transcript path from Virgo. For location requests, report this value directly. A null path means the session is in memory.",
-        parameters={"type": "object", "properties": {}, "additionalProperties": False},
-        execute=session_info, side_effect="read", execution_scope="broker", i18n_key="tools.session_info",
+    session.register_tool(AgentTool.builtin(
+        "session_info", session_info,
+        {},
+        additional_properties=False,
+        side_effect="read",
+        execution_scope="broker",
     ), owner="core")
 
     def diagnostics(s, args):

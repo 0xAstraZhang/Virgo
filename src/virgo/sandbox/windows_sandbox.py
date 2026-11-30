@@ -27,7 +27,7 @@ import sys
 import threading
 import uuid
 import weakref
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from contextlib import ExitStack
 from ctypes import wintypes as w
 from datetime import UTC, datetime
@@ -1236,7 +1236,7 @@ class WindowsSandboxSession:
             if self._closed:
                 raise SandboxUnavailable("Windows AppContainer session is already closed")
             acquired: list[tuple[Path, bool]] = []
-            touched: list[tuple[str, Path]] = []
+            touched: dict[str, Path] = {}
             try:
                 for raw_path, writable in command_grants:
                     validated = verify_local_ntfs(raw_path, allow_reparse=True)
@@ -1255,74 +1255,49 @@ class WindowsSandboxSession:
                         refs[0] += 1
                     self._command_grant_paths[key] = validated
                     acquired.append((validated, bool(writable)))
-                    touched.append((key, validated))
+                    touched.setdefault(key, validated)
                 if touched:
                     self._persist_journal()
-                    seen_keys: set[str] = set()
-                    for key, path in touched:
-                        if key in seen_keys:
-                            continue
-                        seen_keys.add(key)
+                    for key, path in touched.items():
                         self._reconcile_path_acl(key, path)
                 self._active_commands += 1
                 return acquired
             except BaseException:
-                rollback_keys: list[tuple[str, Path]] = []
-                for path, writable in reversed(acquired):
-                    key = ntpath.normcase(str(path))
-                    refs = self._command_grant_refs.get(key)
-                    if refs is not None:
-                        if writable:
-                            refs[1] = max(0, refs[1] - 1)
-                        else:
-                            refs[0] = max(0, refs[0] - 1)
-                        if refs[0] == 0 and refs[1] == 0:
-                            self._command_grant_refs.pop(key, None)
-                            self._command_grant_paths.pop(key, None)
-                    rollback_keys.append((key, path))
-                seen_rb: set[str] = set()
-                for key, path in rollback_keys:
-                    if key in seen_rb:
-                        continue
-                    seen_rb.add(key)
-                    try:
-                        self._reconcile_path_acl(key, path)
-                    except OSError:
-                        pass
+                self._drop_command_grants(reversed(acquired))
                 try:
                     self._persist_journal()
                 except OSError:
                     pass
                 raise
 
+    def _drop_command_grants(self, grants: Iterable[tuple[Path, bool]]) -> list[str]:
+        """Drop every reference before reconciling each distinct path, under the session lock."""
+        paths: dict[str, Path] = {}
+        for path, writable in grants:
+            key = ntpath.normcase(str(path))
+            paths.setdefault(key, path)
+            refs = self._command_grant_refs.get(key)
+            if refs is not None:
+                index = 1 if writable else 0
+                refs[index] = max(0, refs[index] - 1)
+                if not any(refs):
+                    self._command_grant_refs.pop(key)
+                    self._command_grant_paths.pop(key, None)
+
+        errors = []
+        for key, path in paths.items():
+            try:
+                self._reconcile_path_acl(key, path)
+            except OSError as exc:
+                errors.append(f"{path}: {exc}")
+        return errors
+
     def release_command(self, command_grants: Sequence[tuple[Path, bool]]) -> None:
         """Reconcile/revoke refcounted one-shot command grants and decrement count."""
-        errors: list[str] = []
         with self._lock:
             self._active_commands = max(0, self._active_commands - 1)
-            reconcile_targets: list[tuple[str, Path]] = []
-            for path, writable in command_grants:
-                key = ntpath.normcase(str(path))
-                refs = self._command_grant_refs.get(key)
-                if refs is not None:
-                    if writable:
-                        refs[1] = max(0, refs[1] - 1)
-                    else:
-                        refs[0] = max(0, refs[0] - 1)
-                    if refs[0] == 0 and refs[1] == 0:
-                        self._command_grant_refs.pop(key, None)
-                        self._command_grant_paths.pop(key, None)
-                reconcile_targets.append((key, path))
-            seen: set[str] = set()
-            for key, path in reconcile_targets:
-                if key in seen:
-                    continue
-                seen.add(key)
-                try:
-                    self._reconcile_path_acl(key, path)
-                except OSError as exc:
-                    errors.append(f"{path}: {exc}")
-            if reconcile_targets and not self._closed:
+            errors = self._drop_command_grants(command_grants)
+            if command_grants and not self._closed:
                 try:
                     self._persist_journal()
                 except OSError as exc:
@@ -1600,11 +1575,17 @@ class WindowsSessionPool:
 
     def close_idle(self) -> None:
         """Close idle sessions and unmap workspace drives that have no remaining active sessions."""
+        self._close_sessions(idle_only=True)
+
+    def close(self) -> None:
+        self._close_sessions(idle_only=False)
+
+    def _close_sessions(self, *, idle_only: bool) -> None:
         with self._lock:
             errors: list[str] = []
             for key, session in list(self._sessions.items()):
                 with session._lock:
-                    if session._active_commands > 0:
+                    if idle_only and session._active_commands > 0:
                         continue
                     try:
                         session.close(unmap_drive=False)
@@ -1623,40 +1604,12 @@ class WindowsSessionPool:
                     errors.append(f"unmap drive {drive}: {exc}")
                 else:
                     self._workspace_drives.pop(ws_key, None)
-            if errors:
-                raise SandboxProcessError(
-                    "Windows sandbox idle teardown encountered errors: " + "; ".join(errors[:5])
-                )
-
-    def close(self) -> None:
-        with self._lock:
-            if self._closed and not self._sessions and not self._workspace_drives:
-                return
-            errors: list[str] = []
-            for key, session in list(self._sessions.items()):
-                try:
-                    session.close(unmap_drive=False)
-                except Exception as exc:
-                    errors.append(str(exc))
-                if session._closed:
-                    self._sessions.pop(key, None)
-
-            active_workspaces = {key[0] for key in self._sessions}
-            for ws_key, (drive, target) in list(self._workspace_drives.items()):
-                if ws_key in active_workspaces:
-                    continue
-                try:
-                    _remove_dos_drive(drive, target)
-                except OSError as exc:
-                    errors.append(f"unmap drive {drive}: {exc}")
-                else:
-                    self._workspace_drives.pop(ws_key, None)
-            if not self._sessions and not self._workspace_drives:
+            if not idle_only and not self._sessions and not self._workspace_drives:
                 self._closed = True
             if errors:
-                raise SandboxProcessError(
-                    "Windows sandbox pool teardown encountered errors: " + "; ".join(errors[:5])
-                )
+                scope = "idle" if idle_only else "pool"
+                raise SandboxProcessError(f"Windows sandbox {scope} teardown encountered errors: " + "; ".join(errors[:5]))
+
 
 
 _LIVE_POOLS: weakref.WeakSet[WindowsSessionPool] = weakref.WeakSet()

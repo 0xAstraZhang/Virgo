@@ -8,7 +8,7 @@ from virgo.execution import ExecutionFailed, ExecutionUnavailable
 from virgo.harness.high_risk import detect_high_risk_command
 from virgo.harness.settings import Paths, Settings
 
-from tests.support.harness import RecordingUI, configure_settings, tool_results
+from tests.support.harness import RecordingUI, configure_settings, run_turn, tool_results
 from tests.support.sandbox import python_command
 from tests.support.shell import selected
 
@@ -160,8 +160,7 @@ def test_high_risk_detector_allows_normal_commands(tmp_path, command):
 def run_commands(session, prompt, *commands):
     shell = selected(session).tool_name
     turns = (faux.reply(tools=[(shell, {"command": command})]) for command in commands)
-    faux.script("test", *turns, faux.reply("done"))
-    session.prompt(prompt)
+    run_turn(session, prompt, *turns, "done", reset=True)
     return tool_results(session)
 
 

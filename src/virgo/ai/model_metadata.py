@@ -5,10 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import os
-import tempfile
 from pathlib import Path
 
+from ..paths import atomic_text_writer
 from .catalog import CatalogModel
 from .models import base_url
 from .types import Model
@@ -65,12 +64,6 @@ def read_catalog(path: Path) -> list[CatalogModel]:
 def write_metadata(path: Path, models: list[CatalogModel]) -> None:
     """Replace a single connection snapshot atomically, including successful empty lists."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, name = tempfile.mkstemp(prefix=".metadata-", suffix=".tmp", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump({"version": 1, "models": {item.id: clean_metadata(item.metadata) for item in models},
-                       "released_at": {item.id: item.released_at for item in models}}, stream)
-        os.replace(name, path)
-    finally:
-        if os.path.exists(name):
-            os.unlink(name)
+    with atomic_text_writer(path, prefix=".metadata-") as stream:
+        json.dump({"version": 1, "models": {item.id: clean_metadata(item.metadata) for item in models},
+                   "released_at": {item.id: item.released_at for item in models}}, stream)

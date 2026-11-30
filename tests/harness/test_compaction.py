@@ -33,7 +33,14 @@ from virgo.harness.compaction_records import render_user_notes
 from virgo.harness.session import AgentSession
 from virgo.harness.store import SessionStore
 
-from tests.support.harness import RecordingUI, calls, install_responses, response_stream
+from tests.support.harness import (
+    RecordingUI,
+    calls,
+    faux_replies,
+    install_responses,
+    response_stream,
+    run_turn,
+)
 
 
 def _is_summary_request(ctx) -> bool:
@@ -59,20 +66,10 @@ SUMMARY_TEXT = (
 )
 
 
-def faux_replies(replies):
-    return [faux.reply(reply) if isinstance(reply, str) else reply for reply in replies]
-
-
 def scripted(*replies):
     """Answer any summary request, consuming ordinary replies in order."""
     queue = faux_replies(replies)
     return lambda ctx: faux.reply(SUMMARY_TEXT) if _is_summary_request(ctx) else queue.pop(0)
-
-
-def run_turn(session, prompt, *responses):
-    """Queue the provider responses for one real prompt, including tool or summary calls."""
-    faux.push("test", *faux_replies(responses))
-    session.prompt(prompt)
 
 
 def file_reads(project, names, line, repeats):
@@ -221,8 +218,7 @@ def test_auto_compaction_replays_user_evidence_at_window_boundary(make_session, 
         prefix = "Review this neutral handoff and wait:"
         run_turn(session, prefix + "Z" * (4 * added_tokens - len(prefix)), generic_summary, "Acknowledged.")
 
-    faux.push("test", faux.reply("Acknowledged."), faux.reply("Acknowledged."))
-    session.prompt(original)
+    run_turn(session, original, "Acknowledged.", "Acknowledged.")
     session.prompt("Archived intake status. " * 5500)
     assert session.store.last_compaction() is None
 
@@ -1067,8 +1063,7 @@ def test_summary_budget_tracks_evicted_input(make_session, monkeypatch, input_to
 def test_checkpoint_budget_counts_entire_replay_and_never_commits_overlarge_draft(make_session, monkeypatch, rewrite_fits):
     session = make_session(persist=True, settings={"compaction": {"keepRecentTokens": 0}})
     brief = "Release `AB-97`; do not change the region ordering."
-    faux.push("test", scripted("Historical work " * 1400), scripted("Ready"))
-    session.prompt(brief)
+    run_turn(session, brief, scripted("Historical work " * 1400), scripted("Ready"))
     session.prompt("Continue after the handoff.")
     read = {f"src/read-{i:03d}.py" for i in range(180)}
     modified = {f"src/edit-{i:03d}.py" for i in range(180)}

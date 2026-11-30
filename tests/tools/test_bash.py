@@ -7,7 +7,6 @@ import shlex
 import shutil
 import threading
 import time
-from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 import pytest
@@ -25,7 +24,7 @@ from virgo.tools.shell import (
     sandbox_failure_hint,
 )
 
-from tests.support.http import serve
+from tests.support.http import FixtureHandler, serve
 
 
 @pytest.mark.parametrize("kind", ["bash", "zsh", "powershell"])
@@ -73,7 +72,7 @@ def download():
     if not curl:
         pytest.skip("curl is not installed")
 
-    class Handler(BaseHTTPRequestHandler):
+    class Handler(FixtureHandler):
         def do_GET(self):  # noqa: N802
             if self.path == "/timeout":
                 time.sleep(0.5)
@@ -84,8 +83,6 @@ def download():
             self.end_headers()
             self.wfile.write(body)
 
-        def log_message(self, *args):
-            pass
 
     with serve(Handler) as url:
         # Ignore personal curl configuration and proxy settings; all traffic stays local.

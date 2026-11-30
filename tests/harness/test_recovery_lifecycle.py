@@ -15,7 +15,7 @@ from virgo.ai.types import AssistantMessage, TextContent
 from virgo.diagnostics import capture_error
 from virgo.harness.runtime import retry_after_seconds
 
-from tests.support.harness import calls, install_responses, tool_results
+from tests.support.harness import calls, install_responses, run_turn, tool_results
 from tests.support.persistence import fail_session_write
 
 
@@ -61,8 +61,7 @@ def test_compaction_retains_queryable_evidence_and_adds_one_checkpoint(make_sess
     record = tool_results(session)[0].details["error"]
     faux.push("test", faux.reply("The user is inspecting a fixture."))
     assert session.compact() is not None
-    faux.push("test", faux.reply("continued"), faux.reply("later"))
-    session.prompt("continue")
+    run_turn(session, "continue", "continued", "later")
     assert "Retained diagnostic references" in wire_text(calls()[-1])
     assert record["error_id"] in wire_text(calls()[-1])
     assert session.main.diagnostic_access.read(record["error_id"], "causes")["status"] == "ok"
@@ -73,8 +72,7 @@ def test_compaction_retains_queryable_evidence_and_adds_one_checkpoint(make_sess
     assert len(checkpoints) == 1
     reloaded = make_session(session=session.store.path, persist=True, refresh_models=False)
     assert reloaded.main.diagnostic_access.get(record["error_id"]) is not None
-    faux.push("test", faux.reply("after reload"))
-    reloaded.prompt("continue after reload")
+    run_turn(reloaded, "continue after reload", "after reload")
     assert wire_text(calls()[-1]).count("Retained diagnostic references") == 1
 
 
@@ -124,8 +122,7 @@ def test_notification_failure_retains_evidence_without_waking_another_runtime(sa
     monkeypatch.setattr(saved_task, "notify", broken_notify)
     original, _job = fail_after_switch(saved_task, "delivery-independent evidence")
     saved_task.open_session(original.store.path)
-    faux.push("test", faux.reply("inspected"))
-    saved_task.prompt("continue")
+    run_turn(saved_task, "continue", "inspected")
     assert "delivery-independent evidence" in wire_text(calls()[-1])
 
 
@@ -151,8 +148,7 @@ def test_reported_fault_does_not_start_an_extra_model_turn(make_session):
     record = session.main.report_error(ValueError("late observation"), phase="fixture.late")
     assert len(calls()) == 1 and not session.ui.woken.is_set()
     assert not session.run_pending() and len(calls()) == 1
-    faux.push("test", faux.reply("next answer"))
-    session.prompt("next request")
+    run_turn(session, "next request", "next answer")
     assert record["error_id"] in wire_text(calls()[-1])
     assert len(calls()) == 2
 

@@ -7,10 +7,10 @@ import threading
 import pytest
 
 from virgo.agent.types import AgentTool, ToolContext
-from virgo.ai.providers import faux
 from virgo.cli.console import ConsoleBroker, TerminalUI
 from virgo.i18n import Translator
 
+from tests.support.harness import run_turn, tool_reply
 from tests.support.shell import invoke
 
 
@@ -49,8 +49,7 @@ def test_external_tool_question_ends_with_host_scope(broker_session):
     session = broker_session()
     session.register_tool(AgentTool("publish", "External write", {"type": "object"}, lambda *_: "done"),
                           roles=("main",), owner="test")
-    faux.script("test", faux.reply(tools=[("publish", {})]), faux.reply("done"))
-    session.prompt("Request external tool")
+    run_turn(session, "Request external tool", tool_reply("publish", {}), "done", reset=True)
     question, = session.ui.questions
     assert question.endswith("may modify host state.")
 

@@ -548,56 +548,28 @@ class SandboxExecutionProvider(ResourceApprovals, HostExecutionProvider):
 
 
 def install_resource_tool(api, provider):
-    tool = AgentTool(
-        name="request_permissions",
-        label="Request resources",
-        execution_scope="broker",
-        description="Request session or persistent read/write path or network access for Shell/managed operations.",
-        parameters={
-            "type": "object",
-            "properties": {
-                "tool": {
-                    "type": "string",
-                    "description": "Optional target managed tool name for approval context (e.g. bash or write).",
+    tool = AgentTool.builtin(
+        "request_permissions", provider.request_permissions,
+        {
+            "tool": {"type": "string"},
+            "arguments": {"type": "object"},
+            "reason": {"type": "string", "minLength": 1},
+            "permissions": {
+                "type": "object",
+                "description": None,
+                "properties": {
+                    "read_paths": {"type": "array", "items": {"type": "string", "minLength": 1}},
+                    "write_paths": {"type": "array", "items": {"type": "string", "minLength": 1}},
+                    "network_allowed": {"type": "boolean"},
                 },
-                "arguments": {
-                    "type": "object",
-                    "description": "Optional target tool arguments for approval display.",
-                },
-                "reason": {
-                    "type": "string",
-                    "minLength": 1,
-                    "description": "Why the additional access is needed.",
-                },
-                "permissions": {
-                    "type": "object",
-                    "description": "Additional path prefixes or Shell network access to request.",
-                    "properties": {
-                        "read_paths": {
-                            "type": "array",
-                            "items": {"type": "string", "minLength": 1},
-                            "description": "Additional file or directory paths to read.",
-                        },
-                        "write_paths": {
-                            "type": "array",
-                            "items": {"type": "string", "minLength": 1},
-                            "description": "Additional file or directory paths to write.",
-                        },
-                        "network_allowed": {
-                            "type": "boolean",
-                            "description": "Request Shell/task network access.",
-                        },
-                    },
-                    "additionalProperties": False,
-                },
+                "additionalProperties": False,
             },
-            "required": ["reason", "permissions"],
-            "additionalProperties": False,
         },
-        execute=provider.request_permissions,
+        required=["reason", "permissions"],
+        additional_properties=False,
+        execution_scope="broker",
         side_effect="read",
         sequential=True,
-        i18n_key="tools.request_permissions",
     )
     api.register_tool(tool, roles=("main", "subagent"))
     return tool

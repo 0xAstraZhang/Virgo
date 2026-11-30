@@ -11,10 +11,26 @@ from textual.widget import Widget
 from textual.widgets import Static
 
 
-class FoldHeader(Static, can_focus=True):
-    """A non-selectable mouse and keyboard button for its enclosing fold."""
+class ActionLabel(Static, can_focus=True):
+    """A non-selectable label activated by a single stationary primary click."""
 
     ALLOW_SELECT = False
+    _mouse_down: Offset | None = None
+
+    def on_mouse_down(self, event: MouseDown) -> None:
+        self._mouse_down = event.screen_offset if event.button == 1 else None
+
+    def activation_click(self, event: Click) -> bool:
+        if event.button != 1:
+            return False
+        event.stop()
+        start, self._mouse_down = self._mouse_down, None
+        return event.chain == 1 and (start is None or start == event.screen_offset)
+
+
+class FoldHeader(ActionLabel):
+    """A non-selectable mouse and keyboard button for its enclosing fold."""
+
     BINDINGS = [("enter,space", "toggle", "Toggle details")]
     DEFAULT_CSS = """
     FoldHeader {
@@ -23,13 +39,6 @@ class FoldHeader(Static, can_focus=True):
     }
     FoldHeader:focus { text-style: reverse; }
     """
-
-    def __init__(self, *args, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
-        self._mouse_down: Offset | None = None
-
-    def on_mouse_down(self, event: MouseDown) -> None:
-        self._mouse_down = event.screen_offset if event.button == 1 else None
 
     class Toggled(Message):
         def __init__(self, header: FoldHeader) -> None:
@@ -40,11 +49,8 @@ class FoldHeader(Static, can_focus=True):
         self.post_message(self.Toggled(self))
 
     def on_click(self, event: Click) -> None:
-        if event.button == 1:
-            event.stop()
-            start, self._mouse_down = self._mouse_down, None
-            if event.chain == 1 and (start is None or start == event.screen_offset):
-                self.action_toggle()
+        if self.activation_click(event):
+            self.action_toggle()
 
 
 class Foldable(Vertical):

@@ -15,6 +15,25 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 PROXY_VARIABLES = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy")
 
 
+class FixtureHandler(BaseHTTPRequestHandler):
+    """Serve local test responses and keep expected requests out of stderr."""
+
+    def log_message(self, *_):
+        pass
+
+    def read_json(self):
+        return json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+
+    def send_body(self, body, *, status=200, content_type=None, content_length=False):
+        self.send_response(status)
+        if content_type:
+            self.send_header("Content-Type", content_type)
+        if content_length:
+            self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
 class LoopbackHTTPServer(ThreadingHTTPServer):
     """Loopback-only HTTPServer that avoids slow reverse-DNS lookups in server_bind()."""
 
@@ -99,7 +118,7 @@ def fake_api(*, replies=None, **overrides) -> Iterator[dict]:
         "expired": threading.Event(), "stall_timeout": 4.0, "prefix": b"", **overrides,
     }
 
-    class Handler(BaseHTTPRequestHandler):
+    class Handler(FixtureHandler):
         protocol_version = "HTTP/1.1"
         timeout = 4
 
@@ -171,8 +190,6 @@ def fake_api(*, replies=None, **overrides) -> Iterator[dict]:
             self.wfile.flush()
             self.connection.shutdown(socket.SHUT_RDWR)
 
-        def log_message(self, *_args):
-            pass
 
     with serve(Handler, join_handlers=True) as url:
         state["url"] = url

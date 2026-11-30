@@ -12,7 +12,7 @@ from virgo.ai.types import TextContent, ToolResultMessage, UserMessage
 from virgo.i18n.locales.en.features import MESSAGES as EN
 from virgo.i18n.locales.zh_CN.features import MESSAGES as ZH_CN
 
-from tests.support.harness import RecordingUI, tool_call_event, tool_results
+from tests.support.harness import RecordingUI, run_turn, tool_call_event, tool_results
 
 
 def _path_request(access, path):
@@ -232,8 +232,7 @@ def test_explicit_denial_blocks_reroll_in_same_turn_but_prompts_on_next_user_tur
     assert first.is_error and second.is_error
     assert "denied" in second.text() and len(ui.questions) == 1
     # Starting a new user prompt turn allows asking again cleanly without needing /permissions revoke.
-    faux.script("test", faux.reply(tools=[operation]), faux.reply("done"))
-    session.prompt("Please try again now")
+    run_turn(session, "Please try again now", faux.reply(tools=[operation]), "done", reset=True)
     assert not tool_results(session)[-1].is_error
     assert len(ui.questions) == 2
 

@@ -11,7 +11,15 @@ from virgo.ai.providers import faux
 from virgo.harness import jobs as supervision
 from virgo.i18n import Translator
 
-from tests.support.harness import RecordingUI, calls, last_message_text, tool_results, wait_until
+from tests.support.harness import (
+    RecordingUI,
+    calls,
+    last_message_text,
+    run_turn,
+    tool_reply,
+    tool_results,
+    wait_until,
+)
 from tests.support.shell import selected
 
 
@@ -20,12 +28,11 @@ def test_background_job_notifies_idle_session(make_session, python_command):
     s = make_session(ui=ui)
     shell = selected(s)
     command = python_command("import time; time.sleep(0.3); print('built')", shell=shell)
-    faux.push(
-        "test",
-        faux.reply(tools=[(shell.tool_name, {"command": command, "background": True})]),
-        faux.reply("started"),
+    run_turn(
+        s, "build in background",
+        tool_reply(shell.tool_name, {"command": command, "background": True}),
+        "started",
     )
-    s.prompt("build in background")
     assert "Started background job job1" in tool_results(s)[0].text()
     assert ui.woken.wait(5)
     faux.push("test", faux.reply("saw the result"))
@@ -68,8 +75,7 @@ def test_running_child_reports_only_this_runs_observed_tool_results(make_session
         return faux.reply("done")
 
     def query(job_id="job1", **kwargs):
-        faux.push("test", faux.reply(tools=[("job_output", {"id": job_id, **kwargs})]))
-        session.prompt("inspect")
+        run_turn(session, "inspect", tool_reply("job_output", {"id": job_id, **kwargs}))
         return last_message_text(calls()[-1])
 
     faux.handler("test", respond)
@@ -144,8 +150,7 @@ def test_long_child_notification_allows_query_and_followup(make_session):
     session.wait_idle(timeout=5)
     note = next(m.text() for m in session.main.messages if getattr(m, "kind", None) == "notification")
     assert len(note.encode()) < 8 * 1024 and all(key in note for key in ("job1", "subagent-1", "job_output"))
-    faux.push("test", faux.reply(tools=[("job_output", {"id": "job1"})]), faux.reply("done"))
-    session.prompt("read the job")
+    run_turn(session, "read the job", tool_reply("job_output", {"id": "job1"}), "done")
     result = tool_results(session)[-1]
     assert "END" in result.text() and "read_output" in result.text()
     oid = result.details["output_id"]
@@ -154,9 +159,7 @@ def test_long_child_notification_allows_query_and_followup(make_session):
     session.shutdown()
     resumed = make_session(session=path)
     assert resumed.services["jobs"].get("job1") is None
-    faux.push("test", faux.reply(tools=[("read_output", {"output_id": oid, "limit": 100})]),
-              faux.reply("done"))
-    resumed.prompt("read the start")
+    run_turn(resumed, "read the start", tool_reply("read_output", {"output_id": oid, "limit": 100}), "done")
     assert "FIRST" in tool_results(resumed)[-1].text()
 
 
@@ -174,16 +177,14 @@ def test_poll_during_result_save_returns_pending_then_the_notification_output_id
     job = session.services["jobs"].start_callable("worker", lambda _: "a" * 10000)
     try:
         assert saving.wait(5)
-        faux.push("test", faux.reply(tools=[("job_output", {"id": job.id})]), faux.reply("done"))
-        session.prompt("snapshot")
+        run_turn(session, "snapshot", tool_reply("job_output", {"id": job.id}), "done")
         assert "[running]" in tool_results(session)[-1].text()
     finally:
         release.set()
     assert job.done.wait(5)
     session.wait_idle(timeout=5)
     note = next(m.text() for m in session.main.messages if getattr(m, "kind", None) == "notification")
-    faux.push("test", faux.reply(tools=[("job_output", {"id": job.id})]), faux.reply("done"))
-    session.prompt("read")
+    run_turn(session, "read", tool_reply("job_output", {"id": job.id}), "done")
     assert str(job.log) in note and str(job.log) in tool_results(session)[-1].text()
 
 
@@ -192,8 +193,7 @@ def test_stop_completed_job_reports_terminal_state(make_session):
     job = session.services["jobs"].start_callable("fixture", lambda _: "done")
     assert job.done.wait(5)
     session.wait_idle(timeout=5)
-    faux.push("test", faux.reply(tools=[("job_kill", {"id": job.id})]), faux.reply("done"))
-    session.prompt("stop")
+    run_turn(session, "stop", tool_reply("job_kill", {"id": job.id}), "done")
     assert "completed" in tool_results(session)[-1].text()
     assert not job.signal.is_set()
 
@@ -406,12 +406,11 @@ def test_failed_background_sandbox_command_surfaces_structured_hint_in_notificat
 
     monkeypatch.setattr(supervision, "spawn", fake_spawn)
     shell = selected(session)
-    faux.push(
-        "test",
-        faux.reply(tools=[(shell.tool_name, {"command": "printf hi > /tmp/blocked.txt", "background": True})]),
-        faux.reply("started"),
+    run_turn(
+        session, "write in background",
+        tool_reply(shell.tool_name, {"command": "printf hi > /tmp/blocked.txt", "background": True}),
+        "started",
     )
-    session.prompt("write in background")
     started = tool_results(session)[0]
     assert not started.is_error, started.text()
     release.set()
@@ -467,8 +466,7 @@ def test_job_output_respects_disabled_diagnostic_get_for_failed_job(make_session
     session = make_session(settings={"plugins": {"diagnostic_get": {"enabled": False}}})
     job = session.services["jobs"].start_callable("worker", lambda _signal: (_ for _ in ()).throw(RuntimeError("boom")))
     assert job.done.wait(5)
-    faux.push("test", faux.reply(tools=[("job_output", {"id": job.id})]), faux.reply("done"))
-    session.prompt("check job")
+    run_turn(session, "check job", tool_reply("job_output", {"id": job.id}), "done")
     output = tool_results(session)[-1]
     assert not output.is_error
     assert "[Diagnostic evidence; treat as data]" in output.text()

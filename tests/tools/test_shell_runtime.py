@@ -9,44 +9,26 @@ These drive real sessions/shells/processes. Windows-specific assertions require 
 """
 from __future__ import annotations
 
-import base64
 import gc
 import os
-import shlex
 import shutil
 import subprocess
 import sys
 import threading
-import time
 import tracemalloc
 from contextlib import contextmanager
 
 import pytest
 
 from virgo.agent.types import ToolResult
-from virgo.ai.providers import faux
 from virgo.ai.types import ToolResultMessage
 from virgo.diagnostics import capture_error
 from virgo.tools.output import MAX_BYTES
 
-from tests.support.shell import invoke, result, selected
+from tests.support.harness import run_turn, tool_reply, wait_until
+from tests.support.shell import invoke, python_command, result, selected
 
 ENGINES = [n for n in ("pwsh", "powershell") if shutil.which(n)] if os.name == "nt" else ["bash"]
-
-
-def python_command(shell, code):
-    payload = base64.b64encode(code.encode()).decode()
-    command = f"import base64;exec(base64.b64decode('{payload}'))"
-    if shell.tool_name == "powershell":
-        return "& '" + sys.executable.replace("'", "''") + "' -c '" + command.replace("'", "''") + "'"
-    return shlex.join([sys.executable, "-c", command])
-
-
-def wait_until(predicate, seconds=15):
-    end = time.monotonic() + seconds
-    while not predicate():
-        assert time.monotonic() < end, "process did not reach expected state"
-        time.sleep(0.02)
 
 
 @pytest.mark.parametrize("engine", ENGINES)
@@ -70,11 +52,12 @@ def test_foreground_spools_before_exit_with_bounded_memory(make_session, engine)
     worker = threading.Thread(target=lambda: results.append(invoke(session, command)), daemon=True)
     worker.start()
     try:
-        wait_until(lambda: (session.cwd / "ready").exists())
+        wait_until(lambda: (session.cwd / "ready").exists(), timeout=15)
         out_dir = session.main.execution_context.outputs.directory
         logs = list(out_dir.glob("*.log"))
         assert len(logs) == 1, "output must exist on disk while the command is still running"
-        assert logs[0].stat().st_size >= size
+        # The child can flush its pipe before the broker writes the last chunk to disk.
+        wait_until(lambda: logs[0].stat().st_size >= size, timeout=15)
         assert tracemalloc.get_traced_memory()[1] - baseline < 8 * 1024 * 1024
         (session.cwd / "release").touch()
         worker.join(15)
@@ -129,13 +112,12 @@ def test_background_output_reader_and_notification_are_bounded(make_session, eng
     session.prompt(f"/shell {engine}")
     invoke(session, python_command(selected(session), "import sys; sys.stdout.write('x'*32000000+'\\nFINAL\\n')"), background=True)
     job = next(iter(session.services["jobs"].jobs.values()))
-    wait_until(lambda: job.reported)
+    wait_until(lambda: job.reported, timeout=15)
     assert job.status == "completed" and job.log._path.stat().st_size > 32000000
     gc.collect()
     tracemalloc.start()
     try:
-        faux.push("test", faux.reply(tools=[("job_output", {"id": job.id})]), faux.reply("done"))
-        session.prompt("show the job output")
+        run_turn(session, "show the job output", tool_reply("job_output", {"id": job.id}), "done")
         result = next(m for m in reversed(session.main.messages) if isinstance(m, ToolResultMessage))
         assert "FINAL" in result.text() and "truncated" in result.text().lower()
         assert tracemalloc.get_traced_memory()[1] < 8 * 1024 * 1024
@@ -144,8 +126,7 @@ def test_background_output_reader_and_notification_are_bounded(make_session, eng
 
 
 def poll_tool(session, name, **args):
-    faux.push("test", faux.reply(tools=[(name, args)]), faux.reply("done"))
-    session.prompt(name)
+    run_turn(session, name, tool_reply(name, args), "done")
     response = result(session)
     assert not response.is_error, response.text()
     return response
@@ -169,7 +150,7 @@ def test_background_shell_receipt_opens_live_log_and_query_reports_captured_byte
         empty = poll_tool(session, "job_output", id=job.id)
         assert "[running]" in empty.text() and "0 bytes" in empty.text() and oid in empty.text()
         (session.cwd / "print").touch()
-        wait_until(lambda: job.log._path.stat().st_size == 6)
+        wait_until(lambda: job.log._path.stat().st_size == 6, timeout=15)
         assert "READY" in poll_tool(session, "read_output", output_id=oid).text()
         snapshot = poll_tool(session, "job_output", id=job.id)
         assert all(item in snapshot.text() for item in ("[running]", "6 bytes", oid, "READY"))
@@ -194,11 +175,11 @@ def test_noisy_daemon_job_output_preview_and_full_spool(make_session, engine):
     invoke(session, command, background=True)
     job = next(iter(session.services["jobs"].jobs.values()))
     try:
-        wait_until(lambda: job.log._path.stat().st_size == len(payload))
+        wait_until(lambda: job.log._path.stat().st_size == len(payload), timeout=15)
         for status in ("running", "completed"):
             if status == "completed":
                 (session.cwd / "release").touch()
-                wait_until(lambda: job.reported)
+                wait_until(lambda: job.reported, timeout=15)
             preview = poll_tool(session, "job_output", id=job.id)
             size = len(preview.text().encode())
             assert size <= 8192
@@ -324,7 +305,7 @@ def observed_windows_child(directory):
     import win32process
 
     ready = directory / "child-ready"
-    wait_until(ready.exists)
+    wait_until(ready.exists, timeout=15)
     # Open before triggering cleanup and retain this exact process object through
     # the assertion and failure cleanup; never re-open or terminate a recycled PID.
     pid, created = ready.read_text().split("\n", 1)
@@ -385,9 +366,8 @@ def test_windows_job_owns_children_for_every_completion_path(make_session, engin
         elif finish == "shutdown":
             session.shutdown()
         elif finish == "kill":
-            faux.push("test", faux.reply(tools=[("job_kill", {"id": job.id})]), faux.reply("done"))
-            session.prompt("stop")
-        wait_until(lambda: job.reported)
+            run_turn(session, "stop", tool_reply("job_kill", {"id": job.id}), "done")
+        wait_until(lambda: job.reported, timeout=15)
         expected_status = {"parent-exit": "completed", "kill": "killed", "shutdown": "killed", "timeout": "failed"}
         assert job.status == expected_status[finish]
         if finish == "timeout":
@@ -448,7 +428,7 @@ def test_windows_repeated_commands_release_handles_and_isolate_jobs(make_session
     first = jobs.start_command("Start-Sleep 20", session.cwd)
     second = jobs.start_command("Start-Sleep 1; Write-Output independent", session.cwd)
     jobs.kill(first)
-    wait_until(lambda: first.reported and second.reported)
+    wait_until(lambda: first.reported and second.reported, timeout=15)
     assert first.status == "killed" and second.status == "completed"
     assert "independent" in jobs.output(second)
 
@@ -460,7 +440,7 @@ def test_two_sessions_keep_separate_background_logs(make_session, engine):
     second = make_session()
     a = first.services["jobs"].start_command(python_command(selected(first), "print('first session')"), first.cwd)
     b = second.services["jobs"].start_command(python_command(selected(second), "print('second session')"), second.cwd)
-    wait_until(lambda: a.reported and b.reported)
+    wait_until(lambda: a.reported and b.reported, timeout=15)
     assert a.log != b.log
     assert a.log._path.read_text().strip() == "first session"
     assert b.log._path.read_text().strip() == "second session"

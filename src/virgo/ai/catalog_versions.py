@@ -7,11 +7,11 @@ import os
 import re
 import shutil
 import stat
-import tempfile
 import threading
 import time
 from pathlib import Path
 
+from ..paths import atomic_text_writer
 from .auth import AuthStore
 from .types import Model
 
@@ -98,24 +98,15 @@ class CodexCatalogVersion:
     def _save(self, patch: dict) -> None:
         self._check_cancel()
         self.cache.update(patch)
-        temp = None
         try:
             with _CACHE_LOCK:
                 data = {**self._read(), **self.cache}
                 self.path.parent.mkdir(parents=True, exist_ok=True)
-                fd, temp = tempfile.mkstemp(prefix=".codex-version-", dir=self.path.parent)
-                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                with atomic_text_writer(self.path, prefix=".codex-version-", suffix="") as handle:
                     json.dump(data, handle)
                     handle.write("\n")
-                os.replace(temp, self.path)
         except OSError:
             pass  # Discovery also works with a read-only home or cache.
-        finally:
-            if temp is not None:
-                try:
-                    Path(temp).unlink(missing_ok=True)
-                except OSError:
-                    pass
 
     def _published_version(self) -> str:
         import httpx

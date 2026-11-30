@@ -7,9 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from virgo.ai.providers import faux
-
-from tests.support.harness import tool_results
+from tests.support.harness import run_turn, tool_reply, tool_results
 from tests.support.sandbox import native_session, python_command
 from tests.support.shell import selected
 
@@ -29,18 +27,18 @@ def test_macos_tmp_symlink_grant_and_real_path_dialog(make_session):
         shell = selected(native).tool_name
         cmd = {"command": python_command(native, f"from pathlib import Path; print(Path({str(raw_path / 'data.txt')!r}).read_text())")}
         native.ui.answers.extend(["y", "y"])
-        faux.script(
-            "test",
-            faux.reply(tools=[("read", {"path": str(raw_path / "data.txt")})]),
-            faux.reply(tools=[("request_permissions", {
+        run_turn(
+            native, "Read via /tmp symlink and run approved shell command",
+            tool_reply("read", {"path": str(raw_path / "data.txt")}),
+            tool_reply("request_permissions", {
                 "tool": shell, "arguments": cmd,
                 "permissions": {"read_paths": [str(raw_path)]},
                 "reason": "Read temporary fixture via /tmp path",
-            })]),
-            faux.reply(tools=[(shell, cmd)]),
-            faux.reply("done"),
+            }),
+            tool_reply(shell, cmd),
+            "done",
+            reset=True,
         )
-        native.prompt("Read via /tmp symlink and run approved shell command")
         read_res, req_res, shell_res = tool_results(native)[-3:]
         assert not read_res.is_error and "from-tmp" in read_res.text(), read_res.text()
         assert not req_res.is_error, req_res.text()

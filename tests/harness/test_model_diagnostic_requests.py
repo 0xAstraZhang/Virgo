@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import re
 from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler
 
 import pytest
 
@@ -13,7 +12,7 @@ from virgo.agent.types import AgentTool, ToolResult
 from virgo.ai.types import Model, ToolResultMessage, UserMessage
 
 from tests.support.diagnostics import chained_error
-from tests.support.http import bypass_proxies, serve, sse
+from tests.support.http import FixtureHandler, bypass_proxies, serve, sse
 
 
 def wire_reply(api, *, tool=None, arguments=None, call_id="tool-call", text="done", chat_calls=()):
@@ -50,19 +49,13 @@ def wire_reply(api, *, tool=None, arguments=None, call_id="tool-call", text="don
 def scripted_api(api, responder):
     requests = []
 
-    class Handler(BaseHTTPRequestHandler):
+    class Handler(FixtureHandler):
         def do_POST(self):  # noqa: N802
-            request = json.loads(self.rfile.read(int(self.headers["content-length"])))
+            request = self.read_json()
             requests.append(request)
             body = wire_reply(api, **responder(request, len(requests)))
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            self.send_body(body, content_type="text/event-stream", content_length=True)
 
-        def log_message(self, *_args):
-            pass
 
     with serve(Handler) as url:
         yield url, requests

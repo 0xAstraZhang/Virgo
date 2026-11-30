@@ -15,7 +15,7 @@ from virgo.ai.types import AssistantMessage, TextContent, ToolCall, ToolResultMe
 from virgo.extensions.todo import snapshot
 from virgo.harness.extensions import ExtensionAPI
 
-from tests.support.harness import calls, tool_results
+from tests.support.harness import calls, run_turn, tool_reply, tool_results
 
 
 def item(content, status="pending", step="StepA"):
@@ -54,8 +54,7 @@ def test_incomplete_todos_survive_compaction_and_resume(make_session, persist):
     if persist:
         session = make_session(session=session.store.path, settings={"compaction": {"keepRecentTokens": 1}})
     assert retained(session.main) == current
-    faux.push("test", faux.reply("continued " * 1000))
-    session.prompt("continue")
+    run_turn(session, "continue", faux.reply("continued " * 1000))
     assert current["todos"][1]["content"] in calls()[-1]["system"]
     summarize(session)
     assert retained(session.main) == current
@@ -144,16 +143,14 @@ def test_post_compaction_todo_update_keeps_system_prompt_frozen_until_next_compa
     assert retained(session.main) == v1
 
     # Updating todos mid-epoch must not mutate system prompt (preserves prompt cache prefix).
-    faux.push("test", faux.reply(tools=[("todo_write", v2)]), faux.reply("mid work " * 1000))
-    session.prompt("advance checklist")
+    run_turn(session, "advance checklist", tool_reply("todo_write", v2), faux.reply("mid work " * 1000))
     before_update_system = calls()[-2]["system"]
     after_update_system = calls()[-1]["system"]
     assert after_update_system == before_update_system
     assert retained(session.main) == v1
 
     # Subsequent turn in the same epoch and the next compaction request stay byte-identical.
-    faux.push("test", faux.reply("more work " * 1000))
-    session.prompt("continue")
+    run_turn(session, "continue", faux.reply("more work " * 1000))
     assert calls()[-1]["system"] == before_update_system
     summarize(session)
     assert calls()[-1]["system"] == before_update_system
@@ -161,8 +158,7 @@ def test_post_compaction_todo_update_keeps_system_prompt_frozen_until_next_compa
     assert retained(session.main) == v2
 
     # Completing all todos also stays frozen until the next compaction clears it.
-    faux.push("test", faux.reply(tools=[("todo_write", done)]), faux.reply("all done " * 1000))
-    session.prompt("finish checklist")
+    run_turn(session, "finish checklist", tool_reply("todo_write", done), faux.reply("all done " * 1000))
     v2_system = calls()[-2]["system"]
     assert calls()[-1]["system"] == v2_system
     assert retained(session.main) == v2
@@ -268,8 +264,7 @@ def test_todos_survive_automatic_and_overflow_compaction(make_session, reason):
         session.settings.set("compaction.triggerTokens", 1)
     else:
         faux.push("test", faux.error("context overflow", kind="overflow"))
-    faux.push("test", faux.reply("Summary without todos"), faux.reply("continue"))
-    session.prompt("keep working")
+    run_turn(session, "keep working", "Summary without todos", "continue")
     assert session.store.last_compaction()["reason"] == reason
     assert retained(session.main) == current
     assert current["todos"][0]["content"] in calls()[-1]["system"]

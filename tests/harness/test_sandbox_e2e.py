@@ -23,7 +23,7 @@ from virgo.ai.providers import faux
 from virgo.harness.extensions import ExtensionAPI
 
 from tests.support import native_cases
-from tests.support.harness import tool_results, wait_until
+from tests.support.harness import run_turn, tool_reply, tool_results, wait_until
 from tests.support.sandbox import native_session, python_command, run, run_tool
 from tests.support.shell import selected
 
@@ -48,8 +48,8 @@ def short_workspace():
 def test_workspace_file_tools_obey_sandbox_even_with_accept_all(broker_session, project):
     session = broker_session(refresh_models=False)
     outside = project.parent / "outside.txt"
-    faux.script(
-        "test",
+    run_turn(
+        session, "Try paths under the same mandatory filesystem ceiling",
         faux.reply(
             tools=[
                 ("write", {"path": str(outside), "content": "no"}),
@@ -57,9 +57,9 @@ def test_workspace_file_tools_obey_sandbox_even_with_accept_all(broker_session, 
                 ("write", {"path": "allowed.txt", "content": "yes"}),
             ]
         ),
-        faux.reply("done"),
+        "done",
+        reset=True,
     )
-    session.prompt("Try paths under the same mandatory filesystem ceiling")
     assert not outside.exists() and not (project / ".virgo/settings.json").exists()
     assert (project / "allowed.txt").read_text() == "yes"
     assert [r.is_error for r in tool_results(session)] == [True, True, False]
@@ -209,8 +209,7 @@ def test_sandbox_project_context_symlink_never_reaches_provider(broker_session, 
     (project / "AGENTS.md").symlink_to(secret)
     if route == "rebuild":
         session.prompt("/shell auto")
-        faux.script("test", faux.reply("done"))
-        session.prompt("Check project context")
+        run_turn(session, "Check project context", "done", reset=True)
     else:
         api = ExtensionAPI(session, "sandbox-context")
         child = api.create_runtime("context-child", "subagent", parent=session.main)
@@ -1524,8 +1523,8 @@ def test_session_shell_write_grant_persists_in_session_until_revoked(native, pro
     )}
     native.ui.answers.append("y")
     # request_permissions works without requiring tool/arguments and can be batched in the same turn!
-    faux.script(
-        "test",
+    run_turn(
+        native, "Grant session write access and run two shell writes",
         faux.reply(tools=[
             ("request_permissions", {
                 "permissions": {"write_paths": [str(outside)]},
@@ -1533,10 +1532,10 @@ def test_session_shell_write_grant_persists_in_session_until_revoked(native, pro
             }),
             (shell, op1),
         ]),
-        faux.reply(tools=[(shell, op2)]),
-        faux.reply("done"),
+        tool_reply(shell, op2),
+        "done",
+        reset=True,
     )
-    native.prompt("Grant session write access and run two shell writes")
     req_res, first_run, second_run = tool_results(native)[-3:]
     assert not req_res.is_error, req_res.text()
     assert not first_run.is_error, first_run.text()

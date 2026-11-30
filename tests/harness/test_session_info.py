@@ -2,14 +2,12 @@ import json
 import threading
 
 from virgo.agent.types import ToolContext
-from virgo.ai.providers import faux
 
-from tests.support.harness import tool_results
+from tests.support.harness import run_turn, tool_reply, tool_results
 
 
 def lookup(session):
-    faux.push("test", faux.reply(tools=[("session_info", {})]), faux.reply("Done"))
-    session.prompt("把此对话轨迹的文件位置发我")
+    run_turn(session, "把此对话轨迹的文件位置发我", tool_reply("session_info", {}), "Done")
     result, = tool_results(session)
     assert result.tool_name == "session_info" and not result.is_error, result.text()
     info = json.loads(result.text())

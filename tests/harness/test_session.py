@@ -42,6 +42,7 @@ from tests.support.harness import (
     TORN_MESSAGE,
     RecordingUI,
     calls,
+    run_turn,
     tool_results,
     write_legacy_session,
     write_session_records,
@@ -412,12 +413,11 @@ def test_command_hooks(make_session, python_command):
     settings = {"hooks": {"PreToolUse": [{"matcher": "bash|powershell", "command": hook}]}}
     s = make_session(settings=settings)
     tool_name = selected(s).tool_name
-    faux.push(
-        "test",
+    run_turn(
+        s, "go",
         faux.reply(tools=[(tool_name, {"command": "echo forbidden"}), (tool_name, {"command": "echo fine"})]),
-        faux.reply("ok"),
+        "ok",
     )
-    s.prompt("go")
     r = tool_results(s)
     assert r[0].is_error and "no forbidden commands" in r[0].text()
     assert r[1].text() == "fine"

@@ -11,7 +11,6 @@ import sys
 import sysconfig
 import time
 from contextlib import suppress
-from http.server import BaseHTTPRequestHandler
 from importlib.metadata import version
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -29,7 +28,7 @@ from virgo.harness import preferences
 from virgo.harness.store import SessionStore
 
 from tests.support.harness import TORN_MESSAGE, install_responses, wait_until, write_legacy_session
-from tests.support.http import serve, sse
+from tests.support.http import FixtureHandler, serve, sse
 from tests.support.persistence import diagnostic_records
 
 COMMAND = Path(sysconfig.get_path("scripts")) / ("virgo.exe" if os.name == "nt" else "virgo")
@@ -363,7 +362,7 @@ def test_first_request_uses_server_capacity(project, monkeypatch, capsys, mode, 
     calls = []
     capacities = []
 
-    class Provider(BaseHTTPRequestHandler):
+    class Provider(FixtureHandler):
         def do_GET(self):
             calls.append(self.path)
             self.send_response(503 if scenario == "unavailable" else 200)
@@ -374,7 +373,7 @@ def test_first_request_uses_server_capacity(project, monkeypatch, capsys, mode, 
             self.wfile.write(json.dumps({"data": [row]}).encode())
 
         def do_POST(self):
-            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            body = self.read_json()
             calls.append((self.path, body["max_tokens"]))
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -383,8 +382,6 @@ def test_first_request_uses_server_capacity(project, monkeypatch, capsys, mode, 
                                    "model": "active", "choices": [{"index": 0, "delta": {"content": "ok"},
                                                                   "finish_reason": "stop"}]}]))
 
-        def log_message(self, *args):
-            pass
 
     build = openai.build_params
 

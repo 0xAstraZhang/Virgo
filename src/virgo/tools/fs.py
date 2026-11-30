@@ -109,30 +109,16 @@ def _read(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
     )
 
 
-READ = AgentTool(
-    name="read",
-    label="Read",
-    description=(
-        "Read a text file (or an image). Prefixes each text line with '<line>|' (omit this prefix in edit). "
-        f"Returns at most {MAX_LINES} lines / {MAX_BYTES // 1024}KB per call; "
-        "use offset (1-based line number) and limit to page through larger files."
-    ),
-    parameters={
-        "type": "object",
-        "properties": {
-            "path": {
-                "type": "string",
-                "description": "File path, relative to the working directory or absolute",
-            },
-            "offset": {"type": "integer", "minimum": 1, "description": "1-based line to start from"},
-            "limit": {"type": "integer", "minimum": 1, "description": "Maximum number of lines"},
-        },
-        "required": ["path"],
+READ = AgentTool.builtin(
+    "read", _read,
+    {
+        "path": {"type": "string"},
+        "offset": {"type": "integer", "minimum": 1},
+        "limit": {"type": "integer", "minimum": 1},
     },
-    execute=_read,
+    required=["path"],
     side_effect="read",
     execution_scope="file",
-    i18n_key="tools.read",
 )
 
 
@@ -150,16 +136,15 @@ def _present_file(args: dict, ctx: ToolContext, *, access) -> ToolResult:
     return ToolResult.text(str(path), details={"presented_file": str(path)})
 
 
-PRESENT_FILE = AgentTool(
-    name="present_file",
-    label="Present file",
-    description="Present a finished local file to the user. Pass its exact path after saving and verifying it. The UI displays the confirmed absolute path.",
-    parameters={"type": "object", "properties": {"path": {"type": "string", "minLength": 1}},
-                "required": ["path"], "additionalProperties": False},
-    execute=_present_file,
+PRESENT_FILE = AgentTool.builtin(
+    "present_file", _present_file,
+    {
+        "path": {"type": "string", "minLength": 1},
+    },
+    required=["path"],
+    additional_properties=False,
     side_effect="read",
     execution_scope="file",
-    i18n_key="tools.present_file",
 )
 
 
@@ -191,18 +176,14 @@ def _write(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
     )
 
 
-WRITE = AgentTool(
-    name="write",
-    label="Write",
-    description="Create or overwrite a file with the given content. Parent directories are created.",
-    parameters={
-        "type": "object",
-        "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
-        "required": ["path", "content"],
+WRITE = AgentTool.builtin(
+    "write", _write,
+    {
+        "path": {"type": "string"},
+        "content": {"type": "string"},
     },
-    execute=_write,
+    required=["path", "content"],
     execution_scope="file",
-    i18n_key="tools.write",
 )
 
 # ---------------------------------------------------------------------------
@@ -366,34 +347,26 @@ def _edit(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
     )
 
 
-EDIT = AgentTool(
-    name="edit",
-    label="Edit",
-    description=(
-        "Replace unique, non-overlapping spans in one file. Matches exact text first, then normalizes "
-        "selected punctuation and spaces, then ignores trailing whitespace on whole lines. "
-        "Fallback matches report the original line range."
-    ),
-    parameters={
-        "type": "object",
-        "properties": {
-            "path": {"type": "string"},
-            "edits": {
-                "type": "array",
-                "minItems": 1,
-                "items": {
-                    "type": "object",
-                    "properties": {"old_text": {"type": "string"}, "new_text": {"type": "string"}},
-                    "required": ["old_text", "new_text"],
+EDIT = AgentTool.builtin(
+    "edit", _edit,
+    {
+        "path": {"type": "string"},
+        "edits": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "old_text": {"type": "string"},
+                    "new_text": {"type": "string"},
                 },
+                "required": ["old_text", "new_text"],
             },
         },
-        "required": ["path", "edits"],
     },
-    execute=_edit,
+    required=["path", "edits"],
     execution_scope="file",
     prepare_arguments=_prepare_edit,
-    i18n_key="tools.edit",
 )
 
 
@@ -494,27 +467,16 @@ def _glob(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
     return ToolResult.text("\n".join(lines), details={"count": len(hits)})
 
 
-GLOB = AgentTool(
-    name="glob",
-    label="Glob",
-    description="Find files by glob pattern (e.g. '**/*.py', 'src/**/test_*.ts'), newest first. "
-    "Returns up to 200 paths. Respects .gitignore by default and always skips .git.",
-    parameters={
-        "type": "object",
-        "properties": {
-            "pattern": {"type": "string"},
-            "path": {"type": "string", "description": "Directory to search"},
-            "include_ignored": {
-                "type": "boolean",
-                "description": "Include files ignored by .gitignore and default skip directories (still skips .git)",
-            },
-        },
-        "required": ["pattern"],
+GLOB = AgentTool.builtin(
+    "glob", _glob,
+    {
+        "pattern": {"type": "string"},
+        "path": {"type": "string"},
+        "include_ignored": {"type": "boolean"},
     },
-    execute=_glob,
+    required=["pattern"],
     side_effect="read",
     execution_scope="file",
-    i18n_key="tools.glob",
 )
 
 
@@ -627,42 +589,20 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
     return ToolResult.text("\n".join(out), details=details)
 
 
-GREP = AgentTool(
-    name="grep",
-    label="Grep",
-    description="Search file contents with a Python regular expression (or literal string when fixed_strings=true). "
-    "Skips binary files and files over 5 MiB. Directory searches respect .gitignore by default. Output depends on mode: 'content' ('path:line:text', default), "
-    "'files' (matching paths), or 'count' ('path:count').",
-    parameters={
-        "type": "object",
-        "properties": {
-            "pattern": {"type": "string"},
-            "path": {"type": "string", "description": "File or directory (default: working directory)"},
-            "glob": {"type": "string", "description": "Only search files matching this glob, e.g. '*.py'"},
-            "mode": {
-                "type": "string",
-                "enum": ["content", "files", "count"],
-                "description": "Output mode: 'content' (matching lines, default), 'files' (matching file paths), or 'count' (match count per file)",
-            },
-            "fixed_strings": {
-                "type": "boolean",
-                "description": "Treat pattern as a literal string instead of a regular expression",
-            },
-            "ignore_case": {"type": "boolean"},
-            "context": {"type": "integer", "minimum": 0, "description": "Lines of context around matches"},
-            "limit": {
-                "type": "integer", "minimum": 1,
-                "description": "Maximum matching lines in content mode or matching files in files/count mode (default 100).",
-            },
-            "include_ignored": {
-                "type": "boolean",
-                "description": "Include files ignored by .gitignore and default skip directories (still skips .git)",
-            },
-        },
-        "required": ["pattern"],
+GREP = AgentTool.builtin(
+    "grep", _grep,
+    {
+        "pattern": {"type": "string"},
+        "path": {"type": "string"},
+        "glob": {"type": "string"},
+        "mode": {"type": "string", "enum": ["content", "files", "count"]},
+        "fixed_strings": {"type": "boolean"},
+        "ignore_case": {"type": "boolean"},
+        "context": {"type": "integer", "minimum": 0},
+        "limit": {"type": "integer", "minimum": 1},
+        "include_ignored": {"type": "boolean"},
     },
-    execute=_grep,
+    required=["pattern"],
     side_effect="read",
     execution_scope="file",
-    i18n_key="tools.grep",
 )

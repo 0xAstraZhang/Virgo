@@ -4,7 +4,6 @@ import copy
 import threading
 import time
 from contextlib import closing, contextmanager
-from http.server import BaseHTTPRequestHandler
 
 import pytest
 
@@ -21,7 +20,7 @@ from virgo.ai.types import (
     UserMessage,
 )
 
-from tests.support.http import bypass_proxies, fake_api, serve, sse
+from tests.support.http import FixtureHandler, bypass_proxies, fake_api, serve, sse
 
 
 @pytest.fixture(params=["mixed", "image-only", "interleaved", "text", "empty", "non-vision"])
@@ -98,7 +97,7 @@ def keepalive_server(monkeypatch):
     def start(body=None):
         peers = []
 
-        class Handler(BaseHTTPRequestHandler):
+        class Handler(FixtureHandler):
             protocol_version = "HTTP/1.1"
 
             def do_POST(self):
@@ -129,8 +128,6 @@ def keepalive_server(monkeypatch):
                 self.wfile.write(f"{len(data):x}\r\n".encode() + data + b"\r\n")
                 self.wfile.flush()
 
-            def log_message(self, *_args):
-                pass
 
         with serve(Handler) as url:
             yield url, peers

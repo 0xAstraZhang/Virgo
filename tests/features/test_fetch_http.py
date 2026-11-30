@@ -4,7 +4,6 @@ import gzip
 import socket
 import threading
 import time
-from http.server import BaseHTTPRequestHandler
 
 import pytest
 
@@ -12,7 +11,7 @@ from virgo.ai.types import AssistantMessage, TextContent, ToolCall
 from virgo.tools import web_fetch
 
 from tests.support.harness import install_responses, tool_results
-from tests.support.http import serve
+from tests.support.http import FixtureHandler, serve
 
 
 @pytest.mark.parametrize("case", ["plain", "gzip", "bomb", "truncated", "cancel", "deadline"])
@@ -23,7 +22,7 @@ def test_real_http_stream_boundaries(make_session, monkeypatch, case):
         body = gzip.compress(b"Evidence: 42.")[:-5]
     seen = []
 
-    class Handler(BaseHTTPRequestHandler):
+    class Handler(FixtureHandler):
         def do_GET(self):
             seen.append((self.path, self.headers.get("host"), self.headers.get("authorization")))
             ready.set()
@@ -39,8 +38,6 @@ def test_real_http_stream_boundaries(make_session, monkeypatch, case):
             except (BrokenPipeError, ConnectionResetError):
                 pass
 
-        def log_message(self, *_):
-            pass
 
     original_connect = socket.create_connection
 
