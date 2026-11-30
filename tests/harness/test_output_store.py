@@ -4,6 +4,8 @@ from __future__ import annotations
 import os
 import re
 import time
+from contextlib import contextmanager
+from io import BytesIO
 
 import pytest
 
@@ -231,6 +233,21 @@ def test_truncated_command_persists_record_and_trash_cleans_up(make_session, pro
 
     session.trash_session(session_path)
     assert not out_dir.exists()
+
+
+def test_utf8_pagination_on_a_seekable_snapshot(tmp_path):
+    class SnapshotStore(OutputStore):
+        @contextmanager
+        def open_read(self, record):
+            with super().open_read(record) as (source, total), BytesIO(source.read()) as snapshot:
+                yield snapshot, total
+
+    store = SnapshotStore(tmp_path / "outputs")
+    record, stream = store.create()
+    with stream:
+        stream.write("A界BC".encode())
+    assert store.read(record, offset=1, limit=4, align_utf8=True) == ("界B".encode(), 6, 1)
+    assert store.read(record, offset=2, limit=3, align_utf8=True) == (b"BC", 6, 4)
 
 
 def test_utf8_pagination_and_ttl_and_cross_session_isolation(tmp_path):

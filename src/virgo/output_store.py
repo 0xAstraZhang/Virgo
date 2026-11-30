@@ -245,10 +245,8 @@ class OutputStore:
             stream.seek(start)
             if align_utf8 and not tail and 0 < start < total:
                 # Forward pages start at a character boundary and keep their limit.
-                skip = leading_utf8_continuations(stream.peek(3))
-                if skip:
-                    start += skip
-                    stream.seek(start)
+                start += leading_utf8_continuations(stream.read(3))
+                stream.seek(start)
             data = stream.read(limit)
             if align_utf8 and tail and start > 0:
                 # Tail pages keep their fixed end.
