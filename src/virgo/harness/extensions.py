@@ -56,6 +56,7 @@ class Handled:
     """Returned by an `input` handler that fully handled the input."""
 
     message: str | None = None
+    is_error: bool = False
 
 
 class EventBus:
@@ -546,7 +547,7 @@ def install_command_hooks(session: ExtensionHost) -> None:
         def submit(text: str, _s, hook=hook, index=index):
             code, out, err = run(hook, {**base("UserPromptSubmit"), "prompt": text}, index)
             if code == 2:
-                return Handled(session.t("harness.hooks.prompt_blocked", text=err or out))
+                return Handled(session.t("harness.hooks.prompt_blocked", text=err or out), is_error=True)
             if code == 0 and out:
                 return f"{text}\n\n<hook_context>\n{out}\n</hook_context>"
             return None

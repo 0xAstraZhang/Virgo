@@ -113,7 +113,7 @@ class RunActivity:
                 summary = tr(self, "ui.activity.interrupted", elapsed=elapsed)
             elif result.failed or self.stop_reason == "error":
                 summary = tr(self, "ui.activity.failed", elapsed=elapsed)
-            elif self.stop_reason in ("length", "refusal"):
+            elif self.stop_reason in ("length", "refusal", "search_paused", "turn_limit"):
                 summary = tr(self, "ui.activity.stopped", elapsed=elapsed)
             else:
                 summary = tr(self, "ui.activity.done", elapsed=elapsed, time=time.strftime("%H:%M"))

@@ -26,6 +26,10 @@ User extensions live in `~/.virgo/extensions/*.py`. Project extensions live in `
 
 For `mcp`, `todo`, and custom IDs, a trusted project file takes precedence over a user file, which takes precedence over the bundled implementation. The six other bundled IDs are reserved, as is the configuration key `trustedProjects`. Choose another filename for a custom extension with a reserved name.
 
+## Handling user input
+
+An `input` handler can return `Handled(message)` to answer directly, or `Handled()` if the operation has no output. In print mode a message becomes the command result. Use `Handled(message, is_error=True)` to reject the input with a reason on stderr and exit code 1.
+
 ## Upgrading legacy settings and extensions
 
 Move entries from `plugins.<id>` to `extensions.<id>`, including web options such as `searchEnabled`, `fetchEnabled`, and `maxCalls`. Drop any trailing `.py` from names in the old list. Replace each name in `extensions.disabled` with `"enabled": false` under that ID and remove the old list. Remove the old `plugins` and `features` sections, including empty ones. For older `features` files, map `diagnostics` to `extensions.diagnostic_get.enabled` and the search and fetch flags to `extensions.web.searchEnabled` and `extensions.web.fetchEnabled`.

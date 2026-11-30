@@ -334,6 +334,8 @@ def test_activity_tracks_main_phases_and_elapsed_time_across_retries(monkeypatch
         ("error", RunFinished(1), "Failed"),
         ("refusal", RunFinished(1), "Stopped"),
         ("length", RunFinished(1), "Stopped"),
+        ("search_paused", RunFinished(1), "Stopped"),
+        ("turn_limit", RunFinished(1), "Stopped"),
     ],
 )
 def test_activity_freezes_terminal_outcomes(reason, result, expected):

@@ -17,6 +17,7 @@ import time
 from contextlib import contextmanager
 
 from ..agent.types import AgentEvent
+from ..ai.types import AssistantMessage
 from ..ai.web import native_event
 from ..diagnostics import sanitize
 from ..harness.ui import TIMED_OUT, UI
@@ -401,6 +402,8 @@ class TerminalUI(UI):
                     self.print(f"✗ {m.error_message}", "error")
                 elif m.stop_reason == "aborted":
                     self.print(self.t("ui.console.aborted"), "warn")
+                elif m.stop_reason in ("search_paused", "turn_limit"):
+                    self.print(m.text(), "warn")
             elif t == "tool_execution_start":
                 self._block = None
                 self._newline()
@@ -426,6 +429,7 @@ class PrintUI(UI):
     def __init__(self, json_mode: bool = False, *, run_id: str | None = None):
         self.json_mode = json_mode
         self.command_output = False
+        self.last_assistant: AssistantMessage | None = None
         self._command_depth = 0
         self._lock = threading.Lock()  # sub-agents emit from other threads
         self._run_id = run_id
@@ -480,6 +484,11 @@ class PrintUI(UI):
             self._write_event(event)
 
     def on_event(self, ev: AgentEvent) -> None:
+        if ev.agent == "main":
+            if ev.type == "agent_start":
+                self.last_assistant = None
+            elif ev.type == "message_end" and isinstance(ev.message, AssistantMessage):
+                self.last_assistant = ev.message
         if (not self.json_mode and ev.type == "tool_execution_end" and ev.agent == "main"
                 and ev.tool_name == "present_file" and ev.result is not None):
             with self._lock:

@@ -217,3 +217,16 @@ def test_verified_delivery_preserves_full_path_in_plain_print_and_json(make_sess
     assert capsys.readouterr().err.strip() == str(target.resolve())
     PrintUI(json_mode=True).on_event(event)
     assert json.loads(capsys.readouterr().out)["presented_file"] == str(target.resolve())
+
+
+def test_plain_search_pause_shows_how_to_resume(make_session, capsys):
+    from virgo.ai.providers import faux
+    from virgo.cli.console import TerminalUI
+
+    from tests.support.harness import ScriptedBroker
+
+    replies = [faux.reply(stop_reason="pause_turn") for _ in range(4)]
+    session = make_session(*replies, ui=TerminalUI(ScriptedBroker()))
+    session.prompt("Research this")
+    assert len(faux.CALLS["test"]) == 4
+    assert capsys.readouterr().out.count("Send another message to resume") == 1

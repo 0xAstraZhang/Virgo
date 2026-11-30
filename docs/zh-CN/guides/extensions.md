@@ -26,6 +26,10 @@ Virgo 在会话启动时通过 `setup(api)` 加载可选 Python 扩展。随包�
 
 对于 `mcp`、`todo` 和自定义 ID，受信任项目中的同名文件优先于用户文件，用户文件优先于随包实现。其余六个随包 ID 和配置键 `trustedProjects` 都是保留名称。自定义扩展遇到重名时需更换文件名。
 
+## 处理用户输入
+
+`input` 处理函数可以返回 `Handled(message)` 直接答复用户，操作完成且没有输出时可返回 `Handled()`。打印模式会将这条答复作为命令结果输出。返回 `Handled(message, is_error=True)` 可以拒绝输入，打印模式会将原因写入标准错误，并以状态码 1 退出。
+
 ## 迁移旧版设置和扩展
 
 将 `plugins.<id>` 下的配置移至 `extensions.<id>`，包括网页扩展的 `searchEnabled`、`fetchEnabled` 和 `maxCalls`。旧列表中的名称如有 `.py` 后缀，先去掉后缀。将 `extensions.disabled` 列表中的每个扩展改为在对应 ID 下设置 `"enabled": false`，然后删除旧列表。删除旧的 `plugins` 和 `features` 配置段，包括空对象。如果还在使用 `features`，将 `diagnostics` 改为 `extensions.diagnostic_get.enabled`，搜索与抓取开关分别改为 `extensions.web.searchEnabled` 和 `extensions.web.fetchEnabled`。

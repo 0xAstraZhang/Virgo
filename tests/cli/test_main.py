@@ -199,6 +199,72 @@ def test_print_text_ignores_fullscreen_option(entry, project):
     assert result.stdout.strip() == "(faux) You said: hello"
 
 
+@pytest.mark.parametrize("fmt", ["text", "json"])
+@pytest.mark.parametrize(("prompt", "reason"), [
+    ("/unknown-command", "unknown-command"),
+    ("/skill:missing", "Unknown skill 'missing'"),
+    ("blocked prompt", "Prompt blocked by hook: request rejected"),
+])
+def test_rejected_print_prompt_cannot_return_an_answer_from_a_resumed_session(
+    project, monkeypatch, capsys, python_command, fmt, prompt, reason,
+):
+    monkeypatch.setattr(sys, "stdin", io.StringIO())
+    args = ["-p", "-C", str(project), "-m", "faux/test", "--permission", "no-limit", "--format", fmt]
+    faux.script("test", faux.reply("prior answer"))
+    assert cli.main([*args, "first question"]) == 0
+    capsys.readouterr()
+    if prompt == "blocked prompt":
+        hook = python_command('import sys\nprint("request rejected", file=sys.stderr)\nsys.exit(2)')
+        settings = {"hooks": {"UserPromptSubmit": [{"command": hook}]}}
+        (Path(os.environ["VIRGO_HOME"]) / "settings.json").write_text(json.dumps(settings))
+
+    code = cli.main([*args, "--continue", prompt])
+    output = capsys.readouterr()
+    assert code == 1
+    assert reason in output.err
+    assert "prior answer" not in output.out
+    assert len(faux.CALLS["test"]) == 1
+
+
+@pytest.mark.parametrize("reply", ["extension answer", None])
+def test_print_accepts_input_fully_handled_by_an_extension(project, monkeypatch, capsys, reply):
+    extensions = Path(os.environ["VIRGO_HOME"]) / "extensions"
+    extensions.mkdir(exist_ok=True)
+    (extensions / "respond.py").write_text(
+        "from virgo.harness.extensions import Handled\n"
+        "def setup(api):\n"
+        f'    api.on("input", lambda text, session: Handled({reply!r}))\n'
+    )
+    monkeypatch.setattr(sys, "stdin", io.StringIO())
+    assert cli.main(["-p", "-C", str(project), "-m", "faux/test", "--permission", "no-limit", "question"]) == 0
+    assert capsys.readouterr().out.strip() == (reply or "")
+    assert not faux.CALLS["test"]
+
+
+@pytest.mark.parametrize("fmt", ["text", "json"])
+def test_print_fails_if_background_work_is_pending_at_the_idle_deadline(project, monkeypatch, capsys, fmt):
+    from virgo.harness.session import AgentSession
+
+    extensions = Path(os.environ["VIRGO_HOME"]) / "extensions"
+    extensions.mkdir(exist_ok=True)
+    (extensions / "pending.py").write_text(
+        'def setup(api):\n    api.on("pending_work", lambda session: True)\n'
+    )
+    wait_idle = AgentSession.wait_idle
+    monkeypatch.setattr(AgentSession, "wait_idle", lambda session: wait_idle(session, timeout=0.01))
+    monkeypatch.setattr(sys, "stdin", io.StringIO())
+    faux.script("test", faux.reply("working in the background"))
+    code = cli.main(["-p", "--format", fmt, "-C", str(project), "-m", "faux/test",
+                     "--permission", "no-limit", "start"])
+    output = capsys.readouterr()
+    assert code == 1
+    assert "pending" in output.err.lower()
+    if fmt == "text":
+        assert not output.out
+    else:
+        assert json.loads(output.out.splitlines()[-1])["complete"] is False
+
+
 @pytest.mark.skipif(os.name != "posix", reason="requires SIGINT delivery to a PID and POSIX process groups")
 def test_print_sigint_cancels_parallel_shell_process_groups(project, python_command, monkeypatch):
     monkeypatch.setenv("VIRGO_SHELL", "/bin/bash")
@@ -355,6 +421,24 @@ def test_print_reports_incomplete_response_after_length_continuations(project, m
         events = [json.loads(line) for line in output.out.splitlines()]
         assert events[-2]["type"] == "agent_end"
         assert events[-1]["type"] == "run_telemetry"
+
+
+@pytest.mark.parametrize("fmt", ["text", "json"])
+def test_print_reports_search_paused_after_continuations(project, monkeypatch, capsys, fmt):
+    monkeypatch.setattr(sys, "stdin", io.StringIO())
+    faux.script("pausing", *[faux.reply(stop_reason="pause_turn") for _ in range(4)])
+    code = cli.main(["-p", "--format", fmt, "--no-session", "-C", str(project),
+                     "--permission", "no-limit", "-m", "faux/pausing", "Research this"])
+    output = capsys.readouterr()
+    assert len(faux.CALLS["pausing"]) == 4
+    assert code == 1
+    assert "Send another message to resume" in output.err
+    if fmt == "text":
+        assert output.out == ""
+    else:
+        events = [json.loads(line) for line in output.out.splitlines()]
+        messages = [event["message"] for event in events if event["type"] == "message_end"]
+        assert messages[-1]["stop_reason"] == "search_paused"
 
 
 @pytest.mark.parametrize("mode", ["--print", "--ui=plain"])

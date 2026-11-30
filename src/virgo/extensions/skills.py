@@ -86,11 +86,11 @@ def setup(api: ExtensionAPI) -> None:
         skill = available.get(head.strip())
         if skill is None:
             return Handled(api.t('features.skills.unknown', name=head,
-                                 available=', '.join(available) or api.t('features.skills.none')))
+                                 available=', '.join(available) or api.t('features.skills.none')), is_error=True)
         try:
             body = skill.body()
         except OSError as error:
-            return Handled(f'Skill resource denied: {error}')
+            return Handled(f'Skill resource denied: {error}', is_error=True)
         block = f'<skill name="{skill.name}" location="{skill.path}">\nPaths are relative to {skill.path.parent}.\n\n{body}\n</skill>'
         return f'{block}\n\n{args.strip()}' if args.strip() else block
 

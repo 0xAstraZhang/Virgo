@@ -954,11 +954,11 @@ class AgentSession:
         return res
 
     # -- running -----------------------------------------------------------------
-    def prompt(self, text: str) -> None:
-        """Handle one line of user input without disguising persistence failures."""
+    def prompt(self, text: str) -> Handled | None:
+        """Process one input and return its outcome when an input handler consumes it."""
         self.command_exit_code = 0
         try:
-            self._prompt(text)
+            return self._prompt(text)
         except SessionSaveError as error:
             self.report_save_error(error)
         except Exception as error:
@@ -967,12 +967,15 @@ class AgentSession:
                               context={"command": command} if command else None)
             raise
 
-    def _prompt(self, text: str) -> None:
+    def _prompt(self, text: str) -> Handled | None:
         result = self.bus.chain("input", text, self)
         if isinstance(result, Handled):
             if result.message:
-                self.ui.print(result.message)
-            return
+                if result.is_error:
+                    self.ui.print(result.message, "error")
+                else:
+                    self.ui.command_result(result.message)
+            return result
         text = result
         if text.startswith("/") and not text.startswith("//"):
             name, _, args = text[1:].partition(" ")
@@ -1230,19 +1233,22 @@ class AgentSession:
     def context_tokens(self) -> int:
         return self.main.context_tokens()
 
-    def wait_idle(self, timeout: float = 600.0) -> None:
-        """Process notifications until nothing is pending (used by print mode)."""
+    def wait_idle(self, timeout: float = 600.0) -> bool:
+        """Process notifications and report whether the session reached idle."""
         deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
+        while True:
             self._wakeup.clear()
             if not self.main.can_run():
-                return
-            if self.run_pending():
+                return False
+            if time.monotonic() < deadline and self.run_pending():
                 continue
             if not self.has_pending_work() and not self.wakeups:
-                return
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
             # Extensions can also finish pending work without delivering a notification.
-            self._wakeup.wait(min(0.1, deadline - time.monotonic()))
+            self._wakeup.wait(min(0.1, remaining))
 
     @property
     def io_bridge(self) -> AsyncSDKBridge:

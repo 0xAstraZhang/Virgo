@@ -235,7 +235,6 @@ def main(argv: list[str] | None = None) -> int:
         overrides["execution"] = {"mode": args.permission}
     if args.no_extensions:
         print(t("ui.cli.no_extensions_warning"), file=sys.stderr)
-    from ..ai.types import AssistantMessage
     from ..diagnostics import safe_text
     from ..harness.session import AgentSession
     from ..harness.telemetry import RunTelemetry
@@ -298,10 +297,11 @@ def main(argv: list[str] | None = None) -> int:
     complete = False
     exit_code = 0
     try:
-        session.prompt(prompt)
-        session.wait_idle()
-        if run_telemetry is not None:
-            complete = not session.has_pending_work() and not session.has_runnable_wakeups() and not session.has_save_failure
+        handled = session.prompt(prompt)
+        complete = session.wait_idle() and not session.has_save_failure
+        if not complete and not session.has_save_failure:
+            print(t("ui.cli.print_pending_error"), file=sys.stderr)
+            exit_code = 1
     except KeyboardInterrupt:
         session.abort()
         exit_code = 130
@@ -319,13 +319,18 @@ def main(argv: list[str] | None = None) -> int:
         return exit_code
     if session.has_save_failure:
         return 1
+    if handled is not None:
+        return int(handled.is_error)
     if ui.command_output:
         return session.command_exit_code
-    last = next((m for m in reversed(session.main.messages) if isinstance(m, AssistantMessage)), None)
+    last = ui.last_assistant
     if last is None:
         return 1
     if last.stop_reason == "length":
         print(t("ui.cli.print_length_error"), file=sys.stderr)
+        return 1
+    if last.stop_reason in ("search_paused", "turn_limit"):
+        print(last.text(), file=sys.stderr)
         return 1
     if last.stop_reason in ("error", "refusal", "aborted"):
         print(f"virgo: {safe_text(last.error_message or last.stop_reason)}", file=sys.stderr)
