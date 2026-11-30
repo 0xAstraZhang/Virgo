@@ -104,8 +104,8 @@ class AgentTool:
         if additional_properties is not None:
             params["additionalProperties"] = additional_properties
         options.setdefault("description", ENGLISH_TOOL_TEXT[f"{prefix}.description"])
-        return cls(name=name, parameters=params, execute=execute, label=ENGLISH_TOOL_TEXT[f"{prefix}.label"],
-                   i18n_key=prefix, **options)
+        options.setdefault("label", ENGLISH_TOOL_TEXT[f"{prefix}.label"])
+        return cls(name=name, parameters=params, execute=execute, i18n_key=prefix, **options)
 
     @property
     def read_only(self) -> bool:

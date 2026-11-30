@@ -10,7 +10,8 @@ from virgo.ai.catalog import CatalogModel
 from virgo.harness.session import AgentSession
 
 from tests.support.harness import RecordingUI
-from tests.support.http import FixtureHandler, bypass_proxies, serve, sse
+from tests.support.http import bypass_proxies, fake_api, sse
+from tests.support.sdk_streams import chat_chunk
 
 
 @pytest.mark.parametrize("metadata,expected", [
@@ -20,20 +21,15 @@ from tests.support.http import FixtureHandler, bypass_proxies, serve, sse
 def test_login_model_effort(project, monkeypatch, metadata, expected):
     bypass_proxies(monkeypatch)
     row = {"id": "deepseek-flash", **metadata}
-    requests = []
 
-    class Handler(FixtureHandler):
-        def do_GET(self):  # noqa: N802
-            assert self.path == "/models"
-            self.send_body(json.dumps({"data": [row]}).encode())
+    def reply(request):
+        if request["json"] is None:
+            assert request["path"] == "/models"
+            return {"body": json.dumps({"data": [row]}).encode(), "content_type": "application/json"}
+        return {"body": sse([chat_chunk({"content": "ok"}, finish="stop", model=row["id"], chunk_id="1")])}
 
-        def do_POST(self):  # noqa: N802
-            requests.append(self.read_json())
-            body = sse([{"id": "1", "object": "chat.completion.chunk", "created": 1, "model": row["id"],
-                         "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": "stop"}]}])
-            self.send_body(body, content_type="text/event-stream")
-
-    with serve(Handler) as url:
+    with fake_api(replies=reply) as server:
+        url = server["url"]
         ui = RecordingUI()
         ui.interactive = True
         answers = {"Base URL": url, "API key": "test-key"}
@@ -45,7 +41,7 @@ def test_login_model_effort(project, monkeypatch, metadata, expected):
             session.prompt("/effort")
             assert ui.lines[-1] == f"effort: {expected}"
             session.prompt("hello")
-            assert requests[-1]["reasoning_effort"] == expected
+            assert server["requests"][-1]["json"]["reasoning_effort"] == expected
             assert "effort" not in json.loads((session.paths.user / "settings.json").read_text())
         finally:
             session.shutdown()

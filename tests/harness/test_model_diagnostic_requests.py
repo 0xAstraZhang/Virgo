@@ -11,37 +11,31 @@ import pytest
 from virgo.agent.types import AgentTool, ToolResult
 from virgo.ai.types import Model, ToolResultMessage, UserMessage
 
+from tests.support.anthropic import block_events, message_end, message_start
 from tests.support.diagnostics import chained_error
-from tests.support.http import FixtureHandler, bypass_proxies, serve, sse
+from tests.support.http import bypass_proxies, fake_api, sse
+from tests.support.sdk_streams import chat_chunk
 
 
 def wire_reply(api, *, tool=None, arguments=None, call_id="tool-call", text="done", chat_calls=()):
     if api == "openai":
-        base = {"id": "reply-1", "object": "chat.completion.chunk", "created": 1, "model": "wire-test"}
         calls = [(call_id, tool, arguments or {})] if tool else chat_calls
         delta = {"tool_calls": [
             {"index": i, "id": tid, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
             for i, (tid, name, args) in enumerate(calls)
         ]} if calls else {"content": text}
         return sse([
-            {**base, "choices": [{"index": 0, "delta": delta, "finish_reason": None}]},
-            {**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls" if calls else "stop"}]},
+            chat_chunk(delta, model="wire-test", chunk_id="reply-1"),
+            chat_chunk({}, finish="tool_calls" if calls else "stop", model="wire-test", chunk_id="reply-1"),
         ])
     block = {"type": "tool_use", "id": call_id, "name": tool, "input": {}} if tool else {"type": "text", "text": ""}
     delta = {"type": "input_json_delta", "partial_json": json.dumps(arguments or {})} if tool else {
         "type": "text_delta", "text": text,
     }
     return sse([
-        {"type": "message_start", "message": {
-            "id": "reply-1", "type": "message", "role": "assistant", "model": "wire-test", "content": [],
-            "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 10, "output_tokens": 1},
-        }},
-        {"type": "content_block_start", "index": 0, "content_block": block},
-        {"type": "content_block_delta", "index": 0, "delta": delta},
-        {"type": "content_block_stop", "index": 0},
-        {"type": "message_delta", "delta": {"stop_reason": "tool_use" if tool else "end_turn", "stop_sequence": None},
-         "usage": {"output_tokens": 10}},
-        {"type": "message_stop"},
+        message_start(model="wire-test", message_id="reply-1", input_tokens=10, output_tokens=1),
+        *block_events(0, block, delta),
+        *message_end("tool_use" if tool else "end_turn", 10),
     ], named=True)
 
 
@@ -49,16 +43,12 @@ def wire_reply(api, *, tool=None, arguments=None, call_id="tool-call", text="don
 def scripted_api(api, responder):
     requests = []
 
-    class Handler(FixtureHandler):
-        def do_POST(self):  # noqa: N802
-            request = self.read_json()
-            requests.append(request)
-            body = wire_reply(api, **responder(request, len(requests)))
-            self.send_body(body, content_type="text/event-stream", content_length=True)
+    def reply(request):
+        requests.append(request["json"])
+        return {"body": wire_reply(api, **responder(request["json"], len(requests)))}
 
-
-    with serve(Handler) as url:
-        yield url, requests
+    with fake_api(replies=reply) as server:
+        yield server["url"], requests
 
 
 def tool_outputs(request, api):

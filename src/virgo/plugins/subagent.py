@@ -82,6 +82,15 @@ class Subagents:
     def __init__(self, api: ExtensionAPI):
         self.api = api
 
+    @staticmethod
+    def _acquire(registry, agent_id, *, t, **options):
+        try:
+            return registry.acquire(agent_id, **options)
+        except SubagentLookupError:
+            return ToolResult.error(t("features.agent.unknown_id", id=agent_id))
+        except SubagentBusyError as error:
+            return _busy_result(error, t, agent_id)
+
     def run(
         self,
         prompt: str,
@@ -104,18 +113,13 @@ class Subagents:
         parent = origin_parent.runtime
         registry = api.subagent_store_for(owner)
         if handle is None:
-            try:
-                handle, resumed = registry.acquire(
-                    agent_id,
-                    description=description,
-                    cwd=cwd or origin_parent.runtime.cwd,
-                    parent_tool_call_id=parent_tool_call_id,
-                    job_id=job_id,
-                )
-            except SubagentLookupError:
-                return ToolResult.error(api.t("features.agent.unknown_id", id=agent_id))
-            except SubagentBusyError as error:
-                return _busy_result(error, api.t, agent_id)
+            acquired = self._acquire(
+                registry, agent_id, t=api.t, description=description, cwd=cwd or parent.cwd,
+                parent_tool_call_id=parent_tool_call_id, job_id=job_id,
+            )
+            if isinstance(acquired, ToolResult):
+                return acquired
+            handle, resumed = acquired
         name = handle.id
         rt = None
         failure = cleanup_error = None
@@ -284,38 +288,27 @@ def setup(api: ExtensionAPI) -> None:
         origin_parent.root.capture()
         execution_context = runtime.execution_context
 
+        def run(signal, **options):
+            return subs.run(
+                prompt, desc, signal, ctx.cwd, origin_parent,
+                execution_context=execution_context, parent_tool_call_id=ctx.call_id, **options,
+            )
+
         if args.get("background"):
             if not background_enabled:
                 return ToolResult.error(ctx.t("features.agent.background_disabled"))
             registry = api.subagent_store_for(origin_parent.root)
-            try:
-                handle, resumed = registry.acquire(
-                    agent_id,
-                    description=desc,
-                    cwd=ctx.cwd,
-                    parent_tool_call_id=ctx.call_id,
-                )
-            except SubagentLookupError:
-                return ToolResult.error(ctx.t("features.agent.unknown_id", id=agent_id))
-            except SubagentBusyError as error:
-                return _busy_result(error, ctx.t, agent_id)
+            acquired = subs._acquire(registry, agent_id, t=ctx.t, description=desc, cwd=ctx.cwd,
+                                     parent_tool_call_id=ctx.call_id)
+            if isinstance(acquired, ToolResult):
+                return acquired
+            handle, resumed = acquired
 
             def bind_job(job):
                 handle.job_id = job.id
 
             def run_background(signal):
-                return subs.run(
-                    prompt,
-                    desc,
-                    signal,
-                    ctx.cwd,
-                    origin_parent,
-                    execution_context=execution_context,
-                    parent_tool_call_id=ctx.call_id,
-                    job_id=handle.job_id,
-                    handle=handle,
-                    resumed=resumed,
-                )
+                return run(signal, job_id=handle.job_id, handle=handle, resumed=resumed)
 
             try:
                 job = jobs.start_callable(
@@ -346,58 +339,31 @@ def setup(api: ExtensionAPI) -> None:
                 },
             )
 
-        return subs.run(
-            prompt,
-            desc,
-            ctx.signal,
-            ctx.cwd,
-            origin_parent,
-            execution_context=execution_context,
-            agent_id=agent_id,
-            parent_tool_call_id=ctx.call_id,
-        )
+        return run(ctx.signal, agent_id=agent_id)
 
     def install_tools() -> None:
         from ..i18n import Translator
 
         jobs = api.services.get("jobs")
         background_enabled = bool(jobs is not None and jobs.background_enabled)
-        properties: dict = {
-            "description": {"type": "string", "description": "Short task label"},
-            "prompt": {
-                "type": "string",
-                "minLength": 1,
-                "description": "Complete instructions for the sub-agent",
-            },
-            "agent_id": {
-                "type": "string",
-                "description": "Optional existing sub-agent ID from this session to reuse with its prior context.",
-            },
+        properties = {
+            "description": {"type": "string"},
+            "prompt": {"type": "string", "minLength": 1},
+            "agent_id": {"type": "string"},
         }
         if background_enabled:
-            properties["background"] = {
-                "type": "boolean",
-                "description": "Run in the background; job_output/job_kill manage the job.",
-            }
+            properties["background"] = {"type": "boolean"}
 
         def values(t):
             return {"background": t("tools.agent.background") if background_enabled else ""}
 
         english = Translator()
-        tool = AgentTool(
-            execution_scope="delegate",
-            name="agent",
-            label="Agent",
+        tool = AgentTool.builtin(
+            "agent", execute, properties,
+            required=["description", "prompt"], additional_properties=False,
             description=english("tools.agent.description", **values(english)),
-            parameters={
-                "type": "object",
-                "properties": properties,
-                "required": ["description", "prompt"],
-                "additionalProperties": False,
-            },
-            execute=execute,
             side_effect="read",  # its own tool calls are permission-checked individually
-            i18n_key="tools.agent",
+            execution_scope="delegate",
             i18n_values=values,
         )
         api.replace_tools("tool:agent", [(tool, ("main",))])

@@ -11,20 +11,17 @@ from virgo.cli.tui.app import VirgoApp
 from virgo.cli.tui.subagents import SubagentPicker, SubagentTraceScreen
 from virgo.cli.tui.transcript import EventView, ToolView
 
-from tests.support.tui import deliver, has_reply, mounted_transcript, wait_for
+from tests.support.tui import commit_message, deliver, has_reply, mounted_transcript, wait_for
 
 
-async def test_subagent_events_isolated_from_main_transcript_and_viewable_in_modal(ui, make_session):
-    session = make_session(ui=ui, persist=True, settings={"language": "en"})
-    faux.push(
-        "test",
+async def test_subagent_events_isolated_from_main_transcript_and_viewable_in_modal(run_app):
+    async with run_app(
         faux.reply(tools=[("agent", {"description": "Inspect workspace", "prompt": "Find python files"})]),
         faux.reply("Subagent final report", thinking="Private child reasoning", tools=[("glob", {"pattern": "*.py"})]),
         faux.reply("Subagent final report"),
         faux.reply("Main finished delegating."),
-    )
-    app = VirgoApp(session, ui, initial="Delegate inspection")
-    async with app.run_test(size=(100, 32)) as pilot:
+        persist=True, settings={"language": "en"}, initial="Delegate inspection", size=(100, 32),
+    ) as (app, pilot):
         await wait_for(
             pilot,
             lambda: has_reply(app, "Main finished delegating.") and not app.controller.busy,
@@ -68,16 +65,13 @@ async def test_subagent_events_isolated_from_main_transcript_and_viewable_in_mod
         await wait_for(pilot, lambda: not app.has_modal)
 
 
-async def test_subagents_command_opens_picker_and_navigates_to_trace(ui, make_session):
-    session = make_session(ui=ui, persist=True, settings={"language": "en"})
-    faux.push(
-        "test",
+async def test_subagents_command_opens_picker_and_navigates_to_trace(run_app):
+    async with run_app(
         faux.reply(tools=[("agent", {"description": "Check docs", "prompt": "Read README"})]),
         faux.reply("Docs look good."),
         faux.reply("Done checking docs."),
-    )
-    app = VirgoApp(session, ui, initial="Check docs")
-    async with app.run_test(size=(100, 32)) as pilot:
+        persist=True, settings={"language": "en"}, initial="Check docs", size=(100, 32),
+    ) as (app, pilot):
         await wait_for(pilot, lambda: has_reply(app, "Done checking docs.") and not app.controller.busy)
 
         app.editor.load_text("/subagents")
@@ -143,22 +137,17 @@ async def test_background_subagent_row_stays_running_until_completion_and_stream
 
 
 async def test_background_subagent_completion_before_and_after_ack_stays_terminal():
-    from virgo.agent.types import AgentEvent, ToolResult
+    from virgo.agent.types import ToolResult
     from virgo.ai.types import AssistantMessage, TextContent, ToolCall, ToolResultMessage
 
 
     async with mounted_transcript(size=(100, 32)) as (view, pilot):
         await deliver(view, "agent_start")
         await deliver(view, "turn_start")
-        await view.consume(
-            AgentEvent(
-                "message_end",
-                message=AssistantMessage(
-                    [ToolCall("call-bg", "agent", {"description": "Fast bg", "prompt": "hi", "background": True})],
-                    stop_reason="tool_use",
-                ),
-            )
-        )
+        await commit_message(view, AssistantMessage(
+            [ToolCall("call-bg", "agent", {"description": "Fast bg", "prompt": "hi", "background": True})],
+            stop_reason="tool_use",
+        ))
         await deliver(
             view, "tool_execution_start",
             tool_call_id="call-bg", tool_name="agent",
@@ -179,17 +168,12 @@ async def test_background_subagent_completion_before_and_after_ack_stays_termina
         assert not row.background_active
 
         # Repeated ToolResultMessage in model history must not revert terminal status to running.
-        await view.consume(
-            AgentEvent(
-                "message_end",
-                message=ToolResultMessage(
-                    "call-bg",
-                    "agent",
-                    [TextContent("Started background agent job1")],
-                    details=ack_details,
-                ),
-            )
-        )
+        await commit_message(view, ToolResultMessage(
+            "call-bg",
+            "agent",
+            [TextContent("Started background agent job1")],
+            details=ack_details,
+        ))
         await pilot.pause()
         assert row.status == "done"
         assert not row.background_active

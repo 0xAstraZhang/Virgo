@@ -20,7 +20,7 @@ from virgo.harness.preferences import model_choices
 from virgo.harness.session import AgentSession
 from virgo.harness.ui import UI
 
-from tests.support.http import FixtureHandler, bypass_proxies, serve
+from tests.support.http import bypass_proxies, fake_api
 
 
 class LoginUI(UI):
@@ -356,16 +356,13 @@ def directory_server(monkeypatch, status, payload, *, next_status=None):
     bypass_proxies(monkeypatch)
     requests = []
 
-    class Handler(FixtureHandler):
-        def do_GET(self):  # noqa: N802
-            requests.append((self.path, self.headers.get("Authorization")))
-            body = json.dumps(payload).encode()
-            page_status = next_status if "?" in self.path and next_status is not None else status
-            self.send_body(body, status=page_status, content_type="application/json", content_length=True)
+    def reply(request):
+        requests.append((request["path"], request["headers"].get("authorization")))
+        page_status = next_status if "?" in request["path"] and next_status is not None else status
+        return {"body": json.dumps(payload).encode(), "status": page_status, "content_type": "application/json"}
 
-
-    with serve(Handler) as url:
-        yield url, requests
+    with fake_api(replies=reply) as server:
+        yield server["url"], requests
 
 
 @pytest.mark.parametrize(

@@ -17,7 +17,7 @@ from textual.geometry import Offset
 from textual.widgets import Input
 from textual.widgets._toast import Toast
 
-from virgo.agent.types import AgentEvent, ToolResult
+from virgo.agent.types import ToolResult
 from virgo.ai.types import AssistantMessage, TextContent, ThinkingContent, UserMessage
 from virgo.cli.tui import selection as selection_module
 from virgo.cli.tui.editor import ChatEditor, InputHistory
@@ -72,14 +72,9 @@ def copied(monkeypatch):
 async def test_completed_selections_copy_user_answer_thinking_and_tool_text(copied, tmp_path, gesture):
     async with mounted_copy_app(tmp_path, (100, 42)) as (app, pilot, transcript):
         await commit_message(transcript, UserMessage("中文 user words"))
-        await transcript.consume(
-            AgentEvent(
-                "message_end",
-                message=AssistantMessage(
-                    [ThinkingContent("private reasoning"), TextContent("answer words")]
-                ),
-            )
-        )
+        await commit_message(transcript, AssistantMessage(
+            [ThinkingContent("private reasoning"), TextContent("answer words")]
+        ))
         transcript.toggle_thinking()
         await deliver(
             transcript, "tool_execution_end",

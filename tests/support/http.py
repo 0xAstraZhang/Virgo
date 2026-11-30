@@ -88,7 +88,7 @@ def sse(events: list[dict], *, named: bool = False, done: bool | None = None) ->
 
 @contextlib.contextmanager
 def fake_api(*, replies=None, **overrides) -> Iterator[dict]:
-    """Record each POSTed JSON request and answer it with the reply scripted in the yielded state.
+    """Record local API requests and answer them with replies scripted in the yielded state.
 
     Tests change these keys between requests:
 
@@ -100,17 +100,19 @@ def fake_api(*, replies=None, **overrides) -> Iterator[dict]:
         Extra HTTP response headers, such as a provider request ID or Retry-After.
     ``stall`` / ``stall_at``
         Hold before headers (``"headers"``), after headers (``"body"``), or after flushing
-        ``prefix`` bytes (``"delta"``). Each POST snapshots its reply so siblings can be scripted
+        ``prefix`` bytes (``"delta"``). Each request snapshots its reply so siblings can be scripted
         independently. ``started`` marks entry to the stall, ``peer_closed`` marks client EOF
         or reset there, and ``expired`` marks the stall_timeout safety deadline.
     ``drop``
         Send the body as one chunk, then cut the connection before the terminating chunk.
 
     Each recorded request is ``{"path", "headers" (lower-case names), "json"}``.
-    If supplied, ``replies`` overrides the default state in POST order.
+    ``replies`` may be an iterable of overrides in request order, or a callback
+    receiving the recorded request and returning its overrides. GET requests
+    use ``json=None`` and can serve model catalogs through the same fixture.
     """
     release = threading.Event()
-    scripted = iter(replies) if replies is not None else None
+    scripted = iter(replies) if replies is not None and not callable(replies) else None
     state = {
         "requests": [], "status": 200, "body": b"", "content_type": None,
         "stall": False, "stall_at": "body", "drop": False,
@@ -122,21 +124,26 @@ def fake_api(*, replies=None, **overrides) -> Iterator[dict]:
         protocol_version = "HTTP/1.1"
         timeout = 4
 
-        def do_POST(self):  # noqa: N802
+        def do_GET(self):  # noqa: N802
             self.close_connection = True
             length = int(self.headers.get("content-length", 0))
-            reply = state.copy()
-            if scripted is not None:
-                reply.update(next(scripted, {"status": 418, "body": b"Unexpected request"}))
-            state["requests"].append({
+            request = {
                 "path": self.path,
                 "headers": {key.lower(): value for key, value in self.headers.items()},
-                "json": json.loads(self.rfile.read(length)),
-            })
+                "json": json.loads(self.rfile.read(length)) if length else None,
+            }
+            state["requests"].append(request)
+            reply = state.copy()
+            if callable(replies):
+                reply.update(replies(request))
+            elif scripted is not None:
+                reply.update(next(scripted, {"status": 418, "body": b"Unexpected request"}))
             try:
                 self.respond(reply)
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 pass  # Client went away during a write, outside the observed stall.
+
+        do_POST = do_GET
 
         def respond(self, reply):
             stall = not reply["drop"] and reply["stall"] and reply["stall_at"]

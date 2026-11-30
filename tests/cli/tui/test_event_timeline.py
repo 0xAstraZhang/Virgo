@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 from rich.text import Text
 
-from virgo.agent.types import AgentEvent, ToolResult
+from virgo.agent.types import ToolResult
 from virgo.ai.stream import StreamEvent
 from virgo.ai.types import (
     AssistantMessage,
@@ -39,12 +39,12 @@ async def test_parallel_results_notifications_and_agents_share_arrival_order():
         await deliver(view, "agent_start")
         await deliver(view, "turn_start")
         await commit_message(view, UserMessage("Run both tools"))
-        await view.consume(AgentEvent("message_end", message=AssistantMessage([
+        await commit_message(view, AssistantMessage([
             ThinkingContent("Check both"),
             TextContent("Starting the checks"),
             ToolCall("a", "bash", {"command": "slow"}),
             ToolCall("b", "bash", {"command": "fast"}),
-        ], stop_reason="tool_use")))
+        ], stop_reason="tool_use"))
         for call_id in ("a", "b"):
             await deliver(view, "tool_execution_start", tool_call_id=call_id, tool_name="bash")
 
@@ -59,9 +59,9 @@ async def test_parallel_results_notifications_and_agents_share_arrival_order():
         assert "Using" not in str(calls[("main", "b")].header.content)
         assert "Using" in str(calls[("main", "a")].header.content)
         await commit_message(view, UserMessage("Background news", kind="notification"))
-        await view.consume(AgentEvent("message_end", agent="explorer", message=AssistantMessage([
+        await commit_message(view, AssistantMessage([
             ThinkingContent("Inspect child work"), TextContent("Child observation")
-        ])))
+        ]), agent="explorer")
         await deliver(
             view, "tool_execution_end",
             tool_call_id="a", tool_name="bash", result=ToolResult.text("A finished"),
@@ -159,13 +159,13 @@ async def test_responses_native_completion_updates_call_before_final_text():
 
 async def test_collapsed_events_fit_one_line_and_keep_bold_names_after_resizing():
     async with mounted_transcript(size=(80, 24)) as (view, pilot):
-        await view.consume(AgentEvent("message_end", message=AssistantMessage([
+        await commit_message(view, AssistantMessage([
             TextContent("A very long\nmessage with 中文 " * 20),
             ToolCall("search", "web_search", {"query": "中文 and more words " * 30}),
-        ], stop_reason="tool_use")))
-        await view.consume(AgentEvent("message_end", message=result_message(
+        ], stop_reason="tool_use"))
+        await commit_message(view, result_message(
             "search", "Long first line " * 20 + "\nMore detail", "web_search"
-        )))
+        ))
         run = view.query_one(AssistantView)
         run.set_thinking(True)
         for width in (80, 32, 120):
@@ -192,9 +192,9 @@ async def test_collapsed_events_fit_one_line_and_keep_bold_names_after_resizing(
 @pytest.mark.parametrize(("is_error", "status"), [(False, "done"), (True, "failed")])
 async def test_mounted_call_header_updates_on_result_without_execution_start(is_error, status):
     async with mounted_transcript() as (view, pilot):
-        await view.consume(AgentEvent("message_end", message=AssistantMessage([
+        await commit_message(view, AssistantMessage([
             ToolCall("search", "web_search", {"query": "release"})
-        ], stop_reason="tool_use")))
+        ], stop_reason="tool_use"))
         await pilot.pause()
         call = view.query_one(ToolView)
         assert "▸ pending · web_search" in call.header.content.plain
@@ -211,12 +211,12 @@ async def test_mounted_call_header_updates_on_result_without_execution_start(is_
 
 async def test_web_search_result_header_toggles_and_body_keeps_details_open():
     async with mounted_transcript(size=(80, 30)) as (view, pilot):
-        await view.consume(AgentEvent("message_end", message=AssistantMessage([
+        await commit_message(view, AssistantMessage([
             ToolCall("search", "web_search", {"query": "release"})
-        ], stop_reason="tool_use")))
-        await view.consume(AgentEvent("message_end", message=result_message(
+        ], stop_reason="tool_use"))
+        await commit_message(view, result_message(
             "search", "Release title\n\nhttps://example.com\nFull search snippet", "web_search"
-        )))
+        ))
         run = view.query_one(AssistantView)
         result = view.query_one(ToolView)
         run.set_thinking(True)

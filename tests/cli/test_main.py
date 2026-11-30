@@ -28,8 +28,9 @@ from virgo.harness import preferences
 from virgo.harness.store import SessionStore
 
 from tests.support.harness import TORN_MESSAGE, install_responses, wait_until, write_legacy_session
-from tests.support.http import FixtureHandler, serve, sse
+from tests.support.http import fake_api, sse
 from tests.support.persistence import diagnostic_records
+from tests.support.sdk_streams import chat_chunk
 
 COMMAND = Path(sysconfig.get_path("scripts")) / ("virgo.exe" if os.name == "nt" else "virgo")
 MODULE = [sys.executable, "-m", "virgo"]
@@ -362,26 +363,16 @@ def test_first_request_uses_server_capacity(project, monkeypatch, capsys, mode, 
     calls = []
     capacities = []
 
-    class Provider(FixtureHandler):
-        def do_GET(self):
-            calls.append(self.path)
-            self.send_response(503 if scenario == "unavailable" else 200)
-            self.end_headers()
+    def reply(request):
+        if request["json"] is None:
+            calls.append(request["path"])
             row = {"id": "active", "context_window": 1048576}
             if scenario != "missing_output":
                 row["max_output_tokens"] = 393216
-            self.wfile.write(json.dumps({"data": [row]}).encode())
-
-        def do_POST(self):
-            body = self.read_json()
-            calls.append((self.path, body["max_tokens"]))
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.end_headers()
-            self.wfile.write(sse([{"id": "chat-test", "object": "chat.completion.chunk", "created": 1,
-                                   "model": "active", "choices": [{"index": 0, "delta": {"content": "ok"},
-                                                                  "finish_reason": "stop"}]}]))
-
+            return {"status": 503 if scenario == "unavailable" else 200,
+                    "content_type": "application/json", "body": json.dumps({"data": [row]}).encode()}
+        calls.append((request["path"], request["json"]["max_tokens"]))
+        return {"body": sse([chat_chunk({"content": "ok"}, finish="stop", model="active", chunk_id="chat-test")])}
 
     build = openai.build_params
 
@@ -399,7 +390,8 @@ def test_first_request_uses_server_capacity(project, monkeypatch, capsys, mode, 
 
     monkeypatch.setattr("virgo.cli.repl.run_repl", run_repl)
     monkeypatch.setattr(sys, "stdin", io.StringIO())
-    with serve(Provider) as url:
+    with fake_api(replies=reply) as server:
+        url = server["url"]
         home = Path(os.environ["VIRGO_HOME"])
         providers = {"local": {"api": "openai", "baseUrl": url, "apiKey": "fixture"}}
         model = resolve_model("local/active", providers)

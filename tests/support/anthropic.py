@@ -1,5 +1,12 @@
 """Canned Anthropic Messages API wire data."""
 
+def message_start(*, model="claude-opus-5-5", message_id="msg_1", **usage):
+    return {"type": "message_start", "message": {
+        "id": message_id, "type": "message", "role": "assistant", "model": model, "content": [],
+        "stop_reason": None, "stop_sequence": None, "usage": usage,
+    }}
+
+
 def block_events(index, content, *deltas):
     """One Messages API content block, with zero or more streamed deltas."""
     return [
@@ -19,19 +26,7 @@ def message_end(reason, output_tokens):
 
 # A complete streamed reply: signed thinking, text, then a tool call split across two deltas.
 ANTHROPIC_EVENTS = [
-    {
-        "type": "message_start",
-        "message": {
-            "id": "msg_1",
-            "type": "message",
-            "role": "assistant",
-            "model": "claude-opus-5-5",
-            "content": [],
-            "stop_reason": None,
-            "stop_sequence": None,
-            "usage": {"input_tokens": 12, "output_tokens": 1, "cache_read_input_tokens": 100},
-        },
-    },
+    message_start(input_tokens=12, output_tokens=1, cache_read_input_tokens=100),
     *block_events(0, {"type": "thinking", "thinking": "", "signature": ""},
                   {"type": "thinking_delta", "thinking": "Let me think."},
                   {"type": "signature_delta", "signature": "sig-abc"}),

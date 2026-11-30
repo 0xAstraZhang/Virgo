@@ -4,11 +4,13 @@ import signal
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 from unittest.mock import Mock, call, sentinel
 
 import pytest
 
-from virgo.execution import HostContext, HostProcess, ProcessRequest, cleanup_process
+from virgo.execution import ExecutionFailed, HostContext, HostProcess, ProcessRequest, cleanup_process
+from virgo.sandbox.native import NativeProcess
 
 
 def test_host_cleanup_after_group_leader_exit_preserves_other_job(tmp_path):
@@ -67,10 +69,7 @@ def test_host_cleanup_waits_for_group_exit_after_darwin_permission_error(monkeyp
 
 
 def test_host_command_observes_committed_file_without_native_backend(tmp_path, monkeypatch):
-    import os
-    import sys
-
-    from virgo.execution import ExecutionUnavailable, HostContext, ProcessRequest, cleanup_process
+    from virgo.execution import ExecutionUnavailable
     from virgo.sandbox import native as sandbox_native
     from virgo.sandbox import platform as sandbox_platform
 
@@ -135,58 +134,33 @@ def test_native_policy_rejects_empty_argv_and_host_overrides_case_colliding_env(
 
 
 def test_native_process_cleanup_releases_scratch_after_drain_error():
-    from types import SimpleNamespace
-
-    from virgo.execution import ExecutionFailed
-    from virgo.sandbox.native import NativeProcess
-
-    cleaned = []
-
-    class FakeScratch:
-        def cleanup(self):
-            cleaned.append(True)
-
-    class FakeProc:
-        pid = 123
-        tree_drained = True
-        _virgo_sandbox_tmp = FakeScratch()
-
-        def cleanup_tree(self):
-            raise RuntimeError("diagnostic error after drain")
-
+    scratch = SimpleNamespace(cleanup=Mock())
+    process = SimpleNamespace(
+        pid=123, tree_drained=True, _virgo_sandbox_tmp=scratch,
+        cleanup_tree=Mock(side_effect=RuntimeError("diagnostic error after drain")),
+    )
     fake_context = SimpleNamespace(
         describe=lambda: {"provider": "sandbox"},
         resources=SimpleNamespace(flags=lambda: {}),
     )
-    handle = NativeProcess(FakeProc(), fake_context)
+    handle = NativeProcess(process, fake_context)
     with pytest.raises(ExecutionFailed, match="diagnostic error after drain"):
         handle.cleanup_tree()
-    assert cleaned == [True]
+    scratch.cleanup.assert_called_once_with()
     assert handle._scratch is None
 
 
 def test_native_process_wraps_popen_with_host_process_and_keeps_scratch_until_drained(monkeypatch):
-    from types import SimpleNamespace
-
     from virgo import process as process_mod
-    from virgo.execution import ExecutionFailed
-    from virgo.sandbox.native import NativeProcess
 
     monkeypatch.setattr(signal, "SIGKILL", sentinel.kill_signal, raising=False)
-
-    class FakeScratch:
-        def __init__(self):
-            self.cleaned = 0
-
-        def cleanup(self):
-            self.cleaned += 1
 
     fake_context = SimpleNamespace(
         describe=lambda: {"provider": "sandbox"},
         resources=SimpleNamespace(flags=lambda: {}),
     )
 
-    scratch_wrapped = FakeScratch()
+    scratch_wrapped = SimpleNamespace(cleanup=Mock())
     fake_popen = SimpleNamespace(
         pid=201, returncode=None, stdin=None, stdout=None, stderr=None,
         _virgo_sandbox_tmp=scratch_wrapped, _virgo_sandbox={},
@@ -218,7 +192,7 @@ def test_native_process_wraps_popen_with_host_process_and_keeps_scratch_until_dr
         h_timeout.poll()
     assert h_timeout.tree_drained is False
 
-    scratch_undrained = FakeScratch()
+    scratch_undrained = SimpleNamespace(cleanup=Mock())
     p_timeout = SimpleNamespace(
         pid=205, returncode=None, stdin=None, stdout=None, stderr=None,
         _virgo_sandbox_tmp=scratch_undrained, _virgo_sandbox={},
@@ -236,5 +210,5 @@ def test_native_process_wraps_popen_with_host_process_and_keeps_scratch_until_dr
     with pytest.raises(ExecutionFailed, match="busy"):
         native_undrained.cleanup_tree()
     assert native_undrained._process.tree_drained is False
-    assert scratch_undrained.cleaned == 0
+    scratch_undrained.cleanup.assert_not_called()
     assert native_undrained._scratch is scratch_undrained

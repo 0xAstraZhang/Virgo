@@ -21,7 +21,6 @@ from ..harness.diagnostic_view import (
 )
 from ..harness.extensions import ExtensionAPI
 from ..harness.jobs import Job, JobManager
-from ..i18n import Translator
 from ..tools.output import bound, display_output, read_output
 
 JOB_OUTPUT_PREVIEW_BYTES = 8 * 1024
@@ -65,7 +64,6 @@ def _failed_job_capsules(
 
 def setup(api: ExtensionAPI) -> None:
     jobs: JobManager = api.services["jobs"]
-    english = Translator()
 
     def find(args: dict, ctx: ToolContext) -> Job | ToolResult:
         runtime = api.runtime_for_context(ctx)
@@ -194,37 +192,14 @@ def setup(api: ExtensionAPI) -> None:
                                          state=ctx.t("features.jobs.state." + job.status)))
         return ToolResult.text(ctx.t("features.jobs.stopping", id=job.id))
 
-    api.register_tool(
-        AgentTool(
-            "job_output",
-            english("tools.job_output.description"),
-            {
-                "type": "object",
-                "properties": {
-                    "id": {"type": "string", "description": english("tools.job_output.parameters.properties.id.description")},
-                    "wait": {"type": "number", "description": english("tools.job_output.parameters.properties.wait.description")},
-                },
-                "required": ["id"],
-            },
-            output,
-            side_effect="read",
-            execution_scope="broker",
-            i18n_key="tools.job_output",
-        ),
-        roles=("main",),
-    )
-    api.register_tool(
-        AgentTool(
-            "job_kill",
-            english("tools.job_kill.description"),
-            {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
-            kill,
-            side_effect="write",
-            execution_scope="broker",
-            i18n_key="tools.job_kill",
-        ),
-        roles=("main",),
-    )
+    api.register_tool(AgentTool.builtin(
+        "job_output", output, {"id": {"type": "string"}, "wait": {"type": "number"}},
+        required=["id"], label="", side_effect="read", execution_scope="broker",
+    ), roles=("main",))
+    api.register_tool(AgentTool.builtin(
+        "job_kill", kill, {"id": {"type": "string"}},
+        required=["id"], label="", side_effect="write", execution_scope="broker",
+    ), roles=("main",))
 
     def cmd(session, args):
         if not jobs.jobs:
