@@ -28,7 +28,7 @@ import threading
 import uuid
 import weakref
 from collections.abc import Iterable, Sequence
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from ctypes import wintypes as w
 from datetime import UTC, datetime
 from pathlib import Path
@@ -275,24 +275,24 @@ def _derive_capability(name: str) -> bytes:
                 _LocalFree(pointers)
 
 
-def _create_profile(name: str, cap_bytes_list: Sequence[bytes]) -> tuple[str, bytes, Path]:
-    cap_bufs = [ctypes.create_string_buffer(raw) for raw in cap_bytes_list]
-    if cap_bufs:
-        cap_array = (SidAndAttributes * len(cap_bufs))(
-            *(SidAndAttributes(ctypes.cast(buf, PSID), SE_GROUP_ENABLED) for buf in cap_bufs)
-        )
-        cap_ptr = ctypes.cast(cap_array, ctypes.POINTER(SidAndAttributes))
-    else:
-        cap_array = None
-        cap_ptr = None
+def _capability_array(capabilities: Sequence[bytes]):
+    """The ctypes array owns its SID buffers until the native call returns."""
+    entries = [
+        SidAndAttributes(ctypes.cast(ctypes.create_string_buffer(sid), PSID), SE_GROUP_ENABLED)
+        for sid in capabilities
+    ]
+    return (SidAndAttributes * len(entries))(*entries) if entries else None
 
+
+def _create_profile(name: str, cap_bytes_list: Sequence[bytes]) -> tuple[str, bytes, Path]:
+    caps = _capability_array(cap_bytes_list)
     sid_ptr = PSID()
     hr = _CreateAppContainerProfile(
         name,
         name,
         "Virgo session Windows AppContainer sandbox",
-        cap_ptr,
-        len(cap_bufs),
+        caps,
+        len(cap_bytes_list),
         ctypes.byref(sid_ptr),
     )
     if (hr & 0xFFFFFFFF) == HRESULT_ALREADY_EXISTS:
@@ -723,6 +723,60 @@ def _check_runtime_accessibility(
     return to_grant
 
 
+def _restore_protected(sid, record):
+    # Early journals stored a bare path and left its protection flag unchanged.
+    if not isinstance(record, dict):
+        record = {"path": str(record), "was_protected": True}
+    revoke_sid_from_root(
+        str(record["path"]), sid, ignore_missing=True,
+        restore_unprotected=not record.get("was_protected", False),
+        original_explicit_aces_b64=record.get("original_explicit_aces_b64", []),
+    )
+
+
+def _teardown_session(sid, roots, protected, *, drive, target, profile, journal, recovering):
+    """Revoke allows before restoring inheritance. Keep the journal on partial failure."""
+    errors, revoked_roots, revoked_denies = [], [], []
+    if sid:
+        for operation, path in roots:
+            try:
+                revoke_sid_from_root(path, sid, ignore_missing=True)
+                revoked_roots.append(path)
+            except OSError as exc:
+                errors.append(f"{operation} {path}: {exc}")
+        for record in protected:
+            path = str(record["path"] if isinstance(record, dict) else record)
+            try:
+                _restore_protected(sid, record)
+                revoked_denies.append(path)
+            except OSError as exc:
+                errors.append(f"restore protected {path}: {exc}")
+
+    drive_unmapped = profile_deleted = state_removed = False
+    if drive:
+        try:
+            _remove_dos_drive(drive, target)
+            drive_unmapped = True
+        except OSError as exc:
+            errors.append(f"unmap drive {drive}: {exc}")
+    if profile:
+        try:
+            profile_deleted = _delete_profile(profile, ignore_missing=True)
+        except Exception as exc:
+            errors.append(f"delete profile {profile}: {exc}" if recovering else str(exc))
+    if not errors:
+        try:
+            journal.unlink(missing_ok=True)
+            state_removed = True
+        except OSError as exc:
+            label = "state file" if recovering else "journal"
+            errors.append(f"remove {label} {journal}: {exc}")
+    return {
+        "revoked_roots": revoked_roots, "revoked_denies": revoked_denies, "errors": errors,
+        "drive_unmapped": drive_unmapped, "profile_deleted": profile_deleted, "state_file_removed": state_removed,
+    }
+
+
 def recover_stale_sessions(
     target_dir: str | Path | None = None,
     *,
@@ -763,90 +817,15 @@ def recover_stale_sessions(
             continue
 
         alive = is_process_alive(owner_pid, owner_create_time)
+        owner = {"session_id": session_id, "profile_name": profile_name, "sid_str": sid_str,
+                 "owner_pid": owner_pid, "owner_alive": alive}
         if force_dead_only and alive:
-            results.append({
-                "session_id": session_id,
-                "profile_name": profile_name,
-                "sid_str": sid_str,
-                "owner_pid": owner_pid,
-                "owner_alive": True,
-                "status": "skipped_alive",
-                "errors": [],
-            })
+            results.append({**owner, "status": "skipped_alive", "errors": []})
             continue
-
-        errors: list[str] = []
-        revoked_roots: list[str] = []
-        revoked_denies: list[str] = []
-        drive_unmapped = False
-        profile_deleted = False
-        state_removed = False
-
-        if sid_str:
-            # Fail-closed order: revoke ALLOW roots first, then restore protected read-only paths.
-            for entry in granted_roots:
-                root_path = entry["path"] if isinstance(entry, dict) else str(entry)
-                try:
-                    revoke_sid_from_root(root_path, sid_str, ignore_missing=True)
-                    revoked_roots.append(root_path)
-                except OSError as exc:
-                    errors.append(f"revoke root {root_path}: {exc}")
-
-            for entry in denied_paths:
-                if isinstance(entry, dict):
-                    target_path = str(entry["path"])
-                    restore_unprot = not entry.get("was_protected", False)
-                    orig_b64 = entry.get("original_explicit_aces_b64", [])
-                else:
-                    target_path = str(entry)
-                    restore_unprot = False
-                    orig_b64 = []
-                try:
-                    revoke_sid_from_root(
-                        target_path,
-                        sid_str,
-                        ignore_missing=True,
-                        restore_unprotected=restore_unprot,
-                        original_explicit_aces_b64=orig_b64,
-                    )
-                    revoked_denies.append(target_path)
-                except OSError as exc:
-                    errors.append(f"restore protected {target_path}: {exc}")
-
-        if dos_drive:
-            try:
-                _remove_dos_drive(dos_drive, dos_target)
-                drive_unmapped = True
-            except OSError as exc:
-                errors.append(f"unmap drive {dos_drive}: {exc}")
-
-        if profile_name:
-            try:
-                profile_deleted = _delete_profile(profile_name, ignore_missing=True)
-            except Exception as exc:
-                errors.append(f"delete profile {profile_name}: {exc}")
-
-        if not errors:
-            try:
-                state_path.unlink(missing_ok=True)
-                state_removed = True
-            except OSError as exc:
-                errors.append(f"remove state file {state_path}: {exc}")
-
-        results.append({
-            "session_id": session_id,
-            "profile_name": profile_name,
-            "sid_str": sid_str,
-            "owner_pid": owner_pid,
-            "owner_alive": alive,
-            "status": "recovered" if not errors else "error",
-            "revoked_roots": revoked_roots,
-            "revoked_denies": revoked_denies,
-            "drive_unmapped": drive_unmapped,
-            "profile_deleted": profile_deleted,
-            "state_file_removed": state_removed,
-            "errors": errors,
-        })
+        roots = (("revoke root", item["path"] if isinstance(item, dict) else str(item)) for item in granted_roots)
+        cleanup = _teardown_session(sid_str, roots, denied_paths, drive=dos_drive, target=dos_target,
+                                    profile=profile_name, journal=state_path, recovering=True)
+        results.append({**owner, "status": "error" if cleanup["errors"] else "recovered", **cleanup})
     return results
 
 
@@ -972,20 +951,21 @@ class WindowsSandboxSession:
             if not added:
                 return
             self._persist_journal()
-            applied: set[str] = set()
-            try:
-                for key, root in added:
-                    grant_root_access(root, self.package_name, writable=False)
-                    applied.add(key)
-            except BaseException:
-                for key, _ in added:
-                    if key not in applied:
-                        self._granted_roots.pop(key, None)
-                try:
-                    self._persist_journal()
-                except OSError:
-                    pass
-                raise
+            self._apply_read_grants(added)
+
+    def _apply_read_grants(self, grants: list[tuple[str, Path]]) -> None:
+        """A partial grant must leave only already-applied ACLs in the recovery journal."""
+        pending = dict(grants)
+        try:
+            for key, path in grants:
+                grant_root_access(path, self.package_name, writable=False)
+                del pending[key]
+        except BaseException:
+            for key in pending:
+                self._granted_roots.pop(key, None)
+            with suppress(OSError):
+                self._persist_journal()
+            raise
 
     def _lookup_peer_protected_snapshot(self, target_key: str) -> dict[str, Any] | None:
         """Look up pre-Virgo DACL snapshot from a peer session journal protecting ``target_key``."""
@@ -1085,22 +1065,14 @@ class WindowsSandboxSession:
                     continue
                 snap = capture_dacl_snapshot(target, exclude_sid_str=self.package_name)
                 if snap.get("has_other_appcontainer_sid"):
-                    peer = self._lookup_peer_protected_snapshot(key)
-                    if peer is not None:
-                        was_protected = peer["was_protected"]
-                        orig_explicit = peer["original_explicit_aces_b64"]
-                    else:
-                        # Another AppContainer session protected this path; avoid duplicating
-                        # its converted host ACEs as "original explicit ACEs" on final restore.
-                        was_protected = False
-                        orig_explicit = []
-                else:
-                    was_protected = snap["was_protected"]
-                    orig_explicit = snap["original_explicit_aces_b64"]
+                    # A peer owns the pre-Virgo snapshot. Its converted inherited
+                    # ACEs must never become explicit ACEs during final restore.
+                    snap = self._lookup_peer_protected_snapshot(key) or {
+                        "was_protected": False, "original_explicit_aces_b64": [],
+                    }
                 self._protected_records[key] = {
-                    "path": str(target),
-                    "was_protected": was_protected,
-                    "original_explicit_aces_b64": orig_explicit,
+                    "path": str(target), "was_protected": snap["was_protected"],
+                    "original_explicit_aces_b64": snap["original_explicit_aces_b64"],
                 }
                 to_protect.append(target)
                 dirty = True
@@ -1114,54 +1086,22 @@ class WindowsSandboxSession:
 
             if dirty:
                 self._persist_journal()
-            applied_ro: set[str] = set()
-            try:
-                for key, target in to_grant_ro:
-                    grant_root_access(target, self.package_name, writable=False)
-                    applied_ro.add(key)
-            except BaseException:
-                for key, _ in to_grant_ro:
-                    if key not in applied_ro:
-                        self._granted_roots.pop(key, None)
-                try:
-                    self._persist_journal()
-                except OSError:
-                    pass
-                raise
+            self._apply_read_grants(to_grant_ro)
             for rec in to_unprotect:
-                revoke_sid_from_root(
-                    rec["path"],
-                    self.package_name,
-                    ignore_missing=True,
-                    restore_unprotected=not rec.get("was_protected", False),
-                    original_explicit_aces_b64=rec.get("original_explicit_aces_b64", []),
-                )
+                _restore_protected(self.package_name, rec)
             for target in to_protect:
                 protect_readonly_path(target, self.package_name)
 
     def _reconcile_path_acl(self, key: str, path: Path) -> None:
         """Apply the exact required ACL for ``key`` given current refcounts and base state."""
         r_refs, w_refs = self._command_grant_refs.get(key, [0, 0])
-        if w_refs > 0:
+        base = self._granted_roots.get(key)
+        if w_refs:
             grant_root_access(path, self.package_name, writable=True)
-            return
-        if r_refs > 0:
-            if key in self._protected_records:
-                protect_readonly_path(path, self.package_name)
-            elif key in self._granted_roots and self._granted_roots[key]["writable"]:
-                grant_root_access(path, self.package_name, writable=True)
-            else:
-                grant_root_access(path, self.package_name, writable=False)
-            return
-        # Both refcounts reached 0: restore pre-command baseline for this path.
-        if key in self._protected_records:
+        elif key in self._protected_records:
             protect_readonly_path(path, self.package_name)
-        elif key in self._granted_roots:
-            grant_root_access(
-                path,
-                self.package_name,
-                writable=bool(self._granted_roots[key]["writable"]),
-            )
+        elif r_refs or base is not None:
+            grant_root_access(path, self.package_name, writable=bool(base and base["writable"]))
         else:
             revoke_sid_from_root(path, self.package_name, ignore_missing=True)
 
@@ -1302,55 +1242,16 @@ class WindowsSandboxSession:
                 raise SandboxProcessError(
                     f"Cannot tear down Windows AppContainer session with {self._active_commands} active command(s)"
                 )
-            errors: list[str] = []
-
-            # Fail-closed order: revoke all ALLOW roots first, then restore protected read-only paths.
-            for key, path in list(self._command_grant_paths.items()):
-                if key not in self._granted_roots:
-                    try:
-                        revoke_sid_from_root(path, self.package_name, ignore_missing=True)
-                    except OSError as exc:
-                        errors.append(f"revoke command grant {path}: {exc}")
+            roots = [("revoke command grant", path) for key, path in self._command_grant_paths.items()
+                     if key not in self._granted_roots]
+            roots.extend(("revoke root", record["path"]) for record in self._granted_roots.values())
+            errors = _teardown_session(
+                self.package_name, roots, self._protected_records.values(),
+                drive=self.dos_drive if unmap_drive else None, target=self.dos_target,
+                profile=self.profile_name, journal=self.state_file, recovering=False,
+            )["errors"]
             self._command_grant_refs.clear()
             self._command_grant_paths.clear()
-
-            for entry in list(self._granted_roots.values()):
-                root_path = entry["path"]
-                try:
-                    revoke_sid_from_root(root_path, self.package_name, ignore_missing=True)
-                except OSError as exc:
-                    errors.append(f"revoke root {root_path}: {exc}")
-
-            for rec in list(self._protected_records.values()):
-                target_path = rec["path"]
-                try:
-                    revoke_sid_from_root(
-                        target_path,
-                        self.package_name,
-                        ignore_missing=True,
-                        restore_unprotected=not rec.get("was_protected", False),
-                        original_explicit_aces_b64=rec.get("original_explicit_aces_b64", []),
-                    )
-                except OSError as exc:
-                    errors.append(f"restore protected {target_path}: {exc}")
-
-            if unmap_drive and self.dos_drive:
-                try:
-                    _remove_dos_drive(self.dos_drive, self.dos_target)
-                except OSError as exc:
-                    errors.append(f"unmap drive {self.dos_drive}: {exc}")
-
-            try:
-                _delete_profile(self.profile_name, ignore_missing=True)
-            except Exception as exc:
-                errors.append(str(exc))
-
-            if not errors:
-                try:
-                    self.state_file.unlink(missing_ok=True)
-                except OSError as exc:
-                    errors.append(f"remove journal {self.state_file}: {exc}")
-
             self._closed = True
             if errors:
                 raise SandboxProcessError(
@@ -1382,18 +1283,7 @@ class _CommandEnvelope:
 
         # Keep ctypes buffers referenced for the lifetime of CreateProcessW attribute consumption.
         self._sid_buf = ctypes.create_string_buffer(session.package_sid)
-        self._cap_bufs = [ctypes.create_string_buffer(raw) for raw in session._capability_bytes]
-        if self._cap_bufs:
-            self._cap_array = (SidAndAttributes * len(self._cap_bufs))(
-                *(
-                    SidAndAttributes(ctypes.cast(buf, PSID), SE_GROUP_ENABLED)
-                    for buf in self._cap_bufs
-                )
-            )
-            self._cap_ptr = ctypes.cast(self._cap_array, ctypes.POINTER(SidAndAttributes))
-        else:
-            self._cap_array = None
-            self._cap_ptr = None
+        self._caps = _capability_array(session._capability_bytes)
 
         self.command_scratch = session.temp_root / f"cmd-{uuid.uuid4().hex[:12]}"
         self.command_scratch.mkdir(parents=True, exist_ok=True)
@@ -1417,8 +1307,8 @@ class _CommandEnvelope:
     def process_attributes(self) -> list[tuple[int, Any]]:
         capabilities = SecurityCapabilities(
             ctypes.cast(self._sid_buf, PSID),
-            self._cap_ptr,
-            len(self._cap_bufs),
+            self._caps,
+            len(self._caps or ()),
             0,
         )
         # Standard AppContainer ONLY — keeps ALL APPLICATION PACKAGES (no 0x2000F LPAC opt-out).

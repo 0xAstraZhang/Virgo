@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import os
 import queue
@@ -24,6 +25,7 @@ from virgo.ai.types import ImageContent, TextContent, ToolResultMessage
 from virgo.diagnostics import safe_text
 from virgo.execution import HostContext
 from virgo.extensions import mcp as mcp_ext
+from virgo.extensions.mcp import transport
 from virgo.i18n import Translator
 from virgo.output_store import OutputPipe
 from virgo.tools.output import MAX_BYTES, MAX_LINES
@@ -131,26 +133,18 @@ def test_mcp_each_large_block_uses_originating_subagent_store(report_session):
         session.release_runtime(child)
 
 
-def test_mcp_bounds_structured_only_result(report_session):
+@pytest.mark.parametrize("source", ["structured", "unknown-block"])
+def test_mcp_bounds_json_result(report_session, monkeypatch, source):
     session = report_session
-    data = {"title": "測試 " * MAX_LINES * 4}
-    set_report(session, structuredContent=data)
-    result = session.tool(REPORT).execute({}, context(session.main))
-    assert not result.is_error
-    store = session.main.execution_context.outputs
-    rec = store.lookup(output_id(result.as_text()))
-    rendered = json.dumps(data, ensure_ascii=False).encode()
-    assert store.read(rec, limit=len(rendered))[0] == rendered
-
-
-def test_mcp_bounds_unknown_sdk_block_rendered_as_json(report_session, monkeypatch):
-    # The current wire schema rejects unknown types. Exercise the adapter's fallback
-    # with the interface a future SDK content type would expose.
-    session = report_session
-    data = {"type": "future", "body": "界" * MAX_BYTES}
-    block = SimpleNamespace(type="future", model_dump=lambda **kwargs: data)
-    reply = SimpleNamespace(content=[block], is_error=False)
-    monkeypatch.setattr(mcp_ext._Connection, "call", lambda *args: reply)
+    if source == "structured":
+        data = {"title": "測試 " * MAX_LINES * 4}
+        set_report(session, structuredContent=data)
+    else:
+        # Current SDK wire schemas reject future block types. Feed its adapter the decoded block.
+        data = {"type": "future", "body": "界" * MAX_BYTES}
+        block = SimpleNamespace(type="future", model_dump=lambda **kwargs: data)
+        reply = SimpleNamespace(content=[block], is_error=False)
+        monkeypatch.setattr(mcp_ext._Connection, "call", lambda *args: reply)
     result = session.tool(REPORT).execute({}, context(session.main))
     assert not result.is_error
     store = session.main.execution_context.outputs
@@ -521,23 +515,21 @@ def test_mcp_always_allow_bound_to_server_config_fingerprint(broker_session):
     assert len(ui.questions) == 2
 
 
-def test_mcp_config_validation_rejects_empty_and_non_string_fields(monkeypatch):
-    """Strict validation rejects empty expanded commands and non-string args/env values."""
-    mcp_mod = mcp_ext
-    monkeypatch.delenv("VIRGO_UNSET_MCP_CMD", raising=False)
-    for bad in (
-        {"command": ""},
-        {"command": "   "},
-        {"command": "${VIRGO_UNSET_MCP_CMD}"},
-        {"command": "python", "args": [None]},
-        {"command": "python", "args": [123]},
-        {"command": "python", "env": {"KEY": None}},
-        {"command": "python", "env": {"KEY": 42}},
-        {"command": "python", "timeout": True},
-        {"command": "python", "timeout": -1},
-    ):
-        with pytest.raises(mcp_mod.MCPConnectionError):
-            mcp_mod._validate_config(bad)
+@pytest.mark.parametrize("wire, frames, error", [
+    (b"abcd\n\r\nxy\n", [b"abcd", b"", b"xy"], None),
+    (b"\n", [b""], None),
+    (b"abc", [], "incomplete"),
+    (b"abcde\n", [], "exceeded"),
+])
+def test_mcp_stdio_frame_boundaries(monkeypatch, wire, frames, error):
+    monkeypatch.setattr(transport, "_MESSAGE_LIMIT", 4)
+    stream = io.BytesIO(wire)
+    assert [transport._read_stdio_line(stream) for _ in frames] == frames
+    if error:
+        with pytest.raises(mcp_ext.MCPConnectionError, match=error):
+            transport._read_stdio_line(stream)
+    else:
+        assert transport._read_stdio_line(stream) is None
 
 
 def test_mcp_windows_host_path_and_cmd_bat_resolution():
@@ -880,9 +872,14 @@ def mcp_peer(monkeypatch):
         {"a": "x\ry"}, {"a": "x\ny"}, {"a": "x\x00y"}, {"a": "é"}, {"a": " trailing "},
     )],
     ({"url": "http://host", "headers": {"x": "${MCP_ABSENT_HEADER}"}}, "MCP_ABSENT_HEADER"),
+    *[({"command": command}, "command") for command in ("", "   ", "${VIRGO_UNSET_MCP_CMD}")],
+    *[({"command": "python", "args": [arg]}, "args") for arg in (None, 123)],
+    *[({"command": "python", "env": {"KEY": value}}, "env") for value in (None, 42)],
+    *[({"command": "python", "timeout": timeout}, "timeout") for timeout in (True, -1)],
 ])
 def test_mcp_transport_config_fails_before_allocation(entry, field, project, monkeypatch):
     monkeypatch.delenv("MCP_ABSENT_HEADER", raising=False)
+    monkeypatch.delenv("VIRGO_UNSET_MCP_CMD", raising=False)
     ctx = HostContext.unrestricted(project)
 
     def unexpected(*args, **kwargs):

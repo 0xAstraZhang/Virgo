@@ -12,13 +12,13 @@ thread-safe :class:`~virgo.cli.tui.bridge.FullscreenUI` queues as before.
 
 from __future__ import annotations
 
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .activity import RunActivity
-    from .bridge import Confirmation, InputRequest
+    from .bridge import Confirmation, FullscreenUI, InputRequest
     from .editor import InputHistory
     from .path_completion import PathCompletion
 
@@ -35,10 +35,9 @@ class ConversationState:
 
     activity: RunActivity
     history: InputHistory
-    confirmations: deque[Confirmation] = field(default_factory=deque)
-    active_confirmation: int | None = None
-    input_requests: deque[InputRequest] = field(default_factory=deque)
-    input_request: InputRequest | None = None
+    confirmations: OrderedDict[int, Confirmation] = field(default_factory=OrderedDict)
+    input_requests: OrderedDict[int, InputRequest] = field(default_factory=OrderedDict)
+    active_request: Confirmation | InputRequest | None = None
     completion_names: list[str] = field(default_factory=list)
     completion_query: str | None = None
     completion_cursor: tuple[tuple[int, int], bool] | None = None
@@ -51,5 +50,14 @@ class ConversationState:
 
     @property
     def has_requests(self) -> bool:
-        return (self.input_request is not None or self.active_confirmation is not None
-                or bool(self.input_requests or self.confirmations))
+        return self.active_request is not None or bool(self.confirmations or self.input_requests)
+
+    def next_request(self, bridge: FullscreenUI) -> Confirmation | InputRequest | None:
+        """Take the oldest pending approval first, then the oldest pending input."""
+        for queue, pending in ((self.confirmations, bridge.is_confirmation_pending),
+                               (self.input_requests, bridge.is_input_pending)):
+            while queue:
+                request_id, request = queue.popitem(last=False)
+                if pending(request_id):
+                    return request
+        return None

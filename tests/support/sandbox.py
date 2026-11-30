@@ -6,11 +6,13 @@ import json
 import os
 import shlex
 import sys
+import time
 
 import pytest
 
-from tests.support.harness import run_tool
+from tests.support.harness import run_tool, wait_until
 from tests.support.shell import selected
+from tests.support.workers import in_worker
 
 
 def python_command(session, source):
@@ -23,6 +25,28 @@ def python_command(session, source):
 def run(session, command, **arguments):
     return run_tool(session, "Execute this isolation acceptance operation", selected(session).tool_name,
                     {"command": command, **arguments})
+
+
+def cancel_after_ready(session, command, ready, *, timeout, wait):
+    """Abort a real foreground command after its payload acknowledges startup."""
+    with in_worker(lambda: run(session, command, timeout=timeout), name="foreground", timeout=wait) as pending:
+        try:
+            wait_until(lambda: ready.exists() or pending.done(), timeout=wait)
+        finally:
+            if not pending.done():
+                session.abort()
+        result = pending.result(timeout=wait)
+        assert ready.exists(), result.text()
+        return result
+
+
+def assert_stays_absent(path, seconds):
+    """Observe the entire delayed-write window after the foreground process exits."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        assert not path.exists(), f"Descendant retained write access to {path}"
+        time.sleep(0.05)
+    assert not path.exists()
 
 
 def native_session(make_session, platforms):

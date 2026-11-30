@@ -179,6 +179,14 @@ class Runtime:
             return None
         return (first, self.ids[0] if self.ids else None)
 
+    def descends_from(self, ancestor: Runtime) -> bool:
+        parent = self.parent
+        while parent is not None:
+            if parent is ancestor:
+                return True
+            parent = parent.parent
+        return False
+
     def previous_summary_files(self) -> tuple[list[str], list[str]] | None:
         if self.store is None or not self.ids:
             return None

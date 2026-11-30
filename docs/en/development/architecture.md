@@ -39,6 +39,10 @@ Virgo separates runtime capabilities into three tiers with distinct override and
 | **Built-in plugins** (`virgo.plugins`) | Loaded by `load_builtin_features()` via `setup(api)`: `diagnostic_get`, `skills`, `ask_user`, `subagent`, `background`, `web` | Controlled per ID via `plugins.<id>.enabled` (`false` skips import); unaffected by `--no-extensions`; cannot be overridden by filename | Loaded in a rollback transaction; failure degrades only that plugin (if `background` degrades, `shell` and `subagent` drop their `background` argument) |
 | **Built-in & custom extensions** (`virgo.extensions` + user/project files) | Loaded by `load_extensions()` via `setup(api)`: built-in `mcp` and `todo`, plus `~/.virgo/extensions/*.py` and trusted `.virgo/extensions/*.py` | Resolved by filename stem (`built-in < user < trusted project`); disable individually via `extensions.disabled` or skip all extensions via `--no-extensions` | Same transactional rollback via `setup(api)` |
 
+The built-in MCP extension publishes tools and manages reconnects. Its `config` module validates endpoints and computes approval fingerprints, `connection` owns the SDK session and in-flight calls, and `transport` owns HTTP connections and Host process pipes.
+
+Each full-screen conversation owns its pending approvals, input forms and the request currently on screen. When the composer becomes available, the oldest pending approval takes precedence. The bridge owns worker responses and cancellation.
+
 ## Runtime supervision and task isolation
 
 When an assistant response ends with `length` before a tool call, the loop continues a visible fragment or asks for a concise answer or tool call. If the latter request also yields only whitespace or reasoning, the loop can ask for a smaller, verifiable step when tools are available. Otherwise it ends with `length`. The existing limit of two automatic continuations still applies. Explicit user input starts a fresh recovery sequence.
@@ -75,7 +79,7 @@ The main agent can use `session_info` to obtain the same session ID and transcri
 
 Main model requests append a `custom/request_header` before adapter dispatch on first use (including resume) and whenever the resolved configuration changes. It records provider, model, API, requested/wire/effective reasoning effort and output limits. Usage remains on the assistant message.
 
-On native Windows, AppContainer session lease journals live separately under `%LOCALAPPDATA%\Virgo\sandbox-sessions\` (overrideable via `VIRGO_WINDOWS_SANDBOX_STATE_DIR`).
+On native Windows, AppContainer session lease journals live separately under `%LOCALAPPDATA%\Virgo\sandbox-sessions\` (overrideable via `VIRGO_WINDOWS_SANDBOX_STATE_DIR`). Normal shutdown and stale-session recovery use the same teardown order. They revoke command and root grants before restoring protected paths, then remove the drive mapping and profile. A cleanup failure leaves the journal available for recovery.
 
 See also: [Functional requirements & Axiomatic Design](axiomatic-design.md) · [Execution interface](execution-interface.md) · [Native execution & performance acceptance](execution-acceptance.md) · [Architectural decisions](../decisions/README.md)
 

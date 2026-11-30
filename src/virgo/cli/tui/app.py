@@ -26,7 +26,7 @@ from ...harness.session import AgentSession
 from ...harness.store import SessionStore
 from ..i18n import tr
 from .activity import RunActivity
-from .bridge import FullscreenUI, InputRequest
+from .bridge import Confirmation, FullscreenUI, InputRequest
 from .choices import ChoiceList, CommandChoice, MarkedChoiceList, PromptPanel
 from .controller import RunController, saved_workspace
 from .conversation import ConversationState
@@ -278,7 +278,8 @@ class VirgoApp(SelectionCopyMixin, App[int]):
 
     @property
     def active_confirmation(self) -> int | None:
-        return self.state.active_confirmation
+        request = self.state.active_request
+        return request.id if isinstance(request, Confirmation) else None
 
     @property
     def active_input(self) -> int | None:
@@ -286,7 +287,8 @@ class VirgoApp(SelectionCopyMixin, App[int]):
 
     @property
     def input_request(self) -> InputRequest | None:
-        return self.state.input_request
+        request = self.state.active_request
+        return request if isinstance(request, InputRequest) else None
 
     @property
     def completion_names(self) -> list[str]:
@@ -613,14 +615,14 @@ class VirgoApp(SelectionCopyMixin, App[int]):
                 elif update.kind == "print":
                     await self.transcript.add_notice(*update.payload)
                 elif update.kind == "confirmation":
-                    self.state.confirmations.append(update.payload)
+                    self.state.confirmations[update.payload.id] = update.payload
                 elif update.kind == "confirmation_cancelled":
-                    self.state.confirmations = deque(c for c in self.state.confirmations if c.id != update.payload)
+                    self.state.confirmations.pop(update.payload, None)
                     self.finish_confirmation(None, update.payload)
                 elif update.kind == "input":
-                    self.state.input_requests.append(update.payload)
+                    self.state.input_requests[update.payload.id] = update.payload
                 elif update.kind == "input_cancelled":
-                    self.state.input_requests = deque(c for c in self.state.input_requests if c.id != update.payload)
+                    self.state.input_requests.pop(update.payload, None)
                     if self.active_input == update.payload:
                         self.finish_input(None)
                 elif update.kind == "closed":
@@ -628,8 +630,7 @@ class VirgoApp(SelectionCopyMixin, App[int]):
                     return
             if not self.is_running:
                 return
-            self.show_next_confirmation()
-            self.show_next_input()
+            self.show_next_request()
             screen = self.screen
             if isinstance(screen, SessionPicker) and screen.is_mounted:
                 if screen.current_path != self._pane.key:
@@ -679,31 +680,27 @@ class VirgoApp(SelectionCopyMixin, App[int]):
         finally:
             self._polling = False
 
-    def show_next_confirmation(self) -> None:
-        if (
-            self.controller.closing
-            or self.has_modal
-            or self.active_confirmation is not None
-            or self.active_input is not None
-        ):
+    def show_next_request(self) -> None:
+        if self.controller.closing or self.has_modal or self.state.active_request is not None:
             return
-        while self.state.confirmations:
-            confirmation = self.state.confirmations.popleft()
-            if self.ui.is_confirmation_pending(confirmation.id):
-                break
-        else:
+        request = self.state.next_request(self.ui)
+        if request is None:
             return
-        self.state.active_confirmation = confirmation.id
+        self.state.active_request = request
         self.hide_completions()
-        self.set_composer_visible(False)
-        self._pane.query_one(ApprovalPicker).open(confirmation)
+        if isinstance(request, Confirmation):
+            self.set_composer_visible(False)
+            self._pane.query_one(ApprovalPicker).open(request)
+        else:
+            self._open_input(request)
+            self.focus_composer()
         self.update_status()
 
     def finish_confirmation(self, answer: str | None, confirmation_id: int | None = None) -> None:
         request_id = self.active_confirmation
         if request_id is None or (confirmation_id is not None and request_id != confirmation_id):
             return
-        self.state.active_confirmation = None
+        self.state.active_request = None
         root = self._pane
         root.query_one(ApprovalPicker).close()
         self.set_composer_visible(True)
@@ -717,30 +714,13 @@ class VirgoApp(SelectionCopyMixin, App[int]):
         event.stop()
         self.finish_confirmation(event.answer, event.confirmation.id)
 
-    def show_next_input(self) -> None:
-        if (
-            self.controller.closing
-            or self.has_modal
-            or self.active_input is not None
-            or self.active_confirmation is not None
-        ):
-            return
-        while self.state.input_requests:
-            request = self.state.input_requests.popleft()
-            if self.ui.is_input_pending(request.id):
-                break
-        else:
-            return
-        self.hide_completions()
-        self.state.input_request = request
+    def _open_input(self, request: InputRequest) -> None:
         root = self._pane
         if request.preferences is not None:
             # Keep the permission strip in view while the picker occupies the
             # composer, including a compact screen with pending input.
             self.set_composer_visible(False)
             root.query_one(PreferencePicker).open(request.preferences)
-            self.focus_composer()
-            self.update_status()
             return
         prompt = root.query_one("#command-prompt", PromptPanel)
         prompt.add_class("framed-prompt")
@@ -756,8 +736,6 @@ class VirgoApp(SelectionCopyMixin, App[int]):
             field.password = request.password
             field.value = request.default
             field.display = True
-        self.focus_composer()
-        self.update_status()
 
     def set_composer_visible(self, visible: bool) -> None:
         for selector in ("#editor", "#metrics", "#hints"):
@@ -783,7 +761,7 @@ class VirgoApp(SelectionCopyMixin, App[int]):
         request_id = self.active_input
         if request_id is None:
             return
-        self.state.input_request = None
+        self.state.active_request = None
         root = self._pane
         root.query_one(PreferencePicker).close()
         field = root.query_one("#auth-value", Input)

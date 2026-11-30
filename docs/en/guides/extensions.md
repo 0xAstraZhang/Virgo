@@ -10,7 +10,7 @@ override a built-in extension by filename—in `~/.virgo/extensions/*.py` (or
 
 | Built-in extension | Source | Purpose |
 | --- | --- | --- |
-| `mcp` | [src/virgo/extensions/mcp.py](../../../src/virgo/extensions/mcp.py) | Expose tools from stdio, Streamable HTTP, and legacy SSE MCP servers |
+| `mcp` | [src/virgo/extensions/mcp/__init__.py](../../../src/virgo/extensions/mcp/__init__.py) | Expose tools from stdio, Streamable HTTP, and legacy SSE MCP servers |
 | `todo` | [src/virgo/extensions/todo.py](../../../src/virgo/extensions/todo.py) | Model-owned checklist (`todo_write`) with optional phases and compaction retention |
 
 ## Precedence and disabling

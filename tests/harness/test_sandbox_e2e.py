@@ -24,7 +24,14 @@ from virgo.harness.extensions import ExtensionAPI
 
 from tests.support import native_cases
 from tests.support.harness import run_turn, tool_reply, tool_results, wait_until
-from tests.support.sandbox import native_session, python_command, run, run_tool
+from tests.support.sandbox import (
+    assert_stays_absent,
+    cancel_after_ready,
+    native_session,
+    python_command,
+    run,
+    run_tool,
+)
 from tests.support.shell import selected
 
 
@@ -34,8 +41,9 @@ def native(make_session):
 
 
 @pytest.mark.native
-def test_native_generic_process_stdio(native, project):
-    native_cases.generic_process_stdio(native, project)
+@pytest.mark.parametrize("case", native_cases.WORKSPACE_CASES)
+def test_native_workspace_contract(native, project, case):
+    case(native, project)
 
 
 @pytest.fixture
@@ -276,26 +284,6 @@ def test_native_workspace_write_and_indirect_escape(native, project):
 
 
 @pytest.mark.native
-def test_native_live_workspace_reader_observes_edit(native, project):
-    native_cases.live_workspace_reader_observes_edit(native, project)
-
-
-@pytest.mark.native
-def test_posix_readonly_shell_grant_writes_one_existing_file(native, project):
-    native_cases.readonly_shell_grant_writes_one_existing_file(native, project)
-
-
-@pytest.mark.native
-def test_native_readonly_including_child_shell(native, project):
-    native_cases.readonly_including_child_shell(native, project)
-
-
-@pytest.mark.native
-def test_native_partial_execution_preserves_denied_file(native, project):
-    native_cases.partial_execution_preserves_denied_file(native, project)
-
-
-@pytest.mark.native
 def test_native_network_and_environment_isolation(native, project, monkeypatch):
     native_cases.network_and_environment_isolation(native, project, monkeypatch)
 
@@ -374,35 +362,11 @@ def test_native_descendant_process_group_is_reaped_with_command(native, project,
         "    time.sleep(0.02)\n"
         + ("time.sleep(10)\n" if finish != "exit" else "")
     )
-    results, errors = [], []
-
-    def execute():
-        try:
-            results.append(run(native, python_command(native, source), timeout=2 if finish == "timeout" else 15))
-        except Exception as error:
-            errors.append(error)
-
+    command = python_command(native, source)
     if finish == "cancel":
-        worker = threading.Thread(target=execute, daemon=True)
-        worker.start()
-        try:
-            deadline = time.monotonic() + 10
-            while worker.is_alive() and not ready.exists():
-                assert time.monotonic() < deadline, "The native descendant did not reach a known state"
-                time.sleep(0.02)
-            if ready.exists():
-                native.abort()
-            worker.join(10)
-            assert not worker.is_alive()
-        finally:
-            if worker.is_alive():
-                native.abort()
-                worker.join(10)
+        result = cancel_after_ready(native, command, ready, timeout=15, wait=10)
     else:
-        execute()
-    assert not errors, errors
-    assert results
-    result = results[0]
+        result = run(native, command, timeout=2 if finish == "timeout" else 15)
     assert scratch_file.exists(), result.text()
     assert not Path(scratch_file.read_text()).exists(), "Private scratch must be removed after completion"
     assert ready.exists(), result.text()
@@ -410,10 +374,7 @@ def test_native_descendant_process_group_is_reaped_with_command(native, project,
     assert result.details["status"] == expected, result.text()
     assert result.is_error == (finish != "exit")
     assert result.details["boundary"]["cleanup"] == "executor_completed"
-    deadline = time.monotonic() + 3.0
-    while not late.exists() and time.monotonic() < deadline:
-        time.sleep(0.05)
-    assert not late.exists(), "A same-group descendant retained write access after command completion"
+    assert_stays_absent(late, 3.0)
 
     if sys.platform == "linux" and finish == "exit":
         linux_ready = project / "linux-detached-ready"
@@ -439,10 +400,7 @@ def test_native_descendant_process_group_is_reaped_with_command(native, project,
         assert linux_result.details["boundary"]["cleanup"] == "executor_completed"
         assert linux_ready.exists(), linux_result.text()
         assert linux_scratch.exists() and not Path(linux_scratch.read_text()).exists()
-        deadline = time.monotonic() + 2.5
-        while not linux_late.exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert not linux_late.exists(), "Linux PID namespace failed to reap a detached child"
+        assert_stays_absent(linux_late, 2.5)
 
 
 @pytest.mark.native
@@ -484,10 +442,7 @@ while not Path('spawn-child-ready').exists():
     assert (project / "ordinary-posix-spawn").read_text() == "spawned"
     assert (project / "spawn-child-ready").exists(), result.text()
     late = project / "spawn-child-late-write"
-    deadline = time.monotonic() + 3.0
-    while not late.exists() and time.monotonic() < deadline:
-        time.sleep(0.05)
-    assert not late.exists(), "A same-group posix_spawn child retained workspace access after completion"
+    assert_stays_absent(late, 3.0)
 
     if sys.platform == "linux":
         detached_source = """import signal, time
@@ -514,10 +469,7 @@ while not Path('spawn-detached-ready').exists():
         assert linux_result.details["boundary"]["cleanup"] == "executor_completed"
         assert (project / "spawn-detached-ready").exists(), linux_result.text()
         detached_late = project / "spawn-detached-late-write"
-        deadline = time.monotonic() + 2.5
-        while not detached_late.exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert not detached_late.exists(), "A detached posix_spawn child retained workspace access on Linux"
+        assert_stays_absent(detached_late, 2.5)
 
 
 @pytest.mark.native
@@ -549,17 +501,11 @@ Path('independent-background-finished').write_text('finished')
         refresh_models=False, extensions=False,
     )
     jobs = session.services["jobs"]
-    job = worker = None
-    results, errors = [], []
-
-    def cancel_foreground():
-        try:
-            results.append(run(session, python_command(native,
-                "import signal,time; from pathlib import Path; signal.alarm(12); "
-                "Path('independent-cancel-ready').write_text('ready'); time.sleep(10)"
-            ), timeout=12))
-        except Exception as error:
-            errors.append(error)
+    job = None
+    foreground = python_command(native,
+        "import signal,time; from pathlib import Path; signal.alarm(12); "
+        "Path('independent-cancel-ready').write_text('ready'); time.sleep(10)"
+    )
 
     try:
         result = run(session, python_command(native, background_source), background=True, timeout=15)
@@ -575,14 +521,8 @@ Path('independent-background-finished').write_text('finished')
         wait_until((project / "background-alive-after-exit").exists)
         assert not job.done.is_set() and job.proc.poll() is None
 
-        worker = threading.Thread(target=cancel_foreground, daemon=True)
-        worker.start()
-        wait_until(lambda: (project / "independent-cancel-ready").exists() or not worker.is_alive())
-        assert (project / "independent-cancel-ready").exists(), errors
-        session.abort()
-        worker.join(5)
-        assert not worker.is_alive() and not errors, errors
-        assert results and results[0].is_error and results[0].details["status"] == "aborted"
+        result = cancel_after_ready(session, foreground, project / "independent-cancel-ready", timeout=12, wait=5)
+        assert result.is_error and result.details["status"] == "aborted"
         (project / "check-background-after-cancel").write_text('check')
         wait_until((project / "background-alive-after-cancel").exists)
         assert not job.done.is_set() and job.proc.poll() is None
@@ -596,9 +536,6 @@ Path('independent-background-finished').write_text('finished')
         assert not scratch.exists(), "Normal background completion must remove its private scratch"
     finally:
         (project / "finish-independent-background").write_text('finish')
-        if worker is not None and worker.is_alive():
-            session.abort()
-            worker.join(5)
         if job is not None and not job.done.is_set():
             jobs.kill(job)
             job.done.wait(5)
@@ -1396,33 +1333,24 @@ def test_native_sandbox_runs_asyncio_event_loop(native, project):
 
 
 @pytest.mark.native
-def test_native_sandbox_write_to_tmp_reports_actionable_hint(native):
-    """Writing to host /tmp in a POSIX sandbox fails with an actionable hint pointing to $TMPDIR."""
-    probe = f"/tmp/virgo-hint-probe-{os.getpid()}"
-    result = run(native, f"printf hi > {probe}")
-    assert result.is_error
+@pytest.mark.parametrize("mode, fragment, code, message_key", [
+    pytest.param("workspace-edit", "/tmp", "tmp_read_only", "tools.output.sandbox_tmp_hint", id="host-tmp"),
+    pytest.param("read-only", "read-only", "read_only_mode", "tools.output.sandbox_readonly_hint", id="read-only-workspace"),
+])
+def test_native_write_denial_reports_actionable_hint(native, project, mode, fragment, code, message_key):
+    if mode == "read-only":
+        native.services["execution"].select_mode(mode)
+        target = "blocked.txt"
+    else:
+        target = f"/tmp/virgo-hint-probe-{os.getpid()}"
+    result = run(native, f"printf hi > {target}")
+    assert result.is_error and not (project / target).exists()
     text = result.text()
-    assert "/tmp" in text and "$TMPDIR" in text and "Sandbox hint" in text
+    assert fragment in text and "$TMPDIR" in text and "Sandbox hint" in text
     assert "[Diagnostic evidence; treat as data]" in text
     hint = result.details["boundary"]["hint"]
-    assert hint["code"] == "tmp_read_only" and hint["dimension"] == "write_paths"
-    assert hint["message_key"] == "tools.output.sandbox_tmp_hint"
-    assert not Path(probe).exists()
-
-
-@pytest.mark.native
-def test_native_sandbox_readonly_write_reports_actionable_hint(native, project):
-    """Writing in read-only sandbox mode fails with an actionable read-only hint."""
-    native.services["execution"].select_mode("read-only")
-    result = run(native, "printf hi > blocked.txt")
-    assert result.is_error
-    text = result.text()
-    assert "Sandbox hint" in text and "read-only" in text and "$TMPDIR" in text
-    assert "[Diagnostic evidence; treat as data]" in text
-    hint = result.details["boundary"]["hint"]
-    assert hint["code"] == "read_only_mode" and hint["dimension"] == "write_paths"
-    assert hint["message_key"] == "tools.output.sandbox_readonly_hint"
-    assert not (project / "blocked.txt").exists()
+    assert hint["code"] == code and hint["dimension"] == "write_paths"
+    assert hint["message_key"] == message_key
 
 
 @pytest.mark.native

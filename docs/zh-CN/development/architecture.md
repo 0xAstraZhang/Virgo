@@ -39,6 +39,10 @@ Virgo 将运行时能力划分为三层，对应不同的覆盖优先级与故�
 | **内置插件**（`virgo.plugins`） | 由 `load_builtin_features()` 通过 `setup(api)` 加载：`diagnostic_get`、`skills`、`ask_user`、`subagent`、`background`、`web` | 按 ID 通过 `plugins.<id>.enabled` 控制（设为 `false` 时不导入）；不受 `--no-extensions` 影响；不允许按文件名覆盖 | 在可回滚事务中加载；单插件失败仅降级该插件（如 `background` 降级时，`shell` 与 `subagent` 自动去掉 `background` 参数） |
 | **内置与自定义扩展**（`virgo.extensions` + 用户/项目扩展） | 由 `load_extensions()` 通过 `setup(api)` 加载：内置 `mcp`、`todo`，以及 `~/.virgo/extensions/*.py` 和受信任 `.virgo/extensions/*.py` | 按文件主名（stem）解析覆盖：`内置 < 用户 < 受信任项目`；可用 `extensions.disabled` 按名禁用，或用 `--no-extensions` 跳过全部扩展 | 同样通过 `setup(api)` 的可回滚事务隔离故障 |
 
+内置 MCP 扩展负责发布工具和管理重连。`config` 校验端点并计算审批指纹，`connection` 管理 SDK 会话和执行中的调用，`transport` 管理 HTTP 连接和宿主进程管道。
+
+全屏界面的每个对话分别保存待处理的审批、输入表单和当前显示的请求。输入区空闲时，最早到达且仍待处理的审批优先。工作线程的应答与取消由桥接层负责。
+
 ## 运行时托管与任务隔离
 
 当助手以 `length` 结束且没有发起工具调用时，Agent 循环会续写已有的可见片段，或请求给出简短答案或工具调用。如果后一种请求仍只得到空白或推理，且有可用工具，循环会提示尝试一个更小、可验证的步骤；否则以 `length` 结束。自动续跑仍以两次为上限。收到用户新输入后，恢复流程重新开始。
@@ -75,7 +79,7 @@ Codex 账号适配器的请求共享会话 HTTP 连接池。只有在账号、�
 
 主模型首次请求（含恢复会话后）和配置变化时，在适配器分派前追加 `custom/request_header`，记录提供方、模型、API、请求的推理强度、协议发送值、解析后的有效值及输出上限。用量继续记在助手消息上。
 
-在原生 Windows 上，AppContainer 会话租约日志单独保存在 `%LOCALAPPDATA%\Virgo\sandbox-sessions\`（可通过 `VIRGO_WINDOWS_SANDBOX_STATE_DIR` 覆盖）。
+在原生 Windows 上，AppContainer 会话租约日志单独保存在 `%LOCALAPPDATA%\Virgo\sandbox-sessions\`（可通过 `VIRGO_WINDOWS_SANDBOX_STATE_DIR` 覆盖）。正常关闭和恢复过期会话使用相同的清理顺序。先撤销命令和根目录授权，再恢复受保护路径，最后移除驱动器映射和配置文件。清理失败时保留日志，供后续恢复使用。
 
 另见：[功能需求与公理设计分析](axiomatic-design.md) · [执行接口](execution-interface.md) · [原生执行与性能验收](execution-acceptance.md) · [架构决策索引](../decisions/README.md)
 

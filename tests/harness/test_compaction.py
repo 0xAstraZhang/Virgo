@@ -385,35 +385,23 @@ def test_l2_in_context_falls_back_to_serialized_on_tool_use_or_overflow(make_ses
 # ---------------------------------------------------------------------------
 
 
-@pytest.fixture
-def overflow_after_reads(make_session, project):
-    def run(*replies):
-        session = make_session(
-            *file_reads(project, ("a.txt", "b.txt", "c.txt"), "{name} payload\n", 500),
-            faux.error("prompt is too long", kind="overflow"), *replies, persist=True,
-            settings={"compaction": {"pruneRatio": 0.0, "keepRecentTokens": 50}},
-        )
-        session.prompt("Read three files.")
-        assert session.store.last_compaction(mode="prune")["reason"] == "overflow"
-        return session
-
-    return run
-
-
-def test_l3_overflow_recovery_prunes_before_summarizing(overflow_after_reads):
-    session = overflow_after_reads(faux.reply("recovered after prune"))
-    assert session.main.agent.last_text == "recovered after prune"
-    assert summary_calls(session) == []
-    assert session.store.last_compaction(mode="summary") is None
-
-
-def test_l3_overflow_falls_back_to_serialized_summary_when_prune_retry_still_overflows(overflow_after_reads):
-    session = overflow_after_reads(
-        faux.error("still too long after prune", kind="overflow"), scripted(), faux.reply("recovered after serialized summary"),
+@pytest.mark.parametrize("retry_overflows", [False, True], ids=["prune", "serialized"])
+def test_l3_overflow_recovery_after_reads(make_session, project, retry_overflows):
+    retry = [faux.error("still too long after prune", kind="overflow"), scripted()] if retry_overflows else []
+    answer = "recovered after serialized summary" if retry_overflows else "recovered after prune"
+    session = make_session(
+        *file_reads(project, ("a.txt", "b.txt", "c.txt"), "{name} payload\n", 500),
+        faux.error("prompt is too long", kind="overflow"), *retry, faux.reply(answer), persist=True,
+        settings={"compaction": {"pruneRatio": 0.0, "keepRecentTokens": 50}},
     )
-    assert session.main.agent.last_text == "recovered after serialized summary"
+    session.prompt("Read three files.")
+    assert session.main.agent.last_text == answer
+    assert session.store.last_compaction(mode="prune")["reason"] == "overflow"
     summary = session.store.last_compaction(mode="summary")
-    assert summary is not None and summary["reason"] == "overflow" and summary["strategy"] == "serialized"
+    if retry_overflows:
+        assert summary["reason"] == "overflow" and summary["strategy"] == "serialized"
+    else:
+        assert summary is None and summary_calls(session) == []
 
 
 def test_reactive_compaction_on_overflow(make_session):

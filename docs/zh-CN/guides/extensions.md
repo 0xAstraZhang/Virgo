@@ -8,7 +8,7 @@ Virgo 在会话启动时通过统一的 `setup(api)` 接口加载 Python 扩展�
 
 | 内置扩展 | 源码 | 用途 |
 | --- | --- | --- |
-| `mcp` | [src/virgo/extensions/mcp.py](../../../src/virgo/extensions/mcp.py) | 通过 stdio、Streamable HTTP 或旧版 SSE 连接 MCP 服务器并提供其工具 |
+| `mcp` | [src/virgo/extensions/mcp/__init__.py](../../../src/virgo/extensions/mcp/__init__.py) | 通过 stdio、Streamable HTTP 或旧版 SSE 连接 MCP 服务器并提供其工具 |
 | `todo` | [src/virgo/extensions/todo.py](../../../src/virgo/extensions/todo.py) | 模型维护的清单（`todo_write`），支持可选执行阶段与压缩保留 |
 
 ## 优先级与禁用方式

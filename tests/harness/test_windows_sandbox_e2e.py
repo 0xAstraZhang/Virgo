@@ -10,8 +10,6 @@ import shutil
 import socket
 import subprocess
 import sys
-import threading
-import time
 import uuid
 from contextlib import closing
 from pathlib import Path
@@ -33,7 +31,14 @@ from virgo.harness.store import SessionStore
 
 from tests.support import native_cases
 from tests.support.harness import tool_results, wait_until
-from tests.support.sandbox import native_session, python_command, run, run_tool
+from tests.support.sandbox import (
+    assert_stays_absent,
+    cancel_after_ready,
+    native_session,
+    python_command,
+    run,
+    run_tool,
+)
 from tests.support.shell import selected
 
 pytestmark = pytest.mark.native
@@ -170,8 +175,9 @@ finally:
 """
 
 
-def test_windows_generic_process_stdio(native, project):
-    native_cases.generic_process_stdio(native, project)
+@pytest.mark.parametrize("case", native_cases.WORKSPACE_CASES)
+def test_native_workspace_contract(native, project, case):
+    case(native, project)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="NTFS reparse-point broker test")
@@ -208,22 +214,6 @@ def test_reparse_and_shared_file_grants_fail_before_payload(broker_session, proj
 
 def test_private_host_files_denied_with_positive_workspace_control(native, project):
     native_cases.workspace_write_and_indirect_escape(native, project)
-
-
-def test_windows_readonly_resource_boundary(native, project):
-    native_cases.readonly_including_child_shell(native, project)
-
-
-def test_windows_live_workspace_reader_observes_edit(native, project):
-    native_cases.live_workspace_reader_observes_edit(native, project)
-
-
-def test_windows_readonly_shell_grant_writes_one_existing_file(native, project):
-    native_cases.readonly_shell_grant_writes_one_existing_file(native, project)
-
-
-def test_windows_partial_execution_preserves_denied_file(native, project):
-    native_cases.partial_execution_preserves_denied_file(native, project)
 
 
 def test_network_permission_grants_real_egress_without_host_fallback(native, project, monkeypatch):
@@ -356,37 +346,16 @@ while not Path('child-ready').exists():
     assert time.monotonic() < deadline
     time.sleep(.02)
 """ + ("time.sleep(25)" if finish != "exit" else "print('complete')")
-    results = []
-
-    def execute():
-        results.append(run(native, python_command(native, source), timeout=3 if finish == "timeout" else 30))
-
+    command = python_command(native, source)
     if finish == "cancel":
-        worker = threading.Thread(target=execute)
-        worker.start()
-        try:
-            deadline = time.monotonic() + 15
-            while not (project / "child-ready").exists() and worker.is_alive():
-                assert time.monotonic() < deadline
-                time.sleep(0.02)
-            native.abort()
-            worker.join(15)
-            assert not worker.is_alive()
-        finally:
-            native.abort()
-            worker.join(15)
+        result = cancel_after_ready(native, command, project / "child-ready", timeout=30, wait=15)
     else:
-        execute()
-    assert results
-    result = results[0]
+        result = run(native, command, timeout=3 if finish == "timeout" else 30)
     assert result.details["status"] == {"exit": "ok", "timeout": "timeout", "cancel": "aborted"}[finish], result.text()
     assert result.details["boundary"]["cleanup"] == "executor_completed"
     lifetime = json.loads((project / "lifetime.json").read_text())
     assert not Path(lifetime["scratch"]).exists()
-    deadline = time.monotonic() + 6.2
-    while not (project / "late-write").exists() and time.monotonic() < deadline:
-        time.sleep(0.05)
-    assert not (project / "late-write").exists(), "Descendant retained workspace access after cleanup"
+    assert_stays_absent(project / "late-write", 6.2)
 
 
 def test_background_cancel_preserves_other_job_and_origin_after_switch(native, project):

@@ -207,3 +207,10 @@ def failure_and_timeout_are_not_reclassified(native):
     assert result.is_error
     assert result.details["status"] in {"timeout", "execution_failed"}
     assert result.details["boundary"]["cleanup"] in {"best_effort", "executor_completed", "failed", "unknown"}
+
+
+# Every native backend runs these same workspace contracts with its real session fixture.
+WORKSPACE_CASES = (
+    generic_process_stdio, live_workspace_reader_observes_edit, readonly_including_child_shell,
+    readonly_shell_grant_writes_one_existing_file, partial_execution_preserves_denied_file,
+)

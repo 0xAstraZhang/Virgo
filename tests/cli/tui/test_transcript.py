@@ -177,20 +177,20 @@ async def test_retry_discards_partial_and_final_error_remains_visible():
         assert "offline" in str(card.error.content)
 
 
-async def test_failed_stream_with_partial_tool_call_keeps_failure_visible():
-    for reason in ("error", "aborted", "refusal"):
-        async with mounted_transcript() as (view, pilot):
-            message = AssistantMessage(
-                [TextContent("Preparing a search"), ToolCall("partial", "web_search", {})],
-                stop_reason=reason, error_message="Stream disconnected during tool arguments",
-            )
-            await view.consume(AgentEvent("message_end", message=message))
-            await pilot.pause()
-            run = view.query_one(AssistantView)
-            assert run.error.display
-            assert "Stream disconnected" in str(run.error.content)
-            assert run.thought_body.display
-            assert [event.kind for event in run.events] == ["text", "tool_call"]
+@pytest.mark.parametrize("reason", ["error", "aborted", "refusal"])
+async def test_failed_stream_with_partial_tool_call_keeps_failure_visible(reason):
+    async with mounted_transcript() as (view, pilot):
+        message = AssistantMessage(
+            [TextContent("Preparing a search"), ToolCall("partial", "web_search", {})],
+            stop_reason=reason, error_message="Stream disconnected during tool arguments",
+        )
+        await view.consume(AgentEvent("message_end", message=message))
+        await pilot.pause()
+        run = view.query_one(AssistantView)
+        assert run.error.display
+        assert "Stream disconnected" in str(run.error.content)
+        assert run.thought_body.display
+        assert [event.kind for event in run.events] == ["text", "tool_call"]
 
 
 async def test_tools_are_keyed_by_agent_and_call_and_preview_is_foldable():

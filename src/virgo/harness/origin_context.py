@@ -47,6 +47,7 @@ class ExecutionOrigin:
 
     def __init__(self, runtime, parent: ExecutionOrigin | None = None):
         self.runtime = runtime
+        self.root_runtime = parent.root_runtime if parent is not None else runtime
         self.root = parent.root if parent is not None else BranchSource(runtime.store or runtime.accounting_store)
         self.store = self.root.store
         self.workspace = self.store.cwd

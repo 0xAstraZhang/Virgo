@@ -780,8 +780,7 @@ class AgentSession:
 
     def detach_ui(self) -> None:
         """Detach the active presentation UI back to a silent headless sink."""
-        self.ui = UI()
-        self.ui.set_translator(self.translator)
+        self.attach_ui(UI())
 
     @property
     def cancel_signal(self) -> threading.Event:
@@ -1039,13 +1038,8 @@ class AgentSession:
             else:
                 origin, count = self._main_runtimes.get(owner), 0
                 if origin is None:
-                    for child in self._child_runtimes.values():
-                        candidate = child
-                        while candidate.parent is not None:
-                            candidate = candidate.parent
-                        if candidate.origin.root.id == owner:
-                            origin = candidate
-                            break
+                    origin = next((child.origin.root_runtime for child in self._child_runtimes.values()
+                                   if child.origin.root.id == owner), None)
                 if origin is None:
                     raise ValueError("Queued child work requires an originating conversation")
             self._pending_child_work[owner] = (origin, count + 1)
@@ -1082,22 +1076,12 @@ class AgentSession:
         if runtime.session is not self:
             raise ValueError("Cannot inspect a runtime owned by another session")
         with self._lock:
-            origin = runtime
-            while origin.parent is not None:
-                origin = origin.parent
-            if origin.agent.running or (origin is self.main and self.busy):
-                return True
-            if self._pending_child_work.get(origin.origin.root.id):
-                return True
-            for child in self._child_runtimes.values():
-                if not child.agent.running:
-                    continue
-                parent = child.parent
-                while parent is not None:
-                    if parent is origin:
-                        return True
-                    parent = parent.parent
-            return False
+            root = runtime.origin.root_runtime
+            return (
+                root.agent.running or (root is self.main and self.busy)
+                or bool(self._pending_child_work.get(root.origin.root.id))
+                or any(child.agent.running and child.origin.root_runtime is root for child in self._child_runtimes.values())
+            )
 
     def run(self, prompts: list, *, prepare=None) -> None:
         with self._lock:
@@ -1236,12 +1220,8 @@ class AgentSession:
                 self.models.cancel_catalog_wait()
             runtime.agent.abort()
             for child in tuple(self._child_runtimes.values()):
-                parent = child.parent
-                while parent is not None:
-                    if parent is runtime:
-                        child.agent.abort()
-                        break
-                    parent = parent.parent
+                if child.descends_from(runtime):
+                    child.agent.abort()
         self.bus.emit("runtime_abort", runtime)
 
     def compact(self, focus: str | None = None) -> dict | None:

@@ -26,6 +26,7 @@ from virgo import ai
 
 from tests.support.http import bypass_proxies
 from tests.support.sdk_streams import PARTIAL, POST_PATH, PROVIDERS, api_name, cli_args, text_reply
+from tests.support.workers import in_worker
 
 
 def model(provider, url):
@@ -56,28 +57,20 @@ def stall(server, phase, *, prefix=b"", body=b""):
 
 @contextmanager
 def consuming(open_stream, *, release=None, on_event=None):
-    finished = Future()
-
     def consume():
-        try:
-            events = []
-            for event in open_stream():
-                events.append(event)
-                if on_event is not None:
-                    on_event(event)
-            finished.set_result(events)
-        except BaseException as exc:
-            finished.set_exception(exc)
+        events = []
+        for event in open_stream():
+            events.append(event)
+            if on_event is not None:
+                on_event(event)
+        return events
 
-    worker = threading.Thread(target=consume, name="test-sdk-consumer", daemon=True)
-    worker.start()
-    try:
-        yield finished
-    finally:
-        if release is not None:
-            release.set()
-        worker.join(timeout=5)
-        assert not worker.is_alive(), "consumer survived peer/gate teardown"
+    with in_worker(consume, name="test-sdk-consumer", timeout=5) as finished:
+        try:
+            yield finished
+        finally:
+            if release is not None:
+                release.set()
 
 
 def remaining(deadline):
