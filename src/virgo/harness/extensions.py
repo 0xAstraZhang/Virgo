@@ -36,6 +36,7 @@ import sys
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from operator import attrgetter
 from pathlib import Path
 from typing import Any
 
@@ -154,50 +155,21 @@ class ExtensionAPI:
         self.name = name
         self._undos: list[Callable] = []
 
-    @property
-    def session(self):
-        return self._session
-
-    # shortcuts
-    @property
-    def settings(self):
-        return self.session.settings
-
-    @property
-    def paths(self):
-        return self.session.paths
-
-    @property
-    def ui(self):
-        return self.session.ui
+    session = property(attrgetter("_session"))
+    settings = property(attrgetter("session.settings"))
+    paths = property(attrgetter("session.paths"))
+    ui = property(attrgetter("session.ui"))
 
     @property
     def services(self) -> dict:
         return self.session.services
 
-    @property
-    def cwd(self):
-        return self._session.cwd
-
-    @property
-    def model(self):
-        return self._session.model
-
-    @property
-    def small_model(self):
-        return self._session.small_model
-
-    @property
-    def small_model_effort(self):
-        return self._session.small_model_effort
-
-    @property
-    def auth(self):
-        return self._session.auth
-
-    @property
-    def translator(self):
-        return self._session.translator
+    cwd = property(attrgetter("_session.cwd"))
+    model = property(attrgetter("_session.model"))
+    small_model = property(attrgetter("_session.small_model"))
+    small_model_effort = property(attrgetter("_session.small_model_effort"))
+    auth = property(attrgetter("_session.auth"))
+    translator = property(attrgetter("_session.translator"))
 
     @property
     def project_trusted(self) -> bool:
@@ -246,7 +218,7 @@ class ExtensionAPI:
 
     def add_runtime_system_section(self, name: str, fn: Callable, order: int = 50) -> None:
         """fn(RuntimeContext) -> text; construction errors reject the candidate."""
-        self._add_section(self._session.runtime_sections, name, fn, order)
+        self._add_ordered(self._session.runtime_sections, name, fn, order)
 
     def add_request_system_section(self, name: str, fn: Callable, order: int = 50) -> None:
         """fn(Runtime) -> instructions evaluated for every request and compaction.
@@ -254,7 +226,7 @@ class ExtensionAPI:
         This changes task instructions only; tools and execution permissions are
         owned by the normal registry and permission policies.
         """
-        self._add_section(self._session.request_sections, name, fn, order)
+        self._add_ordered(self._session.request_sections, name, fn, order)
 
     def declare_diagnostic_query_tool(self, tool_name: str) -> None:
         """Declare a registered tool as a runtime diagnostic-query capability."""
@@ -263,7 +235,7 @@ class ExtensionAPI:
 
     def add_request_preparer(self, name: str, fn: Callable, order: int = 50) -> None:
         """fn(Runtime, Context, Model) -> None invoked before every model or compaction request."""
-        self._add_section(self._session.request_preparers, name, fn, order)
+        self._add_ordered(self._session.request_preparers, name, fn, order)
 
     def add_request_fallback(
         self, name: str, fn: Callable, order: int = 50, *, matches: Callable | None = None
@@ -274,24 +246,15 @@ class ExtensionAPI:
         Optional ``matches(Context, AssistantMessage) -> bool`` identifies request-extension errors
         for read-only fallback decisions (such as in-context compaction) without mutating state.
         """
-        key = f"{self.name}:{name}"
-        if any(entry[1] == key for entry in self._session.request_fallbacks):
-            raise ValueError(f"Request fallback {key!r} is already registered")
-        entry = (order, key, fn, matches)
-        self._session.request_fallbacks.append(entry)
-        self._undos.append(
-            lambda: self._session.request_fallbacks.remove(entry)
-            if entry in self._session.request_fallbacks
-            else None
-        )
+        self._add_ordered(self._session.request_fallbacks, name, fn, order, matches, kind="Request fallback")
 
-    def _add_section(self, sections, name, fn, order):
+    def _add_ordered(self, entries, name, fn, order, *metadata, kind="System section"):
         key = f"{self.name}:{name}"
-        if any(existing == key for _, existing, _ in sections):
-            raise ValueError(f"System section {key!r} is already registered")
-        entry = (order, key, fn)
-        sections.append(entry)
-        self._undos.append(lambda: sections.remove(entry) if entry in sections else None)
+        if any(entry[1] == key for entry in entries):
+            raise ValueError(f"{kind} {key!r} is already registered")
+        entry = (order, key, fn, *metadata)
+        entries.append(entry)
+        self._undos.append(lambda: entries.remove(entry) if entry in entries else None)
 
     def on_cleanup(self, callback: Callable[[], None]) -> None:
         """Close owned resources in reverse order, even if another cleanup fails."""

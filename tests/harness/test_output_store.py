@@ -27,6 +27,24 @@ def read_outputs(session, *queries):
     return tool_results(session)[-len(calls):]
 
 
+@pytest.fixture
+def saved_queries(make_session, project):
+    """Run a batch against one saved record through the model's normal tool calls."""
+    def arrange(payload, **options):
+        session = make_session(**options)
+        record = save_output(payload, project, "fixture", execution_context=session.main.execution_context)
+
+        def query(*requests):
+            return read_outputs(session, *({"output_id": record.id, **args} for args in requests))
+
+        return query
+    return arrange
+
+
+def provider_text(results):
+    return convert_messages("", results)[0]["content"]
+
+
 @pytest.mark.parametrize(("language", "notice"), [("en", "Output truncated"), ("zh-CN", "输出已截断")],
                          ids=["en", "zh-CN"])
 def test_display_output_reports_custom_byte_budget(language, notice):
@@ -106,7 +124,7 @@ def test_byte_cursor_is_visible_in_provider_messages(make_session, project):
     offset, chunks = 0, []
     for expected_next in ("2", "6", "null"):
         results = read_outputs(session, {"output_id": record.id, "offset": offset, "limit": 4})
-        message = convert_messages("", results)[0]["content"]
+        message = provider_text(results)
         header, separator, body = message.partition("\n")
         cursor = re.search(r"\bnext_offset=(\d+|null)\b", header)
         assert cursor, f"Missing model-visible continuation in {message!r}"
@@ -118,33 +136,26 @@ def test_byte_cursor_is_visible_in_provider_messages(make_session, project):
     assert "".join(chunks) == payload
 
 
-def test_search_cursor_survives_a_tiny_preview(make_session, project):
-    session = make_session(extensions=False, refresh_models=False)
-    record = save_output("hit\nhit\n", project, "fixture", execution_context=session.main.execution_context)
-    results = read_outputs(session, {"output_id": record.id, "pattern": "hit", "limit": 5})
-    visible = convert_messages("", results)[0]["content"]
+def test_search_cursor_survives_a_tiny_preview(saved_queries):
+    query = saved_queries("hit\nhit\n", extensions=False, refresh_models=False)
+    visible = provider_text(query({"pattern": "hit", "limit": 5}))
     assert "1:hit" in visible and "line_offset=2" in visible
 
 
 @pytest.mark.parametrize("limits", [{}, {"limit": 160}], ids=["default", "small-page"])
-def test_saved_search_keeps_distant_hit_visible(make_session, project, limits):
-    session = make_session()
-    record = save_output("界" * 900 + "NEEDLE\n", project, "fixture", execution_context=session.main.execution_context)
-    results = read_outputs(session, {"output_id": record.id, "pattern": "NEEDLE", **limits})
-    body = convert_messages("", results)[0]["content"]
+def test_saved_search_keeps_distant_hit_visible(saved_queries, limits):
+    query = saved_queries("界" * 900 + "NEEDLE\n")
+    body = provider_text(query({"pattern": "NEEDLE", **limits}))
     assert "1:…" in body and "NEEDLE" in body and len(body) < 520
 
 
-def test_saved_search_reports_unsearched_bytes_and_can_resume(make_session, project):
-    session = make_session()
+def test_saved_search_reports_unsearched_bytes_and_can_resume(saved_queries):
     prefix = "first\n"
     wide = "a" * (1024 * 1024) + "NEEDLE\n"
-    record = save_output(prefix + wide + "last NEEDLE\n", project, "fixture",
-                         execution_context=session.main.execution_context)
+    read = saved_queries(prefix + wide + "last NEEDLE\n")
 
     def query(**params):
-        results = read_outputs(session, {"output_id": record.id, **params})
-        return convert_messages("", results)[0]["content"]
+        return provider_text(read(params))
 
     body = query(pattern="NEEDLE", line_offset=2)
     assert "line 2" in body and "line_offset=3" in body and "no matches" not in body.lower()
@@ -155,11 +166,9 @@ def test_saved_search_reports_unsearched_bytes_and_can_resume(make_session, proj
 
 
 @pytest.mark.parametrize("extra", ["", "b"])
-def test_regex_end_anchor_only_matches_a_complete_line(make_session, project, extra):
-    session = make_session()
+def test_regex_end_anchor_only_matches_a_complete_line(saved_queries, extra):
     data = "x" * (1024 * 1024 - 1) + "A" + extra
-    record = save_output(data, project, "fixture", execution_context=session.main.execution_context)
-    result, = read_outputs(session, {"output_id": record.id, "pattern": "A$"})
+    result, = saved_queries(data)({"pattern": "A$"})
     if extra:
         assert result.details["matches"] == 0 and result.details["truncated"]
         assert "[0, 1048577)" in result.text() and "line_offset=" not in result.text()
@@ -288,24 +297,21 @@ def test_utf8_pagination_and_ttl_and_cross_session_isolation(tmp_path):
     assert (outputs_root / "session-a").exists()
 
 
-def test_read_output_search_tail_and_line_paging(make_session, project):
+def test_read_output_search_tail_and_line_paging(saved_queries):
     lines = [f"line-{i:03d} payload" for i in range(1, 26)]
     lines[4] = "line-005 ERROR: failed on item[0]"
     lines[11] = "line-012 warning: retry later"
     lines[19] = "line-020 error: second item[0] failure"
     payload = "\n".join(lines) + "\n"
 
-    session = make_session(session="new", extensions=False, refresh_models=False)
-    record = save_output(payload, project, "pytest", execution_context=session.main.execution_context)
-    oid = str(record)
-    lit, first_hit, second_hit, tail_res, page_res, miss = read_outputs(
-        session,
-        {"output_id": oid, "pattern": "item[0]", "fixed_strings": True, "context": 1},
-        {"output_id": oid, "pattern": "error", "ignore_case": True, "max_matches": 1},
-        {"output_id": oid, "pattern": "error", "ignore_case": True, "line_offset": 6},
-        {"output_id": oid, "tail": True, "line_limit": 3},
-        {"output_id": oid, "line_offset": 10, "line_limit": 3},
-        {"output_id": oid, "pattern": "nonexistent-needle"},
+    query = saved_queries(payload, persist=True, extensions=False, refresh_models=False)
+    lit, first_hit, second_hit, tail_res, page_res, miss = query(
+        {"pattern": "item[0]", "fixed_strings": True, "context": 1},
+        {"pattern": "error", "ignore_case": True, "max_matches": 1},
+        {"pattern": "error", "ignore_case": True, "line_offset": 6},
+        {"tail": True, "line_limit": 3},
+        {"line_offset": 10, "line_limit": 3},
+        {"pattern": "nonexistent-needle"},
     )
 
     assert not lit.is_error
@@ -341,18 +347,15 @@ def test_read_output_search_tail_and_line_paging(make_session, project):
     assert not miss.is_error and miss.text() == "(no matches)"
 
 
-def test_read_output_tail_bytes_aligns_utf8_and_validates_conflicts(make_session, project):
+def test_read_output_tail_bytes_aligns_utf8_and_validates_conflicts(saved_queries):
     payload = "开头" + ("中文测试🚀" * 100)
-    session = make_session(session="new", extensions=False, refresh_models=False)
-    record = save_output(payload, project, "utf8", execution_context=session.main.execution_context)
-    oid = str(record)
-    tail_bytes, bad_pat, bad_off, bad_tail, bad_flags = read_outputs(
-        session,
-        {"output_id": oid, "tail": True, "limit": 17},
-        {"output_id": oid, "pattern": "测试", "tail": True},
-        {"output_id": oid, "offset": 0, "tail": True},
-        {"output_id": oid, "tail": True, "line_offset": 2},
-        {"output_id": oid, "ignore_case": True},
+    query = saved_queries(payload, persist=True, extensions=False, refresh_models=False)
+    tail_bytes, bad_pat, bad_off, bad_tail, bad_flags = query(
+        {"tail": True, "limit": 17},
+        {"pattern": "测试", "tail": True},
+        {"offset": 0, "tail": True},
+        {"tail": True, "line_offset": 2},
+        {"ignore_case": True},
     )
 
     assert not tail_bytes.is_error
@@ -379,37 +382,21 @@ def test_tool_descriptions_and_params_localize_to_chinese(broker_session):
                 )
 
 
-def test_read_output_strict_byte_budget_on_first_line_across_modes(make_session, project):
-    session = make_session(session="new", extensions=False, refresh_models=False)
-    # 1. Line paging: first line near MAX_BYTES followed by another line must not exceed MAX_BYTES
-    #    or get re-spilled by AgentSession._after_tool.
-    near_max_payload = ("a" * (MAX_BYTES - 4)) + "\nsecond line\n"
-    rec_lines = save_output(near_max_payload, project, "lines", execution_context=session.main.execution_context)
-    # 2. Search mode: small byte limit where first match fits byte_limit alone but not with search_more footer.
-    search_payload = f"match-{'x' * 180}\nmatch-second\n"
-    rec_search = save_output(search_payload, project, "search", execution_context=session.main.execution_context)
-    # 3. Tail lines: last line fits byte_limit alone but not with tail_lines footer.
-    tail_payload = "first line\n" + ("b" * 180) + "\n"
-    rec_tail = save_output(tail_payload, project, "tail", execution_context=session.main.execution_context)
-
-    line_res, search_res, tail_res = read_outputs(
-        session,
-        {"output_id": str(rec_lines), "line_limit": 1},
-        {"output_id": str(rec_search), "pattern": "match", "limit": 200},
-        {"output_id": str(rec_tail), "tail": True, "line_limit": 1, "limit": 200},
-    )
-
-    assert line_res.is_error
-    assert len(line_res.text().encode("utf-8")) <= MAX_BYTES
-    assert "Output truncated:" not in line_res.text()
-
-    assert not search_res.is_error
-    assert len(search_res.text().encode("utf-8")) <= 200
-    assert search_res.details["truncated"] is True
-
-    assert not tail_res.is_error
-    assert len(tail_res.text().encode("utf-8")) <= 200
-    assert tail_res.details["lines"] == [2, 2]
+@pytest.mark.parametrize("payload,query,error,details", [
+    pytest.param("a" * (MAX_BYTES - 4) + "\nsecond line\n", {"line_limit": 1}, True, {}, id="lines"),
+    pytest.param("match-" + "x" * 180 + "\nmatch-second\n", {"pattern": "match", "limit": 200},
+                 False, {"truncated": True}, id="search"),
+    pytest.param("first line\n" + "b" * 180 + "\n", {"tail": True, "line_limit": 1, "limit": 200},
+                 False, {"lines": [2, 2]}, id="tail"),
+])
+def test_read_output_strict_byte_budget_on_first_line_across_modes(saved_queries, payload, query, error, details):
+    read = saved_queries(payload, persist=True, extensions=False, refresh_models=False)
+    result, = read(query)
+    assert result.is_error is error
+    assert len(result.text().encode("utf-8")) <= query.get("limit", MAX_BYTES)
+    assert "Output truncated:" not in result.text()
+    for key, value in details.items():
+        assert result.details[key] == value
 
 
 def test_read_output_line_paging_eof_and_single_near_limit_line(make_session, project):

@@ -6,6 +6,7 @@ import base64
 import json
 import subprocess
 import sys
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
@@ -17,7 +18,6 @@ from textual.widgets import Input
 from textual.widgets._toast import Toast
 
 from virgo.agent.types import AgentEvent, ToolResult
-from virgo.ai.stream import StreamEvent
 from virgo.ai.types import AssistantMessage, TextContent, ThinkingContent, UserMessage
 from virgo.cli.tui import selection as selection_module
 from virgo.cli.tui.editor import ChatEditor, InputHistory
@@ -26,7 +26,7 @@ from virgo.cli.tui.sessions import SessionPicker
 from virgo.cli.tui.transcript import AssistantView, ToolView, Transcript
 
 from tests.support.terminal import PtyClient, plain
-from tests.support.tui import post_mouse, wait_for
+from tests.support.tui import commit_message, deliver, post_mouse, stream_update, wait_for
 
 
 class CopyApp(SelectionCopyMixin, App):
@@ -38,6 +38,13 @@ class CopyApp(SelectionCopyMixin, App):
         yield Transcript()
         yield ChatEditor(self.history)
         yield Input("secret-value", password=True, id="secret")
+
+
+@asynccontextmanager
+async def mounted_copy_app(directory, size):
+    app = CopyApp(directory)
+    async with app.run_test(size=size) as pilot:
+        yield app, pilot, app.query_one(Transcript)
 
 
 @pytest.fixture
@@ -63,10 +70,8 @@ def copied(monkeypatch):
 
 @pytest.mark.parametrize("gesture", ["drag", "double_click"])
 async def test_completed_selections_copy_user_answer_thinking_and_tool_text(copied, tmp_path, gesture):
-    app = CopyApp(tmp_path)
-    async with app.run_test(size=(100, 42)) as pilot:
-        transcript = app.query_one(Transcript)
-        await transcript.consume(AgentEvent("message_end", message=UserMessage("中文 user words")))
+    async with mounted_copy_app(tmp_path, (100, 42)) as (app, pilot, transcript):
+        await commit_message(transcript, UserMessage("中文 user words"))
         await transcript.consume(
             AgentEvent(
                 "message_end",
@@ -76,13 +81,9 @@ async def test_completed_selections_copy_user_answer_thinking_and_tool_text(copi
             )
         )
         transcript.toggle_thinking()
-        await transcript.consume(
-            AgentEvent(
-                "tool_execution_end",
-                tool_call_id="tool",
-                tool_name="read",
-                result=ToolResult.text("tool words"),
-            )
+        await deliver(
+            transcript, "tool_execution_end",
+            tool_call_id="tool", tool_name="read", result=ToolResult.text("tool words"),
         )
         await pilot.pause()
         card = transcript.query_one(AssistantView)
@@ -141,9 +142,7 @@ async def test_editor_selection_copies_only_nonempty_mouse_selection(copied, tmp
 
 @pytest.mark.parametrize("gesture", ["drag", "double_click"])
 async def test_scrollbar_does_not_recopy_old_selection_but_new_selection_copies_again(copied, tmp_path, gesture):
-    app = CopyApp(tmp_path)
-    async with app.run_test(size=(80, 24)) as pilot:
-        transcript = app.query_one(Transcript)
+    async with mounted_copy_app(tmp_path, (80, 24)) as (app, pilot, transcript):
         await transcript.add_notice("\n".join(f"line {i}" for i in range(100)))
         row = transcript.query_one(".notice")
 
@@ -182,9 +181,7 @@ async def test_scrollbar_does_not_recopy_old_selection_but_new_selection_copies_
 
 
 async def test_triple_click_copies_the_expanded_selection(copied, tmp_path):
-    app = CopyApp(tmp_path)
-    async with app.run_test(size=(80, 24)) as pilot:
-        transcript = app.query_one(Transcript)
+    async with mounted_copy_app(tmp_path, (80, 24)) as (app, pilot, transcript):
         await transcript.add_notice("first line")
         await transcript.add_notice("second line")
         await pilot.pause()
@@ -370,7 +367,7 @@ async def finish_drag(pilot, x, y, *, delta_x, delta_y=0):
 
 async def render_heading(pilot, transcript):
     message = AssistantMessage([TextContent("# Gold Standard\n\nBody")])
-    await transcript.consume(AgentEvent("message_end", message=message))
+    await commit_message(transcript, message)
     await pilot.pause()
     body = transcript.query_one(AssistantView).body
     return body, body.query_one("MarkdownH1")
@@ -384,9 +381,7 @@ def _heading_span(heading) -> tuple[int, int]:
 
 
 async def test_mouse_down_on_detached_markdown_heading_does_not_crash(monkeypatch, copied, tmp_path):
-    app = CopyApp(tmp_path)
-    async with app.run_test(size=(120, 30)) as pilot:
-        transcript = app.query_one(Transcript)
+    async with mounted_copy_app(tmp_path, (120, 30)) as (app, pilot, transcript):
         body, old_h1 = await render_heading(pilot, transcript)
         reg = old_h1.region
         hit_x, hit_y = reg.x + reg.width // 2, reg.y
@@ -436,10 +431,8 @@ async def test_mouse_down_on_detached_markdown_heading_does_not_crash(monkeypatc
     ["stale_move_target", "start_block_replaced", "detached_before_mouse_up", "detached_during_auto_scroll"],
 )
 async def test_drag_selection_cancels_when_widgets_detach_mid_gesture(copied, tmp_path, case):
-    app = CopyApp(tmp_path)
-    async with app.run_test(size=(100, 30)) as pilot:
-        transcript = app.query_one(Transcript)
-        await transcript.consume(AgentEvent("message_end", message=UserMessage("prompt words")))
+    async with mounted_copy_app(tmp_path, (100, 30)) as (app, pilot, transcript):
+        await commit_message(transcript, UserMessage("prompt words"))
         body, old_h1 = await render_heading(pilot, transcript)
         user_row = transcript.query_one(".user-message")
         h1_reg = old_h1.region
@@ -492,15 +485,11 @@ async def test_drag_selection_cancels_when_widgets_detach_mid_gesture(copied, tm
 async def test_streaming_markdown_replacement_during_drag_does_not_crash_or_copy_stale_text(
     copied, tmp_path, same_final_text
 ):
-    app = CopyApp(tmp_path)
-    async with app.run_test(size=(100, 30)) as pilot:
-        transcript = app.query_one(Transcript)
+    async with mounted_copy_app(tmp_path, (100, 30)) as (app, pilot, transcript):
         initial_text = "# Gold Standard\n\nFirst chunk"
         first = AssistantMessage([TextContent(initial_text)])
-        await transcript.consume(AgentEvent("message_start", message=AssistantMessage()))
-        await transcript.consume(
-            AgentEvent("message_update", stream_event=StreamEvent("text_delta", first))
-        )
+        await deliver(transcript, "message_start", message=AssistantMessage())
+        await stream_update(transcript, "text_delta", first)
         await pilot.pause()
         card = transcript.query_one(AssistantView)
         stream_row = card.events[0]
@@ -514,7 +503,7 @@ async def test_streaming_markdown_replacement_during_drag_does_not_crash_or_copy
         await pilot.pause()
         final_text = initial_text if same_final_text else initial_text + "\n\nFinal chunk"
         final = AssistantMessage([TextContent(final_text)])
-        await transcript.consume(AgentEvent("message_end", message=final))
+        await commit_message(transcript, final)
         await pilot.pause()
         assert not stream_row.display
         if not same_final_text:

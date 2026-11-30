@@ -16,6 +16,8 @@ Virgo organizes statically visible imports into package layers under `src/virgo/
 | **4. Capabilities** | `plugins`, `extensions` | Six built-in plugins (`diagnostic_get`, `skills`, `ask_user`, `subagent`, `background`, `web`) and two built-in extensions (`mcp`, `todo`) loaded via `setup(api)` |
 | **5. Presentation** | `cli`, `__main__` | Entry point (`virgo.cli.main:main`), plain REPL, Textual full-screen TUI (`cli/tui/`), and print/JSON output UI |
 
+File grep and saved-output search share match context and bounded excerpts in `tools.output_text`. File permissions stay with the file tools. `tools.read_output` owns saved-record paging, byte ranges and continuation cursors. The runtime and fullscreen transcript share the persisted stream format in `harness.transcript_records`.
+
 Built-in tools with static descriptions use `AgentTool.builtin`. Their owning modules declare argument types, limits, required fields, and execution behavior. The English tools catalog supplies labels and descriptions, including nested property descriptions. A session translator uses the same keys when producing model-facing schemas.
 
 ### Dependency invariants

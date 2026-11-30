@@ -22,7 +22,7 @@ from virgo.cli.tui.app import VirgoApp
 from virgo.cli.tui.bridge import FullscreenUI, RunFinished
 from virgo.cli.tui.transcript import AssistantView, Transcript
 
-from tests.support.tui import TranscriptApp, wait_for
+from tests.support.tui import TranscriptApp, deliver, stream_update, wait_for
 
 
 def summaries(app):
@@ -512,9 +512,9 @@ async def test_draft_marker_stays_static_when_event_header_scrolls_away(run_app,
         app.controller.busy = True
         text = "\n\n".join(f"Paragraph {i}" for i in range(35))
         message = AssistantMessage([ThinkingContent(text) if reasoning else TextContent(text)])
-        await app.transcript.consume(AgentEvent("message_start", message=message))
+        await deliver(app.transcript, "message_start", message=message)
         kind = "thinking_delta" if reasoning else "text_delta"
-        await app.transcript.consume(AgentEvent("message_update", stream_event=StreamEvent(kind, message, index=0)))
+        await stream_update(app.transcript, kind, message, index=0)
         if reasoning:
             await pilot.press("ctrl+t")
         app.editor.load_text("下一条消息")

@@ -10,13 +10,12 @@ from rich.text import Text
 from textual.css.query import DOMQuery
 from textual.widgets import Markdown, Static
 
-from virgo.agent.types import AgentEvent
 from virgo.ai.stream import StreamEvent
 from virgo.ai.types import AssistantMessage, TextContent
 from virgo.cli.tui import transcript as transcript_module
 from virgo.cli.tui.app import VirgoApp
 
-from tests.support.tui import mounted_transcript
+from tests.support.tui import deliver, mounted_transcript
 
 
 async def test_idle_frames_neither_relayout_nor_walk_the_transcript(ui, broker_session, monkeypatch):
@@ -69,7 +68,7 @@ async def test_text_stall_frames_skip_hidden_repaints_and_visible_relayouts(monk
 
         async def send_text(text):
             stream = StreamEvent("text_delta", AssistantMessage([TextContent(text)]), index=0, delta=text[-1])
-            await view.consume(AgentEvent("message_update", stream_event=stream))
+            await deliver(view, "message_update", stream_event=stream)
 
         await send_text("a")
         header = view.activity_card.thought_header

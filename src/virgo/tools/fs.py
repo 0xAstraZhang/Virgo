@@ -6,7 +6,6 @@ import base64
 import difflib
 import fnmatch
 import re
-from collections import deque
 from contextlib import ExitStack
 from dataclasses import replace
 from functools import cache
@@ -16,7 +15,7 @@ from ..agent.types import AgentTool, ToolContext, ToolResult, image_result
 from ..execution import FileAccessDenied, HostContext
 from ..file_access import IGNORE_DIRS, MAX_WALK_FILES, resolve_read_path, resolve_write_path
 from ..paths import file_lock
-from .output import MAX_BYTES, MAX_LINES, file_line_window, search_excerpt
+from .output_text import MAX_BYTES, MAX_LINES, SearchContext, compile_search, file_line_window
 
 BOM = "\ufeff"
 MAX_GREP_FILE_BYTES = 5 * 1024 * 1024
@@ -483,11 +482,9 @@ def _grep_lines(raw: bytes):
 
 def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
     access = access or HostContext(ctx.cwd)
-    flags = re.IGNORECASE if args.get("ignore_case") else 0
-    raw_pattern = args["pattern"]
-    pattern_text = re.escape(raw_pattern) if args.get("fixed_strings") else raw_pattern
     try:
-        rx = re.compile(pattern_text, flags)
+        rx = compile_search(args["pattern"], fixed_strings=bool(args.get("fixed_strings")),
+                            ignore_case=bool(args.get("ignore_case")))
     except re.error as e:
         return ToolResult.error(ctx.t("tools.fs.regex", error=e))
     mode = args.get("mode") or "content"
@@ -543,23 +540,16 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
                 else:
                     out.append(path)
             continue
-        before = deque(maxlen=max(0, min(ctxn, len(raw))))
-        after = 0
+        context = SearchContext(max(0, min(ctxn, len(raw))))
         for number, line in enumerate(lines, 1):
             match = rx.search(line)
             if match is not None:
                 matches += 1
                 if matches > limit:
                     break
-                out.extend(f"{path}-{n}-{search_excerpt(text)}" for n, text in before)
-                before.clear()
-                out.append(f"{path}:{number}:{search_excerpt(line, match)}")
-                after = ctxn
-            elif after > 0:
-                out.append(f"{path}-{number}-{search_excerpt(line)}")
-                after -= 1
-            elif ctxn > 0:
-                before.append((number, line))
+            elif not ctxn:
+                continue
+            out.extend(f"{path}{sep}{n}{sep}{text}" for n, sep, text in context.rows(number, line, match))
         if matches > limit:
             break
     if not out:

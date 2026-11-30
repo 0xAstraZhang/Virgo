@@ -11,7 +11,6 @@ from textual.color import Color
 from textual.widgets import Markdown, Static
 
 from virgo.agent.types import AgentEvent, ToolResult
-from virgo.ai.stream import StreamEvent
 from virgo.ai.types import (
     AssistantMessage,
     TextContent,
@@ -24,7 +23,14 @@ from virgo.ai.types import (
 from virgo.cli.tui import transcript as transcript_module
 from virgo.cli.tui.transcript import AssistantView, EventView, ToolView, Transcript
 
-from tests.support.tui import TranscriptApp, mounted_transcript, wait_for
+from tests.support.tui import (
+    TranscriptApp,
+    commit_message,
+    deliver,
+    mounted_transcript,
+    stream_update,
+    wait_for,
+)
 
 
 def test_thought_preview_preserves_unicode_cells_after_long_whitespace():
@@ -46,13 +52,11 @@ async def refresh_transcript(view, pilot):
 
 async def test_stream_and_final_share_one_card_with_folded_thinking():
     async with mounted_transcript(size=(80, 24)) as (view, pilot):
-        await view.consume(AgentEvent("message_start", message=AssistantMessage()))
+        await deliver(view, "message_start", message=AssistantMessage())
         for text in ("Hello", "Hello **世界**", "Hello **世界**\n\n```python\nprint(1)\n```"):
             message = AssistantMessage([ThinkingContent("Check carefully"), TextContent(text)])
-            await view.consume(
-                AgentEvent("message_update", stream_event=StreamEvent("text_delta", message))
-            )
-        await view.consume(AgentEvent("message_end", message=message))
+            await stream_update(view, "text_delta", message)
+        await commit_message(view, message)
         await pilot.pause()
         cards = list(view.query(AssistantView))
         assert len(cards) == 1
@@ -81,7 +85,7 @@ async def test_stream_markdown_coalesces_and_serializes_final_flush(monkeypatch)
     monkeypatch.setattr(transcript_module, "time", SimpleNamespace(monotonic=lambda: 1000.0))
 
     async with mounted_transcript() as (view, pilot):
-        await view.consume(AgentEvent("message_start", message=AssistantMessage([TextContent("")])))
+        await deliver(view, "message_start", message=AssistantMessage([TextContent("")]))
         card = view.query_one(AssistantView)
         row = card.events[0]
         update = row.output.update
@@ -104,7 +108,7 @@ async def test_stream_markdown_coalesces_and_serializes_final_flush(monkeypatch)
 
         async def delta(text):
             message = AssistantMessage([TextContent(text)])
-            await view.consume(AgentEvent("message_update", stream_event=StreamEvent("text_delta", message)))
+            await stream_update(view, "text_delta", message)
 
         await delta("first")
         assert calls == ["first"] and row.output.source == "first"
@@ -114,7 +118,7 @@ async def test_stream_markdown_coalesces_and_serializes_final_flush(monkeypatch)
         await asyncio.wait_for(entered.wait(), 4)
         await delta("superseded")
         final = AssistantMessage([TextContent("**exact final**")])
-        finishing = asyncio.create_task(view.consume(AgentEvent("message_end", message=final)))
+        finishing = asyncio.create_task(commit_message(view, final))
         await asyncio.sleep(0)
         assert not finishing.done()
         release.set()
@@ -160,15 +164,15 @@ async def test_detached_stream_replay_mounts_latest_text_once_and_unmount_cancel
 async def test_retry_discards_partial_and_final_error_remains_visible():
     async with mounted_transcript() as (view, pilot):
         failed = AssistantMessage([TextContent("Partial from failed attempt")])
-        await view.consume(AgentEvent("message_start", message=failed))
-        await view.consume(AgentEvent("message_update", stream_event=StreamEvent("retry", failed)))
+        await deliver(view, "message_start", message=failed)
+        await stream_update(view, "retry", failed)
         card = view.query_one(AssistantView)
         assert card.text == ""
         message = AssistantMessage(
             [TextContent("Fresh answer")], stop_reason="error", error_message="offline"
         )
-        await view.consume(AgentEvent("message_update", stream_event=StreamEvent("text_delta", message)))
-        await view.consume(AgentEvent("message_end", message=message))
+        await stream_update(view, "text_delta", message)
+        await commit_message(view, message)
         await pilot.pause()
         assert len(view.query(AssistantView)) == 1
         assert card.text == "Fresh answer"
@@ -184,7 +188,7 @@ async def test_failed_stream_with_partial_tool_call_keeps_failure_visible(reason
             [TextContent("Preparing a search"), ToolCall("partial", "web_search", {})],
             stop_reason=reason, error_message="Stream disconnected during tool arguments",
         )
-        await view.consume(AgentEvent("message_end", message=message))
+        await commit_message(view, message)
         await pilot.pause()
         run = view.query_one(AssistantView)
         assert run.error.display
@@ -198,33 +202,18 @@ async def test_tools_are_keyed_by_agent_and_call_and_preview_is_foldable():
         assistant = AssistantMessage(
             [ToolCall("shared-id", "bash", {"command": "pwd"})], stop_reason="tool_use"
         )
-        await view.consume(AgentEvent("message_end", message=assistant))
+        await commit_message(view, assistant)
         for agent in ("main", "explorer"):
-            await view.consume(
-                AgentEvent(
-                    "tool_execution_start",
-                    agent=agent,
-                    tool_call_id="shared-id",
-                    tool_name="bash",
-                    args={"command": "pwd"},
-                )
+            await deliver(
+                view, "tool_execution_start",
+                agent=agent, tool_call_id="shared-id", tool_name="bash", args={"command": "pwd"},
             )
         result = ToolResult.text("one\ntwo\nthree\nfour\nfive", details={"duration": 0.5})
-        await view.consume(
-            AgentEvent(
-                "tool_execution_end",
-                tool_call_id="shared-id",
-                tool_name="bash",
-                result=result,
-                is_error=True,
-            )
+        await deliver(
+            view, "tool_execution_end",
+            tool_call_id="shared-id", tool_name="bash", result=result, is_error=True,
         )
-        await view.consume(
-            AgentEvent(
-                "message_end",
-                message=ToolResultMessage("shared-id", "bash", result.content, is_error=True),
-            )
-        )
+        await commit_message(view, ToolResultMessage("shared-id", "bash", result.content, is_error=True))
         await pilot.pause()
         # Child agent events are isolated from the main transcript.
         assert len(view.query(ToolView)) == 1
@@ -249,10 +238,11 @@ async def test_tools_are_keyed_by_agent_and_call_and_preview_is_foldable():
 
 async def test_sandbox_failure_shows_boundary_and_preserves_raw_evidence():
     async with mounted_transcript(size=(100, 24)) as (view, pilot):
-        await view.consume(AgentEvent(
-            "tool_execution_start", tool_call_id="write-1", tool_name="write",
+        await deliver(
+            view, "tool_execution_start",
+            tool_call_id="write-1", tool_name="write",
             args={"path": "settings.json", "content": "replacement"},
-        ))
+        )
         await view.consume(AgentEvent(
             "tool_execution_end", tool_call_id="write-1", tool_name="write", is_error=True,
             result=ToolResult.error("Host file writes are disabled.", details={
@@ -318,9 +308,7 @@ async def test_streaming_preserves_manual_scroll_and_jump_resumes_following():
         await pilot.pause()
         assert not view.follow_latest
         scroll_y = view.scroll_y
-        await view.consume(
-            AgentEvent("message_end", message=AssistantMessage([TextContent("new reply\n" * 10)]))
-        )
+        await commit_message(view, AssistantMessage([TextContent("new reply\n" * 10)]))
         await pilot.pause()
         assert view.scroll_y == scroll_y
         view.go_latest()
@@ -356,9 +344,7 @@ async def test_jump_then_manual_scroll_survives_refresh_and_new_messages(action)
         assert not view.follow_latest
 
         old_max = view.max_scroll_y
-        await view.consume(
-            AgentEvent("message_end", message=AssistantMessage([TextContent("new reply\n" * 10)]))
-        )
+        await commit_message(view, AssistantMessage([TextContent("new reply\n" * 10)]))
         await refresh_transcript(view, pilot)
         assert view.max_scroll_y > old_max
         assert view.scroll_y == manual_y
@@ -377,8 +363,8 @@ async def test_jump_then_manual_scroll_survives_refresh_and_new_messages(action)
 async def test_user_start_and_end_do_not_duplicate_text():
     async with mounted_transcript() as (view, pilot):
         message = UserMessage("你好\nsecond line")
-        await view.consume(AgentEvent("message_start", message=message))
-        await view.consume(AgentEvent("message_end", message=message))
+        await deliver(view, "message_start", message=message)
+        await commit_message(view, message)
         await pilot.pause()
         rows = list(view.query(".user-message"))
         assert len(rows) == 1
@@ -389,8 +375,8 @@ async def test_user_start_and_end_do_not_duplicate_text():
 
 async def test_inline_activity_is_separate_from_thought_folding_and_follows_prompt():
     async with mounted_transcript() as (view, pilot):
-        await view.consume(AgentEvent("turn_start"))
-        await view.consume(AgentEvent("message_end", message=UserMessage("question")))
+        await deliver(view, "turn_start")
+        await commit_message(view, UserMessage("question"))
         card = view.activity_card
         view.show_activity(Text("✻ Thinking… (3s · thinking with high effort)"))
         assert view.children[0].has_class("user-message")
@@ -401,10 +387,10 @@ async def test_inline_activity_is_separate_from_thought_folding_and_follows_prom
         assert card.thought_header.has_class("active")
 
         message = AssistantMessage([ThinkingContent("Consider this carefully.")])
-        await view.consume(AgentEvent("message_start", message=message))
+        await deliver(view, "message_start", message=message)
         assert view.activity_card is card
         assert len(view.query(".thought-header")) == 1
-        await view.consume(AgentEvent("message_update", stream_event=StreamEvent("thinking_delta", message, index=0)))
+        await stream_update(view, "thinking_delta", message, index=0)
         card.events[0].header.focus()
         await pilot.press("enter")
         assert card.thought_body.display
@@ -416,8 +402,8 @@ async def test_inline_activity_is_separate_from_thought_folding_and_follows_prom
         assert "✽" in str(card.events[0].header.content)
         assert not card.thought_header.display
 
-        await view.consume(AgentEvent("message_end", message=message))
-        await view.consume(AgentEvent("turn_start"))
+        await commit_message(view, message)
+        await deliver(view, "turn_start")
         view.show_activity(Text("✳ Thinking… (5s · thinking with high effort)"))
         assert str(card.thought_header.content).startswith("✳ Thinking…")
         assert card.thought_header.has_class("active")
@@ -462,12 +448,12 @@ async def test_markdown_code_blocks_keep_native_terminal_colors(theme):
     async with app.run_test(size=(80, 24)) as pilot:
         view = app.query_one(Transcript)
         message = AssistantMessage([TextContent("Example\n\n```python\nprint('hello')\n```")])
-        await view.consume(AgentEvent("message_start", message=message))
+        await deliver(view, "message_start", message=message)
         await pilot.pause()
         card = view.query_one(AssistantView)
         live_region = check_fence(card.query_one("EventView.message > Markdown")).region
 
-        await view.consume(AgentEvent("message_end", message=message))
+        await commit_message(view, message)
         await pilot.pause()
         final_label = check_fence(card.body)
         assert final_label.region == live_region

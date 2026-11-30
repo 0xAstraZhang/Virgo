@@ -13,7 +13,7 @@ from virgo.harness.store import SessionStore
 
 from tests.support.harness import calls, tool_results
 from tests.support.shell import selected
-from tests.support.tui import has_reply, mounted_transcript, saved_entry, wait_for
+from tests.support.tui import commit_message, deliver, has_reply, mounted_transcript, saved_entry, wait_for
 
 OPEN = '<notification source="diagnostics">'
 CLOSE = "</notification>"
@@ -90,8 +90,8 @@ async def test_user_authored_diagnostic_xml_stays_literal():
     message = UserMessage([TextContent(literal), ImageContent("", "image/png")])
     expected = literal + "\n[image: image/png]"
     async with mounted_transcript() as (view, pilot):
-        await view.consume(AgentEvent("agent_start"))
-        await view.consume(AgentEvent("turn_start"))
+        await deliver(view, "agent_start")
+        await deliver(view, "turn_start")
         for agent in ("main", "main", "explorer"):
             await view.consume(AgentEvent("message_end", agent, message=message))
         assert view.query_one(".user-message").content.plain == "> " + expected
@@ -110,7 +110,7 @@ async def test_notification_envelope_unwraps_in_transcript(opening, newline, del
     message = UserMessage([TextContent(f"{opening}{newline}{body}{newline}{CLOSE}")], kind="notification")
     async with mounted_transcript() as (view, pilot):
         if delivery == "live":
-            await view.consume(AgentEvent("message_end", message=message))
+            await commit_message(view, message)
         else:
             await view.load_history([saved_entry(message)])
         row = view.query_one(EventView)
@@ -128,7 +128,7 @@ async def test_notification_envelope_unwraps_in_transcript(opening, newline, del
 ])
 async def test_unframed_and_malformed_notifications_stay_literal(text):
     async with mounted_transcript() as (view, pilot):
-        await view.consume(AgentEvent("message_end", message=UserMessage(text, kind="notification")))
+        await commit_message(view, UserMessage(text, kind="notification"))
         row = view.query_one(EventView)
         assert row.kind == "notification" and row.header.content.plain.startswith("▸ Notification · ")
         row.action_toggle()

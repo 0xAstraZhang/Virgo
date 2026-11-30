@@ -7,7 +7,7 @@ import threading
 import time
 import uuid
 from collections import deque
-from dataclasses import asdict, replace
+from dataclasses import replace
 from pathlib import Path
 
 from .. import ai
@@ -20,7 +20,6 @@ from ..ai.types import (
     StreamOptions,
     TextContent,
     ToolResultMessage,
-    message_to_dict,
 )
 from ..diagnostics import capture_error, safe_text
 from ..execution_policy import normalize_approval_policy
@@ -35,11 +34,7 @@ from .recovery import RuntimeDiagnostics, message_diagnostics
 from .runtime_limits import RequestBudget
 from .store import SessionSaveError, SessionStore
 from .telemetry import record_call
-
-_TRANSCRIPT_STREAM_TYPES = {
-    "text_start", "thinking_start", "toolcall_start",
-    "native_tool_start", "native_tool_delta", "native_tool_end", "retry",
-}
+from .transcript_records import transcript_record
 
 
 def _classify_tool_error(res, default_kind: str | None) -> str | None:
@@ -452,58 +447,26 @@ class Runtime:
                     self.recovery.safely("remember", details["error"])
 
     def _record_event(self, ev: AgentEvent) -> None:
-        if ev.type in ("agent_start", "agent_end") and self.store is not None:
-            self.store.append(
-                "custom",
-                kind="transcript_run_start" if ev.type == "agent_start" else "transcript_run_end",
-                data={"agent": ev.agent},
+        if ev.type != "message_end":
+            if self.store is not None and (record := transcript_record(ev)) is not None:
+                kind, data = record
+                self.store.append("custom", kind=kind, data=data)
+            return
+        try:
+            entry_id = self.store.append_message(ev.message) if self.store else None
+        except SessionSaveError as error:
+            entry_id = error.entry["id"]
+            self.session.report_save_error(error)
+        self.ids.append(entry_id)
+        if isinstance(ev.message, ToolResultMessage):
+            self.recovery.safely("presented", message_diagnostics(ev.message))
+        if self.role != "main" and isinstance(ev.message, AssistantMessage) and self._call_started is not None:
+            # Loop notices (turn limit, paused search) are not model calls.
+            record_call(
+                self.accounting_store, self.model, ev.message, purpose="agent",
+                started=self._call_started, effort=self.effort_for(self.model), agent=self.name,
             )
-        elif (
-            ev.type == "message_update" and self.store is not None
-            and ev.stream_event is not None and ev.stream_event.type in _TRANSCRIPT_STREAM_TYPES
-        ):
-            stream = ev.stream_event
-            block = (
-                asdict(stream.partial.content[stream.index])
-                if stream.type != "retry" and 0 <= stream.index < len(stream.partial.content)
-                else None
-            )
-            self.store.append(
-                "custom",
-                kind="transcript_stream",
-                data={"agent": ev.agent, "stream_type": stream.type, "index": stream.index, "block": block},
-            )
-        elif ev.type == "tool_execution_end" and self.store is not None:
-            # Results enter model history in call order, after the whole batch.
-            # Retain their arrival order separately for replaying the transcript.
-            message = ev.tool_result_message()
-            self.store.append(
-                "custom",
-                kind="transcript_tool_result",
-                data={
-                    "agent": ev.agent,
-                    "tool_call_id": message.tool_call_id,
-                    "tool_name": message.tool_name,
-                    "args": ev.args,
-                    "message": message_to_dict(message),
-                },
-            )
-        elif ev.type == "message_end":
-            try:
-                entry_id = self.store.append_message(ev.message) if self.store else None
-            except SessionSaveError as error:
-                entry_id = error.entry["id"]
-                self.session.report_save_error(error)
-            self.ids.append(entry_id)
-            if isinstance(ev.message, ToolResultMessage):
-                self.recovery.safely("presented", message_diagnostics(ev.message))
-            if self.role != "main" and isinstance(ev.message, AssistantMessage) and self._call_started is not None:
-                # Loop notices (turn limit, paused search) are not model calls.
-                record_call(
-                    self.accounting_store, self.model, ev.message, purpose="agent",
-                    started=self._call_started, effort=self.effort_for(self.model), agent=self.name,
-                )
-                self._call_started = None
+            self._call_started = None
 
     def compact(self, focus: str | None = None, reason: str = "manual", *, model=None) -> dict | None:
         return self.compactor.compact(focus, reason, model=model)

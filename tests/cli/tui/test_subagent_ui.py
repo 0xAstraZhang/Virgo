@@ -11,7 +11,7 @@ from virgo.cli.tui.app import VirgoApp
 from virgo.cli.tui.subagents import SubagentPicker, SubagentTraceScreen
 from virgo.cli.tui.transcript import EventView, ToolView
 
-from tests.support.tui import has_reply, mounted_transcript, wait_for
+from tests.support.tui import deliver, has_reply, mounted_transcript, wait_for
 
 
 async def test_subagent_events_isolated_from_main_transcript_and_viewable_in_modal(ui, make_session):
@@ -144,8 +144,8 @@ async def test_background_subagent_completion_before_and_after_ack_stays_termina
 
 
     async with mounted_transcript(size=(100, 32)) as (view, pilot):
-        await view.consume(AgentEvent("agent_start"))
-        await view.consume(AgentEvent("turn_start"))
+        await deliver(view, "agent_start")
+        await deliver(view, "turn_start")
         await view.consume(
             AgentEvent(
                 "message_end",
@@ -155,26 +155,20 @@ async def test_background_subagent_completion_before_and_after_ack_stays_termina
                 ),
             )
         )
-        await view.consume(
-            AgentEvent(
-                "tool_execution_start",
-                tool_call_id="call-bg",
-                tool_name="agent",
-                args={"description": "Fast bg", "prompt": "hi", "background": True},
-            )
+        await deliver(
+            view, "tool_execution_start",
+            tool_call_id="call-bg", tool_name="agent",
+            args={"description": "Fast bg", "prompt": "hi", "background": True},
         )
         # Worker starts and finishes before tool_execution_end delivers the background ack.
         view.on_subagent_started({"agent_id": "subagent-1", "parent_tool_call_id": "call-bg"})
         view.on_subagent_finished({"agent_id": "subagent-1", "parent_tool_call_id": "call-bg"}, status="done")
 
         ack_details = {"agent_id": "subagent-1", "job_id": "job1", "background": True}
-        await view.consume(
-            AgentEvent(
-                "tool_execution_end",
-                tool_call_id="call-bg",
-                tool_name="agent",
-                result=ToolResult.text("Started background agent job1", details=ack_details),
-            )
+        await deliver(
+            view, "tool_execution_end",
+            tool_call_id="call-bg", tool_name="agent",
+            result=ToolResult.text("Started background agent job1", details=ack_details),
         )
         row = next(t for t in view.query(ToolView) if t.call_id == "call-bg")
         assert row.status == "done"

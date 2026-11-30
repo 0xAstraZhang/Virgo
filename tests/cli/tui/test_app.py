@@ -14,9 +14,7 @@ from textual.color import Color
 from textual.geometry import Size
 from textual.widgets import OptionList, Static, TextArea
 
-from virgo.agent.types import AgentEvent
 from virgo.ai.providers import faux
-from virgo.ai.stream import StreamEvent
 from virgo.ai.types import AssistantMessage, TextContent, UserMessage
 from virgo.cli.tui.app import VirgoApp, shortcut_hints
 from virgo.cli.tui.dialogs import ApprovalPicker, SessionPicker
@@ -24,7 +22,7 @@ from virgo.cli.tui.transcript import AssistantView, ToolView
 from virgo.i18n.locales.en.ui import MESSAGES as EN_UI
 from virgo.i18n.locales.zh_CN.ui import MESSAGES as ZH_UI
 
-from tests.support.tui import has_reply, wait_for
+from tests.support.tui import commit_message, has_reply, stream_update, wait_for
 
 
 async def test_initial_prompt_and_chinese_multiline_paste_submit_once(run_app):
@@ -780,7 +778,7 @@ async def test_manual_scroll_reanchors_at_bottom_during_stream(run_app, wheel):
         manual_y, old_max = view.scroll_y, view.max_scroll_y
         assert not view.follow_latest and manual_y < old_max
         partial = AssistantMessage([TextContent("First paragraph.\n\nSecond paragraph.")])
-        await view.consume(AgentEvent("message_update", stream_event=StreamEvent("text_delta", partial)))
+        await stream_update(view, "text_delta", partial)
         await wait_for(pilot, lambda: view.max_scroll_y > old_max)
         assert not view.follow_latest and view.scroll_y == manual_y
         while not view.follow_latest:
@@ -788,7 +786,7 @@ async def test_manual_scroll_reanchors_at_bottom_during_stream(run_app, wheel):
             await scroll(1)
             assert view.scroll_y > previous or view.follow_latest
         await wait_for(pilot, lambda: not app.query_one("#jump").display)
-        await view.consume(AgentEvent("message_end", message=partial))
+        await commit_message(view, partial)
         await pilot.pause()
         assert view.scroll_y == view.max_scroll_y and view.follow_latest
 

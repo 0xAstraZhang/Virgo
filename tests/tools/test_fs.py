@@ -11,9 +11,11 @@ from pathlib import Path
 import pytest
 
 from virgo.agent.types import ToolContext
+from virgo.execution import HostContext
+from virgo.output_store import OutputStore
 from virgo.tools import EDIT, GLOB, GREP, READ, WRITE
 from virgo.tools.fs import _prepare_edit, glob_match, make_file_tool
-from virgo.tools.output import MAX_LINES
+from virgo.tools.output import MAX_LINES, make_read_output_tool, save_output
 
 from tests.support.execution import file_policy
 
@@ -37,6 +39,32 @@ def test_grep_keeps_matching_text_when_adjacent_hits_share_context(project):
     assert len(lines) == 4
     assert lines[2].startswith("wide:3:…") and lines[2].endswith("FOUND2")
     assert len(lines[2]) < 520
+
+
+@pytest.mark.parametrize("source", ["file", "saved"])
+@pytest.mark.parametrize("context,limit,expected", [
+    (0, 3, ["2:hit A", "4:hit B", "8:hit C"]),
+    (1, 3, ["1-before", "2:hit A", "3-shared", "4:hit B", "5-after", "7-near", "8:hit C"]),
+    (1, 1, ["1-before", "2:hit A", "3-shared"]),
+], ids=["matches-only", "overlapping-and-disjoint", "match-limit"])
+def test_search_emits_each_context_row_once(project, source, context, limit, expected):
+    payload = "before\nhit A\nshared\nhit B\nafter\nomitted\nnear\nhit C"
+    args = {"pattern": "hit", "context": context}
+    if source == "file":
+        (project / "rows").write_text(payload, encoding="utf-8")
+        result = GREP.execute({**args, "path": "rows", "limit": limit}, ctx(project))
+        rows = [line[5:] for line in result.as_text().splitlines() if line.startswith(("rows:", "rows-"))]
+    else:
+        access = HostContext.unrestricted(project, outputs=OutputStore(project / "records"))
+        record = save_output(payload, project, "search", execution_context=access)
+        read = make_read_output_tool(lambda _: access)
+        result = read.execute({**args, "output_id": record.id, "max_matches": limit}, ctx(project))
+        lines = result.as_text().splitlines()
+        rows = [line for line in lines if line[:1].isdigit()]
+        assert lines.count("--") == int(context > 0 and limit > 1)
+        assert result.details["next_line_offset"] == (4 if limit == 1 else None)
+    assert not result.is_error and result.details["matches"] == limit
+    assert rows == expected
 
 
 def test_edit_identifies_fallback_span_in_original_file(project):

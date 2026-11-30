@@ -24,7 +24,7 @@ from virgo.ai.types import (
 )
 from virgo.cli.tui.transcript import AssistantView, Transcript
 
-from tests.support.tui import TranscriptApp, mounted_transcript
+from tests.support.tui import TranscriptApp, commit_message, deliver, mounted_transcript, stream_update
 
 
 @pytest.mark.parametrize("region", ["ordinary", "trailing", "fallback"])
@@ -44,8 +44,8 @@ async def test_answer_preserves_whitespace_blocks_live_and_in_history(region):
     message = AssistantMessage(content, api="openai-responses")
 
     async with mounted_transcript(size=(80, 24)) as (view, pilot):
-        await view.consume(AgentEvent("message_start", message=message))
-        await view.consume(AgentEvent("message_end", message=message))
+        await deliver(view, "message_start", message=message)
+        await commit_message(view, message)
         for replay in (False, True):
             if replay:
                 await view.load_history([{"type": "message", "message": message_to_dict(message)}])
@@ -117,7 +117,7 @@ async def test_unreadable_thoughts_are_hidden_live_and_in_history():
     original = copy.deepcopy(message_to_dict(message))
 
     async with mounted_transcript(size=(80, 24)) as (view, pilot):
-        await view.consume(AgentEvent("message_end", message=message))
+        await commit_message(view, message)
         for replay in (False, True):
             if replay:
                 await view.load_history([{"type": "message", "message": original}])
@@ -168,12 +168,12 @@ def _assert_history_matches_live(events, message, expected_kinds):
         app = TranscriptApp()
         async with app.run_test():
             transcript = app.query_one(Transcript)
-            await transcript.consume(AgentEvent("agent_start"))
-            await transcript.consume(AgentEvent("turn_start"))
-            await transcript.consume(AgentEvent("message_end", message=prompt))
+            await deliver(transcript, "agent_start")
+            await deliver(transcript, "turn_start")
+            await commit_message(transcript, prompt)
             for event in events:
                 await transcript.consume(event)
-            await transcript.consume(AgentEvent("message_end", message=message))
+            await commit_message(transcript, message)
             live = state(transcript)
             assert [row[0] for row in live[1]] == expected_kinds
             assert live[0] == "Final answer."
@@ -248,7 +248,7 @@ async def test_reused_text_block_before_native_search_remains_visible_live_and_i
     async with mounted_transcript(size=(80, 24)) as (view, pilot):
         for event in events:
             await view.consume(event)
-        await view.consume(AgentEvent("message_end", message=message))
+        await commit_message(view, message)
         for replay in (False, True):
             if replay:
                 await view.load_history(entries)
@@ -269,13 +269,13 @@ async def test_reused_text_block_before_native_search_remains_visible_live_and_i
 async def test_streamed_markdown_fence_crosses_text_block_boundary():
     async with mounted_transcript() as (view, pilot):
         message = AssistantMessage([TextContent("Example\n\n```python\n")])
-        await view.consume(AgentEvent("message_start", message=message))
+        await deliver(view, "message_start", message=message)
         message.content.append(TextContent("print(42)\n```"))
-        await view.consume(AgentEvent("message_update", stream_event=StreamEvent("text_delta", message, index=1)))
+        await stream_update(view, "text_delta", message, index=1)
         await pilot.pause(0.2)
         card = view.query_one(AssistantView)
         rows = [event for event in card.events if event.kind == "text"]
         assert len(rows) == 1 and rows[0].output.source == message.text()
         assert len(rows[0].query("MarkdownFence")) == 1
-        await view.consume(AgentEvent("message_end", message=message))
+        await commit_message(view, message)
         assert card.body.source == message.text()

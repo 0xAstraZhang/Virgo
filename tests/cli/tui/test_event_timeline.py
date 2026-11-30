@@ -19,7 +19,7 @@ from virgo.ai.types import (
 )
 from virgo.cli.tui.transcript import AssistantView, EventView, ToolView
 
-from tests.support.tui import mounted_transcript, saved_entry
+from tests.support.tui import commit_message, deliver, mounted_transcript, saved_entry, stream_update
 
 
 def result_message(call_id: str, text: str, name: str = "bash") -> ToolResultMessage:
@@ -36,9 +36,9 @@ def saved_result(message, agent: str = "main") -> dict:
 
 async def test_parallel_results_notifications_and_agents_share_arrival_order():
     async with mounted_transcript(size=(100, 40)) as (view, pilot):
-        await view.consume(AgentEvent("agent_start"))
-        await view.consume(AgentEvent("turn_start"))
-        await view.consume(AgentEvent("message_end", message=UserMessage("Run both tools")))
+        await deliver(view, "agent_start")
+        await deliver(view, "turn_start")
+        await commit_message(view, UserMessage("Run both tools"))
         await view.consume(AgentEvent("message_end", message=AssistantMessage([
             ThinkingContent("Check both"),
             TextContent("Starting the checks"),
@@ -46,32 +46,30 @@ async def test_parallel_results_notifications_and_agents_share_arrival_order():
             ToolCall("b", "bash", {"command": "fast"}),
         ], stop_reason="tool_use")))
         for call_id in ("a", "b"):
-            await view.consume(AgentEvent("tool_execution_start", tool_call_id=call_id, tool_name="bash"))
+            await deliver(view, "tool_execution_start", tool_call_id=call_id, tool_name="bash")
 
         view.show_activity(Text("✻ Running 2 tools… (1s)"))
         calls = {(t.agent, t.call_id): t for t in view.query(ToolView)}
         assert all(str(calls[("main", key)].header.content).startswith("✻ Using · bash") for key in ("a", "b"))
         assert not view.activity_card.thought_header.display
-        await view.consume(AgentEvent(
-            "tool_execution_end", tool_call_id="b", tool_name="bash", result=ToolResult.text("B finished")
-        ))
+        await deliver(
+            view, "tool_execution_end",
+            tool_call_id="b", tool_name="bash", result=ToolResult.text("B finished"),
+        )
         assert "Using" not in str(calls[("main", "b")].header.content)
         assert "Using" in str(calls[("main", "a")].header.content)
-        await view.consume(AgentEvent(
-            "message_end", message=UserMessage("Background news", kind="notification")
-        ))
+        await commit_message(view, UserMessage("Background news", kind="notification"))
         await view.consume(AgentEvent("message_end", agent="explorer", message=AssistantMessage([
             ThinkingContent("Inspect child work"), TextContent("Child observation")
         ])))
-        await view.consume(AgentEvent(
-            "tool_execution_end", tool_call_id="a", tool_name="bash", result=ToolResult.text("A finished")
-        ))
+        await deliver(
+            view, "tool_execution_end",
+            tool_call_id="a", tool_name="bash", result=ToolResult.text("A finished"),
+        )
         # The later model-history records must not reorder or duplicate rows.
         for call_id in ("a", "b"):
-            await view.consume(AgentEvent("message_end", message=result_message(call_id, call_id.upper() + " finished")))
-        await view.consume(AgentEvent(
-            "message_end", message=AssistantMessage([TextContent("Both checks passed")])
-        ))
+            await commit_message(view, result_message(call_id, call_id.upper() + " finished"))
+        await commit_message(view, AssistantMessage([TextContent("Both checks passed")]))
         await pilot.pause()
         runs = list(view.query(AssistantView))
         assert len(runs) == 1
@@ -98,14 +96,12 @@ async def test_parallel_results_notifications_and_agents_share_arrival_order():
 
 async def test_streamed_blocks_update_in_place_without_losing_interleaved_events():
     async with mounted_transcript() as (view, pilot):
-        await view.consume(AgentEvent("message_start", message=AssistantMessage()))
-        await view.consume(AgentEvent("message_update", stream_event=StreamEvent(
-            "thinking_delta", AssistantMessage([ThinkingContent("First")]), index=0
-        )))
-        await view.consume(AgentEvent("message_end", message=UserMessage("News", kind="notification")))
+        await deliver(view, "message_start", message=AssistantMessage())
+        await stream_update(view, "thinking_delta", AssistantMessage([ThinkingContent("First")]), index=0)
+        await commit_message(view, UserMessage("News", kind="notification"))
         partial = AssistantMessage([ThinkingContent("First and second"), TextContent("Answer")])
-        await view.consume(AgentEvent("message_update", stream_event=StreamEvent("text_delta", partial, index=1)))
-        await view.consume(AgentEvent("message_end", message=partial))
+        await stream_update(view, "text_delta", partial, index=1)
+        await commit_message(view, partial)
         await pilot.pause()
         run = view.query_one(AssistantView)
         assert [(event.kind, event.text) for event in run.events] == [
@@ -127,7 +123,7 @@ async def test_anthropic_native_search_and_sources_are_folded_events():
             TextContent("A new release is available."),
             TextContent("\n\nSources:\n- Release: https://example.com"),
         ])
-        await view.consume(AgentEvent("message_end", message=message))
+        await commit_message(view, message)
         await pilot.pause()
         run = view.query_one(AssistantView)
         assert [event.kind for event in run.events] == ["tool_call", "text", "sources"]
@@ -144,15 +140,15 @@ async def test_anthropic_native_search_and_sources_are_folded_events():
 
 async def test_responses_native_completion_updates_call_before_final_text():
     async with mounted_transcript() as (view, pilot):
-        await view.consume(AgentEvent("message_start", message=AssistantMessage()))
+        await deliver(view, "message_start", message=AssistantMessage())
         for status in ("in_progress", "searching", "completed"):
             message = AssistantMessage([RawContent("openai-responses", {
                 "type": "web_search_call", "id": "search-1", "status": status,
                 "action": {"type": "search", "query": "news"},
             })])
-            await view.consume(AgentEvent("message_update", stream_event=StreamEvent("native_tool_end", message, index=0)))
+            await stream_update(view, "native_tool_end", message, index=0)
         message.content.extend([TextContent("Search answer"), TextContent("\n\nSources:\nhttps://example.com")])
-        await view.consume(AgentEvent("message_end", message=message))
+        await commit_message(view, message)
         await pilot.pause()
         run = view.query_one(AssistantView)
         assert [event.kind for event in run.events] == ["tool_call", "text", "sources"]
@@ -206,7 +202,7 @@ async def test_mounted_call_header_updates_on_result_without_execution_start(is_
         call.action_toggle()
         assert "release" in str(call.output.content)
         result = ToolResultMessage("search", "web_search", [TextContent("result")], is_error=is_error)
-        await view.consume(AgentEvent("message_end", message=result))
+        await commit_message(view, result)
         assert list(view.query(ToolView)) == [call]
         assert call.expanded
         assert call.output.content == "result"
@@ -279,7 +275,7 @@ async def test_live_messages_are_visible_and_folds_are_independent():
             TextContent("Checking **sources**.\n\nPlease wait."),
             ToolCall("search", "web_search", {"query": "release"}),
         ], stop_reason="tool_use")
-        await view.consume(AgentEvent("message_start", message=message))
+        await deliver(view, "message_start", message=message)
         await pilot.pause()
         run = view.query_one(AssistantView)
         thought, progress, tool = run.events
@@ -289,7 +285,7 @@ async def test_live_messages_are_visible_and_folds_are_independent():
         assert progress.output._markdown == message.content[1].text
         assert tool.display and not tool.output.display
         message.content[0].thinking = "Compare official sources"
-        await view.consume(AgentEvent("message_update", stream_event=StreamEvent("thinking_delta", message, 0)))
+        await deliver(view, "message_update", stream_event=StreamEvent("thinking_delta", message, 0))
         await pilot.pause()
         assert thought.display and not thought.output.display
         thought.header.focus()
@@ -302,6 +298,6 @@ async def test_live_messages_are_visible_and_folds_are_independent():
         view.toggle_thinking()
         assert not thought.output.display and tool.output.display
         assert progress.output.display and run.thought_body.display
-        await view.consume(AgentEvent("message_end", message=message))
-        await view.consume(AgentEvent("message_start", message=AssistantMessage([TextContent("Done")])))
+        await commit_message(view, message)
+        await deliver(view, "message_start", message=AssistantMessage([TextContent("Done")]))
         assert progress.display and progress.output.display

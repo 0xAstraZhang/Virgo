@@ -29,11 +29,11 @@ from ...ai.types import (
     ToolCall,
     ToolResultMessage,
     UserMessage,
-    block_from_dict,
     message_from_dict,
 )
 from ...ai.web import native_event
 from ...diagnostics import safe_text
+from ...harness.transcript_records import restore_stream
 from ..i18n import tr, translator_for
 from .folding import ActionLabel, Foldable, FoldHeader
 
@@ -1150,20 +1150,11 @@ class Transcript(VerticalScroll, inherit_bindings=False):
             elif entry.get("type") == "custom" and entry.get("kind") == "transcript_stream":
                 data = entry.get("data", {})
                 try:
-                    agent, kind = data.get("agent", target), data["stream_type"]
-                    if agent != target:
+                    stream = restore_stream(data, partial, target)
+                    if stream is None:
                         continue
-                    if kind == "retry":
-                        partial = AssistantMessage()
-                        await self._stream_update(StreamEvent(kind, partial))
-                        continue
-                    index = data["index"]
-                    if not isinstance(index, int) or not 0 <= index < 10000:
-                        raise ValueError(tr(self, "ui.event.saved_block_error"))
-                    block = block_from_dict(data["block"])
-                    partial.content.extend([None] * max(0, index + 1 - len(partial.content)))
-                    partial.content[index] = block
-                    await self._stream_update(StreamEvent(kind, partial, index=index))
+                    partial = stream.partial
+                    await self._stream_update(stream)
                 except (KeyError, TypeError, ValueError):
                     await self.add_notice(tr(self, "ui.event.saved_stream_error"), "warn")
             elif entry.get("type") == "custom" and entry.get("kind") == "transcript_tool_result":

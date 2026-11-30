@@ -7,6 +7,8 @@ from contextlib import asynccontextmanager
 
 from textual.app import App, ComposeResult
 
+from virgo.agent.types import AgentEvent
+from virgo.ai.stream import StreamEvent
 from virgo.ai.types import message_to_dict
 from virgo.cli.tui.transcript import AssistantView, Transcript
 
@@ -75,3 +77,15 @@ async def mounted_transcript(**options):
 def saved_entry(message) -> dict:
     """A message entry as the session store writes it."""
     return {"type": "message", "message": message_to_dict(message)}
+
+async def deliver(view: Transcript, kind: str, **fields) -> None:
+    """Drive the live transcript through its public event consumer."""
+    await view.consume(AgentEvent(kind, **fields))
+
+
+async def commit_message(view: Transcript, message, *, agent="main") -> None:
+    await deliver(view, "message_end", message=message, agent=agent)
+
+
+async def stream_update(view: Transcript, kind, partial, *, agent="main", **fields) -> None:
+    await deliver(view, "message_update", agent=agent, stream_event=StreamEvent(kind, partial, **fields))

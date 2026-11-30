@@ -16,6 +16,8 @@ Virgo 在 `src/virgo/` 下按包层级组织静态可见的导入关系。这些
 | **4. 能力扩展层** | `plugins`、`extensions` | 通过 `setup(api)` 加载的 6 个内置插件（`diagnostic_get`、`skills`、`ask_user`、`subagent`、`background`、`web`）与 2 个内置扩展（`mcp`、`todo`） |
 | **5. 交互呈现层** | `cli`、`__main__` | 命令行入口（`virgo.cli.main:main`）、逐行 REPL、Textual 全屏 TUI（`cli/tui/`）及非交互/JSON 输出界面 |
 
+文件 grep 和已保存输出搜索通过 `tools.output_text` 共用匹配上下文与限长摘录。文件工具负责文件权限，`tools.read_output` 负责输出记录的分页、字节范围与续读游标。运行时与全屏转录界面通过 `harness.transcript_records` 共用持久化流事件的格式。
+
 使用静态说明的内置工具通过 `AgentTool.builtin` 构造。工具所属模块声明参数类型、限制、必填字段和执行行为。英文工具词条提供标签和说明，包括嵌套参数的说明。会话生成发给模型的工具声明时，使用相同的键进行翻译。
 
 ### 依赖边界约束

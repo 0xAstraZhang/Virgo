@@ -6,11 +6,10 @@ import json
 import pytest
 from textual.widgets import OptionList
 
-from virgo.agent.types import AgentEvent
 from virgo.ai.types import AssistantMessage, RawContent, TextContent
 from virgo.cli.tui.transcript import ToolView
 
-from tests.support.tui import mounted_transcript, saved_entry, wait_for
+from tests.support.tui import commit_message, deliver, mounted_transcript, saved_entry, wait_for
 
 
 async def test_native_open_page_and_find_are_reading_events_live_and_replayed():
@@ -23,8 +22,8 @@ async def test_native_open_page_and_find_are_reading_events_live_and_replayed():
     ])
 
     async with mounted_transcript(size=(90, 30)) as (view, pilot):
-        await view.consume(AgentEvent("message_start", message=message))
-        await view.consume(AgentEvent("message_end", message=message))
+        await deliver(view, "message_start", message=message)
+        await commit_message(view, message)
         for replay in (False, True):
             if replay:
                 await view.load_history([saved_entry(message)])

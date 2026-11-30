@@ -1,41 +1,27 @@
 """Run and call boundaries keep earlier answers and repeated tool IDs intact."""
 
-from __future__ import annotations
+import pytest
 
-from virgo.agent.types import AgentEvent
-from virgo.ai.types import (
-    AssistantMessage,
-    TextContent,
-    ToolCall,
-    ToolResultMessage,
-    UserMessage,
-)
-from virgo.cli.tui.transcript import AssistantView, ToolView, Transcript
+from virgo.ai.types import AssistantMessage, TextContent, ToolCall, ToolResultMessage, UserMessage
+from virgo.cli.tui.transcript import AssistantView, ToolView
 
-from tests.support.tui import mounted_transcript, saved_entry
+from tests.support.tui import commit_message, deliver, mounted_transcript, saved_entry
 
 
 def boundary(kind: str) -> dict:
     return {"type": "custom", "kind": f"transcript_run_{kind}", "data": {"agent": "main"}}
 
 
-async def tool_pair(view: Transcript, number: int) -> None:
-    await view.consume(AgentEvent("message_end", message=AssistantMessage([
-        ToolCall("reused-id", "bash", {"command": f"echo {number}"}),
-    ], stop_reason="tool_use")))
-    await view.consume(AgentEvent("message_end", message=ToolResultMessage(
-        "reused-id", "bash", [TextContent(f"result {number}")],
-    )))
+@pytest.mark.parametrize("marked", [True, False], ids=["run-markers", "legacy"])
+async def test_notification_wake_preserves_previous_answer(marked):
+    entries = []
+    for message, answer in [(UserMessage("First request"), "First answer"),
+                            (UserMessage("Job completed", kind="notification"), "Notification answer")]:
+        turn = [saved_entry(message), saved_entry(AssistantMessage([TextContent(answer)]))]
+        entries.extend([boundary("start"), *turn, boundary("end")] if marked else turn)
 
-
-async def test_history_run_markers_keep_notification_wake_and_previous_final_separate():
     async with mounted_transcript() as (view, pilot):
-        await view.load_history([
-            boundary("start"), saved_entry(UserMessage("First request")),
-            saved_entry(AssistantMessage([TextContent("First answer")])), boundary("end"),
-            boundary("start"), saved_entry(UserMessage("Job completed", kind="notification")),
-            saved_entry(AssistantMessage([TextContent("Notification answer")])), boundary("end"),
-        ])
+        await view.load_history(entries)
         await pilot.pause()
         runs = list(view.query(AssistantView))
         assert [run.text for run in runs] == ["First answer", "Notification answer"]
@@ -44,49 +30,25 @@ async def test_history_run_markers_keep_notification_wake_and_previous_final_sep
         assert any(event.kind == "notification" for event in runs[1].events)
 
 
-async def test_repeated_call_ids_within_one_run_preserve_both_calls_and_results():
+@pytest.mark.parametrize("runs", [[(1, 2)], [(1,), (2,)]], ids=["within-run", "across-runs"])
+async def test_repeated_call_ids_preserve_each_result(runs):
     async with mounted_transcript() as (view, pilot):
-        await view.consume(AgentEvent("agent_start"))
-        await tool_pair(view, 1)
-        await tool_pair(view, 2)
+        for numbers in runs:
+            await deliver(view, "agent_start")
+            for number in numbers:
+                call = ToolCall("reused-id", "bash", {"command": f"echo {number}"})
+                await commit_message(view, AssistantMessage([call], stop_reason="tool_use"))
+                await commit_message(view, ToolResultMessage(call.id, call.name, [TextContent(f"result {number}")]))
+            if len(runs) > 1:
+                await commit_message(view, AssistantMessage([TextContent(f"Answer {number}")]))
+                await deliver(view, "agent_end")
         await pilot.pause()
-        run = view.query_one(AssistantView)
-        rows = [event for event in run.events if isinstance(event, ToolView)]
-        assert [row.kind for row in rows] == ["tool_call", "tool_call"]
-        assert rows[0].args == {"command": "echo 1"}
-        assert rows[0].result == "result 1"
-        assert rows[1].args == {"command": "echo 2"}
-        assert rows[1].result == "result 2"
-
-
-async def test_repeated_call_ids_across_runs_preserve_previous_rows():
-    async with mounted_transcript() as (view, pilot):
-        for number in (1, 2):
-            await view.consume(AgentEvent("agent_start"))
-            await tool_pair(view, number)
-            await view.consume(AgentEvent("message_end", message=AssistantMessage([
-                TextContent(f"Answer {number}"),
-            ])))
-            await view.consume(AgentEvent("agent_end"))
-        await pilot.pause()
-        runs = list(view.query(AssistantView))
-        assert [run.text for run in runs] == ["Answer 1", "Answer 2"]
-        for number, run in enumerate(runs, 1):
-            rows = [event for event in run.events if isinstance(event, ToolView)]
-            assert len(rows) == 1
-            assert rows[0].args == {"command": f"echo {number}"}
-            assert rows[0].result == f"result {number}"
-
-
-async def test_legacy_notification_after_a_final_answer_starts_another_run():
-    async with mounted_transcript() as (view, pilot):
-        await view.load_history([
-            saved_entry(UserMessage("First request")),
-            saved_entry(AssistantMessage([TextContent("First answer")])),
-            saved_entry(UserMessage("Job completed", kind="notification")),
-            saved_entry(AssistantMessage([TextContent("Notification answer")])),
-        ])
-        await pilot.pause()
-        runs = list(view.query(AssistantView))
-        assert [run.text for run in runs] == ["First answer", "Notification answer"]
-        assert all(run.body.display for run in runs)
+        cards = list(view.query(AssistantView))
+        if len(runs) > 1:
+            assert [card.text for card in cards] == ["Answer 1", "Answer 2"]
+        for numbers, card in zip(runs, cards, strict=True):
+            rows = [event for event in card.events if isinstance(event, ToolView)]
+            for number, row in zip(numbers, rows, strict=True):
+                assert row.kind == "tool_call"
+                assert row.args == {"command": f"echo {number}"}
+                assert row.result == f"result {number}"

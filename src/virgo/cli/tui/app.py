@@ -805,7 +805,7 @@ class VirgoApp(SelectionCopyMixin, App[int]):
             result = completion.cache.get(completion.scope)
             hints = shortcut_hints(tr(self, "ui.hints.paths_limited" if result and result.limited else "ui.hints.paths"))
         elif (self.controller.busy and not self.has_modal
-              and self.active_confirmation is None and self.active_input is None):
+              and self.state.active_request is None):
             hints = shortcut_hints(tr(self, "ui.hints.busy"))
         elif not self.controller.busy and 0 < time.monotonic() - self.state.last_interrupt < 2:
             hints = shortcut_hints(tr(self, "ui.hints.exit"))
@@ -948,7 +948,7 @@ class VirgoApp(SelectionCopyMixin, App[int]):
             self.update_completions()
 
     def update_completions(self) -> None:
-        if self.active_input is not None or self.active_confirmation is not None or self.has_modal:
+        if self.state.active_request is not None or self.has_modal:
             return
         text = self.editor.text
         self.state.completion_query = text
@@ -1064,7 +1064,7 @@ class VirgoApp(SelectionCopyMixin, App[int]):
     def navigate_path_completion(self, direction: int) -> bool:
         self.sync_completions()
         completion = self.state.path_completion
-        if completion is None or self.active_input is not None or self.active_confirmation is not None:
+        if completion is None or self.state.active_request is not None:
             return False
         scope = completion.scope
         if scope is None:
@@ -1089,7 +1089,7 @@ class VirgoApp(SelectionCopyMixin, App[int]):
 
     def accept_completion(self, *, navigate_directories: bool = False) -> bool:
         self.sync_completions()
-        if self.active_input is not None or self.active_confirmation is not None:
+        if self.state.active_request is not None:
             return False
         options = self._pane.query_one("#completions", OptionList)
         if completion := self.state.path_completion:
@@ -1114,7 +1114,7 @@ class VirgoApp(SelectionCopyMixin, App[int]):
 
     def move_completion(self, direction: int) -> bool:
         self.sync_completions()
-        if self.active_input is not None or self.active_confirmation is not None:
+        if self.state.active_request is not None:
             return False
         if not self.completion_names and self.state.path_completion is None:
             return False
@@ -1144,7 +1144,7 @@ class VirgoApp(SelectionCopyMixin, App[int]):
             self.controller.abort()
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
-        prompt_open = self.has_modal or self.active_input is not None or self.active_confirmation is not None
+        prompt_open = self.has_modal or self.state.active_request is not None
         if action == "cycle_permission_mode":
             return not prompt_open and not self.controller.closing
         if action in {"page", "top", "tools", "thinking", "cancel_pending"}:
