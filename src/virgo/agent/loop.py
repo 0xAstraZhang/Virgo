@@ -274,7 +274,11 @@ def _project_content(call: ToolCall, res: ToolResult, cfg: AgentConfig) -> list:
     try:
         # Isolate even an accidentally mutating callback. Copy failures use the
         # original result, just like rendering failures, including image outputs.
-        content = cfg.project_tool_result(copy.deepcopy(call), copy.deepcopy(res))
+        if cfg.project_errors_only and not res.is_error:
+            # Keep provider content detached from mutable UI observations.
+            content = copy.deepcopy(res.content)
+        else:
+            content = cfg.project_tool_result(copy.deepcopy(call), copy.deepcopy(res))
         if not isinstance(content, list) or not all(isinstance(b, (TextContent, ImageContent)) for b in content):
             raise TypeError("Tool result projection must return a list of text or image content blocks.")
         return content

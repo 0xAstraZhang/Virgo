@@ -13,6 +13,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from ..agent.types import AgentTool, ToolContext, ToolResult
 from ..i18n import english
+from .web_tls import web_verify
 
 MAX_BYTES = 1_048_576
 MAX_RESULTS = 10
@@ -146,7 +147,7 @@ def _fetch(
 
     _check_cancelled(ctx)
     deadline = time.monotonic() + timeout
-    with httpx.Client(timeout=timeout, follow_redirects=False) as client:
+    with httpx.Client(timeout=timeout, follow_redirects=False, verify=web_verify(trust_env=True)) as client:
         with client.stream(
             "POST" if json_body is not None else "GET", url, params=params, headers=headers, json=json_body
         ) as response:

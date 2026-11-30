@@ -20,6 +20,7 @@ from .output_text import (
     _cut_bytes,
     _encode,
     compile_search,
+    literal_bytes,
 )
 
 _SCAN_CHUNK_BYTES = 64 * 1024
@@ -38,11 +39,28 @@ def _limit_label(byte_limit: int) -> str:
     )
 
 
-def _iter_bounded_lines(stream, start_line: int):
+def _iter_bounded_lines(stream, start_line: int, signal, needle: bytes | None):
     """Yield whole lines or the byte range of a line too wide for regex search."""
     lineno = start_line - 1
     end = stream.tell()
+    next_probe = end
     while True:
+        if needle is not None and end >= next_probe:
+            if signal.is_set():
+                raise _ScanCancelled
+            block = stream.read(_SCAN_CHUNK_BYTES)
+            if not block:
+                break
+            next_probe = end + len(block)
+            # Only discard complete, short lines. A hit spanning the probe end
+            # or a line exceeding the regex budget still takes the normal path.
+            if needle not in block and (stop := block.rfind(b"\n") + 1):
+                lineno += block.count(b"\n", 0, stop)
+                end += stop
+                stream.seek(end)
+                next_probe = end
+                continue
+            stream.seek(end)
         start = end
         raw = stream.readline(_MAX_SCAN_LINE_BYTES + 1)
         if not raw:
@@ -145,7 +163,10 @@ class _SavedOutput:
 
         with self.store.open_read(self.record) as (raw_stream, total_bytes):
             _skip_to_line(raw_stream, start_line, self.ctx.signal)
-            for lineno, line, start, end in _iter_bounded_lines(raw_stream, start_line):
+            needle = literal_bytes(pattern, fixed_strings=fixed_strings, ignore_case=ignore_case)
+            for lineno, line, start, end in _iter_bounded_lines(
+                raw_stream, start_line, self.ctx.signal, None if context_lines else needle,
+            ):
                 if lineno % 4096 == 0 and self.ctx.signal.is_set():
                     raise _ScanCancelled
                 if line is None:

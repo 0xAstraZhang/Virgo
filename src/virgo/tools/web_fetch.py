@@ -19,6 +19,7 @@ from urllib.parse import urljoin, urlsplit
 from ..agent.types import AgentTool, ToolResult
 from ..i18n import english
 from .output import save_output, truncate_head
+from .web_tls import web_verify
 
 DEEPSEEK_URL = "https://api.deepseek.com/v1/tools/fetch"
 _DEEPSEEK_NO_FALLBACK_STATUSES = frozenset({401, 402, 403})
@@ -243,7 +244,7 @@ def _http(url, maximum, timeout, ctx, deadline, review):
         with httpx.Client(
             timeout=min(timeout, max(0.001, deadline - time.monotonic())),
             follow_redirects=False,
-            trust_env=False,
+            trust_env=False, verify=web_verify(trust_env=False),
         ) as client:
             with client.stream(
                 "GET", pinned, headers=headers, extensions={"sni_hostname": parsed.host}
@@ -304,7 +305,8 @@ def make_web_fetch(settings, *, resolve_backend, resolve_api_key, before_fetch=N
                 key = resolve_api_key(ctx)
                 if not key:
                     raise FetchError(english("tools.fetch.key"), allow_fallback=False)
-                with httpx.Client(timeout=timeout, follow_redirects=False, trust_env=False) as client:
+                with httpx.Client(timeout=timeout, follow_redirects=False, trust_env=False,
+                                  verify=web_verify(trust_env=False)) as client:
                     with client.stream(
                         "POST",
                         DEEPSEEK_URL,

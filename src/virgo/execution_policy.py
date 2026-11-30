@@ -9,7 +9,7 @@ import os
 import re
 import sys
 from dataclasses import dataclass, replace
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from pathlib import Path
 from typing import Literal
 
@@ -244,10 +244,30 @@ class PermissionPolicy:
             replace(rule, path=lexical_path(rule.path, workspace)) for rule in self.filesystem
         ))
 
+    @cached_property
+    def _read_roots(self) -> tuple[frozenset[Path], frozenset[Path]]:
+        return frozenset(self.deny_roots("read")), frozenset(self.allow_roots("read"))
+
+    def read_decision(self, target: Path) -> Effect | None:
+        if self.unrestricted:
+            return "allow"
+        # Siblings share all ancestors except the final component. Only lexical
+        # parents are cached; callers still resolve each live filesystem target.
+        target = _normalize_path(target)
+        parents = lexical_ancestors(target.parent)
+        denied, allowed = self._read_roots
+        if target in denied or not parents.isdisjoint(denied):
+            return "deny"
+        if target in allowed or not parents.isdisjoint(allowed):
+            return "allow"
+        return None
+
     def _decision(self, target: Path, access: Access) -> Effect | None:
         """Compare immutable lexical rules. Callers resolve live filesystem paths separately."""
         if self.unrestricted:
             return "allow"
+        if access == "read":
+            return self.read_decision(target)
         ancestors = lexical_ancestors(_normalize_path(target))
         decision, depth = None, -1
         for rule in self.filesystem:
@@ -255,10 +275,7 @@ class PermissionPolicy:
                 continue
             if rule.access == "read" and rule.effect == "deny":
                 return "deny"
-            if access == "read":
-                if rule.effect == "allow":
-                    decision = "allow"
-            elif rule.access == "write":
+            if rule.access == "write":
                 level = len(rule.path.parts)
                 if level > depth or (level == depth and rule.effect == "deny"):
                     decision, depth = rule.effect, level

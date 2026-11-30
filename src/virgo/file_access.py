@@ -68,12 +68,13 @@ def resolve_write_path(raw: str | Path, cwd: Path) -> Path:
 def check_read(path: Path, policy: PermissionPolicy) -> None:
     if policy.unrestricted:
         return
-    if policy.denied(path, "read"):
+    decision = policy.read_decision(path)
+    if decision == "deny":
         raise FileAccessDenied(
             f"Sandbox read denied for protected resource: {path}",
             dimension="protected_path", target=path,
         )
-    if not policy.allows(path, "read"):
+    if decision != "allow":
         raise FileAccessDenied(
             f"Sandbox read is outside the permitted filesystem scope: {path}",
             dimension="read_paths", target=path,
@@ -275,7 +276,7 @@ def walk_files(path: Path, policy: PermissionPolicy, ignore: set[str], *,
         def _can_descend(directory: Path) -> bool:
             if policy.unrestricted:
                 return True
-            return not policy.denied(directory, "read") and policy.allows(directory, "read")
+            return policy.allows(directory, "read")
 
         base_scopes = load_ancestor_scopes(
             root_path, _read_ignore, can_descend=_can_descend, stop_root=gitignore_root
@@ -306,7 +307,7 @@ def walk_files(path: Path, policy: PermissionPolicy, ignore: set[str], *,
                     # aliases out of the explicit search root.
                     if include_directories and child.resolve() != child:
                         continue
-                    if policy.denied(child, "read") or not policy.allows(child, "read"):
+                    if not policy.allows(child, "read"):
                         continue
                 except (OSError, RuntimeError):
                     continue

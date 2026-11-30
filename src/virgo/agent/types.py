@@ -173,6 +173,7 @@ class AgentConfig:
     project_tool_result: Callable[[ToolCall, ToolResult], list] | None = None
     # Optional upper-layer classifier mapping a returned error ToolResult to a diagnostic kind ("fatal" | "blocked" | None).
     classify_tool_error: Callable[[ToolResult, str | None], str | None] | None = None
+    project_errors_only: bool = field(default=False, kw_only=True)
 
 
 def image_result(data: str, mime: str, note: str = "") -> ToolResult:

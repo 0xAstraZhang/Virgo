@@ -94,4 +94,14 @@ uv run --no-sync python ci/measure_permission_modes.py \
 
 Native process and network boundaries are enforced by the required native jobs in `pr-platform-comparison.yml` and the additional host/account coverage in `windows-sandbox.yml`. Manual checks are available through `native-sandbox.yml` for Linux/macOS and `ci/wsl2_acceptance.sh` for WSL2. When retiring tests during a refactor, declare every removed test and its replacement coverage in the commit message and PR description.
 
+## Per-tool latency
+
+Run the same driver and locked interpreter against both source trees. It uses a saved Workspace-Edit session and a scripted model. Each sample verifies the result of every tool offered to the main agent. The JSON records time from tool dispatch through publication of the journaled result and time for the complete prompt turn. Each process runs one warm-up before collecting samples.
+
+Pass `--bash PATH` and `--powershell PATH` to select installed shells. The interactive client answers immediately. Web requests use fixed HTTP transport responses by default. Add `--live-web` to measure public requests to DuckDuckGo and Cloudflare separately.
+
+```sh
+uv run --no-sync python ci/measure_builtin_tools.py --samples 9 --output builtin-tools.json
+```
+
 See also: [Execution boundaries](../guides/sandbox.md) · [Native Windows sandbox](../guides/windows-sandbox.md) · [WSL2 setup](../guides/wsl2.md) · [Execution interface](execution-interface.md)

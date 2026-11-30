@@ -145,6 +145,7 @@ class Runtime:
             can_run=self.can_run,
             on_error=lambda details: self.report_error(details, phase="agent.listener"),
             project_tool_result=self._project_tool_result,
+            project_errors_only=True,
             classify_tool_error=_classify_tool_error,
         )
         self.agent = Agent(cfg, messages=list(messages or []), signal=signal)

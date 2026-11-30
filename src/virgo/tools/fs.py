@@ -17,7 +17,7 @@ from ..execution import FileAccessDenied, HostContext
 from ..file_access import IGNORE_DIRS, MAX_WALK_FILES, resolve_read_path, resolve_write_path
 from ..i18n import english
 from ..paths import file_lock
-from .output_text import MAX_BYTES, MAX_LINES, SearchContext, compile_search, file_line_window
+from .output_text import MAX_BYTES, MAX_LINES, SearchContext, compile_search, file_line_window, literal_bytes
 
 BOM = "\ufeff"
 MAX_GREP_FILE_BYTES = 5 * 1024 * 1024
@@ -277,6 +277,32 @@ def _raw_offsets(raw: str, offsets):
         yield offset + removed
 
 
+def _edit_diff(raw: str, updated: str, name: str) -> str:
+    before, after = raw.splitlines(keepends=True), updated.splitlines(keepends=True)
+    common = min(len(before), len(after))
+    first = 0
+    while first < common and before[first] == after[first]:
+        first += 1
+    last = 0
+    while last < common - first and before[-1 - last] == after[-1 - last]:
+        last += 1
+    # Only changed lines and their two lines of context need sequence alignment.
+    start = max(0, first - 2)
+    trim = max(0, last - 2)
+    diff = difflib.unified_diff(before[start:len(before) - trim], after[start:len(after) - trim],
+                                "a/" + name, "b/" + name, n=2)
+    pieces = []
+    remaining = 20_000
+    for line in diff:
+        if start and line.startswith("@@ "):
+            line = re.sub(r"([+-])(\d+)", lambda m: m[1] + str(start + int(m[2])), line)
+        pieces.append(line[:remaining])
+        remaining -= len(pieces[-1])
+        if not remaining:
+            break
+    return "".join(pieces)
+
+
 def _edit(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
     access = access or HostContext(ctx.cwd)
     try:
@@ -348,15 +374,6 @@ def _edit(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
         stream.write(final.encode("utf-8", errors="replace"))
         stream.truncate()
         commit()
-    diff = "".join(
-        difflib.unified_diff(
-            raw.splitlines(keepends=True),
-            updated.splitlines(keepends=True),
-            "a/" + p.name,
-            "b/" + p.name,
-            n=2,
-        )
-    )
     return ToolResult.text(
         english(
             "tools.fs.edited",
@@ -364,7 +381,7 @@ def _edit(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
             count=len(spans),
             replacements=english("tools.fs.replacements" if len(spans) > 1 else "tools.fs.replacement"),
         ) + "".join("\n" + note for note in fallback_notes),
-        details={"path": str(p), "diff": diff[:20000]},
+        details={"path": str(p), "diff": _edit_diff(raw, updated, p.name)},
     )
 
 
@@ -476,11 +493,12 @@ def _glob(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
         return ToolResult.error(english("tools.fs.not_directory", path=args.get("path")))
     segments = _collapse_glob(args["pattern"])
     notices = []
-    hits = [
-        (path, info.st_mtime if info is not None else 0)
-        for path, info in _walk(access, base, args, notices)
-        if _match_segments(path.relative_to(base).as_posix(), segments)
-    ]
+    basename_only = len(segments) == 2 and segments[0] == "**"
+    hits = []
+    for path, info in _walk(access, base, args, notices):
+        candidate = path.name if basename_only else path.relative_to(base).as_posix()
+        if _match_segments(candidate, segments):
+            hits.append((path, info.st_mtime if info is not None else 0))
     hits.sort(key=lambda hit: hit[1], reverse=True)
     limit = 200
     cwd = Path(ctx.cwd).resolve()
@@ -544,6 +562,8 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
     matches = 0
     file_hits = 0
     skipped_large = 0
+    needle = literal_bytes(args["pattern"], fixed_strings=bool(args.get("fixed_strings")),
+                           ignore_case=bool(args.get("ignore_case")))
     for f in files:
         if glob_segments:
             rel = f.relative_to(base).as_posix() if base_is_dir else f.name
@@ -560,7 +580,7 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
             if not base_is_dir:
                 return ToolResult.error(str(error))
             continue
-        if b"\x00" in raw[:8192]:
+        if b"\x00" in raw[:8192] or (needle is not None and needle not in raw):
             continue
         lines = _grep_lines(raw)
         path = _display(f, cwd)

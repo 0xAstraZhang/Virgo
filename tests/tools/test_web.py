@@ -53,6 +53,31 @@ def search(context, settings=None, **args):
     return make_web_search(settings or {}).execute({"query": "Python docs", **args}, context)
 
 
+def test_web_verification_tracks_default_bundle_and_environment(tmp_path, monkeypatch):
+    import shutil
+    import ssl
+
+    import certifi
+
+    from virgo.tools.web_tls import web_verify
+
+    for name in ("SSLKEYLOGFILE", "SSL_CERT_FILE", "SSL_CERT_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    bundle = tmp_path / "ca.pem"
+    shutil.copyfile(certifi.where(), bundle)
+    monkeypatch.setattr(certifi, "where", lambda: str(bundle))
+    context = web_verify(trust_env=False)
+    assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
+    expected = ssl.create_default_context(cafile=str(bundle))
+    assert context.get_ca_certs(binary_form=True) == expected.get_ca_certs(binary_form=True)
+    assert web_verify(trust_env=True) is context
+    bundle.write_text("no certificates")
+    with pytest.raises(ssl.SSLError):
+        web_verify(trust_env=False)
+    monkeypatch.setenv("SSL_CERT_FILE", str(bundle))
+    assert web_verify(trust_env=True) is True
+
+
 def test_ddg_http_results_are_deduplicated_and_model_visible(context, transport):
     result = search(context, query="  Python 中文 docs  ")
     assert not result.is_error, result.as_text()

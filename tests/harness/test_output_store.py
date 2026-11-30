@@ -132,6 +132,14 @@ def test_byte_cursor_is_visible_in_provider_messages(make_session, project):
     assert "".join(chunks) == payload
 
 
+def test_saved_search_keeps_line_numbers_and_gaps_after_skipped_blocks(saved_queries):
+    read = saved_queries("skip\n" * 50_000 + "跨行 boundary\n" + "x" * (1024 * 1024 + 1) + "\nlast boundary")
+    hit, resumed = read({"pattern": "boundary", "fixed_strings": True},
+                        {"pattern": "boundary", "line_offset": 50_003})
+    assert "50001:跨行 boundary" in hit.text() and "line_offset=50003" in hit.text()
+    assert "50003:last boundary" in resumed.text()
+
+
 def test_search_cursor_survives_a_tiny_preview(saved_queries):
     query = saved_queries("hit\nhit\n", extensions=False, refresh_models=False)
     visible = provider_text(query({"pattern": "hit", "limit": 5}))

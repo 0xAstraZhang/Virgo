@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import os
 import stat
 import threading
@@ -243,6 +244,22 @@ def test_edit_unique_multi_and_errors(project):
     assert f.read_text() == "a = 1\nb = 3\nc = 4\na = 1\n"
     assert "not found" in edit(project, "m.py", ("zzz", "y")).as_text()
     assert "overlap" in edit(project, "m.py", ("b = 3\nc", "x"), ("c = 4", "y")).as_text()
+
+
+def test_edit_diff_keeps_absolute_hunk_ranges_after_insertions(project):
+    path = project / "module.py"
+    original = "".join(f"line {n}\n" for n in range(100))
+    path.write_bytes(original.encode())
+    result = edit(project, path.name, ("line 25\n", "insert\nmore\n"), ("line 60\n", ""))
+    expected = difflib.unified_diff(original.splitlines(True), path.read_text().splitlines(True),
+                                    "a/module.py", "b/module.py", n=2)
+    assert result.details["diff"] == "".join(expected)
+
+
+def test_grep_replacement_character_matches_invalid_utf8(project):
+    (project / "log").write_bytes(b"ok\ninvalid: \xff\n")
+    result = GREP.execute({"path": "log", "pattern": "\ufffd", "fixed_strings": True}, ctx(project))
+    assert result.as_text() == "log:2:invalid: \ufffd"
 
 
 def test_edit_tolerates_quotes_whitespace_and_keeps_crlf(project):

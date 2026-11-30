@@ -94,4 +94,14 @@ uv run --no-sync python ci/measure_permission_modes.py \
 
 原生进程与网络隔离边界由 `pr-platform-comparison.yml` 中的必过原生任务和 `windows-sandbox.yml` 的额外宿主/账户任务验证。`native-sandbox.yml` 与 `ci/wsl2_acceptance.sh` 分别提供 Linux/macOS 和 WSL2 的手动验收入口。重构期间删除测试时，须在提交信息与 PR 描述中列出每项被删除测试及其替代覆盖。
 
+## 逐项测量工具耗时
+
+使用同一份测量脚本和锁定依赖的解释器对比两个源码版本。脚本使用持久化的 Workspace-Edit 会话和脚本模型，每轮验证主智能体收到的每个工具的结果。JSON 同时记录从工具分派到结果写入会话并发布的耗时，以及整个提示轮次的耗时。每个进程先预热一轮，再开始采样。
+
+使用 `--bash PATH` 和 `--powershell PATH` 指定已安装的 Shell。交互客户端即时作答。网页工具默认使用固定的 HTTP 传输响应，另加 `--live-web` 可测量访问 DuckDuckGo 和 Cloudflare 的真实公网耗时。
+
+```sh
+uv run --no-sync python ci/measure_builtin_tools.py --samples 9 --output builtin-tools.json
+```
+
 另见：[执行边界与沙箱](../guides/sandbox.md) · [原生 Windows 沙箱](../guides/windows-sandbox.md) · [WSL2 使用指南](../guides/wsl2.md) · [执行接口](execution-interface.md)

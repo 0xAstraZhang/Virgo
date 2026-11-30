@@ -76,7 +76,8 @@ def _line_window(blocks, start_line: int, width: int, *, limit: int | None = Non
         if previous and (previous not in _LINE_BREAKS or previous == "\r" and block.startswith("\n")):
             first -= 1
         # Most logs use LF or CRLF. Count those without allocating skipped rows.
-        if any(char in block for char in _LINE_BREAKS[2:]):
+        other_breaks = any(char in block for char in _LINE_BREAKS[2:])
+        if other_breaks:
             count = len(block.splitlines())
         else:
             count = block.count("\n") + (block[-1] not in "\r\n")
@@ -84,7 +85,13 @@ def _line_window(blocks, start_line: int, width: int, *, limit: int | None = Non
                 count += block.count("\r") - block.count("\r\n")
         total = first + count - 1
         if width and start_line <= total:
-            section = block if start_line <= first else "".join(block.splitlines(keepends=True)[start_line - first:])
+            section = block
+            if start_line > first:
+                skip = start_line - first
+                if not other_breaks and "\r" not in block:
+                    section = block.split("\n", skip)[-1]
+                else:
+                    section = "".join(block.splitlines(keepends=True)[skip:])
             window.append(section[:width])
             width -= len(window[-1])
         previous = block[-1]
@@ -130,6 +137,18 @@ def search_excerpt(line: str, match: re.Match | None = None, *, max_bytes: int |
             # A tiny page can fit the hit even when its ellipses would crowd it out.
             return _cut_bytes(line[hit_start:hit_start + hit_width], max_bytes, from_end=False)
         width = max(hit_width, min(width - 1, width * max_bytes // size))
+
+
+def literal_bytes(pattern: str, *, fixed_strings: bool, ignore_case: bool) -> bytes | None:
+    # A replacement character can also match malformed UTF-8 which never
+    # contained its own encoding. Use the decoded matcher in that case.
+    literal = fixed_strings or all(char not in pattern for char in r".^$*+?{}[]\|()")
+    if literal and not ignore_case and pattern and "\ufffd" not in pattern:
+        try:
+            return pattern.encode("utf-8")
+        except UnicodeEncodeError:
+            pass
+    return None
 
 
 def compile_search(pattern: str, *, fixed_strings: bool, ignore_case: bool) -> re.Pattern:

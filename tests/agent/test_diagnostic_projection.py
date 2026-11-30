@@ -209,6 +209,16 @@ def test_mutating_failed_projection_cannot_change_output_images_or_termination(m
     assert isinstance(emergency[0][1], OSError)
 
 
+def test_error_only_projection_detaches_success_content():
+    original = ToolResult.text("original", terminate=True)
+    tool = AgentTool("sample", "", {"type": "object"}, lambda *_: original)
+    agent, _ = run_agent([tool], faux.reply(tools=[("sample", {})]),
+                         project_tool_result=lambda *_: [TextContent("failure view")],
+                         project_errors_only=True)
+    original.content[0].text = "later observation"
+    assert _result(agent).text() == "original"
+
+
 def test_copy_failure_keeps_success_and_control_flags():
     class Opaque:
         def __deepcopy__(self, memo):
