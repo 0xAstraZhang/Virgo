@@ -20,7 +20,6 @@ from ..agent.types import AgentEvent
 from ..ai.web import native_event
 from ..diagnostics import sanitize
 from ..harness.ui import TIMED_OUT, UI
-from .i18n import tr
 
 STYLES = {
     "dim": "\033[2m",
@@ -50,7 +49,7 @@ class ConsoleBroker:
         self._reading = False
         self._state_lock = threading.Lock()
         self._cancelled = False
-        self._input_timeout_cancelled = threading.Event()
+        self._input_timeout_cancelled = False
         self._prompt_ready: threading.Event | None = None
         self._read_complete: threading.Event | None = None
         self._reader: threading.Thread | None = None
@@ -189,7 +188,7 @@ class ConsoleBroker:
                 ev = threading.Event()
                 self._answer = ""
                 self._cancelled = False
-                self._input_timeout_cancelled.clear()
+                self._input_timeout_cancelled = False
                 self._password = password
                 self._waiting = ev
                 ready = self._prompt_ready = threading.Event()
@@ -201,25 +200,10 @@ class ConsoleBroker:
                 self.resume_reading()
                 ready.wait()
                 write(question + "\n> ")
-                deadline = None if timeout is None else time.monotonic() + timeout
-                while not ev.wait(0.05):
-                    if (
-                        self._input_timeout_cancelled.is_set()
-                        or deadline is None
-                        or time.monotonic() < deadline
-                    ):
-                        continue
-                    with self._state_lock:
-                        if self._input_timeout_cancelled.is_set():
-                            continue
-                        answered = ev.is_set()  # the answer may have arrived just now
-                        if not answered:
-                            self._cancelled = True
-                            ev.set()
-                    if not answered:
-                        write("\n")
-                        return TIMED_OUT
-                return None if self.closed or self._cancelled else self._answer
+                if self._wait_for_answer(ev, timeout):
+                    return None if self.closed or self._cancelled else self._answer
+                write("\n")
+                return TIMED_OUT
             finally:
                 # A cancelled form must finish flushing partial input and
                 # restoring echo before the next command can be submitted.
@@ -235,9 +219,24 @@ class ConsoleBroker:
                     # while the agent works); keep reading lines for it afterwards.
                     self.resume_reading()
 
+    def _wait_for_answer(self, event: threading.Event, timeout: float | None) -> bool:
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            with self._state_lock:
+                if event.is_set():
+                    return True
+                wait = None
+                if deadline is not None and not self._input_timeout_cancelled:
+                    wait = min(threading.TIMEOUT_MAX, max(0.0, deadline - time.monotonic()))
+                    if wait <= 0:
+                        self._cancelled = True
+                        event.set()  # Let the reader flush any partial input and restore echo.
+                        return False
+            event.wait(wait)
+
     def cancel_input_timeouts(self) -> None:
         with self._state_lock:
-            self._input_timeout_cancelled.set()
+            self._input_timeout_cancelled = True
 
     def ask(self, question: str, write) -> str | None:
         answer = self.read_value(question, write)
@@ -251,11 +250,12 @@ class ConsoleBroker:
 def _brief(args: dict | None) -> str:
     args = args or {}
     for key in ("command", "path", "pattern", "description", "name", "query", "url", "question"):
-        if key in args and isinstance(args[key], str):
-            v = args[key].replace("\n", " ")
-            return v if len(v) < 100 else v[:97] + "..."
-    s = json.dumps(args, ensure_ascii=False)
-    return s if len(s) < 100 else s[:97] + "..."
+        if isinstance(value := args.get(key), str):
+            text = value.replace("\n", " ")
+            break
+    else:
+        text = json.dumps(args, ensure_ascii=False)
+    return text if len(text) < 100 else text[:97] + "..."
 
 
 class TerminalUI(UI):
@@ -304,7 +304,7 @@ class TerminalUI(UI):
     def confirm(self, question: str, agent: str = "main") -> str | None:
         with self._lock:
             self._newline()
-        hint = tr(self, "ui.approval.prompt_hint")
+        hint = self.t("ui.approval.prompt_hint")
         question = question.rstrip()
         if not question.endswith(hint):
             question += "\n" + hint
@@ -324,7 +324,7 @@ class TerminalUI(UI):
         prompt = question + (f" [{default}]" if default and not password else "")
         value = self.broker.read_value(prompt, self.write, password=password, timeout=timeout)
         if value is TIMED_OUT:
-            self.print(tr(self, "ui.console.timeout"), "dim")
+            self.print(self.t("ui.console.timeout"), "dim")
             return value
         return default if value == "" else value
 
@@ -335,7 +335,7 @@ class TerminalUI(UI):
         prompt = "\n".join([question, *(f"  {i}. {label}" for i, label in enumerate(options, 1))])
         while True:
             left = None if deadline is None else max(0.0, deadline - time.monotonic())
-            value = self.input(prompt + tr(self, "ui.console.choose"), timeout=left)
+            value = self.input(prompt + self.t("ui.console.choose"), timeout=left)
             if value is TIMED_OUT:
                 return value
             if value is None or not value.strip():
@@ -346,7 +346,7 @@ class TerminalUI(UI):
                 return value
             if value.isdecimal() and 1 <= int(value) <= len(options):
                 return options[int(value) - 1]
-            self.print(tr(self, "ui.console.invalid_choice"), "warn")
+            self.print(self.t("ui.console.invalid_choice"), "warn")
 
     def cancel_input_timeouts(self) -> None:
         self.broker.cancel_input_timeouts()
@@ -364,10 +364,9 @@ class TerminalUI(UI):
 
     # -- events -------------------------------------------------------------------
     def on_event(self, ev: AgentEvent) -> None:
+        if ev.agent != "main":
+            return  # The parent tool call reports sub-agent status and final outcome.
         with self._lock:
-            if ev.agent != "main":
-                self._sub(ev)
-                return
             t = ev.type
             if t == "message_update":
                 se = ev.stream_event
@@ -389,7 +388,7 @@ class TerminalUI(UI):
                         detail = info.get("result", info["args"])
                         status = info["status"]
                         if status in {"in_progress", "completed", "failed", "incomplete"}:
-                            status = tr(self, "ui.native." + status)
+                            status = self.t("ui.native." + status)
                         self.write(f"● {info['name']} · {status} {_brief(detail)}\n", "dim")
                 elif se.type == "retry":
                     self._block = None
@@ -401,7 +400,7 @@ class TerminalUI(UI):
                 if m.stop_reason in ("error", "refusal"):
                     self.print(f"✗ {m.error_message}", "error")
                 elif m.stop_reason == "aborted":
-                    self.print(tr(self, "ui.console.aborted"), "warn")
+                    self.print(self.t("ui.console.aborted"), "warn")
             elif t == "tool_execution_start":
                 self._block = None
                 self._newline()
@@ -412,16 +411,11 @@ class TerminalUI(UI):
                 if ev.tool_name == "present_file":
                     self.write(f"  ⎿ {text}\n", "error" if ev.is_error else "tool")
                     return
-                lines = text.strip().splitlines() or [tr(self, "ui.no_output")]
+                lines = text.strip().splitlines() or [self.t("ui.no_output")]
                 width = shutil.get_terminal_size((100, 20)).columns - 6
                 first = lines[0][:width]
-                more = tr(self, "ui.console.more_lines", count=len(lines) - 1) if len(lines) > 1 else ""
+                more = self.t("ui.console.more_lines", count=len(lines) - 1) if len(lines) > 1 else ""
                 self.write(f"  ⎿ {first}{more}\n", "error" if ev.is_error else "dim")
-
-    def _sub(self, ev: AgentEvent) -> None:
-        # Sub-agent execution details stay out of the main conversation;
-        # the parent `agent` tool call reports status and final outcome.
-        return
 
 
 class PrintUI(UI):

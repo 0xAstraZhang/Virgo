@@ -12,7 +12,6 @@ import sysconfig
 import time
 from contextlib import suppress
 from http.server import BaseHTTPRequestHandler
-from importlib import import_module
 from importlib.metadata import version
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -25,23 +24,34 @@ from virgo.ai.catalog import CatalogError, CatalogModel
 from virgo.ai.model_metadata import cache_path, write_metadata
 from virgo.ai.providers import faux, openai
 from virgo.ai.types import AssistantMessage, TextContent, Usage
+from virgo.cli import main as cli
 from virgo.harness import preferences
+from virgo.harness.store import SessionStore
 
 from tests.support.harness import TORN_MESSAGE, install_responses, wait_until, write_legacy_session
 from tests.support.http import serve, sse
 from tests.support.persistence import diagnostic_records
 
 COMMAND = Path(sysconfig.get_path("scripts")) / ("virgo.exe" if os.name == "nt" else "virgo")
-ENTRY_POINTS = [[str(COMMAND)], [sys.executable, "-m", "virgo"]]
+MODULE = [sys.executable, "-m", "virgo"]
+
+
+@pytest.fixture(params=[[str(COMMAND)], MODULE], ids=["command", "module"])
+def entry(request):
+    return request.param
+
+
+def run_cli(project, entry, *args, stdin="", check=True):
+    return subprocess.run([*entry, *args], cwd=project, input=stdin, capture_output=True,
+                          text=True, check=check, timeout=10)
 
 
 def test_windows_home_workspace_selection(tmp_path, monkeypatch):
-    cli = import_module("virgo.cli.main")
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
     monkeypatch.setattr(sys, "platform", "win32")
     seen = []
-    monkeypatch.setattr(cli, "AgentSession", lambda cwd, **kwargs: seen.append(Path(cwd).resolve()))
+    monkeypatch.setattr("virgo.harness.session.AgentSession", lambda cwd, **kwargs: seen.append(Path(cwd).resolve()))
     monkeypatch.setattr("virgo.cli.repl.run_repl", lambda *args: None)
     workspace = tmp_path / "VirgoWorkspace"
     with pytest.raises(SystemExit) as result:
@@ -61,7 +71,6 @@ def test_windows_home_workspace_selection(tmp_path, monkeypatch):
     ["auto-review", "accept-all", "plan", "default", "accept-edits", "yolo"],
 )
 def test_permission_mode_arguments_and_legacy_aliases(value):
-    cli = import_module("virgo.cli.main")
     parser = cli.build_parser()
     with pytest.raises(SystemExit):
         parser.parse_args(["--permission-mode", value])
@@ -70,28 +79,20 @@ def test_permission_mode_arguments_and_legacy_aliases(value):
     assert "--permission-mode" not in parser.format_help()
 
 
-@pytest.mark.parametrize("entry", ENTRY_POINTS, ids=["command", "module"])
 def test_permission_output_stays_independent(entry, project):
-    result = subprocess.run(
-        [*entry, "--no-session", "--no-extensions", "--model", "faux/demo", "-p",
-         "--format", "json", "--permission", "no-limit", "/permissions"],
-        cwd=project, input="", capture_output=True, text=True, check=True, timeout=10,
-    )
+    result = run_cli(project, entry, "--no-session", "--no-extensions", "--model", "faux/demo", "-p",
+                     "--format", "json", "--permission", "no-limit", "/permissions")
     assert "Host" in result.stdout
     assert all(isinstance(json.loads(line), dict) for line in result.stdout.splitlines())
 
 
 def test_cli_reports_removed_flag_error(project):
-    rejected = subprocess.run(
-        [str(COMMAND), "--no-session", "--plan"],
-        cwd=project, input="", capture_output=True, text=True, timeout=10,
-    )
+    rejected = run_cli(project, [str(COMMAND)], "--no-session", "--plan", check=False)
     assert rejected.returncode == 2 and "unrecognized arguments" in rejected.stderr
 
 
 @pytest.mark.parametrize("language_args", [[], ["--language", "en"]])
 def test_cli_applies_execution_override_before_validating_user_preset(project, monkeypatch, capsys, language_args):
-    cli = import_module("virgo.cli.main")
     home = Path(os.environ["VIRGO_HOME"])
     executor = SimpleNamespace(backend="not-launched", close=lambda: None, close_idle=lambda: None)
     monkeypatch.setattr("virgo.harness.execution.SandboxExecutor", lambda: executor)
@@ -114,7 +115,6 @@ def test_cli_applies_execution_override_before_validating_user_preset(project, m
 
 @pytest.mark.parametrize("grouping", [[], {}], ids=["array", "object"])
 def test_cli_reports_invalid_tui_session_grouping(project, monkeypatch, capsys, grouping):
-    cli = import_module("virgo.cli.main")
     settings = Path(os.environ["VIRGO_HOME"]) / "settings.json"
     settings.write_text(json.dumps({"tui": {"sessionGrouping": grouping}}), encoding="utf-8")
     monkeypatch.setattr(sys, "stdin", io.StringIO())
@@ -126,7 +126,6 @@ def test_cli_reports_invalid_tui_session_grouping(project, monkeypatch, capsys, 
 
 
 def test_localized_help_works_before_migrating_execution_settings(project, capsys):
-    cli = import_module("virgo.cli.main")
     (Path(os.environ["VIRGO_HOME"]) / "settings.json").write_text(
         json.dumps({"permissions": {"preset": "read-only"}})
     )
@@ -138,56 +137,23 @@ def test_localized_help_works_before_migrating_execution_settings(project, capsy
     assert capsys.readouterr().out.startswith(cli.build_parser("zh-CN").format_usage().rstrip())
 
 
-@pytest.mark.parametrize("entry", ENTRY_POINTS, ids=["command", "module"])
 def test_cli_identity(entry, project):
-    result = subprocess.run(
-        [*entry, "--version"], cwd=project, capture_output=True, text=True, check=True, timeout=10
-    )
+    result = run_cli(project, entry, "--version")
     assert result.stdout.strip() == f"virgo {version('virgo')}"
-    help_result = subprocess.run(
-        [*entry, "--help"], cwd=project, capture_output=True, text=True, check=True, timeout=10
-    )
+    help_result = run_cli(project, entry, "--help")
     assert help_result.stdout.startswith("usage: virgo ")
 
 
-@pytest.mark.parametrize("entry", ENTRY_POINTS, ids=["command", "module"])
 def test_cli_loads_features_and_streams_json(entry, project):
     (project / "sample.py").write_text('print("hello")\n')
-    result = subprocess.run(
-        [
-            *entry,
-            "--no-session",
-            "--no-extensions",
-            "--model",
-            "faux/demo",
-            "-p",
-            "--ui",
-            "fullscreen",
-            "--format",
-            "json",
-            "find python files",
-        ],
-        cwd=project,
-        input="",
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=10,
-    )
+    result = run_cli(project, entry, "--no-session", "--no-extensions", "--model", "faux/demo",
+                     "-p", "--ui", "fullscreen", "--format", "json", "find python files")
     events = [json.loads(line) for line in result.stdout.splitlines()]
     assert events and "sample.py" in result.stdout
 
 
-@pytest.mark.parametrize("entry", ENTRY_POINTS, ids=["command", "module"])
 def test_fullscreen_rejects_non_terminal_before_starting_session(entry, project):
-    result = subprocess.run(
-        [*entry, "--ui", "fullscreen", "--model", "faux/demo"],
-        cwd=project,
-        input="",
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
+    result = run_cli(project, entry, "--ui", "fullscreen", "--model", "faux/demo", check=False)
     assert result.returncode == 2
     assert "--ui plain or -p" in result.stderr
     assert not result.stdout
@@ -195,28 +161,17 @@ def test_fullscreen_rejects_non_terminal_before_starting_session(entry, project)
 
 
 @pytest.mark.parametrize("ui", ["auto", "plain"])
-@pytest.mark.parametrize("entry", ENTRY_POINTS, ids=["command", "module"])
 def test_non_terminal_uses_plain_repl(entry, ui, project):
-    result = subprocess.run(
-        [*entry, "--ui", ui, "--no-session", "--no-extensions", "--model", "faux/demo"],
-        cwd=project,
-        input="/exit\n",
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=10,
-    )
+    result = run_cli(project, entry, "--ui", ui, "--no-session", "--no-extensions", "--model", "faux/demo",
+                     stdin="/exit\n")
     assert "Virgo" in result.stdout and "bye" in result.stdout
     assert "\x1b[?1049h" not in result.stdout
 
 
 def test_plain_repl_permissions_summary_and_detail_aliases(project):
-    result = subprocess.run(
-        [sys.executable, "-m", "virgo", "--ui", "plain", "--no-session", "--no-extensions",
-         "-m", "faux/demo", "--permission", "no-limit"],
-        cwd=project, input="/permissions\n/permissions show\n/permissions status\n/exit\n",
-        capture_output=True, text=True, check=True, timeout=10,
-    )
+    result = run_cli(project, MODULE, "--ui", "plain", "--no-session", "--no-extensions",
+                     "-m", "faux/demo", "--permission", "no-limit",
+                     stdin="/permissions\n/permissions show\n/permissions status\n/exit\n")
     assert "Permissions: No-Limit · approval: ask\nHost · OS permissions\nWeb: on · Shell network: on" in result.stdout
     assert "Read roots:" not in result.stdout and "Write roots:" not in result.stdout
     show, status = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
@@ -224,7 +179,6 @@ def test_plain_repl_permissions_summary_and_detail_aliases(project):
 
 
 def test_print_bare_permissions_retains_detailed_json(project, monkeypatch, capsys):
-    cli = import_module("virgo.cli.main")
     monkeypatch.setattr(sys, "stdin", io.StringIO())
     assert cli.main(["-C", str(project), "--no-session", "-m", "faux/demo", "--permission", "no-limit",
                      "-p", "--format", "json", "/permissions"]) == 0
@@ -239,17 +193,9 @@ def test_print_bare_permissions_retains_detailed_json(project, monkeypatch, caps
     assert detail["web_allowed"] is True and detail["shell_network"] is True
 
 
-@pytest.mark.parametrize("entry", ENTRY_POINTS, ids=["command", "module"])
 def test_print_text_ignores_fullscreen_option(entry, project):
-    result = subprocess.run(
-        [*entry, "--ui", "fullscreen", "-p", "--no-session", "--no-extensions", "-m", "faux/demo"],
-        cwd=project,
-        input="hello",
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=10,
-    )
+    result = run_cli(project, entry, "--ui", "fullscreen", "-p", "--no-session", "--no-extensions",
+                     "-m", "faux/demo", stdin="hello")
     assert result.stdout.strip() == "(faux) You said: hello"
 
 
@@ -356,7 +302,6 @@ raise SystemExit(main())
                  "Found the files.", id="tool-result"),
 ])
 def test_print_text_after_length_continuation(project, monkeypatch, capsys, responses, expected):
-    cli = import_module("virgo.cli.main")
     monkeypatch.setattr(sys, "stdin", io.StringIO())
     faux.script("limited", *responses)
     code = cli.main(["-p", "--format", "text", "--no-session", "-C", str(project),
@@ -366,7 +311,6 @@ def test_print_text_after_length_continuation(project, monkeypatch, capsys, resp
 
 
 def test_print_text_after_auto_compaction_of_length_fragment(project, monkeypatch, capsys):
-    cli = import_module("virgo.cli.main")
     monkeypatch.setattr(sys, "stdin", io.StringIO())
     (Path(os.environ["VIRGO_HOME"]) / "settings.json").write_text(json.dumps({
         "compaction": {"triggerTokens": 50_000, "keepRecentTokens": 1},
@@ -393,7 +337,6 @@ def test_print_text_after_auto_compaction_of_length_fragment(project, monkeypatc
 ])
 def test_print_reports_incomplete_response_after_length_continuations(project, monkeypatch, capsys,
                                                                        fmt, language, partial, prefix, warning):
-    cli = import_module("virgo.cli.main")
     monkeypatch.setattr(sys, "stdin", io.StringIO())
     truncated = faux.reply(partial, thinking="reasoning", stop_reason="length")
     faux.script("limited", truncated, truncated, truncated)
@@ -417,7 +360,6 @@ def test_print_reports_incomplete_response_after_length_continuations(project, m
 @pytest.mark.parametrize("mode", ["--print", "--ui=plain"])
 @pytest.mark.parametrize("scenario", ["cold", "stale", "explicit_budget", "unavailable", "missing_output"])
 def test_first_request_uses_server_capacity(project, monkeypatch, capsys, mode, scenario):
-    cli = import_module("virgo.cli.main")
     calls = []
     capacities = []
 
@@ -488,7 +430,6 @@ def test_first_request_uses_server_capacity(project, monkeypatch, capsys, mode, 
 
 @pytest.mark.parametrize(("flag", "fmt"), [("-p", "text"), ("--print", "json")])
 def test_print_uses_cache_without_querying_an_unconnected_or_unrelated_provider(flag, fmt, project, monkeypatch, capsys):
-    cli = import_module("virgo.cli.main")
     model = resolve_model("deepseek/deepseek-flash")
     home = cli.Paths(project).user
     write_metadata(cache_path(home, model), [CatalogModel(model.id, {"context_window": 234567})])
@@ -505,6 +446,20 @@ def test_print_uses_cache_without_querying_an_unconnected_or_unrelated_provider(
     assert output.err == ""
     assert diagnostic_records(home / "logs" / "diagnostics.sqlite3") == []
     fetch.assert_not_called()
+
+
+def terminal_environment(monkeypatch, platform, term, indicators, stdin_tty=True, stdout_tty=True):
+    for name, tty in (("stdin", stdin_tty), ("stdout", stdout_tty)):
+        stream = io.StringIO()
+        stream.isatty = lambda tty=tty: tty
+        monkeypatch.setattr(sys, name, stream)
+    monkeypatch.setattr(sys, "platform", platform)
+    for name in ("TERM", "WT_SESSION", "TERM_PROGRAM", "TERMINAL_EMULATOR", "ConEmuANSI", "ANSICON"):
+        monkeypatch.delenv(name, raising=False)
+    if term is not None:
+        monkeypatch.setenv("TERM", term)
+    for name, value in indicators.items():
+        monkeypatch.setenv(name, value)
 
 
 @pytest.mark.parametrize(
@@ -532,29 +487,7 @@ def test_print_uses_cache_without_querying_an_unconnected_or_unrelated_provider(
     ],
 )
 def test_fullscreen_terminal_detection(monkeypatch, stdin_tty, stdout_tty, term, platform, indicators, expected):
-    import io
-
-    cli = import_module("virgo.cli.main")
-
-    class Stream(io.StringIO):
-        def __init__(self, tty):
-            super().__init__()
-            self.tty = tty
-
-        def isatty(self):
-            return self.tty
-
-    monkeypatch.setattr(sys, "stdin", Stream(stdin_tty))
-    monkeypatch.setattr(sys, "stdout", Stream(stdout_tty))
-    monkeypatch.setattr(sys, "platform", platform)
-    for name in ("WT_SESSION", "TERM_PROGRAM", "TERMINAL_EMULATOR", "ConEmuANSI", "ANSICON"):
-        monkeypatch.delenv(name, raising=False)
-    for name, value in indicators.items():
-        monkeypatch.setenv(name, value)
-    if term is None:
-        monkeypatch.delenv("TERM", raising=False)
-    else:
-        monkeypatch.setenv("TERM", term)
+    terminal_environment(monkeypatch, platform, term, indicators, stdin_tty, stdout_tty)
     assert cli._fullscreen_available() is expected
 
 
@@ -571,26 +504,8 @@ def test_fullscreen_terminal_detection(monkeypatch, stdin_tty, stdout_tty, term,
     ],
 )
 def test_fullscreen_windows_vt_console_fallback(monkeypatch, platform, term, indicators, vt_supported, expected):
-    import io
-
-    cli = import_module("virgo.cli.main")
-
-    class Stream(io.StringIO):
-        def isatty(self):
-            return True
-
-    monkeypatch.setattr(sys, "stdin", Stream())
-    monkeypatch.setattr(sys, "stdout", Stream())
-    monkeypatch.setattr(sys, "platform", platform)
+    terminal_environment(monkeypatch, platform, term, indicators)
     monkeypatch.setattr(cli, "_windows_console_supports_vt", lambda: vt_supported)
-    for name in ("WT_SESSION", "TERM_PROGRAM", "TERMINAL_EMULATOR", "ConEmuANSI", "ANSICON"):
-        monkeypatch.delenv(name, raising=False)
-    for name, value in indicators.items():
-        monkeypatch.setenv(name, value)
-    if term is None:
-        monkeypatch.delenv("TERM", raising=False)
-    else:
-        monkeypatch.setenv("TERM", term)
     assert cli._fullscreen_available() is expected
 
 
@@ -610,23 +525,8 @@ def test_windows_console_vt_probe_restores_modes(monkeypatch, in_init, out_init,
     import ctypes
     import msvcrt
 
-    cli = import_module("virgo.cli.main")
     sets: list[tuple[int, int]] = []
     modes = {100: in_init, 200: out_init}
-
-    class FakeStream:
-        def __init__(self, fd):
-            self._fd = fd
-
-        def fileno(self):
-            return self._fd
-
-    class FakeFn:
-        def __init__(self, fn):
-            self._fn = fn
-
-        def __call__(self, *args):
-            return self._fn(*args)
 
     def fake_get_mode(handle, out_ptr):
         value = modes.get(handle)
@@ -640,12 +540,12 @@ def test_windows_console_vt_probe_restores_modes(monkeypatch, in_init, out_init,
         return 0 if handle == fail_on else 1
 
     fake_kernel32 = SimpleNamespace(
-        GetConsoleMode=FakeFn(fake_get_mode),
-        SetConsoleMode=FakeFn(fake_set_mode),
+        GetConsoleMode=fake_get_mode,
+        SetConsoleMode=fake_set_mode,
     )
 
-    monkeypatch.setattr(sys, "stdin", FakeStream(10))
-    monkeypatch.setattr(sys, "stdout", FakeStream(20))
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(fileno=lambda: 10))
+    monkeypatch.setattr(sys, "stdout", SimpleNamespace(fileno=lambda: 20))
     monkeypatch.setattr(msvcrt, "get_osfhandle", lambda fd: 100 if fd == 10 else 200)
     monkeypatch.setattr(ctypes, "WinDLL", lambda *_a, **_kw: fake_kernel32)
     assert cli._windows_console_supports_vt() is expected
@@ -664,7 +564,6 @@ def test_windows_console_vt_probe_restores_modes(monkeypatch, in_init, out_init,
     ],
 )
 def test_fullscreen_route_and_resume_picker(monkeypatch, ui, session_args, expected_session, pick_session):
-    cli = import_module("virgo.cli.main")
     calls = {}
     session = object()
     bridge = ModuleType("virgo.cli.tui.bridge")
@@ -682,7 +581,7 @@ def test_fullscreen_route_and_resume_picker(monkeypatch, ui, session_args, expec
     tui.run_fullscreen = run_fullscreen
     monkeypatch.setitem(sys.modules, "virgo.cli.tui", tui)
     monkeypatch.setitem(sys.modules, "virgo.cli.tui.bridge", bridge)
-    monkeypatch.setattr(cli, "AgentSession", make_session)
+    monkeypatch.setattr("virgo.harness.session.AgentSession", make_session)
     monkeypatch.setattr(cli, "_fullscreen_available", lambda: True)
     monkeypatch.setattr(cli, "_pick_session", lambda _: pytest.fail("plain picker must not run"))
 
@@ -695,7 +594,6 @@ def test_fullscreen_route_and_resume_picker(monkeypatch, ui, session_args, expec
     ("continue", "torn"), ("path", "torn"), ("continue", "corrupt"), ("path", "corrupt"), ("continue", "empty-dir"),
 ])
 def test_print_resume_reports_recovery_on_stderr(project, monkeypatch, capsys, mode, damage):
-    cli = import_module("virgo.cli.main")
     monkeypatch.setattr(sys, "stdin", io.StringIO())
     directory = cli.Paths(project).sessions
     path = directory / "latest.jsonl"
@@ -727,10 +625,9 @@ def test_print_resume_reports_recovery_on_stderr(project, monkeypatch, capsys, m
         warning, = output.err.splitlines()
         assert "line 3" in warning and "83 bytes" in warning and "user" in warning
         assert [msg["content"] for msg in faux.CALLS["test"][0]["messages"]] == ["prior question", "next question"]
-        assert cli.SessionStore.load(path).id == "latest" and set(directory.glob("*.jsonl")) == {path, older}
+        assert SessionStore.load(path).id == "latest" and set(directory.glob("*.jsonl")) == {path, older}
 
 def test_json_telemetry_counts_dispatched_requests_and_local_tools(project, monkeypatch, capsys):
-    cli = import_module("virgo.cli.main")
     monkeypatch.setattr(sys, "stdin", io.StringIO())
     faux.script("telemetry", faux.reply(tools=[("glob", {"pattern": "*"})]), faux.reply("done"))
     assert cli.main(["-p", "--format", "json", "--no-session", "-C", str(project),

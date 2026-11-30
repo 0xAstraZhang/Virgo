@@ -8,18 +8,9 @@ import sys
 import time
 from pathlib import Path
 
-from .. import __version__
-from ..ai.types import AssistantMessage
-from ..diagnostics import capture_error, emergency_write, error_summary, safe_text
 from ..execution_policy import APPROVAL_POLICIES, DEFAULT_MODES, normalize_approval_policy
-from ..harness.diagnostics import DiagnosticLog
-from ..harness.session import AgentSession
-from ..harness.settings import Paths, Settings
-from ..harness.store import SessionStore
-from ..harness.telemetry import RunTelemetry
 from ..i18n import Translator, normalize_language
-from .console import ConsoleBroker, PrintUI, TerminalUI
-from .i18n import tr
+from ..paths import Paths, startup_language
 
 
 class _LocalizedFormatter(argparse.HelpFormatter):
@@ -44,6 +35,12 @@ class _LocalizedParser(argparse.ArgumentParser):
         self._optionals.title = translator("ui.cli.options")
         self.add_argument("-h", "--help", action="help", help=translator("ui.cli.help"))
 
+    @property
+    def version(self) -> str:
+        from .. import __version__
+
+        return f"virgo {__version__}"
+
     def error(self, message):
         self.print_usage(sys.stderr)
         self.exit(2, self.translator("ui.cli.error", prog=self.prog, message=message))
@@ -51,49 +48,49 @@ class _LocalizedParser(argparse.ArgumentParser):
 
 def build_parser(language: str = "en") -> argparse.ArgumentParser:
     t = Translator(language)
-    p = _LocalizedParser(translator=t, prog="virgo", description=tr(t, "ui.cli.description"))
+    p = _LocalizedParser(translator=t, prog="virgo", description=t("ui.cli.description"))
     p.add_argument("--language", type=normalize_language, metavar="LANGUAGE", help=t("ui.cli.language"))
-    p.add_argument("prompt", nargs="*", help=tr(t, "ui.cli.prompt"))
-    p.add_argument("-p", "--print", action="store_true", help=tr(t, "ui.cli.print"))
-    p.add_argument("--format", choices=["text", "json"], default="text", help=tr(t, "ui.cli.format"))
+    p.add_argument("prompt", nargs="*", help=t("ui.cli.prompt"))
+    p.add_argument("-p", "--print", action="store_true", help=t("ui.cli.print"))
+    p.add_argument("--format", choices=["text", "json"], default="text", help=t("ui.cli.format"))
     p.add_argument(
         "--ui",
         choices=["auto", "fullscreen", "plain"],
         default="auto",
-        help=tr(t, "ui.cli.ui"),
+        help=t("ui.cli.ui"),
     )
-    p.add_argument("-m", "--model", help=tr(t, "ui.cli.model"))
-    p.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"], help=tr(t, "ui.cli.effort"))
+    p.add_argument("-m", "--model", help=t("ui.cli.model"))
+    p.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"], help=t("ui.cli.effort"))
     p.add_argument(
         "--approval",
         type=normalize_approval_policy,
         choices=APPROVAL_POLICIES,
-        help=tr(t, "ui.cli.permissions"),
+        help=t("ui.cli.permissions"),
     )
-    p.add_argument("-c", "--continue", dest="cont", action="store_true", help=tr(t, "ui.cli.continue"))
-    p.add_argument("-r", "--resume", nargs="?", const="", metavar="FILE", help=tr(t, "ui.cli.resume"))
-    p.add_argument("--no-session", action="store_true", help=tr(t, "ui.cli.no_session"))
+    p.add_argument("-c", "--continue", dest="cont", action="store_true", help=t("ui.cli.continue"))
+    p.add_argument("-r", "--resume", nargs="?", const="", metavar="FILE", help=t("ui.cli.resume"))
+    p.add_argument("--no-session", action="store_true", help=t("ui.cli.no_session"))
     p.add_argument("--permission", dest="permission", choices=tuple(DEFAULT_MODES), help=t("ui.cli.permission_mode"))
-    p.add_argument("--no-extensions", action="store_true", help=tr(t, "ui.cli.no_extensions"))
+    p.add_argument("--no-extensions", action="store_true", help=t("ui.cli.no_extensions"))
     p.add_argument("--trust-project-extensions", action="store_true", help=t("ui.cli.trust_project_extensions"))
-    p.add_argument("-C", "--cwd", default=".", help=tr(t, "ui.cli.cwd"))
-    p.add_argument(
-        "-V", "--version", action="version", version=f"virgo {__version__}", help=t("ui.cli.version")
-    )
+    p.add_argument("-C", "--cwd", default=".", help=t("ui.cli.cwd"))
+    p.add_argument("-V", "--version", action="version", help=t("ui.cli.version"))
     return p
 
 
 def _pick_session(sessions_dir: Path, t: Translator | None = None) -> Path | None:
+    from ..harness.store import SessionStore
+
     t = t or Translator()
     items = SessionStore.list(sessions_dir) if sessions_dir.is_dir() else []
     if not items:
-        print(tr(t, "ui.cli.no_saved_sessions"), file=sys.stderr)
+        print(t("ui.cli.no_saved_sessions"), file=sys.stderr)
         return None
     listed = items[:20]
     for i, it in enumerate(listed, 1):
-        print(tr(t, "ui.cli.session_row", index=i, title=it["title"], count=it["messages"]))
+        print(t("ui.cli.session_row", index=i, title=it["title"], count=it["messages"]))
     try:
-        choice = input(tr(t, "ui.cli.session_number")).strip()
+        choice = input(t("ui.cli.session_number")).strip()
     except EOFError:
         return None
     # Only listed numbers are valid: 0 or a negative value must not index from the end.
@@ -173,6 +170,9 @@ def _fullscreen_available() -> bool:
 
 def _startup_error(error: Exception, cwd: str, *, t: Translator | None = None, eval_artifacts=None) -> None:
     """Initialization can fail before an AgentSession owns a diagnostic sink."""
+    from ..diagnostics import capture_error, emergency_write, error_summary
+    from ..harness.diagnostics import DiagnosticLog
+
     details = getattr(error, "_virgo_error_details", None)
     if not isinstance(details, dict):
         details = capture_error(error, phase="cli.startup", context={"cwd": cwd})
@@ -185,7 +185,7 @@ def _startup_error(error: Exception, cwd: str, *, t: Translator | None = None, e
         emergency_write(details, reporting_error)
 
 
-def _shutdown(session: AgentSession) -> bool:
+def _shutdown(session) -> bool:
     try:
         session.shutdown()
         return True
@@ -215,7 +215,7 @@ def main(argv: list[str] | None = None) -> int:
                     raise ValueError(f"Default workspace points to another location: {workspace}. Use -C to select it explicitly.")
                 cwd = str(workspace)
                 use_home_workspace = True
-        language = early.language or Settings.startup_language(Paths(Path(cwd)))
+        language = early.language or startup_language(Paths(Path(cwd)))
         t = Translator(language)
     except (OSError, ValueError) as error:
         _startup_error(error, cwd, eval_artifacts=eval_artifacts)
@@ -228,7 +228,7 @@ def main(argv: list[str] | None = None) -> int:
         fullscreen = _fullscreen_available()
         if args.ui == "fullscreen" and not fullscreen:
             print(
-                tr(t, "ui.cli.fullscreen_error"),
+                t("ui.cli.fullscreen_error"),
                 file=sys.stderr,
             )
             return 2
@@ -238,7 +238,7 @@ def main(argv: list[str] | None = None) -> int:
         if piped.strip():
             prompt = f"{prompt}\n\n{piped}" if prompt else piped
     if args.print and not prompt:
-        print(tr(t, "ui.cli.print_prompt_error"), file=sys.stderr)
+        print(t("ui.cli.print_prompt_error"), file=sys.stderr)
         return 2
 
     session_arg: str | Path | None = "new"
@@ -271,6 +271,12 @@ def main(argv: list[str] | None = None) -> int:
         overrides["execution"] = {"mode": args.permission}
     if args.no_extensions:
         print(t("ui.cli.no_extensions_warning"), file=sys.stderr)
+    from ..ai.types import AssistantMessage
+    from ..diagnostics import safe_text
+    from ..harness.session import AgentSession
+    from ..harness.telemetry import RunTelemetry
+    from .console import ConsoleBroker, PrintUI, TerminalUI
+
     run_telemetry = RunTelemetry() if args.print and args.format == "json" else None
     setup_started = time.monotonic()
     try:
