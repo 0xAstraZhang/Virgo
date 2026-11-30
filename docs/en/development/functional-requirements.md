@@ -1,14 +1,14 @@
-# Leaf functional requirements
+# Functional requirements catalog
 
-[Documentation](../README.md) · [Axiomatic Design](axiomatic-design.md) · [Acceptance evidence](functional-acceptance.md) · [简体中文](../../zh-CN/development/functional-requirements.md)
+[Documentation](../README.md) · [How design choices affect behavior](axiomatic-design.md) · [Acceptance evidence](functional-acceptance.md) · [简体中文](../../zh-CN/development/functional-requirements.md)
 
-Given the selected layered coding-agent runtime (DP0), the catalog decomposes FR0 into observable outcomes organized by eight functional domains A–H. The domains are navigation groups, not eight independently adjustable FR–DP pairs or a proven axiomatic hierarchy. Leaf IDs identify outcomes, not implementation packages: moving a feature between Core and Extension does not change its FR. Each principal DP describes a design mechanism or policy, with implementation names as locators where useful. The [design analysis](axiomatic-design.md) defines constraints and the sparse impact matrix; the [acceptance map](functional-acceptance.md) links requirements to executable checks.
+Each row gives an observable result (FR), the main design choice that produces it (DP), and its acceptance conditions. The eight topics help readers find a requirement. Its ID stays the same if the feature moves from core to an extension. See [how design choices affect behavior](axiomatic-design.md) and the [corresponding tests](functional-acceptance.md).
 
-Split outcomes where design choices or acceptance boundaries differ, not down to every API or function. Principal DP labels do not imply independent mechanisms: search and fetch share capability planning and a Web-call cap, and tasks, compaction and children share a model-call cap. Task success on arbitrary model responses belongs to FR0, not the orchestration protocol. Structural preservation of history does not establish semantic recall.
+Outcomes get separate rows when their design choices or acceptance conditions differ. Several features can still share a mechanism. Search and fetch share capability planning and a Web-call cap. Tasks, summaries, and subtasks share a model-call cap. Tests check how the task loop progresses and whether compaction preserves history structure. Overall task success and recall of important facts need their own evaluation.
 
 ## A — User interaction
 
-| Leaf FR | Required outcome | Principal DP | Acceptance boundary |
+| Requirement (FR) | Required outcome | Principal DP | Acceptance boundary |
 | --- | --- | --- | --- |
 | **FR-A.1** | Display conversation progress and results in the selected interactive interface | **DP-A.1:** TUI/REPL rendering, transcript projection and event observation | Stream and terminal results remain associated with the correct run; view changes preserve conversation state |
 | **FR-A.2** | Return usable results to a noninteractive caller | **DP-A.2:** Print/text/JSON output adapters | Output uses the requested format; concurrent JSON records are complete and parseable |
@@ -19,7 +19,7 @@ Split outcomes where design choices or acceptance boundaries differ, not down to
 
 ## B — Model interaction
 
-| Leaf FR | Required outcome | Principal DP | Acceptance boundary |
+| Requirement (FR) | Required outcome | Principal DP | Acceptance boundary |
 | --- | --- | --- | --- |
 | **FR-B.1** | Receive normalized streamed text, reasoning, tool calls, and terminal outcomes | **DP-B.1:** Protocol-specific adaptation and stream normalization (`ai/providers/*`) | Equivalent protocol fixtures produce the expected message and stop/error classifications; cancellation stops consumption |
 | **FR-B.2** | Use the intended account without borrowing another provider's credentials | **DP-B.2:** Credential lookup, OAuth/API authentication, endpoint binding | Account/endpoint selection uses matching credentials; rejected credentials do not silently select another identity |
@@ -28,7 +28,7 @@ Split outcomes where design choices or acceptance boundaries differ, not down to
 
 ## C — Operations and information acquisition
 
-| Leaf FR | Required outcome | Principal DP | Acceptance boundary |
+| Requirement (FR) | Required outcome | Principal DP | Acceptance boundary |
 | --- | --- | --- | --- |
 | **FR-C.1** | Read and locate intended file content | **DP-C.1:** Broker read/search, path scope and matching rules (`tools/fs.py`, `file_access.py`) | The intended content or matches are returned; denied reads and searches do not expose out-of-scope content |
 | **FR-C.2** | Modify intended files without unintended changes | **DP-C.2:** Broker write/edit, path admission, unique matching and atomic replacement (`tools/fs.py`, `file_access.py`) | The intended content changes; denied or ambiguous edits leave files intact |
@@ -40,7 +40,7 @@ Split outcomes where design choices or acceptance boundaries differ, not down to
 
 ## D — Authorization and trust control
 
-| Leaf FR | Required outcome | Principal DP | Acceptance boundary |
+| Requirement (FR) | Required outcome | Principal DP | Acceptance boundary |
 | --- | --- | --- | --- |
 | **FR-D.1** | Permit only resources allowed by the effective policy | **DP-D.1:** Deny-first resource policy, effective-mode selection and context binding (`PermissionPolicy`) | Allowed operations succeed; denied file/network operations produce explicit outcomes without widening the mode |
 | **FR-D.2** | Constrain model-started arbitrary commands on supported hosts | **DP-D.2:** Native Shell backend and process-launch policy | Native host suites establish the claimed filesystem/network boundary; Broker fixtures do not |
@@ -51,7 +51,7 @@ Split outcomes where design choices or acceptance boundaries differ, not down to
 
 ## E — Task orchestration and control
 
-| Leaf FR | Required outcome | Principal DP | Acceptance boundary |
+| Requirement (FR) | Required outcome | Principal DP | Acceptance boundary |
 | --- | --- | --- | --- |
 | **FR-E.1** | Coordinate a multi-step model/tool interaction, carrying valid decisions and results to the next permitted request or explicit terminal outcome | **DP-E.1:** Tool-call validation, scheduling, result ordering and loop termination rules (`agent/loop.py`, `Runtime`) | Invalid calls return errors without dispatch; concurrent completion preserves logical call order; permitted steps reach the next request or explicit terminal outcome. Arbitrary task success belongs to FR0 |
 | **FR-E.2** | Deliver steering and follow-up input at the appropriate execution boundary | **DP-E.2:** Steering/follow-up queues and delivery precedence (`agent/`) | Queued user input reaches the next permitted boundary without being misclassified or silently dropped |
@@ -64,7 +64,7 @@ Split outcomes where design choices or acceptance boundaries differ, not down to
 
 ## F — Conversation and context management
 
-| Leaf FR | Required outcome | Principal DP | Acceptance boundary |
+| Requirement (FR) | Required outcome | Principal DP | Acceptance boundary |
 | --- | --- | --- | --- |
 | **FR-F.1** | Recover saved conversation history and branches without silent loss | **DP-F.1:** Locked append-only JSONL branch journal, commit and tail-repair rules (`SessionStore`) | Resume restores the active branch; incomplete-tail repair preserves valid records; authoritative save failure blocks continuation and retains unsaved history |
 | **FR-F.2** | Attribute asynchronous work and evidence to the originating conversation | **DP-F.2:** Identity and branch capture at task start, origin propagation and routing (`ExecutionOrigin`, `BranchSource`) | Switching the visible session does not transfer a child's results, permissions, or evidence to another owner |
@@ -74,7 +74,7 @@ Split outcomes where design choices or acceptance boundaries differ, not down to
 
 ## G — Observability and diagnostics
 
-| Leaf FR | Required outcome | Principal DP | Acceptance boundary |
+| Requirement (FR) | Required outcome | Principal DP | Acceptance boundary |
 | --- | --- | --- | --- |
 | **FR-G.1** | Trace the effective configuration of recorded model requests | **DP-G.1:** Pre-dispatch request headers and auxiliary request metadata (`Runtime`, `harness/telemetry.py`) | Headers and auxiliary records reflect the effective model, protocol, effort and applicable output limit |
 | **FR-G.2** | Aggregate provider-reported usage in the intended accounting scope | **DP-G.2:** Per-call usage records, attribution and branch aggregation (`harness/telemetry.py`, `SessionStore`) | Retry/auxiliary/child usage is counted once in the intended scope; this is not billing reconciliation |
@@ -85,12 +85,12 @@ Split outcomes where design choices or acceptance boundaries differ, not down to
 
 ## H — Extensibility
 
-| Leaf FR | Required outcome | Principal DP | Acceptance boundary |
+| Requirement (FR) | Required outcome | Principal DP | Acceptance boundary |
 | --- | --- | --- | --- |
 | **FR-H.1** | Add configured tools and event behavior with isolated loading failures | **DP-H.1:** Registration ownership, precedence and setup rollback (`ExtensionAPI`) | Failed setup retracts owned registrations; other features and core startup remain usable. This does not assert isolation of every runtime callback |
 
 ## Using the catalog
 
-For a functional-impact claim, name the leaf FR, the changed DP, the fixed conditions, and the observable acceptance result. Tests of one fixture establish that bounded case, not independence from every possible DP. Shared budgets remain explicit constraints on concurrent requirements; this catalog does not allocate a separate budget merely to remove a matrix entry.
+When reviewing a change, identify the requirement, the design choice that changed, the conditions held fixed, and the outcome observed. For a shared allowance, consider every feature that draws on it.
 
 See [functional acceptance](functional-acceptance.md) for representative tests, concrete controlled variations, and limits on the resulting claims.

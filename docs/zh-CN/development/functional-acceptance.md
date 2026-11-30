@@ -1,17 +1,17 @@
 # 功能验收与影响证据
 
-[文档中心](../README.md) · [需求目录](functional-requirements.md) · [公理设计](axiomatic-design.md) · [English](../../en/development/functional-acceptance.md)
+[文档中心](../README.md) · [需求目录](functional-requirements.md) · [设计选择如何影响功能](axiomatic-design.md) · [English](../../en/development/functional-acceptance.md)
 
 本页将叶级 FR 映射到代表性检查，并记录受控的跨功能变化。测试引用标识可执行证据，不代表所有平台或后续版本永久通过。报告一次验证时，应记录测试提交、命令、环境与结果。
 
 ## 证据范围
 
-- **结构证据：** AST 导入检查证明[公理设计](axiomatic-design.md)中限定的静态 DSM 性质，不测量功能敏感性。
+- **代码结构。** 导入检查能发现源码中的循环依赖和违反分层规则的导入。要了解运行时行为，需要观察设置改变后功能的实际结果。
 - **行为证据：** 装配会话测试通过公开工具、模型可见请求、持久历史与实际文件结果验证行为，使用确定性的 `faux` 响应。它们证明所测场景，不估计自然语言任务的成功概率。
 - **原生证据：** 文件系统/网络隔离与进程清理需要[执行验收](execution-acceptance.md)中的主机专用套件。Broker 文件审批测试不能证明原生 OS 隔离。
-- **未知：** 未测试的关系仍是未知。稀疏矩阵未列出的条目不是已证实的零；单个场景通过不足以声明整张叶级 FR–DP 矩阵独立。
+- **未测场景。** 每个结论只适用于列出的条件。其余组合仍待验证。
 
-每项影响结论应说明调整的 DP、固定输入/条件、受影响 FR、观察结果与测试。“无影响”必须限定变化范围，不覆盖违反契约的任意替换代码。
+记录影响时，写明改了什么、哪些条件保持相同、观察到什么结果，以及对应的测试。
 
 ## 代表性验收映射
 
@@ -70,13 +70,13 @@
 | 低：需要摘要 | 2 | 任务、摘要 | 检查点已保存；剩余预算不足以继续任务 |
 | 低：需要摘要 | 3 | 任务、摘要、任务 | 检查点已保存，任务完成 |
 
-在相同总预算下，改变 DP-F.4 会改变可用于任务推进的调用，以及所测脚本交互能否进入下一次普通请求并得到预期回答（FR-E.1）。预算耗尽仍然是显式终态，而非编排协议违约；改变 DP-E.4 则可能阻止摘要执行（FR-F.4）。预算限制（FR-E.4）在所有情形下均得到遵守。共享预算是明确设计：给摘要分配另一份无限预算会改变资源契约。这些用例不测量摘要事实准确率或任意任务成功率。
+看预算为 2 的两行：推迟摘要时，任务可以再发一次请求；立即生成摘要时，最后一次调用用于摘要。再看低阈值的三行：把预算从 1 提高到 2，才有额度保存摘要；提高到 3，任务才能继续。四种情况都遵守同一个上限。测试检查请求和检查点，摘要的准确性和真实任务的成功率需要另外评估。
 
 ### 替换输入适配器后的审批行为
 
 [`test_direct_file_approval_persists_in_session_and_preserves_the_mode`](../../../tests/harness/test_permission_modes_e2e.py)分别使用记录式适配器与实际普通终端 `TerminalUI` 输入路径，固定回答为先 `y` 后 `n`。二者均允许首次目标写入、在第二次写入复用该授权、拒绝另一文件，并保持 `read-only` 模式。
 
-这支持请求、回答、策略与工作区固定时，FR-D.3 在所测 DP-A.4 替换下保持不变。不证明移除确认能力无影响、不证明所有呈现变化等价，也不表示已经测试原生 Shell 边界。
+这个结果适用于请求、回答、策略和工作区都相同，且两个界面都支持确认的情况。原生 Shell 隔离需要在对应主机上另行测试。
 
 ### 替换诊断查询工具
 
@@ -94,9 +94,9 @@
 
 可选报告与权威历史有不同契约。[诊断测试](../../../tests/harness/test_diagnostics.py)中的 `test_log_write_failure_keeps_original_diagnostic_on_stderr` 和 `test_failing_ui_does_not_destroy_original_error_or_recurse` 经报告兜底保留原故障。[恢复测试](../../../tests/harness/test_recovery_lifecycle.py)中的 `test_model_diagnostics_feature_can_be_disabled_without_disabling_logs` 验证关闭查询扩展后，日志和 Core 面向模型的有界证据仍保留，且不提供不可用工具的查询指引。
 
-而 [`test_failed_save_stops_requests_and_keeps_history`](../../../tests/harness/test_harness_boundaries.py)验证权威会话持久化失败会停止后续请求、保留未保存历史。这是 DP-F.1 对 FR-E.1 的有意影响，不是可选诊断隔离失败。
+[`test_failed_save_stops_requests_and_keeps_history`](../../../tests/harness/test_harness_boundaries.py) 检查会话历史保存失败的情况（DP-F.1）。Virgo 保留未保存的历史，同时停止向模型发出新请求（FR-E.1）。
 
-其余叶级关系，包括压缩后一般模型质量变化、任意扩展请求修改和联合任务成功概率，在此没有完整功能独立性证据。其状态仍为**未验证**，而非零。
+这些测试尚未回答三个更广的问题：压缩后模型的回答质量如何变化，第三方扩展任意改写请求会产生什么影响，以及真实任务同时满足所有要求的概率有多大。
 
 ## 复现重点检查
 
@@ -109,4 +109,4 @@ uv run --no-sync pytest -q tests/harness/test_compaction.py::test_auto_compactio
 uv run --no-sync pytest -q tests/harness/test_diagnostics.py tests/harness/test_recovery_lifecycle.py tests/harness/test_harness_boundaries.py
 ```
 
-根据所改行为从验收映射补选相关套件。原生保证遵循[执行验收](execution-acceptance.md)。夹具通过、跳过或导入图都不能作为信息公理的实测分数。
+根据所改行为从验收映射补选相关套件。原生保证遵循[执行验收](execution-acceptance.md)。

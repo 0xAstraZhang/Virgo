@@ -1,83 +1,62 @@
-# Functional requirements and Axiomatic Design
+# How design choices affect behavior
 
 [Documentation](../README.md) · [Architecture](architecture.md) · [简体中文](../../zh-CN/development/axiomatic-design.md)
 
-This overview separates functional requirements (FRs), design parameters (DPs), and constraints (Cs). The [leaf requirement catalog](functional-requirements.md) defines observable outcomes and their implementation choices; [functional acceptance](functional-acceptance.md) links those outcomes and cross-functional effects to executable evidence.
+A task and its conversation summary share a model-call budget. With a limit of two calls, a summary due after the first call uses the last one. The task has to stop there. This example illustrates the design question behind this page. When one setting changes, which outcomes should change with it, and which should stay the same?
 
-## Scope and definitions
+## Requirements, implementation, and constraints
 
-- **CA0 — Customer need:** A lightweight, extensible terminal agent that helps explore and modify software, execute commands, and continue substantial tasks across supported platforms.
-- **FR0 — Overall function:** Collaboratively complete software-engineering tasks while respecting the user's authorization and resource limits and retaining the state needed to continue.
-- **DP0 — Overall implementation:** The layered coding-agent runtime assembled by `AgentSession`.
+Users need a lightweight, extensible terminal assistant for exploring and editing code, running commands, and resuming work across supported platforms (CA0). Virgo’s overall goal (FR0) is to collaborate on those tasks within the user’s authorization and resource limits, saving enough state to continue later. To do that, `AgentSession` assembles the layers that let the model and tools work together (DP0).
 
-An FR states **what result is required**; a DP identifies **how that result is produced and what may be changed**. For example, recovering a conversation is an FR; a locked, append-only JSONL tree is a DP. A constraint bounds acceptable solutions. Permission enforcement is itself a function, while its threat model, supported platforms, and overhead limits constrain its implementation. Safety or performance labels alone do not determine whether an item is an FR or a constraint.
+A functional requirement (FR) describes an observable result. For example, reopening a session should let the user continue the conversation. A design parameter (DP) describes an implementation choice. For session recovery, Virgo stores history as a tree in a locked JSONL file and appends each new record. The [requirements catalog](functional-requirements.md) groups 43 outcomes into eight topics and lists the implementation and acceptance conditions for each. An ID stays with its outcome even if the implementation moves from core to an extension.
 
-The conceptual design relation is $\{FR\}=[A]\{DP\}$. A nonzero $A_{ij}$ means that varying $DP_j$, within a specified range and operating scenario, affects the required outcome of $FR_i$. A module import, callback, or request/response exchange is evidence to investigate; it is not automatically such a functional effect.
+## What limits must the implementation respect?
 
-## Product constraints and design invariants
+- **C1 Accidental mistakes.** Execution guardrails cover occasional mistakes by a well-aligned model. Malicious code, deliberate evasion, and prompt-injection attack chains fall outside their scope. [Guardrail threat model](../decisions/001-guardrail-threat-model.md)
+- **C2 Response time.** On Tier 1 hosts, the targets are at most 5 seconds for cold start plus the first Shell command, 2 seconds for a repeated short command, and 250 milliseconds for a Broker read. The last two should have constant overhead as the repository grows. Unconfigured optional SDKs should add no import cost at startup. [Execution acceptance](execution-acceptance.md)
+- **C3 Platforms.** Virgo supports Linux, macOS, supported Windows 11 with an unelevated account, and Windows with WSL2, using Python 3.11 or later. Native isolation requires checks on the corresponding host. [Native sandbox backends](../decisions/003-native-sandbox-backends.md)
+- **C4 Work limits.** Model requests and assistant turns must respect configured caps. Operations that share a model-call or Web-call allowance must count against the same limit.
 
-- **C1 — Guardrail threat model:** Bound occasional mistakes by a well-aligned model; malicious-code containment, deliberate evasion, and prompt-injection attack chains are outside this boundary ([ADR 001](../decisions/001-guardrail-threat-model.md)).
-- **C2 — Latency and scaling budgets:** Cold start plus first Shell command `<= 5s`, repeated short Shell command `<= 2s` with `O(1)` scaling, and Broker `read` `<= 250ms` with `O(1)` scaling on Tier 1 hosts; unconfigured optional SDKs add no cold-start import cost. These are acceptance targets, not consequences of a dependency check ([execution acceptance](execution-acceptance.md)).
-- **C3 — Platforms:** Linux, macOS, unelevated supported Windows 11, and Windows + WSL2 with Python 3.11+; native guarantees require validation on the corresponding host ([ADR 003](../decisions/003-native-sandbox-backends.md)).
-- **C4 — Configured work limits:** Model requests and assistant turns must respect configured caps, including shared model-call and Web-call limits where applicable. The configured cap is a constraint; the counting, scope and admission mechanisms are DPs. Independent unlimited auxiliary budgets would change the resource contract.
+Two behaviors must hold when the implementation changes.
 
-- **I1 — Execution correctness invariant:** An unavailable native boundary fails closed. An interactive one-shot No-Limit choice does not change the session mode. A payload that may have started is never automatically replayed ([ADR 002](../decisions/002-execution-boundaries-and-broker-tools.md)).
-- **I2 — Failure-domain invariant:** Extension loading, diagnostic reporting, and presentation failures must preserve the original operation outcome and session state. Failure of the authoritative session store intentionally stops further work; it is not treated as an optional logging failure ([ADR 005](../decisions/005-runtime-layering-and-durable-state.md)).
-- **I3 — Internal constraint of the current cache design:** Ordinary turns append history; system instructions and retained sections stay frozen between compaction boundaries ([ADR 006](../decisions/006-three-layer-provider-agnostic-compaction.md)).
+- **I1 Execution failures.** Virgo blocks execution when native isolation is unavailable. An interactive user can choose No-Limit for one operation and keep the session’s original mode. Virgo never automatically retries a command that may already have started. [Execution boundaries](../decisions/002-execution-boundaries-and-broker-tools.md)
+- **I2 Save failures.** A failure while loading an extension, reporting a diagnostic, or displaying a result must preserve the original outcome and session state. If saving session history itself fails, Virgo must stop further work. [Durable session state](../decisions/005-runtime-layering-and-durable-state.md)
 
-I1 and I2 are required correctness contracts; their implementations may vary without relaxing those contracts. I3 is conditional on the chosen cache strategy: the product goals are latency, cost and context continuity, not a particular prefix format. Do not treat an internal design constraint as an immutable customer need.
+**I3 Caching.** The current strategy appends ordinary turns to history and keeps system instructions and retained sections fixed between compactions. A different strategy could serve the same goals of low latency, manageable cost, and conversation continuity. [Context compaction](../decisions/006-three-layer-provider-agnostic-compaction.md)
 
-## Functional decomposition
+## How can we tell whether two features affect each other?
 
-The top-level goal FR0 is realized by the selected model/tool-loop runtime DP0. Its [leaf catalog](functional-requirements.md) organizes 43 observable outcomes into eight functional domains: A user interaction, B model interaction, C operations and information acquisition, D authorization and trust control, E task orchestration and control, F conversation and context management, G observability and diagnostics, and H extensibility.
+Start with the code structure. The [architecture tests](../../../tests/test_architecture_matrix.py) read Python import statements, including those inside functions and `TYPE_CHECKING` blocks. They check for cycles, layer order, imports between selected peers, and specific uses of interfaces across layers. At runtime, components can also [load extensions dynamically](../../../src/virgo/harness/extensions.py), call callbacks, change shared state, or draw on the same budget. Those relationships need separate checks.
 
-This is a functional catalog with a top-level design choice, not a claim that the eight headings are independent intermediate FR–DP pairs. Strict further axiomatic decomposition would require an explicit DP at each parent and a justified derivation of its children (zigzagging between the functional and design domains). Do not infer such a hierarchy from the package tree. Model/tool orchestration describes protocol behavior rather than arbitrary end-to-end task success; the latter is evaluated at FR0. Capability installation is separate from the outcomes of installed features. The leaf catalog is the authority for IDs, required outcomes, principal mechanisms and acceptance boundaries.
+Then look at behavior. Keep the task and inputs fixed, change a setting, replace a component, or introduce a failure, and observe another outcome. The tables use catalog IDs so readers can find the relevant design choice and requirement. [Functional acceptance](functional-acceptance.md) gives the conditions and tests for each case.
 
-## Two different matrices
+### Changes the design requires
 
-### Static import DSM
+| Design choice varied | Requirement observed | What the test checks | Test |
+| --- | --- | --- | --- |
+| DP-E.4 | FR-E.1 | At the low compaction threshold, varying the call cap changes whether the next ordinary request is dispatched. | `test_auto_compaction_and_task_share_request_budget` |
+| DP-F.4 | FR-E.1 | With a fixed cap of two, varying the compaction trigger changes whether the task or summary consumes the remaining call. | `test_auto_compaction_and_task_share_request_budget` |
+| DP-E.4 | FR-F.4 | With a summary due, varying the cap changes whether a summary checkpoint is produced. | `test_auto_compaction_and_task_share_request_budget` |
+| DP-F.1 | FR-E.1 | Injected authoritative history write failure blocks further requests while preserving unsaved history (fault scenario). | `test_failed_save_stops_requests_and_keeps_history` |
+| DP-D.1 | FR-F.3 | Changing the mode and restoring it changes the write boundary in the same request context. | `test_permission_switch_updates_requests_and_restores_the_original_prefix` |
+| DP-D.6 | FR-H.1 | The same project extension executes only with the explicit external trust choice. | `test_project_extensions_require_trust_outside_the_project` |
 
-[`test_architecture_matrix.py`](../../../tests/test_architecture_matrix.py) extracts AST `Import` and `ImportFrom` statements, including top-level, function-local, and `TYPE_CHECKING` statements. It checks module acyclicity, runtime package acyclicity and layer ordering, selected peer import boundaries, and specific cross-boundary access patterns. Removing self-edges and topologically ordering an acyclic graph yields a strictly lower-triangular DSM.
+### Outcomes that should hold under the tested conditions
 
-This scope excludes dynamic loading such as `importlib.import_module`, callbacks, shared mutable state, and competition for request budgets. For example, [`harness/extensions.py`](../../../src/virgo/harness/extensions.py) dynamically loads configured extensions. The DSM gate is an implementation-structure check; it neither covers every runtime dependency nor proves FR independence.
+| Design choice varied | Requirement observed | What the test checks | Test |
+| --- | --- | --- | --- |
+| DP-A.4 | FR-D.3 | With the workspace, policy, request, and answers fixed, switching to terminal input preserves the file approval decisions. | `test_direct_file_approval_persists_in_session_and_preserves_the_mode` |
+| DP-H.1 | FR-G.5 | Rename the registered and declared diagnostic query tool; the new reference is followed successfully. | `test_renamed_query_reference_can_be_followed_by_the_model` |
+| DP-H.1 | FR-G.6 | Rename the declared query tool; pending and checkpoint references use the new name. | `test_pending_evidence_uses_the_declared_query_name`; `test_compaction_checkpoint_uses_the_declared_query_name` |
+| DP-H.1 | FR-G.4 | Disable the lookup extension; the diagnostic log remains available. | `test_model_diagnostics_feature_can_be_disabled_without_disabling_logs` |
+| DP-A.1 | FR-G.4 | Inject failure in UI printing of a diagnostic; the persisted original error remains identifiable and deduplicated. | `test_failing_ui_does_not_destroy_original_error_or_recurse` |
 
-### Sparse leaf FR–DP impact matrix
+The six known effects can be put in order. For example, set the call cap first, then check whether a summary can run, then check whether the task can continue. The known relationships contain no cycle. Grouping everything under “tasks” and “summaries” would hide the shared allowance behind their interaction. Untested combinations remain unknown.
 
-Use the 43 leaf IDs from the catalog as row and column labels. Each matching FR–DP pair is marked `X` (principal design relationship, not a measured derivative); the following table is the sparse representation of investigated off-diagonal entries. It records observable outcomes asserted by existing tests, not proof of a numerical sensitivity matrix or a claim that a particular revision has passed. A change of setting, replacement within a contract, or injected failure is bounded to its stated scenario. This also distinguishes changes in an allowed outcome (such as stopping at a resource cap) from violations of the required protocol.
+## What do the design axioms tell us here?
 
-- `N`: evidence-supported nonzero effect required by an existing constraint or functional contract.
-- `U`: evidence-supported nonzero, unnecessary effect that violates or needlessly constrains another requirement. None is established by the controlled checks in this table.
-- `0*`: bounded invariance for the stated substitution or fault; not a universal zero.
-- `?`: unknown. Every off-diagonal entry not listed is unknown; a possible mechanism or mere data/control interaction is not proof of an effect.
+The **independence axiom** asks what else needs adjusting when one design choice changes. If each choice affects only its own requirement, the choices can be set independently. If the effects run in one direction, set the upstream choices first. The tests cover only some combinations. When reviewing a change, ask whether each observed effect is necessary. Tasks and summaries must share their allowance, project extensions require trust, results must stay tied to their origin, and failed history saves must stop further requests.
 
-See [functional acceptance](functional-acceptance.md) for the test scenarios and limits of their assertions.
+The **information axiom** asks how often all requirements can be met together under the specified conditions. A higher probability means lower information content. Multiplying individual success rates to estimate joint success would require evidence that the outcomes are independent. The existing tests check specific inputs. Estimating overall success on real tasks would require representative tasks and measurements.
 
-| Affected FR | Varied DP | Entry | Bounded variation / result | Existing test |
-| --- | --- | :---: | --- | --- |
-| FR-E.1 | DP-E.4 | N | At the low compaction threshold, varying the call cap changes whether the next ordinary request is dispatched. | `test_auto_compaction_and_task_share_request_budget` |
-| FR-E.1 | DP-F.4 | N | With a fixed cap of two, varying the compaction trigger changes whether the task or summary consumes the remaining call. | `test_auto_compaction_and_task_share_request_budget` |
-| FR-F.4 | DP-E.4 | N | With a summary due, varying the cap changes whether a summary checkpoint is produced. | `test_auto_compaction_and_task_share_request_budget` |
-| FR-E.1 | DP-F.1 | N | Injected authoritative history write failure blocks further requests while preserving unsaved history (fault scenario). | `test_failed_save_stops_requests_and_keeps_history` |
-| FR-F.3 | DP-D.1 | N | Changing the mode and restoring it changes the write boundary in the same request context. | `test_permission_switch_updates_requests_and_restores_the_original_prefix` |
-| FR-H.1 | DP-D.6 | N | The same project extension executes only with the explicit external trust choice. | `test_project_extensions_require_trust_outside_the_project` |
-| FR-D.3 | DP-A.4 | 0* | Fix the request, workspace, policy and y/n answers; replace the recording input adapter with TerminalUI. | `test_direct_file_approval_persists_in_session_and_preserves_the_mode` |
-| FR-G.5 | DP-H.1 | 0* | Rename the registered and declared diagnostic query tool; the new reference is followed successfully. | `test_renamed_query_reference_can_be_followed_by_the_model` |
-| FR-G.6 | DP-H.1 | 0* | Rename the declared query tool; pending and checkpoint references use the new name. | `test_pending_evidence_uses_the_declared_query_name`; `test_compaction_checkpoint_uses_the_declared_query_name` |
-| FR-G.4 | DP-H.1 | 0* | Disable the lookup extension; the diagnostic log remains available. | `test_model_diagnostics_feature_can_be_disabled_without_disabling_logs` |
-| FR-G.4 | DP-A.1 | 0* | Inject failure in UI printing of a diagnostic; the persisted original error remains identifiable and deduplicated. | `test_failing_ui_does_not_destroy_original_error_or_recurse` |
-
-For reordering, orient a nonzero off-diagonal entry from the matched DP node to the affected FR node. Both `N` and `U` count as edges; do not discard required effects to obtain a diagonal. The six supported nonzero entries above form the edges E.4 → E.1, F.4 → E.1, E.4 → F.4, F.1 → E.1, D.1 → F.3, and D.6 → H.1. All other entries are omitted from this **known-edge graph**, not assumed zero in the full matrix.
-
-The known graph has no directed cycle (all strongly connected components are singletons). With the matched diagonal fixed, one valid simultaneous FR/DP ordering is all leaf IDs in catalog order except E.1, F.3, F.4 and H.1, followed by F.3, F.4, H.1, and E.1. The known nonzero support is then lower-triangular, not diagonal. This does not establish that the real 43×43 matrix is triangular: unknown entries may add cycles, and the principal mechanisms may share design choices. Bounded invariance does not fill unknown cells with zeros. Nor does an intentional change in an allowed outcome imply a violation of the corresponding FR.
-
-Coarse domain aggregation would merge distinct mechanisms and can produce apparent reciprocal dependencies, for example task progression and compaction under a shared budget. It is not a substitute for leaf-level variation, so no domain-level functional matrix is assigned. Preserve required shared budgets, explicit authorization, origin binding and fail-closed authoritative persistence. Investigate unknown or unnecessary effects using concrete acceptance boundaries before changing implementation; do not create abstractions, independent budgets or additional stores merely to remove entries.
-
-## Independence and information axioms
-
-A diagonal FR–DP matrix is **uncoupled**. A matrix that can be reordered into triangular form is **decoupled**: the DPs must be set in the corresponding order. Neither property follows from tool execution order or the absence of circular imports. Functional independence concerns outcomes, not physical separation of components.
-
-The information axiom compares the probability of meeting specified functional ranges: $I=-\log_2 P(\text{all required FR ranges are met})$. Code size, number of interfaces, and number of matrix entries are not this information content. Joint success probabilities cannot be calculated by multiplying marginal rates without justified independence. The current structural and deterministic behavior checks do not estimate this probability or establish a numeric Axiomatic Design score.
-
-References: [MIT Axiomatic Design Group definitions](https://web.mit.edu/axiom/www/introduction.shtml), [Suh's introduction](https://web.mit.edu/2.882/www/chapter1/chapter1.htm), and [MIT research on leaf-level decomposition and re-sequencing](https://web.mit.edu/pccs/pub/2003/melvin-manufacturing.pdf).
-
-See also: [Leaf requirements](functional-requirements.md) · [Functional acceptance](functional-acceptance.md) · [Architecture](architecture.md).
+[MIT Axiomatic Design Group definitions](https://web.mit.edu/axiom/www/introduction.shtml), [Suh's introduction](https://web.mit.edu/2.882/www/chapter1/chapter1.htm), and [MIT research on leaf-level decomposition and re-sequencing](https://web.mit.edu/pccs/pub/2003/melvin-manufacturing.pdf).

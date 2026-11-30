@@ -1,83 +1,62 @@
-# 功能需求与公理设计
+# 设计选择如何影响功能
 
 [文档中心](../README.md) · [架构概览](architecture.md) · [English](../../en/development/axiomatic-design.md)
 
-本页区分功能需求（FR）、设计参数（DP）与约束（C）。[叶级需求目录](functional-requirements.md)定义可观察的结果及实现选择；[功能验收](functional-acceptance.md)将这些结果和跨功能影响关联到可执行证据。
+任务和摘要共用模型调用次数。假设一次任务最多能调用模型两次：如果第一轮后需要生成摘要，第二次调用就会用于摘要，任务只能停在这里。这个例子说明了设计分析要回答的问题：改动一个设置时，哪些功能会跟着变？哪些结果应该保持一致？
 
-## 范围与定义
+## 需求、实现和约束
 
-- **CA0 — 客户需求：** 提供轻量、可扩展的终端代理，在支持的平台上帮助用户探索和修改软件、执行命令并持续推进复杂任务。
-- **FR0 — 总体功能：** 在遵守用户授权与资源限制、保留继续工作所需状态的条件下，协同完成软件工程任务。
-- **DP0 — 总体实现：** 由 `AgentSession` 装配的分层编码代理运行时。
+用户需要一个轻量、可扩展的终端助手，可以在支持的平台上查看和修改代码、运行命令，并在之后继续工作（CA0）。Virgo 的总体目标（FR0）是在用户授权和资源上限内协作完成任务，保存继续工作所需的状态。为此，`AgentSession` 把各层组件组装起来，让模型和工具配合工作（DP0）。
 
-FR 说明**需要什么结果**；DP 说明**如何实现该结果，以及允许调整什么**。例如，恢复对话是 FR；带锁的追加式 JSONL 树是 DP。约束限定可接受方案的边界。权限执行本身是功能，其威胁模型、适用平台与开销上限是约束；不能仅凭“安全”或“性能”标签判定某项应属于 FR 还是约束。
+功能需求（FR）描述用户或调用方能观察到的结果。例如，重新打开会话后能继续之前的对话。设计选择（DP）描述实现办法。对于会话恢复，Virgo 把历史按树组织，写入加锁的 JSONL 文件，每次追加新记录。[需求目录](functional-requirements.md)按八个主题列出 43 项具体结果、对应的实现和验收条件。编号跟随功能，即使实现从核心移到扩展，也能用原编号查找。
 
-概念设计关系为 $\{FR\}=[A]\{DP\}$。非零 $A_{ij}$ 表示：在给定变化范围和运行场景下，调整 $DP_j$ 会影响 $FR_i$ 所要求的结果。模块导入、回调或请求/响应往返是需要调查的线索，不自动等于这种功能影响。
+## 实现要遵守哪些限制？
 
-## 产品约束与设计不变量
+- **C1 防止误操作。** 执行护栏针对模型偶尔做错的操作。恶意代码、蓄意绕过和提示注入攻击链超出了它的防护范围。[护栏威胁模型](../decisions/001-guardrail-threat-model.md)
+- **C2 响应时间。** 在一级支持主机上，冷启动到首条 Shell 命令完成的目标是 5 秒以内，重复执行短命令是 2 秒以内，Broker 读取是 250 毫秒以内。后两项的开销应与仓库大小无关。未配置的可选 SDK 在冷启动时无需导入。[执行验收](execution-acceptance.md)
+- **C3 平台。** 支持 Linux、macOS、普通用户权限下受支持的 Windows 11，以及 Windows + WSL2，使用 Python 3.11 或更高版本。原生隔离要在对应主机上验证。[原生沙箱](../decisions/003-native-sandbox-backends.md)
+- **C4 工作量。** 模型请求和助手轮次受配置上限约束。共用模型或 Web 调用额度的操作都要计入同一上限。
 
-- **C1 — 护栏威胁模型：** 限制良性模型的偶发误操作；恶意代码隔离、蓄意逃逸与提示注入链防御不在此边界内（[ADR 001](../decisions/001-guardrail-threat-model.md)）。
-- **C2 — 延迟与扩展性预算：** Tier 1 主机冷启动加首次 Shell `<= 5s`，重复短 Shell `<= 2s` 且保持 `O(1)` 扩展性，Broker `read` `<= 250ms` 且保持 `O(1)` 扩展性；未配置可选 SDK 时不产生其冷启动导入开销。这些是验收目标，不是依赖检查的推论（[执行验收](execution-acceptance.md)）。
-- **C3 — 平台：** Linux、macOS、非提权且受支持的 Windows 11、Windows + WSL2，以及 Python 3.11+；原生保证需在对应主机验证（[ADR 003](../decisions/003-native-sandbox-backends.md)）。
-- **C4 — 配置的工作上限：** 模型请求及 assistant 轮次应遵守配置的上限，包括适用的共享模型调用及 Web 调用上限。配置的上限是约束；计数、作用域与准入机制是 DP。为辅助工作另设无限预算会改变资源契约。
+更换实现时，以下行为仍须成立：
 
-- **I1 — 执行正确性不变量：** 原生边界不可用时拒绝执行；交互式单次 No-Limit 选择不改变会话模式；payload 一旦可能启动就禁止自动重放（[ADR 002](../decisions/002-execution-boundaries-and-broker-tools.md)）。
-- **I2 — 故障域不变量：** 扩展加载、诊断报告与呈现失败应保留原操作结果和会话状态。作为权威记录的会话存储失败会有意停止后续工作，不能把它当作可忽略的日志失败（[ADR 005](../decisions/005-runtime-layering-and-durable-state.md)）。
-- **I3 — 当前缓存设计的内部约束：** 普通轮次追加历史；系统指令与保留段落在两次压缩边界之间冻结（[ADR 006](../decisions/006-three-layer-provider-agnostic-compaction.md)）。
+- **I1 执行失败时。** 原生隔离不可用时，Virgo 阻止执行。用户可以交互式地选择仅此次使用 No-Limit，会话仍保留原模式。命令只要可能已经启动，Virgo 就不会自动重跑。[执行边界](../decisions/002-execution-boundaries-and-broker-tools.md)
+- **I2 保存失败时。** 扩展加载、诊断报告或界面显示失败时，原操作的结果和会话状态都应保留。如果会话历史本身保存失败，Virgo 必须停止后续工作。[会话持久化](../decisions/005-runtime-layering-and-durable-state.md)
 
-I1、I2 是必须保持的正确性契约，可以替换实现但不能放松契约。I3 则以当前缓存策略为条件：产品目标是延迟、成本和上下文连续性，而非特定前缀格式。不能将内部设计约束视为不可变的客户需求。
+**I3 缓存。** 当前策略在普通轮次追加历史，两次压缩之间保持系统指令和已保留的内容不变。将来可以更换策略，只要仍兼顾延迟、成本和对话连续性。[上下文压缩](../decisions/006-three-layer-provider-agnostic-compaction.md)
 
-## 功能分解
+## 怎样判断两个功能会不会互相影响？
 
-总体目标 FR0 由选定的模型/工具循环运行时 DP0 实现。[叶级目录](functional-requirements.md)将 43 项可观察结果组织为八个功能域：A 用户交互、B 模型交互、C 操作与信息获取、D 授权与信任控制、E 任务编排与控制、F 会话与上下文管理、G 可观测性与诊断、H 能力扩展。
+先看代码结构。[架构测试](../../../tests/test_architecture_matrix.py)读取源码中的 `import` 和 `from … import`，包括函数内部和 `TYPE_CHECKING` 中的导入。它检查循环依赖、分层方向、指定同级组件之间的导入和部分跨层接口的用法。运行时还可以[动态加载扩展](../../../src/virgo/harness/extensions.py)、调用回调、修改共享状态或消耗同一份预算，这些关系要另外检查。
 
-这是具有总体设计选择的功能目录，不宣称八个标题是独立的中间 FR–DP 对。若进一步建立严格的公理设计层级，须先明确每个父 FR 对应的 DP，再说明其如何导出子 FR（在功能域与设计域间交替分解，即 zigzagging）。不能从包目录推导这种层级。模型/工具编排描述协议行为，而非任意端到端任务的成功；后者在 FR0 层级验收。能力安装与所安装功能的结果分别描述。叶级目录是编号、功能结果、主要设计机制和验收边界的权威来源。
+再看实际行为。固定任务和输入，改变一项设置、替换一个组件或模拟一次故障，观察另一项功能的结果。下表用需求目录的编号指向具体实现和结果。[功能验收](functional-acceptance.md)列出了每个场景的条件和测试入口。
 
-## 两种不同的矩阵
+### 按设计应当发生的变化
 
-### 静态导入 DSM
+| 改动的实现 | 观察的功能 | 测试检查的结果 | 对应用例 |
+| --- | --- | --- | --- |
+| DP-E.4 | FR-E.1 | 固定低压缩阈值，改变调用上限影响下一次普通请求能否分派。 | `test_auto_compaction_and_task_share_request_budget` |
+| DP-F.4 | FR-E.1 | 固定调用上限为 2，改变压缩阈值影响剩余调用用于任务还是摘要。 | `test_auto_compaction_and_task_share_request_budget` |
+| DP-E.4 | FR-F.4 | 固定需要摘要的条件，改变调用上限影响是否生成摘要检查点。 | `test_auto_compaction_and_task_share_request_budget` |
+| DP-F.1 | FR-E.1 | 注入权威历史写入失败，阻止后续请求并保留未保存历史（故障场景）。 | `test_failed_save_stops_requests_and_keeps_history` |
+| DP-D.1 | FR-F.3 | 切换并恢复权限模式时，同一请求上下文中的写入边界随之变化。 | `test_permission_switch_updates_requests_and_restores_the_original_prefix` |
+| DP-D.6 | FR-H.1 | 同一项目扩展仅在外部显式选择信任时执行。 | `test_project_extensions_require_trust_outside_the_project` |
 
-[`test_architecture_matrix.py`](../../../tests/test_architecture_matrix.py)提取 AST 中的 `Import` 与 `ImportFrom`，包括顶层、函数局部和 `TYPE_CHECKING` 语句。它检查模块无环、运行时包导入无环与层级顺序、特定同级导入边界，以及特定跨边界访问模式。去掉自依赖后，将无环图拓扑排序即可得到严格下三角 DSM。
+### 在测试条件下应保持一致的结果
 
-此范围不包含 `importlib.import_module` 等动态装配、回调、共享可变状态和请求预算竞争。例如，[`harness/extensions.py`](../../../src/virgo/harness/extensions.py)会动态加载配置的扩展。DSM 门禁检查实现结构，既不覆盖全部运行时依赖，也不证明 FR 独立性。
+| 改动的实现 | 观察的功能 | 测试检查的结果 | 对应用例 |
+| --- | --- | --- | --- |
+| DP-A.4 | FR-D.3 | 在相同工作区、策略、请求和回答下换用终端输入，文件审批结果相同。 | `test_direct_file_approval_persists_in_session_and_preserves_the_mode` |
+| DP-H.1 | FR-G.5 | 替换已注册且声明的诊断查询工具名称，新引用仍可正确使用。 | `test_renamed_query_reference_can_be_followed_by_the_model` |
+| DP-H.1 | FR-G.6 | 替换已声明查询工具名称，待投递及检查点引用使用新名称。 | `test_pending_evidence_uses_the_declared_query_name`、`test_compaction_checkpoint_uses_the_declared_query_name` |
+| DP-H.1 | FR-G.4 | 禁用查询扩展，诊断日志仍然可用。 | `test_model_diagnostics_feature_can_be_disabled_without_disabling_logs` |
+| DP-A.1 | FR-G.4 | 注入诊断 UI 打印失败，已持久化原错误的身份和去重保持有效。 | `test_failing_ui_does_not_destroy_original_error_or_recurse` |
 
-### 稀疏叶级 FR–DP 影响矩阵
+这六项已知影响可以按先后顺序排列。例如，先确定调用上限，再看摘要能否生成，最后看任务能否继续。已知关系没有形成循环。把“任务”和“摘要”各自笼统看成一项功能，就容易忽略它们共用调用额度这个原因。没有测试过的组合仍然未知。
 
-使用目录中的 43 个叶级编号作为行列标签。每对同编号 FR–DP 标记为 `X`（主要设计关系，不是实测偏导数）；下表是已调查的非对角元素的稀疏表示。表中记录现有测试断言的可观察结果，不证明数值敏感性矩阵，也不宣称某个提交已经通过测试。设置变化、契约内替换或故障注入均限定于所述场景。区分获准结果的变化（例如在资源上限处停止）与需求协议违约。
+## 设计公理在这里回答什么问题？
 
-- `N`：有证据支持的非零影响，由已有约束或功能契约所要求。
-- `U`：有证据支持的非零不必要影响，违反或不必要地限制其他需求。本表的受控检查尚未确立此类元素。
-- `0*`：所述替换或故障场景下的限定不变性，不是普遍的零。
-- `?`：未知。未列出的所有非对角元素均为未知；可能的机制或单纯的数据/控制交互不证明功能影响。
+**独立公理**问的是，调整一项设计时，还要跟着调整什么？如果每个选择只影响自己的需求，就可以分别调整。如果有单向影响，可以先定上游，再调下游。现有测试只覆盖部分组合。评审改动时，应先确认观察到的影响是否必要。例如，任务和摘要必须合计用量，项目扩展必须经过信任确认，结果必须关联到来源，会话保存失败必须停止后续请求。
 
-具体测试场景及断言的适用边界见[功能验收](functional-acceptance.md)。
+**信息公理**问的是，在规定条件下，所有要求同时满足的概率有多大？这个概率越高，设计的信息量越低。要用各项成功率相乘来估算整体成功率，需要先证明这些结果相互独立。现有测试检查特定输入下的结果。要估算真实任务的整体成功率，还需要相应的任务样本和测量。
 
-| 受影响 FR | 变化的 DP | 元素 | 限定变化 / 结果 | 现有测试 |
-| --- | --- | :---: | --- | --- |
-| FR-E.1 | DP-E.4 | N | 固定低压缩阈值，改变调用上限影响下一次普通请求能否分派。 | `test_auto_compaction_and_task_share_request_budget` |
-| FR-E.1 | DP-F.4 | N | 固定调用上限为 2，改变压缩阈值影响剩余调用用于任务还是摘要。 | `test_auto_compaction_and_task_share_request_budget` |
-| FR-F.4 | DP-E.4 | N | 固定需要摘要的条件，改变调用上限影响是否生成摘要检查点。 | `test_auto_compaction_and_task_share_request_budget` |
-| FR-E.1 | DP-F.1 | N | 注入权威历史写入失败，阻止后续请求并保留未保存历史（故障场景）。 | `test_failed_save_stops_requests_and_keeps_history` |
-| FR-F.3 | DP-D.1 | N | 切换并恢复权限模式时，同一请求上下文中的写入边界随之变化。 | `test_permission_switch_updates_requests_and_restores_the_original_prefix` |
-| FR-H.1 | DP-D.6 | N | 同一项目扩展仅在外部显式选择信任时执行。 | `test_project_extensions_require_trust_outside_the_project` |
-| FR-D.3 | DP-A.4 | 0* | 固定请求、工作区、策略与 y/n 回答，将记录式输入适配器替换为 TerminalUI。 | `test_direct_file_approval_persists_in_session_and_preserves_the_mode` |
-| FR-G.5 | DP-H.1 | 0* | 替换已注册且声明的诊断查询工具名称，新引用仍可正确使用。 | `test_renamed_query_reference_can_be_followed_by_the_model` |
-| FR-G.6 | DP-H.1 | 0* | 替换已声明查询工具名称，待投递及检查点引用使用新名称。 | `test_pending_evidence_uses_the_declared_query_name`、`test_compaction_checkpoint_uses_the_declared_query_name` |
-| FR-G.4 | DP-H.1 | 0* | 禁用查询扩展，诊断日志仍然可用。 | `test_model_diagnostics_feature_can_be_disabled_without_disabling_logs` |
-| FR-G.4 | DP-A.1 | 0* | 注入诊断 UI 打印失败，已持久化原错误的身份和去重保持有效。 | `test_failing_ui_does_not_destroy_original_error_or_recurse` |
-
-重排序时，将非零非对角元素从对应 DP 节点指向受影响的 FR 节点。`N` 和 `U` 均为边；不能为了得到对角矩阵而去掉必要影响。上述六项有依据的非零元素构成 E.4 → E.1、F.4 → E.1、E.4 → F.4、F.1 → E.1、D.1 → F.3、D.6 → H.1 六条边。其余元素不加入**已知边图**，而非在完整矩阵中假定为零。
-
-已知边图无有向环（所有强连通分量均为单节点）。保持主配对不变，一种有效的 FR/DP 同步重排序是：按目录顺序列出除 E.1、F.3、F.4、H.1 外的全部叶级编号，然后依次列出 F.3、F.4、H.1、E.1。此时已知非零结构为下三角、非对角结构。这不证明真实的 43×43 矩阵为三角矩阵：未知元素可能引入环，主要设计机制也可能共享设计选择。限定不变性不能将未知元素补成零。有意改变获准结果也不意味着对应 FR 违约。
-
-粗粒度功能域聚合会混合同域中的不同机制，可能产生表观双向关系，例如共享预算下的任务推进与压缩。它不能替代叶级受控变化，因此不再为功能域构造功能矩阵。保留有真实需求的共享预算、显式授权、来源绑定和权威存储 fail-closed。先按具体功能验收边界调查未知或不必要影响，再决定是否修改实现；不得仅为消除矩阵元素引入抽象、独立预算或额外存储。
-
-## 独立公理与信息公理
-
-对角 FR–DP 矩阵是 **uncoupled（无耦合）**。可重排为三角形的矩阵是 **decoupled（可解耦）**，需要按相应顺序确定 DP。工具的执行顺序或不存在循环导入，都不能推出这两种性质。功能独立性关注结果，而非组件在物理上是否分离。
-
-信息公理比较满足规定功能范围的概率：$I=-\log_2 P(\text{所有要求的 FR 范围同时满足})$。代码量、接口数量和矩阵非零项数量都不是这个信息量；未经独立性论证，也不能将各项边际成功率直接相乘。现有结构检查和确定性行为测试不估计该概率，也不构成公理设计的量化得分。
-
-参考：[MIT 公理设计研究组定义](https://web.mit.edu/axiom/www/introduction.shtml)、[Suh 的公理设计导论](https://web.mit.edu/2.882/www/chapter1/chapter1.htm)、[MIT 关于叶级分解与重排的研究](https://web.mit.edu/pccs/pub/2003/melvin-manufacturing.pdf)。
-
-另见：[叶级需求](functional-requirements.md) · [功能验收](functional-acceptance.md) · [架构概览](architecture.md)。
+[MIT 公理设计研究组定义](https://web.mit.edu/axiom/www/introduction.shtml)、[Suh 的公理设计导论](https://web.mit.edu/2.882/www/chapter1/chapter1.htm)、[MIT 关于叶级分解与重排的研究](https://web.mit.edu/pccs/pub/2003/melvin-manufacturing.pdf)。

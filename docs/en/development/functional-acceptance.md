@@ -1,17 +1,17 @@
 # Functional acceptance and impact evidence
 
-[Documentation](../README.md) · [Requirements](functional-requirements.md) · [Axiomatic Design](axiomatic-design.md) · [简体中文](../../zh-CN/development/functional-acceptance.md)
+[Documentation](../README.md) · [Requirements](functional-requirements.md) · [How design choices affect behavior](axiomatic-design.md) · [简体中文](../../zh-CN/development/functional-acceptance.md)
 
 This page maps leaf FRs to representative checks and records controlled cross-functional variations. A test reference identifies executable evidence, not a permanent claim that every platform or revision has passed. Record the tested commit, command, environment, and result when reporting a verification run.
 
 ## Evidence scope
 
-- **Structural evidence:** AST import checks establish the static DSM properties described in [Axiomatic Design](axiomatic-design.md). They do not measure functional sensitivity.
+- **Code structure.** Import checks detect cycles and violations of layer rules in source code. To check runtime behavior, observe what happens to a feature when a setting changes.
 - **Behavioral evidence:** Assembled-session tests exercise public tools, model-visible requests, stored history, and actual file outcomes with deterministic `faux` responses. They establish the tested scenario, not natural-language task success probabilities.
 - **Native evidence:** Filesystem/network isolation and process cleanup require the host-specific suites in [execution acceptance](execution-acceptance.md). A Broker file approval test cannot establish native OS isolation.
-- **Unknown:** An untested relationship remains unknown. An unlisted sparse-matrix entry is not an established zero. A passing scenario does not justify a full leaf FR–DP independence matrix.
+- **Untested cases.** Each finding applies to the conditions listed. Other combinations remain open.
 
-For each impact claim, specify the changed DP, fixed inputs/conditions, affected FR, observed outcome, and test. “No effect” always has a stated variation range; it does not cover arbitrary replacement code that violates the contract.
+For each finding, record what changed, which conditions stayed fixed, what outcome the test observed, and which test to run.
 
 ## Representative acceptance map
 
@@ -70,13 +70,13 @@ The [catalog](functional-requirements.md) supplies the required outcomes. These 
 | Low: summary due | 2 | Task, summary | Checkpoint is saved; no budget remains for task continuation |
 | Low: summary due | 3 | Task, summary, task | Checkpoint is saved and the task completes |
 
-At the same total budget, changing DP-F.4 changes the calls available for task progression and whether this scripted interaction reaches its next ordinary request and requested answer (FR-E.1). Budget exhaustion remains an explicit terminal outcome, not a violation of the orchestration protocol. Changing DP-E.4 can prevent summarization (FR-F.4). Budget enforcement (FR-E.4) remains satisfied in every case. The shared budget is deliberate: assigning a separate unlimited summary budget would change the resource contract. These cases do not measure summary factual accuracy or success on arbitrary tasks.
+Compare the two rows with a budget of 2. Deferring the summary leaves one more call for the task. Generating it immediately uses that last call. In the three low-threshold cases, raising the budget from 1 to 2 allows the summary to be saved, and raising it to 3 lets the task continue. All four cases respect the same cap. These tests check requests and checkpoints. Summary accuracy and real-task success need separate evaluation.
 
 ### Approval behavior under input-adapter substitution
 
 [`test_direct_file_approval_persists_in_session_and_preserves_the_mode`](../../../tests/harness/test_permission_modes_e2e.py) uses both the recording adapter and the real plain `TerminalUI` input path, with fixed `y` then `n` answers. Both permit the requested first write, reuse that authorization for a second write, reject an unrelated file, and retain the `read-only` mode.
 
-This supports invariance of FR-D.3 under the tested DP-A.4 substitution while request, answer, policy, and workspace remain fixed. It does not show that removing confirmation capability is harmless, that all presentation variations are equivalent, or that native Shell boundaries have been tested.
+This result applies when both interfaces support confirmation and the request, answers, policy, and workspace stay fixed. Native Shell isolation needs separate tests on the corresponding host.
 
 ### Diagnostic-query substitution
 
@@ -94,9 +94,9 @@ In [extension loading](../../../tests/harness/test_extensions_e2e.py), `test_pro
 
 Optional reporting and authoritative history have different contracts. In [diagnostic tests](../../../tests/harness/test_diagnostics.py), `test_log_write_failure_keeps_original_diagnostic_on_stderr` and `test_failing_ui_does_not_destroy_original_error_or_recurse` preserve the original failure through a reporting fallback. In [recovery tests](../../../tests/harness/test_recovery_lifecycle.py), `test_model_diagnostics_feature_can_be_disabled_without_disabling_logs` verifies that disabling the query extension preserves logging and Core's bounded model-facing evidence without advertising the unavailable tool.
 
-In contrast, [`test_failed_save_stops_requests_and_keeps_history`](../../../tests/harness/test_harness_boundaries.py) verifies that authoritative session persistence failure stops further requests and preserves unsaved history. This is an intentional influence of DP-F.1 on FR-E.1, not a failed attempt to isolate optional diagnostics.
+[`test_failed_save_stops_requests_and_keeps_history`](../../../tests/harness/test_harness_boundaries.py) checks what happens if saving session history fails (DP-F.1). Virgo keeps the unsaved history and stops sending new model requests (FR-E.1).
 
-Other leaf-level relationships, including general model-quality changes under compression, arbitrary extension request mutation, and joint task-success probability, have no complete functional-independence evidence here. Their status remains **unverified**, not zero.
+Three broader questions remain open. How does compaction affect answer quality in general? What happens when third-party extensions make arbitrary changes to requests? How often do real tasks meet every requirement at once?
 
 ## Reproducing the focused checks
 
@@ -109,4 +109,4 @@ uv run --no-sync pytest -q tests/harness/test_compaction.py::test_auto_compactio
 uv run --no-sync pytest -q tests/harness/test_diagnostics.py tests/harness/test_recovery_lifecycle.py tests/harness/test_harness_boundaries.py
 ```
 
-Choose additional suites from the acceptance map for the changed behavior. Follow [execution acceptance](execution-acceptance.md) for native guarantees. Avoid treating a fixture pass, a skip, or an import graph as an empirical information-axiom score.
+Choose additional suites from the acceptance map for the changed behavior. Follow [execution acceptance](execution-acceptance.md) for native guarantees.

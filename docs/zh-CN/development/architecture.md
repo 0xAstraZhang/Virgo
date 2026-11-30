@@ -24,12 +24,12 @@ Virgo 在 `src/virgo/` 下按包层级组织静态可见的导入关系。这些
 
 通过 `tests/test_architecture_matrix.py` 及 `tests/harness/test_permission_modes_e2e.py` 的 AST 校验强制执行。导入提取覆盖 `Import` 和 `ImportFrom`，包括函数局部与 `TYPE_CHECKING` 语句，不解析动态导入、回调或共享状态依赖：
 
-- **可拓扑排序的静态 DSM**：运行时包图和模块图无环，模块图加入 `TYPE_CHECKING` 边后仍无环。顶层与函数局部的运行时导入遵守包层级，Layer 0 额外禁止 `TYPE_CHECKING` 向上导入。`virgo.harness.contracts` 的 Layer-3 协议无同级导入。这些性质允许对提取的图作下三角排序，不覆盖全部运行时交互。
+- **导入不能形成循环**：运行时包图和模块图无环，模块图加入 `TYPE_CHECKING` 边后仍无环。顶层与函数局部的运行时导入遵守包层级，Layer 0 额外禁止 `TYPE_CHECKING` 向上导入。`virgo.harness.contracts` 的 Layer-3 协议无同级导入。
 - **纯策略与核心叶子**：`virgo.execution_policy` 不依赖 `virgo.sandbox`、`virgo.execution` 或 `virgo.harness`（Windows 沙箱能力探测归属 `virgo.execution`）；`virgo.ai` 与 `virgo.agent` 不导入 `execution*`、`process`、`file_access`、`output_store`、`sandbox`、`tools`、`harness`、`extensions` 或 `cli`。
 - **特定同级导入边界**：在提取的图中，同级 AI 提供商家族（`anthropic`、OpenAI 系、`faux`）、执行叶子组件（`file_access`、`output_store`、`sandbox`）、内置工具族（`fs`、`shell`/`bash`、`web`、`web_fetch`）以及同级扩展之间无跨族运行时导入。这不宣称行为独立。
 - **显式跨边界契约**：受检查的仓库内扩展使用 `ExtensionAPI`，不直接访问 `api.session` 或私有 `runtime._*`/`session._*`；受信任第三方 Python 扩展不受此源码扫描隔离。`ShellSelection` 接收 `JobManager` 推送的可选 `BackgroundLauncher`，后者经注入回调解析默认 Shell。请求扩展回退使用 `ExtensionAPI.add_request_fallback(..., matches=...)`。Runtime 在调用任何已注册的回退处理器之前检查提供商托管工作是否已经启动；已启动托管工作的失败请求不会自动重放。诊断查询声明提供候选名称；新工具结果、待投递通知、检查点与后台投影从当前运行时实际暴露工具中选择名称，不重写历史引用。`cli` 使用 `AgentSession`/`Runtime` 公共门面（`observe_events`、`attach_ui`/`detach_ui`、`cancel_signal`、`has_runnable_wakeups`、`run_concurrent_command`）。
 
-[`harness/extensions.py`](../../../src/virgo/harness/extensions.py)在装配时动态加载扩展，此类加载不在导入提取器范围内。[公理设计](axiomatic-design.md)说明稀疏叶级 FR–DP 影响分析及其边界，[叶级需求](functional-requirements.md)定义可观察结果，[功能验收](functional-acceptance.md)记录行为证据与适用边界。
+[`harness/extensions.py`](../../../src/virgo/harness/extensions.py)在装配时动态加载扩展，此类加载不在导入提取器范围内。[设计选择如何影响功能](axiomatic-design.md)用测试说明改动一项设置后哪些行为会变化，[叶级需求](functional-requirements.md)定义可观察结果，[功能验收](functional-acceptance.md)记录行为证据与适用边界。
 
 ## 核心工具与可选扩展
 
@@ -84,7 +84,7 @@ Codex 账号适配器的请求共享会话 HTTP 连接池。只有在账号、�
 
 在原生 Windows 上，AppContainer 会话租约日志单独保存在 `%LOCALAPPDATA%\Virgo\sandbox-sessions\`（可通过 `VIRGO_WINDOWS_SANDBOX_STATE_DIR` 覆盖）。正常关闭和恢复过期会话使用相同的清理顺序。先撤销命令和根目录授权，再恢复受保护路径，最后移除驱动器映射和配置文件。清理失败时保留日志，供后续恢复使用。
 
-另见：[功能需求与公理设计分析](axiomatic-design.md) · [执行接口](execution-interface.md) · [原生执行与性能验收](execution-acceptance.md) · [架构决策索引](../decisions/README.md)
+另见：[设计选择如何影响功能](axiomatic-design.md) · [执行接口](execution-interface.md) · [原生执行与性能验收](execution-acceptance.md) · [架构决策索引](../decisions/README.md)
 
 ## 评测遥测
 
