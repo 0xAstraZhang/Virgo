@@ -19,9 +19,8 @@
 系统分层、内部契约与验收验证：
 
 - [架构概览](development/architecture.md) — 包依赖分层、核心工具与可选扩展的边界，以及本地持久化存储布局。
-- [设计选择如何影响功能](development/axiomatic-design.md) — 用任务与摘要共用调用额度的例子，说明如何判断一个设置会影响哪些功能。
-- [叶级功能需求](development/functional-requirements.md) — 可观察结果、可调整设计机制与验收边界。
-- [功能验收](development/functional-acceptance.md) — 需求到测试的映射、受控功能影响及证据边界。
+- [功能需求](development/functional-requirements.md) — 各项功能的预期行为、实现方式和验收条件。
+- [功能验收测试](development/functional-acceptance.md) — 对应的测试文件、用例和运行命令。
 - [执行接口](development/execution-interface.md) — 核心 `PermissionPolicy`、`SandboxExecutor`、`ProcessRequest`、原生后端编译、Broker 文件工具、`OutputStore` 与 Host MCP 契约。
 - [原生执行与性能验收](development/execution-acceptance.md) — 跨平台原生隔离验收套件、CI 门禁与真实规模性能预算。
 

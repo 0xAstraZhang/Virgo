@@ -2,7 +2,7 @@
 
 [Documentation](../README.md) · [Project home](../../../README.md) · [简体中文](../../zh-CN/development/architecture.md)
 
-Virgo organizes statically visible imports into package layers under `src/virgo/`. These boundaries support separate implementation and testing of model adapters, the agent loop, execution guardrails, and the session harness. Runtime composition, callbacks, and shared resources still require behavior-level contracts; an acyclic import graph does not establish functional independence.
+Virgo organizes statically visible imports into package layers under `src/virgo/`. These boundaries support separate implementation and testing of model adapters, the agent loop, execution guardrails, and the session harness. Session tests cover runtime wiring, callbacks, and shared resources.
 
 ## Package layers
 
@@ -26,10 +26,10 @@ Enforced via AST checks in `tests/test_architecture_matrix.py` and `tests/harnes
 
 - **Imports must be acyclic**: The runtime package graph and module graph are acyclic; the module graph also remains acyclic with `TYPE_CHECKING` edges included. Top-level and function-local runtime imports follow the package layer order, and Layer 0 additionally forbids upward `TYPE_CHECKING` imports. The `virgo.harness.contracts` Layer-3 protocols have no sibling imports.
 - **Pure policy and core leaves**: `virgo.execution_policy` never imports `virgo.sandbox`, `virgo.execution`, or `virgo.harness` (Windows sandbox capability probing lives in `virgo.execution`). `virgo.ai` and `virgo.agent` do not import `execution*`, `process`, `file_access`, `output_store`, `sandbox`, `tools`, `harness`, `extensions`, or `cli`.
-- **Selected peer import boundaries**: Peer AI provider families (`anthropic` vs OpenAI family vs `faux`), execution leaf components (`file_access`, `output_store`, `sandbox`), built-in tool families (`fs`, `shell`/`bash`, `web`, `web_fetch`), and peer extensions have no cross-family runtime imports in the extracted graph. This is not a claim of behavioral independence.
+- **Selected peer import boundaries**: Peer AI provider families (`anthropic` vs OpenAI family vs `faux`), execution leaf components (`file_access`, `output_store`, `sandbox`), built-in tool families (`fs`, `shell`/`bash`, `web`, `web_fetch`), and peer extensions have no cross-family runtime imports in the extracted graph.
 - **Explicit cross-boundary contracts**: The checked in-repository extensions use `ExtensionAPI` without direct `api.session` or private `runtime._*`/`session._*` access; trusted third-party Python extensions are not confined by this source scan. `ShellSelection` receives an optional `BackgroundLauncher` pushed from `JobManager`, which resolves default shells via an injected callback. Request-extension fallback uses `ExtensionAPI.add_request_fallback(..., matches=...)`. Runtime checks whether provider-hosted work has started before invoking any registered fallback handler; a failed request with started hosted work is not automatically replayed. Diagnostic-query declarations supply eligible names; new tool-result, pending, checkpoint, and background projections select a name from the current runtime's exposed tools. This does not rewrite historical references. `cli` uses public `AgentSession`/`Runtime` facades (`observe_events`, `attach_ui`/`detach_ui`, `cancel_signal`, `has_runnable_wakeups`, `run_concurrent_command`).
 
-[`harness/extensions.py`](../../../src/virgo/harness/extensions.py) dynamically loads extensions as part of composition. Such loading is outside the import extractor. See [How design choices affect behavior](axiomatic-design.md) for examples of how changing one setting affects other features, [leaf requirements](functional-requirements.md) for the observable outcomes, and [functional acceptance](functional-acceptance.md) for behavioral evidence and its limits.
+[`harness/extensions.py`](../../../src/virgo/harness/extensions.py) dynamically loads extensions as part of composition. Such loading is outside the import extractor. See [functional requirements](functional-requirements.md) for expected behavior and [functional acceptance](functional-acceptance.md) for behavioral evidence and its limits.
 
 ## Core tools and optional extensions
 
@@ -84,7 +84,7 @@ Main model requests append a `custom/request_header` before adapter dispatch on 
 
 On native Windows, AppContainer session lease journals live separately under `%LOCALAPPDATA%\Virgo\sandbox-sessions\` (overrideable via `VIRGO_WINDOWS_SANDBOX_STATE_DIR`). Normal shutdown and stale-session recovery use the same teardown order. They revoke command and root grants before restoring protected paths, then remove the drive mapping and profile. A cleanup failure leaves the journal available for recovery.
 
-See also: [How design choices affect behavior](axiomatic-design.md) · [Execution interface](execution-interface.md) · [Native execution & performance acceptance](execution-acceptance.md) · [Architectural decisions](../decisions/README.md)
+See also: [Execution interface](execution-interface.md) · [Native execution & performance acceptance](execution-acceptance.md) · [Architectural decisions](../decisions/README.md)
 
 ## Evaluation telemetry
 

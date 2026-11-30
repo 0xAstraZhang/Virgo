@@ -19,9 +19,8 @@ User-facing behavior, platform setup, and built-in extensions:
 System layout, internal contracts, and verification:
 
 - [Architecture overview](development/architecture.md) — Package dependency layers, Core tools and optional extensions, and durable local state stores.
-- [How design choices affect behavior](development/axiomatic-design.md) — See how a shared call budget affects tasks and summaries, and how to check similar interactions.
-- [Leaf functional requirements](development/functional-requirements.md) — Observable outcomes, adjustable design mechanisms, and acceptance boundaries.
-- [Functional acceptance](development/functional-acceptance.md) — Requirement-to-test mapping, controlled functional effects, and limits of the evidence.
+- [Functional requirements](development/functional-requirements.md) — Expected behavior, implementation, and acceptance criteria.
+- [Functional acceptance tests](development/functional-acceptance.md) — Test files, example cases, and commands.
 - [Execution interface](development/execution-interface.md) — Core `PermissionPolicy`, `SandboxExecutor`, `ProcessRequest`, native backend compilation, Broker file tools, `OutputStore`, and Host MCP contracts.
 - [Native execution & performance acceptance](development/execution-acceptance.md) — Cross-platform native isolation suites, CI gates, and realistic-scale latency budgets.
 
