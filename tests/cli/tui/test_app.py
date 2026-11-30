@@ -309,226 +309,169 @@ async def test_resource_approval_controls_one_file_write(ui, broker_session, pro
         assert bool(session.services["execution"].sandbox._session_grants) is (answer in {"y", "a"})
 
 
-async def test_permission_picker_keeps_transcript_and_draft_and_wraps_selection(ui, make_session):
-    session = make_session(faux.reply("Earlier response."), ui=ui,
-                           settings={"execution": {"mode": "no-limit"}})
-    app = VirgoApp(session, ui, initial="hello")
-    answers = []
-    worker = threading.Thread(
-        target=lambda: answers.append(ui.confirm("Long permission question\n" * 30)),
-        daemon=True,
-    )
-    try:
-        async with app.run_test(size=(80, 24)) as pilot:
-            await wait_for(pilot, lambda: has_reply(app, "Earlier response.") and not app.controller.busy)
-            draft = "Keep this draft\n第二行"
-            app.editor.load_text(draft)
-            original_mode = session.services["execution"].selected_mode_id
-            worker.start()
-            picker = app.query_one(ApprovalPicker)
-            await wait_for(pilot, lambda: picker.display)
+async def test_permission_picker_keeps_transcript_and_draft_and_wraps_selection(run_app, ui, ui_workers):
+    start, answers = ui_workers
+    async with run_app(
+        faux.reply("Earlier response."), initial="hello", settings={"execution": {"mode": "no-limit"}},
+    ) as (app, pilot):
+        session = app.session
+        await wait_for(pilot, lambda: has_reply(app, "Earlier response.") and not app.controller.busy)
+        draft = "Keep this draft\n第二行"
+        app.editor.load_text(draft)
+        original_mode = session.services["execution"].selected_mode_id
+        start("approval", ui.confirm, "Long permission question\n" * 30)
+        picker = app.query_one(ApprovalPicker)
+        await wait_for(pilot, lambda: picker.display)
+        await pilot.pause()
+        choices = picker.query_one("#approval-options", OptionList)
+        question = picker.query_one("#approval-question")
+        assert len(app.screen_stack) == 1
+        assert app.transcript.display and has_reply(app, "Earlier response.")
+        assert not app.editor.display
+        assert app.query_one("#status").display
+        assert app.editor.prompt_marker == "›"
+        assert "No-Limit · Waiting for approval" in app.query_one("#status").render_line(0).text
+        assert not app.query_one("#metrics").display and not app.query_one("#hints").display
+        assert choices.highlighted == 1 and question.max_scroll_y > 0
+        assert choices.get_option_at_index(1).prompt.plain.startswith("› 2. Deny")
+        highlight = choices.get_component_styles("option-list--option-highlighted")
+        assert highlight.color == Color.parse("#7C3AED")
+        assert highlight.text_style.bold and not highlight.text_style.reverse
+        for key, selected in (
+            ("up", 0), ("up", 2), ("up", 1),
+            ("down", 2), ("down", 0), ("down", 1),
+            ("left", 0), ("right", 1),
+        ):
+            await pilot.press(key)
+            assert choices.highlighted == selected
+            assert [option.prompt.plain[:2] for option in choices.options] == [
+                "› " if i == selected else "  " for i in range(3)
+            ]
+            assert picker.display and not answers
+        await pilot.press("pagedown")
+        await pilot.pause()
+        assert question.scroll_y > 0
+        await pilot.press("ctrl+r", "shift+tab")
+        assert isinstance(app.screen, SessionPicker)
+        assert session.services["execution"].selected_mode_id == original_mode
+        assert session.approval_policy == "ask"
+        assert not answers and app.screen.current_status == "Waiting"
+        await pilot.press("escape")
+        assert not app.has_modal and picker.display and not answers
+        assert app.focused is choices
+        for width, height in ((40, 16), (120, 40), (80, 24)):
+            await pilot.resize_terminal(width, height)
             await pilot.pause()
-            choices = picker.query_one("#approval-options", OptionList)
-            question = picker.query_one("#approval-question")
-            assert len(app.screen_stack) == 1
-            assert app.transcript.display and has_reply(app, "Earlier response.")
-            assert not app.editor.display
-            assert app.query_one("#status").display
-            assert app.editor.prompt_marker == "›"
-            assert "No-Limit · Waiting for approval" in app.query_one("#status").render_line(0).text
-            assert not app.query_one("#metrics").display and not app.query_one("#hints").display
-            assert choices.highlighted == 1 and question.max_scroll_y > 0
-            assert choices.get_option_at_index(1).prompt.plain.startswith("› 2. Deny")
-            highlight = choices.get_component_styles("option-list--option-highlighted")
-            assert highlight.color == Color.parse("#7C3AED")
-            assert highlight.text_style.bold and not highlight.text_style.reverse
-            for key, selected in (
-                ("up", 0), ("up", 2), ("up", 1),
-                ("down", 2), ("down", 0), ("down", 1),
-                ("left", 0), ("right", 1),
-            ):
-                await pilot.press(key)
-                assert choices.highlighted == selected
-                assert [option.prompt.plain[:2] for option in choices.options] == [
-                    "› " if i == selected else "  " for i in range(3)
-                ]
-                assert picker.display and not answers
-            await pilot.press("pagedown")
-            await pilot.pause()
-            assert question.scroll_y > 0
-            await pilot.press("ctrl+r", "shift+tab")
-            assert isinstance(app.screen, SessionPicker)
-            assert session.services["execution"].selected_mode_id == original_mode
-            assert session.approval_policy == "ask"
-            assert not answers and app.screen.current_status == "Waiting"
-            await pilot.press("escape")
-            assert not app.has_modal and picker.display and not answers
-            assert app.focused is choices
-            for width, height in ((40, 16), (120, 40), (80, 24)):
-                await pilot.resize_terminal(width, height)
-                await pilot.pause()
-                assert app.transcript.region.height > 0
-                assert picker.region.bottom <= height
-                assert choices.region.bottom <= height
-                assert choices.region.width <= width
-                assert app.editor.text == draft
-            choices.focus()
-            await pilot.press("escape")
-            await wait_for(pilot, lambda: answers == ["n"] and not picker.display)
-            assert app.editor.display and app.focused is app.editor
+            assert app.transcript.region.height > 0
+            assert picker.region.bottom <= height
+            assert choices.region.bottom <= height
+            assert choices.region.width <= width
             assert app.editor.text == draft
-    finally:
-        ui.close()
-        if worker.ident is not None:
-            worker.join(timeout=1)
+        choices.focus()
+        await pilot.press("escape")
+        await wait_for(pilot, lambda: answers == {"approval": "n"} and not picker.display)
+        assert app.editor.display and app.focused is app.editor
+        assert app.editor.text == draft
 
 
-async def test_single_operation_approval_keeps_permissions_visible_without_session_choice(ui, make_session):
-    session = make_session(ui=ui, settings={"execution": {"mode": "no-limit"}})
-    app = VirgoApp(session, ui)
-    answers = []
-    worker = threading.Thread(target=lambda: answers.append(ui.confirm_once("Allow this exact write?")))
-    try:
-        async with app.run_test(size=(36, 14)) as pilot:
-            await pilot.pause()
-            worker.start()
-            picker = app.query_one(ApprovalPicker)
-            await wait_for(pilot, lambda: picker.display)
-            choices = picker.query_one("#approval-options", OptionList)
-            assert choices.option_count == 2
-            assert choices.highlighted == 1
-            status = app.query_one("#status", Static)
-            assert status.display and status.region.bottom <= app.size.height
-            assert app.editor.prompt_marker == "›"
-            assert "No-Limit · Waiting for approval" in status.render_line(0).text
-            await pilot.press("a", "3")
-            assert not answers and picker.display
-            await pilot.press("y")
-            await wait_for(pilot, lambda: answers == ["y"])
-            assert session.services["execution"].selected_mode_id == "no-limit"
-    finally:
-        ui.close()
-        if worker.ident is not None:
-            worker.join(1)
+async def test_single_operation_approval_keeps_permissions_visible_without_session_choice(run_app, ui, ui_workers):
+    start, answers = ui_workers
+    async with run_app(size=(36, 14), settings={"execution": {"mode": "no-limit"}}) as (app, pilot):
+        await pilot.pause()
+        start("approval", ui.confirm_once, "Allow this exact write?")
+        picker = app.query_one(ApprovalPicker)
+        await wait_for(pilot, lambda: picker.display)
+        choices = picker.query_one("#approval-options", OptionList)
+        assert choices.option_count == 2
+        assert choices.highlighted == 1
+        status = app.query_one("#status", Static)
+        assert status.display and status.region.bottom <= app.size.height
+        assert app.editor.prompt_marker == "›"
+        assert "No-Limit · Waiting for approval" in status.render_line(0).text
+        await pilot.press("a", "3")
+        assert not answers and picker.display
+        await pilot.press("y")
+        await wait_for(pilot, lambda: answers == {"approval": "y"})
+        assert app.session.services["execution"].selected_mode_id == "no-limit"
 
 
-async def test_cancelled_inline_approval_advances_queue_and_ignores_stale_answer(ui, make_session):
-    app = VirgoApp(make_session(ui=ui), ui)
-    answers = {}
-    workers = [
-        threading.Thread(
-            target=lambda name=name: answers.update({name: ui.confirm(f"Allow {name}?", name)}),
-            daemon=True,
-        )
-        for name in ("main", "helper")
-    ]
-    try:
-        async with app.run_test(size=(80, 24)) as pilot:
-            picker = app.query_one(ApprovalPicker)
-            workers[0].start()
-            await wait_for(pilot, lambda: picker.display)
-            first = picker.confirmation
-            workers[1].start()
-            await wait_for(pilot, lambda: len(app.state.confirmations) == 1)
-            assert ui.resolve_confirmation(first.id, None)
-            await wait_for(pilot, lambda: picker.confirmation is not None and picker.confirmation.agent == "helper")
-            second = picker.confirmation
-            assert len(app.screen_stack) == 1
-            picker.post_message(ApprovalPicker.Answered(first, "y"))
-            await pilot.pause()
-            assert app.active_confirmation == second.id and ui.is_confirmation_pending(second.id)
-            assert answers == {"main": None}
-            await pilot.press("y")
-            await wait_for(pilot, lambda: answers == {"main": None, "helper": "y"})
-            assert not picker.display and app.active_confirmation is None
-            assert app.focused is app.editor
-    finally:
-        ui.close()
-        for worker in workers:
-            if worker.ident is not None:
-                worker.join(timeout=1)
+async def test_cancelled_inline_approval_advances_queue_and_ignores_stale_answer(run_app, ui, ui_workers):
+    start, answers = ui_workers
+    async with run_app() as (app, pilot):
+        picker = app.query_one(ApprovalPicker)
+        start("main", ui.confirm, "Allow main?", "main")
+        await wait_for(pilot, lambda: picker.display)
+        first = picker.confirmation
+        start("helper", ui.confirm, "Allow helper?", "helper")
+        await wait_for(pilot, lambda: len(app.state.confirmations) == 1)
+        assert ui.resolve_confirmation(first.id, None)
+        await wait_for(pilot, lambda: picker.confirmation is not None and picker.confirmation.agent == "helper")
+        second = picker.confirmation
+        assert len(app.screen_stack) == 1
+        picker.post_message(ApprovalPicker.Answered(first, "y"))
+        await pilot.pause()
+        assert app.active_confirmation == second.id and ui.is_confirmation_pending(second.id)
+        assert answers == {"main": None}
+        await pilot.press("y")
+        await wait_for(pilot, lambda: answers == {"main": None, "helper": "y"})
+        assert not picker.display and app.active_confirmation is None
+        assert app.focused is app.editor
 
 
 @pytest.mark.parametrize("approval_first", [False, True])
-async def test_inline_approval_and_input_prompts_are_serialized(ui, make_session, approval_first):
-    app = VirgoApp(make_session(ui=ui), ui)
-    answers = {}
-    workers = {
-        "approval": threading.Thread(
-            target=lambda: answers.update(approval=ui.confirm("Allow helper?", "helper")), daemon=True,
-        ),
-        "input": threading.Thread(
-            target=lambda: answers.update(input=ui.select("Pick one", ["first", "second"])), daemon=True,
-        ),
+async def test_inline_approval_and_input_prompts_are_serialized(run_app, ui, ui_workers, approval_first):
+    start, answers = ui_workers
+    requests = {
+        "approval": (ui.confirm, "Allow helper?", "helper"),
+        "input": (ui.select, "Pick one", ["first", "second"]),
     }
-    try:
-        async with app.run_test(size=(80, 24)) as pilot:
-            picker = app.query_one(ApprovalPicker)
-            first, second = ("approval", "input") if approval_first else ("input", "approval")
-            original_mode = app.session.services["execution"].selected_mode_id
-            workers[first].start()
-            await wait_for(pilot, lambda: app.active_confirmation is not None or app.active_input is not None)
-            await pilot.press("shift+tab", "tab")
-            assert app.session.services["execution"].selected_mode_id == original_mode
-            workers[second].start()
-            await wait_for(pilot, lambda: bool(app.state.input_requests if approval_first else app.state.confirmations))
-            assert not app.has_modal
-            assert picker.display is approval_first
-            assert app.query_one("#completions").display is not approval_first
-            assert (app.active_input is None) is approval_first
-            assert (app.active_confirmation is not None) is approval_first
-            await pilot.press("n" if approval_first else "enter")
-            await wait_for(
-                pilot,
-                lambda: first in answers and (
-                    app.active_input is not None if approval_first else app.active_confirmation is not None
-                ),
-            )
-            assert not app.has_modal
-            await pilot.press("enter" if approval_first else "n")
-            await wait_for(pilot, lambda: answers == {"approval": "n", "input": "first"})
-            assert app.active_input is None and app.active_confirmation is None
-            assert app.session.services["execution"].selected_mode_id == original_mode
-            assert not picker.display and app.focused is app.editor
-    finally:
-        ui.close()
-        for worker in workers.values():
-            if worker.ident is not None:
-                worker.join(timeout=1)
-
-
-async def test_exit_releases_displayed_and_queued_approvals(ui, make_session):
-    session = make_session(ui=ui)
-    app = VirgoApp(session, ui)
-    answers = {}
-    workers = [
-        threading.Thread(
-            target=lambda name=name: answers.update({name: ui.confirm(f"Allow {name}?", name)}),
-            daemon=True,
+    async with run_app() as (app, pilot):
+        picker = app.query_one(ApprovalPicker)
+        first, second = ("approval", "input") if approval_first else ("input", "approval")
+        original_mode = app.session.services["execution"].selected_mode_id
+        start(first, *requests[first])
+        await wait_for(pilot, lambda: app.active_confirmation is not None or app.active_input is not None)
+        await pilot.press("shift+tab", "tab")
+        assert app.session.services["execution"].selected_mode_id == original_mode
+        start(second, *requests[second])
+        await wait_for(pilot, lambda: bool(app.state.input_requests if approval_first else app.state.confirmations))
+        assert not app.has_modal
+        assert picker.display is approval_first
+        assert app.query_one("#completions").display is not approval_first
+        assert (app.active_input is None) is approval_first
+        assert (app.active_confirmation is not None) is approval_first
+        await pilot.press("n" if approval_first else "enter")
+        await wait_for(
+            pilot,
+            lambda: first in answers and (
+                app.active_input is not None if approval_first else app.active_confirmation is not None
+            ),
         )
-        for name in ("main", "helper-one", "helper-two")
-    ]
-    try:
-        async with app.run_test(size=(80, 24)) as pilot:
-            app.editor.load_text("Preserve this hidden draft")
-            for worker in workers:
-                worker.start()
-            await wait_for(
-                pilot, lambda: len(ui._waiting) == 3 and app.query_one(ApprovalPicker).display
-            )
-            assert len(app.screen_stack) == 1
-            await pilot.press("ctrl+d")
-            await wait_for(pilot, lambda: app.controller.closed)
-            await wait_for(pilot, lambda: len(answers) == 3)
-            assert all(answer is None for answer in answers.values())
-            assert not ui._waiting
-            assert app.return_value == 0
-            assert app.editor.text == "Preserve this hidden draft"
-    finally:
-        ui.close()
-        for worker in workers:
-            if worker.ident is not None:
-                worker.join(timeout=1)
+        assert not app.has_modal
+        await pilot.press("enter" if approval_first else "n")
+        await wait_for(pilot, lambda: answers == {"approval": "n", "input": "first"})
+        assert app.active_input is None and app.active_confirmation is None
+        assert app.session.services["execution"].selected_mode_id == original_mode
+        assert not picker.display and app.focused is app.editor
+
+
+async def test_exit_releases_displayed_and_queued_approvals(run_app, ui, ui_workers):
+    start, answers = ui_workers
+    async with run_app() as (app, pilot):
+        app.editor.load_text("Preserve this hidden draft")
+        for name in ("main", "helper-one", "helper-two"):
+            start(name, ui.confirm, f"Allow {name}?", name)
+        await wait_for(
+            pilot, lambda: len(ui._waiting) == 3 and app.query_one(ApprovalPicker).display
+        )
+        assert len(app.screen_stack) == 1
+        await pilot.press("ctrl+d")
+        await wait_for(pilot, lambda: app.controller.closed)
+        await wait_for(pilot, lambda: len(answers) == 3)
+        assert all(answer is None for answer in answers.values())
+        assert not ui._waiting
+        assert app.return_value == 0
+        assert app.editor.text == "Preserve this hidden draft"
 
 
 async def test_slow_shutdown_keeps_ui_responsive(ui, make_session):

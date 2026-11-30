@@ -21,6 +21,14 @@ async def wait_for(pilot, predicate, *, timeout: float = 4) -> None:
         await pilot.pause(0.01)
 
 
+def post_mouse(app, event_type, x, y, *, widget=None, delta_x=0, delta_y=0):
+    """Queue a primary-button event at a screen coordinate without waiting for a refresh."""
+    app.post_message(event_type(
+        widget, x=x, y=y, screen_x=x, screen_y=y,
+        delta_x=delta_x, delta_y=delta_y, button=1, shift=False, meta=False, ctrl=False,
+    ))
+
+
 def pump(controller, predicate=lambda c: not c.busy) -> list:
     """Poll a RunController (as the app's timer would) until ``predicate``; return the updates."""
     updates = []

@@ -10,6 +10,8 @@ from textual.widgets import Static
 from virgo.cli.tui.folding import Foldable, FoldHeader
 from virgo.cli.tui.selection import SelectionCopyMixin
 
+from tests.support.tui import post_mouse
+
 
 class ExampleFold(Foldable):
     DEFAULT_CSS = """
@@ -109,30 +111,13 @@ async def test_real_drag_click_copies_selection_without_folding():
         fold = app.fold
         x, y = fold.body.region.offset
 
-        def send(event_type, column):
-            app.post_message(
-                event_type(
-                    widget=fold.body,
-                    x=x + column,
-                    y=y,
-                    delta_x=column,
-                    delta_y=0,
-                    button=1,
-                    shift=False,
-                    meta=False,
-                    ctrl=False,
-                    screen_x=x + column,
-                    screen_y=y,
-                )
-            )
-
         # App generates Click after this MouseUp because both ends target
         # the same widget; Pilot's mouse_down/up alone do not exercise it.
-        send(MouseDown, 0)
+        post_mouse(app, MouseDown, x, y, widget=fold.body)
         await pilot.pause()
-        send(MouseMove, 15)
+        post_mouse(app, MouseMove, x + 15, y, widget=fold.body, delta_x=15)
         await pilot.pause()
-        send(MouseUp, 15)
+        post_mouse(app, MouseUp, x + 15, y, widget=fold.body, delta_x=15)
         await pilot.pause(0.05)
         assert app.copied and "Selectable" in app.copied[-1]
         assert fold.expanded and fold.toggles == 0

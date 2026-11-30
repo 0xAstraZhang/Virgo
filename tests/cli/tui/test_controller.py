@@ -27,14 +27,9 @@ def test_bridge_snapshots_partial_message_before_provider_mutates_it(ui):
     assert event.stream_event.partial.text() == "first"
 
 
-def test_concurrent_approvals_can_be_answered_independently_and_only_once(ui):
-    answers = {}
-    workers = [
-        threading.Thread(target=lambda name=name: answers.update({name: ui.confirm(f"Allow {name}?", name)}))
-        for name in ("main", "helper")
-    ]
-    for worker in workers:
-        worker.start()
+def test_concurrent_approvals_can_be_answered_independently_and_only_once(ui, ui_workers):
+    start, answers = ui_workers
+    workers = [start(name, ui.confirm, f"Allow {name}?", name) for name in ("main", "helper")]
     requests = []
 
     def both_arrived():
@@ -78,28 +73,26 @@ def test_stream_frames_coalesce_without_crossing_retry_or_agent_boundaries(ui):
     ]
 
 
-def test_shared_cancel_signal_releases_subagent_approval(ui):
+def test_shared_cancel_signal_releases_subagent_approval(ui, ui_workers):
     signal = threading.Event()
     ui.bind_signal("explore#1", signal)
-    answers = []
-    worker = threading.Thread(target=lambda: answers.append(ui.confirm("Allow?", "explore#1")))
-    worker.start()
+    start, answers = ui_workers
+    worker = start("explore#1", ui.confirm, "Allow?", "explore#1")
     wait_until(lambda: bool(ui._waiting))
     signal.set()
     worker.join(1)
-    assert answers == [None]
+    assert answers == {"explore#1": None}
     assert ui.confirm("Allow another?", "explore#1") is None
     assert any(update.kind == "confirmation_cancelled" for update in ui.drain())
 
 
-def test_close_releases_waiters_and_refuses_new_requests(ui):
-    answers = []
-    worker = threading.Thread(target=lambda: answers.append(ui.confirm("Allow?")))
-    worker.start()
+def test_close_releases_waiters_and_refuses_new_requests(ui, ui_workers):
+    start, answers = ui_workers
+    worker = start("main", ui.confirm, "Allow?")
     wait_until(lambda: bool(ui._waiting))
     ui.close()
     worker.join(1)
-    assert answers == [None]
+    assert answers == {"main": None}
     assert ui.confirm("New request") is None
 
 

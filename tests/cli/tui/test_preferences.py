@@ -21,6 +21,14 @@ from tests.support.terminal import PtyClient, plain
 from tests.support.tui import wait_for
 
 
+async def open_preference(pilot, command):
+    app = pilot.app
+    app.controller.submit(command)
+    panel = app.query_one(PreferencePicker)
+    await wait_for(pilot, lambda: panel.display and app.active_input is not None)
+    return panel
+
+
 async def test_picker_escape_does_not_cancel_background_startup_refresh(ui, make_session, monkeypatch):
     monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
     entered = threading.Event()
@@ -59,9 +67,7 @@ async def test_picker_escape_does_not_cancel_background_startup_refresh(ui, make
 async def test_effort_panel_previews_cancels_then_saves_default(run_app):
     async with run_app() as (app, pilot):
         session = app.session
-        app.controller.submit("/effort")
-        panel = app.query_one(PreferencePicker)
-        await wait_for(pilot, lambda: panel.display and app.active_input is not None)
+        panel = await open_preference(pilot, "/effort")
         assert not app.editor.display
         assert len(app.screen_stack) == 1
         assert panel.request.kind == "effort"
@@ -73,8 +79,7 @@ async def test_effort_panel_previews_cancels_then_saves_default(run_app):
         await wait_for(pilot, lambda: not app.controller.busy)
         assert session.effort is None
         assert not (session.paths.user / "settings.json").exists()
-        app.controller.submit("/effort")
-        await wait_for(pilot, lambda: panel.display)
+        assert await open_preference(pilot, "/effort") is panel
         await pilot.press("left", "left", "enter")
         await wait_for(pilot, lambda: not app.controller.busy)
         assert session.effort == "low"
@@ -92,9 +97,7 @@ async def test_model_panel_switches_custom_model_and_effort_for_session_only(ui,
     )
     app = VirgoApp(session, ui)
     async with app.run_test(size=(80, 24)) as pilot:
-        app.controller.submit("/model")
-        panel = app.query_one(PreferencePicker)
-        await wait_for(pilot, lambda: panel.display)
+        panel = await open_preference(pilot, "/model")
         models = panel.query_one("#preference-models", OptionList)
         assert panel.providers[models.highlighted] == "Faux"
         custom = panel.providers.index("local")
@@ -130,9 +133,7 @@ async def test_provider_group_combines_api_and_account_models_and_back_keeps_sel
     assert await asyncio.to_thread(session.models.refresh_done.wait, 3)
     app = VirgoApp(session, ui)
     async with app.run_test(size=(80, 24)) as pilot:
-        app.controller.submit("/model")
-        panel = app.query_one(PreferencePicker)
-        await wait_for(pilot, lambda: panel.display)
+        panel = await open_preference(pilot, "/model")
         assert panel.providers.count("OpenAI") == 1
         options = panel.query_one("#preference-models", OptionList)
         options.highlighted = panel.providers.index("OpenAI")
@@ -151,9 +152,7 @@ async def test_provider_group_combines_api_and_account_models_and_back_keeps_sel
 async def test_model_panel_saves_default_and_cancel_keeps_it(run_app):
     async with run_app(settings={"providers": {"faux": {"models": {"test": {}, "other": {}}}}}) as (app, pilot):
         session = app.session
-        app.controller.submit("/model")
-        panel = app.query_one(PreferencePicker)
-        await wait_for(pilot, lambda: panel.display)
+        panel = await open_preference(pilot, "/model")
         assert panel.provider is None
         models = panel.query_one("#preference-models", OptionList)
         await wait_for(pilot, lambda: models.size.height == 1)
@@ -174,8 +173,7 @@ async def test_model_panel_saves_default_and_cancel_keeps_it(run_app):
         await wait_for(pilot, lambda: not app.controller.busy)
         saved = json.loads((session.paths.user / "settings.json").read_text())
         assert saved["model"] == selected and saved["effort"] == "xhigh"
-        app.controller.submit("/model")
-        await wait_for(pilot, lambda: panel.display)
+        assert await open_preference(pilot, "/model") is panel
         await pilot.press("enter", "down", "left", "backspace")
         assert panel.provider is None
         assert panel.border_title == "Select provider"
@@ -236,9 +234,7 @@ async def test_picker_keeps_status_visible_with_scrolled_history_and_queued_comm
         await pilot.pause()
         app.transcript.action_scroll_home()
         await wait_for(pilot, lambda: app.query_one("#jump").display)
-        app.controller.submit("/model")
-        panel = app.query_one(PreferencePicker)
-        await wait_for(pilot, lambda: panel.display)
+        panel = await open_preference(pilot, "/model")
         await pilot.press("enter", "down")
         models = panel.query_one("#preference-models", OptionList)
         selected = models.highlighted
@@ -268,9 +264,7 @@ async def test_picker_keeps_status_visible_with_scrolled_history_and_queued_comm
 async def test_repeated_confirmation_and_stale_answer_cannot_commit_next_picker(run_app):
     async with run_app() as (app, pilot):
         session = app.session
-        panel = app.query_one(PreferencePicker)
-        app.controller.submit("/effort")
-        await wait_for(pilot, lambda: panel.display)
+        panel = await open_preference(pilot, "/effort")
         request = panel.request
         panel.action_effort(1)
         panel.action_choose(False)
@@ -278,8 +272,7 @@ async def test_repeated_confirmation_and_stale_answer_cannot_commit_next_picker(
         await wait_for(pilot, lambda: not app.controller.busy)
         assert session.effort == "xhigh"
         assert not (session.paths.user / "settings.json").exists()
-        app.controller.submit("/effort")
-        await wait_for(pilot, lambda: panel.display)
+        assert await open_preference(pilot, "/effort") is panel
         assert panel.request is not request
         panel.post_message(
             PreferencePicker.Answered(request, PreferenceChoice(request.model, "max", True))
@@ -298,17 +291,14 @@ def test_pty_fast_arrow_and_confirm_selects_new_model_and_effort(project, tmp_pa
     (home / "settings.json").write_text(json.dumps({"providers": {"faux": {"models": {"demo": {}, "other": {}}}}}))
     with PtyClient(project, home) as terminal:
         terminal.wait_for(lambda data: "demo" in plain(data))
-        terminal.send(b"/model\r")
-        terminal.wait_for(lambda data: "Select provider" in plain(data))
+        terminal.send_and_expect(b"/model\r", "Select provider")
         # Enter the provider, navigate and confirm in one terminal read.
         terminal.send(b"\r\x1b[B\x1b[C\r")
         terminal.wait_for(lambda _: json.loads((home / "settings.json").read_text()).get("model") == "faux/other")
         saved = json.loads((home / "settings.json").read_text())
         assert saved["model"] == "faux/other"
         assert saved["effort"] == "xhigh"
-        terminal.send(b"\x04")
-        assert terminal.finish() == 0
-        terminal.assert_restored()
+        terminal.exit_cleanly()
 
 
 @pytest.mark.parametrize("kind", ["effort", "model"])
@@ -322,9 +312,7 @@ async def test_deepseek_picker_uses_high_and_only_catalog_levels(ui, make_sessio
     session.set_model("deepseek/deepseek-flash")
     app = VirgoApp(session, ui)
     async with app.run_test(size=(40, 16)) as pilot:
-        app.controller.submit(f"/{kind}")
-        panel = app.query_one(PreferencePicker)
-        await wait_for(pilot, lambda: panel.display and app.active_input is not None)
+        panel = await open_preference(pilot, f"/{kind}")
         if kind == "model":
             await pilot.press("enter")
         else:
@@ -358,9 +346,7 @@ async def test_confirming_model_preserves_automatic_effort_until_adjusted(ui, ma
     assert session.effort == "high"
     app = VirgoApp(session, ui)
     async with app.run_test(size=(80, 24)) as pilot:
-        app.controller.submit("/model")
-        panel = app.query_one(PreferencePicker)
-        await wait_for(pilot, lambda: panel.display)
+        panel = await open_preference(pilot, "/model")
         await pilot.press("enter")
         assert panel.effort == "low"
         if adjust:

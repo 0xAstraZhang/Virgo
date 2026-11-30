@@ -1,6 +1,7 @@
 """Real-session fixtures for Textual's asyncio test driver."""
 
 from contextlib import asynccontextmanager
+from threading import Thread
 
 import pytest
 
@@ -48,3 +49,24 @@ def start_controller(make_session, ui):
         return session, controller
 
     return start
+
+
+@pytest.fixture
+def ui_workers(ui):
+    """Run blocking UI requests on real workers and release them after the test."""
+    answers, threads = {}, []
+
+    def start(name, request, *args):
+        def run():
+            answers[name] = request(*args)
+
+        worker = Thread(target=run, daemon=True)
+        threads.append(worker)
+        worker.start()
+        return worker
+
+    yield start, answers
+    ui.close()
+    for worker in threads:
+        worker.join(timeout=1)
+        assert not worker.is_alive()

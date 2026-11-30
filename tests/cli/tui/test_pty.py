@@ -32,8 +32,7 @@ def test_fullscreen_pty_history_round_trip_past_slash_command(project, tmp_path,
     with PtyClient(project, home) as terminal:
         terminal.wait_for(lambda data: ENTER_SCREEN in data and b"No-Limit" in data)
         if draft:
-            terminal.send(draft.encode())
-            terminal.wait_for(lambda data: draft in plain(data))
+            terminal.send_and_expect(draft.encode(), draft)
         # Both directions must cross a slash command without its menu stealing arrows.
         for key, expected in [
             (b"\x1b[A", "newer input"),
@@ -42,20 +41,12 @@ def test_fullscreen_pty_history_round_trip_past_slash_command(project, tmp_path,
             (b"\x1b[B", "/login"),
             (b"\x1b[B", "newer input"),
         ]:
-            start = len(terminal.output)
-            terminal.send(key)
-            terminal.wait_for(lambda data, expected=expected: expected in plain(data), start=start)
+            terminal.send_and_expect(key, expected)
         terminal.send(b"\x1b[B")
         terminal.pump(0.2)
         # Submitting a suffix proves we restored exactly the draft (including blank).
-        start = len(terminal.output)
-        terminal.send(b"history-sentinel\r")
-        terminal.wait_for(
-            lambda data: f"(faux) You said: {draft}history-sentinel" in plain(data), start=start
-        )
-        terminal.send(b"\x04")
-        assert terminal.finish() == 0
-        terminal.assert_restored()
+        terminal.send_and_expect(b"history-sentinel\r", f"(faux) You said: {draft}history-sentinel")
+        terminal.exit_cleanly()
 
 
 def test_fullscreen_pty_paste_resize_and_clean_exit(project, tmp_path):
@@ -68,23 +59,17 @@ def test_fullscreen_pty_paste_resize_and_clean_exit(project, tmp_path):
         assert re.search(rb"\x1b\[24;\d+H", terminal.output)
 
         for mode in ("Read-Only", "Workspace-Edit", "No-Limit"):
-            before_switch = len(terminal.output)
-            terminal.send(b"\x1b[Z")
-            painted = terminal.wait_for(lambda data, mode=mode: mode in plain(data), start=before_switch)
+            painted = terminal.send_and_expect(b"\x1b[Z", mode)
             assert "Permission modes" not in plain(painted)
 
         # A single bracketed paste contains a newline but must remain in the editor.
-        before_paste = len(terminal.output)
-        terminal.send(b"\x1b[200~" + "你好，Virgo\nsecond line".encode() + b"\x1b[201~")
-        terminal.wait_for(
-            lambda data: "你好，Virgo" in plain(data) and "second line" in plain(data), start=before_paste
+        terminal.send_and_expect(
+            b"\x1b[200~" + "你好，Virgo\nsecond line".encode() + b"\x1b[201~", "你好，Virgo", "second line"
         )
         terminal.pump(0.2)
         assert "(faux)" not in plain(bytes(terminal.output))
 
-        before_submit = len(terminal.output)
-        terminal.send(b"\r")
-        response = terminal.wait_for(lambda data: "(faux) You said:" in plain(data), start=before_submit)
+        response = terminal.send_and_expect(b"\r", "(faux) You said:")
         assert "你好，Virgo" in plain(response)
         assert "second line" in plain(response)
 
@@ -97,9 +82,7 @@ def test_fullscreen_pty_paste_resize_and_clean_exit(project, tmp_path):
             120,
         )
 
-        terminal.send(b"\x04")  # Ctrl+D with the now-empty editor.
-        assert terminal.finish() == 0
-        terminal.assert_restored()
+        terminal.exit_cleanly()
         assert not list((tmp_path / "pty-home").glob("sessions/**/*.jsonl"))
 
 
@@ -147,9 +130,7 @@ raise SystemExit(main(['--ui', 'fullscreen', '--no-extensions', '--no-session', 
         assert len(set(text) & set("✢✳✶✻✽")) >= 2
         assert "Finished waiting." in text
         assert re.search(r"Worked for \d+s · done \d\d:\d\d", text)
-        terminal.send(b"\x04")
-        assert terminal.finish() == 0
-        terminal.assert_restored()
+        terminal.exit_cleanly()
 
 
 def test_fullscreen_pty_session_browser_and_empty_session_cleanup(project, tmp_path, monkeypatch):
@@ -159,12 +140,7 @@ def test_fullscreen_pty_session_browser_and_empty_session_cleanup(project, tmp_p
             "--permission", "no-limit", "--model", "faux/demo"]
     with PtyClient(project, home, argv) as terminal:
         terminal.wait_for(lambda data: ENTER_SCREEN in data and b"No-Limit" in data)
-        before_browser = len(terminal.output)
-        terminal.send(b"/sessions\r")
-        browser = terminal.wait_for(
-            lambda data: "G Ungroup" in plain(data) and "Untitled session" in plain(data),
-            start=before_browser,
-        )
+        browser = terminal.send_and_expect(b"/sessions\r", "G Ungroup", "Untitled session")
         text = plain(browser)
         assert "Sessions" not in text and "Group:" not in text and "All 1" not in text
         # The initial input submission can repaint the editor border before the modal.
@@ -172,32 +148,21 @@ def test_fullscreen_pty_session_browser_and_empty_session_cleanup(project, tmp_p
         assert "Esc Back" in text and "↑/↓ Select" in text and "Enter Open" in text
         assert "N New session" in text and "Ctrl+X Move to trash" in text
         assert b"38;2;37;99;235" in browser  # Workspace path is blue (#2563EB).
-        before_group = len(terminal.output)
-        terminal.send(b"g")
-        terminal.wait_for(lambda data: "G Group by workspace" in plain(data), start=before_group)
+        terminal.send_and_expect(b"g", "G Group by workspace")
 
-        before_new = len(terminal.output)
-        terminal.send(b"n")
-        terminal.wait_for(lambda data: "No-Limit" in plain(data), start=before_new)
-        before_model = len(terminal.output)
-        terminal.send(b"/model faux/demo\r")
-        terminal.wait_for(lambda data: "model: faux/demo" in plain(data), start=before_model)
+        terminal.send_and_expect(b"n", "No-Limit")
+        terminal.send_and_expect(b"/model faux/demo\r", "model: faux/demo")
         terminal.wait_for(lambda _: bool(list(home.glob("sessions/**/*.jsonl"))))
         paths = list(home.glob("sessions/**/*.jsonl"))
         assert any('"type": "model_change"' in path.read_text() for path in paths)
 
-        terminal.send(b"/exit\r")
-        assert terminal.finish() == 0
-        terminal.assert_restored()
+        terminal.exit_cleanly(b"/exit\r")
         assert not list(home.glob("sessions/**/*.jsonl"))
 
     with PtyClient(project, home, argv) as terminal:
         terminal.wait_for(lambda data: ENTER_SCREEN in data and b"No-Limit" in data)
-        terminal.send(b"/sessions\r")
-        terminal.wait_for(lambda data: "G Group by workspace" in plain(data))
-        terminal.send(b"\x04")
-        assert terminal.finish() == 0
-        terminal.assert_restored()
+        terminal.send_and_expect(b"/sessions\r", "G Group by workspace")
+        terminal.exit_cleanly()
 
 
 def test_fullscreen_pty_new_session_while_first_reply_is_running(project, tmp_path):
@@ -222,29 +187,18 @@ raise SystemExit(main(['--ui', 'fullscreen', '--no-extensions', '--permission', 
 """
     with PtyClient(project, home, [sys.executable, "-c", script]) as terminal:
         terminal.wait_for(lambda data: ENTER_SCREEN in data and "Thinking" in plain(data))
-        before_browser = len(terminal.output)
-        terminal.send(b"\x12")
-        terminal.wait_for(lambda data: "Session" in plain(data) and "Updated" in plain(data) and "Running" in plain(data), start=before_browser)
-        before_new = len(terminal.output)
-        terminal.send(b"n")
+        terminal.send_and_expect(b"\x12", "Session", "Updated", "Running")
+        before_new = terminal.send(b"n")
         # Dismissing the picker repaints the old status before asynchronous
         # construction finishes. Observe completion without changing its timing.
         terminal.wait_for(
             lambda data: (project / "conversation-ready").exists() and "No-Limit" in plain(data),
             start=before_new,
         )
-        before_reply = len(terminal.output)
-        terminal.send(b"new-terminal-question\r")
-        terminal.wait_for(lambda data: "new-terminal-answer" in plain(data), start=before_reply)
+        terminal.send_and_expect(b"new-terminal-question\r", "new-terminal-answer")
         assert "old-terminal-answer" not in plain(bytes(terminal.output))
-        before_browser = len(terminal.output)
-        terminal.send(b"\x12")
-        terminal.wait_for(
-            lambda data: "old-terminal-question" in plain(data) and "Running" in plain(data), start=before_browser,
-        )
-        terminal.send(b"\x04")
-        assert terminal.finish() == 0
-        terminal.assert_restored()
+        terminal.send_and_expect(b"\x12", "old-terminal-question", "Running")
+        terminal.exit_cleanly()
         files = list(home.glob("sessions/**/*.jsonl"))
         assert len(files) == 2
         texts = [path.read_text(encoding="utf-8") for path in files]

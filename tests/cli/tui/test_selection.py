@@ -26,7 +26,7 @@ from virgo.cli.tui.sessions import SessionPicker
 from virgo.cli.tui.transcript import AssistantView, ToolView, Transcript
 
 from tests.support.terminal import PtyClient, plain
-from tests.support.tui import wait_for
+from tests.support.tui import post_mouse, wait_for
 
 
 class CopyApp(SelectionCopyMixin, App):
@@ -355,20 +355,25 @@ async def test_successful_copy_shows_brief_copied_notice_but_failure_does_not(mo
         assert not app.query(Toast)
 
 
-def _mouse_event(event_type, x: int, y: int, *, button: int = 1, delta_x: int = 0, delta_y: int = 0):
-    return event_type(
-        None,
-        x=x,
-        y=y,
-        delta_x=delta_x,
-        delta_y=delta_y,
-        button=button,
-        shift=False,
-        meta=False,
-        ctrl=False,
-        screen_x=x,
-        screen_y=y,
-    )
+async def click_at(pilot, x, y):
+    # Queue the release before Textual can reflow a detached click target.
+    post_mouse(pilot.app, MouseDown, x, y)
+    post_mouse(pilot.app, MouseUp, x, y)
+    await pilot.pause()
+
+
+async def finish_drag(pilot, x, y, *, delta_x, delta_y=0):
+    post_mouse(pilot.app, MouseMove, x, y, delta_x=delta_x, delta_y=delta_y)
+    post_mouse(pilot.app, MouseUp, x, y)
+    await pilot.pause()
+
+
+async def render_heading(pilot, transcript):
+    message = AssistantMessage([TextContent("# Gold Standard\n\nBody")])
+    await transcript.consume(AgentEvent("message_end", message=message))
+    await pilot.pause()
+    body = transcript.query_one(AssistantView).body
+    return body, body.query_one("MarkdownH1")
 
 
 def _heading_span(heading) -> tuple[int, int]:
@@ -382,12 +387,7 @@ async def test_mouse_down_on_detached_markdown_heading_does_not_crash(monkeypatc
     app = CopyApp(tmp_path)
     async with app.run_test(size=(120, 30)) as pilot:
         transcript = app.query_one(Transcript)
-        await transcript.consume(
-            AgentEvent("message_end", message=AssistantMessage([TextContent("# Gold Standard\n\nBody")]))
-        )
-        await pilot.pause()
-        card = transcript.query_one(AssistantView)
-        old_h1 = card.body.query_one("MarkdownH1")
+        body, old_h1 = await render_heading(pilot, transcript)
         reg = old_h1.region
         hit_x, hit_y = reg.x + reg.width // 2, reg.y
 
@@ -402,16 +402,14 @@ async def test_mouse_down_on_detached_markdown_heading_does_not_crash(monkeypatc
                 Offset(0, 0),
             )
             old_h1.refresh()
-            app.post_message(_mouse_event(MouseDown, hit_x, hit_y))
-            app.post_message(_mouse_event(MouseUp, hit_x, hit_y))
-            await pilot.pause()
+            await click_at(pilot, hit_x, hit_y)
         assert app.screen._select_state is None
         assert not copied
 
         # Also verify an explicit stale compositor hit outside batch_update().
-        await card.body.update("# Fresh Heading\n\nBody")
+        await body.update("# Fresh Heading\n\nBody")
         await pilot.pause()
-        fresh_h1 = card.body.query_one("MarkdownH1")
+        fresh_h1 = body.query_one("MarkdownH1")
         fresh_reg = fresh_h1.region
         # Use a distinct coordinate so Textual does not chain with the prior click above.
         stale_x = fresh_reg.x + fresh_reg.width // 2 + 2
@@ -421,9 +419,7 @@ async def test_mouse_down_on_detached_markdown_heading_does_not_crash(monkeypatc
                 "get_widget_and_offset_at",
                 lambda _x, _y: (old_h1, Offset(0, 0)),
             )
-            app.post_message(_mouse_event(MouseDown, stale_x, fresh_reg.y))
-            app.post_message(_mouse_event(MouseUp, stale_x, fresh_reg.y))
-            await pilot.pause()
+            await click_at(pilot, stale_x, fresh_reg.y)
         assert app.screen._select_state is None
         assert not copied
 
@@ -444,61 +440,46 @@ async def test_drag_selection_cancels_when_widgets_detach_mid_gesture(copied, tm
     async with app.run_test(size=(100, 30)) as pilot:
         transcript = app.query_one(Transcript)
         await transcript.consume(AgentEvent("message_end", message=UserMessage("prompt words")))
-        await transcript.consume(
-            AgentEvent("message_end", message=AssistantMessage([TextContent("# Gold Standard\n\nBody")]))
-        )
-        await pilot.pause()
+        body, old_h1 = await render_heading(pilot, transcript)
         user_row = transcript.query_one(".user-message")
-        card = transcript.query_one(AssistantView)
-        old_h1 = card.body.query_one("MarkdownH1")
         h1_reg = old_h1.region
         start_off, end_off = _heading_span(old_h1)
         h1_start, h1_end = h1_reg.x + start_off, h1_reg.x + end_off
 
         if case == "stale_move_target":
             user_reg = user_row.region
-            app.post_message(_mouse_event(MouseDown, user_reg.x, user_reg.y))
+            post_mouse(app, MouseDown, user_reg.x, user_reg.y)
             await pilot.pause()
             with app.batch_update():
                 await old_h1.remove()
-                app.post_message(_mouse_event(MouseMove, h1_end, h1_reg.y, delta_x=4, delta_y=1))
-                app.post_message(_mouse_event(MouseUp, h1_end, h1_reg.y))
-                await pilot.pause()
+                await finish_drag(pilot, h1_end, h1_reg.y, delta_x=4, delta_y=1)
         elif case == "start_block_replaced":
-            app.post_message(_mouse_event(MouseDown, h1_start, h1_reg.y))
+            post_mouse(app, MouseDown, h1_start, h1_reg.y)
             await pilot.pause()
             assert app.screen._select_state is not None
-            assert card.body.is_attached
-            await card.body.update("# Updated Heading\n\nBody")
+            assert body.is_attached
+            await body.update("# Updated Heading\n\nBody")
             await pilot.pause()
-            assert card.body.is_attached and not old_h1.is_attached
-            new_h1 = card.body.query_one("MarkdownH1")
+            assert body.is_attached and not old_h1.is_attached
+            new_h1 = body.query_one("MarkdownH1")
             new_reg = new_h1.region
             _, new_end_off = _heading_span(new_h1)
-            app.post_message(
-                _mouse_event(MouseMove, new_reg.x + new_end_off, new_reg.y, delta_x=8)
-            )
-            app.post_message(_mouse_event(MouseUp, new_reg.x + new_end_off, new_reg.y))
-            await pilot.pause()
-        elif case == "detached_before_mouse_up":
-            app.post_message(_mouse_event(MouseDown, h1_start, h1_reg.y))
-            app.post_message(_mouse_event(MouseMove, h1_end, h1_reg.y, delta_x=h1_end - h1_start))
-            await pilot.pause()
-            assert app.screen.get_selected_text()
-            await card.body.update("# Replaced Before Up\n\nBody")
-            await pilot.pause()
-            app.post_message(_mouse_event(MouseUp, h1_end, h1_reg.y))
-            await pilot.pause()
+            await finish_drag(pilot, new_reg.x + new_end_off, new_reg.y, delta_x=8)
         else:
-            app.post_message(_mouse_event(MouseDown, h1_start, h1_reg.y))
-            app.post_message(_mouse_event(MouseMove, h1_end, h1_reg.y, delta_x=h1_end - h1_start))
+            post_mouse(app, MouseDown, h1_start, h1_reg.y)
+            post_mouse(app, MouseMove, h1_end, h1_reg.y, delta_x=h1_end - h1_start)
             await pilot.pause()
             assert app.screen.get_selected_text()
-            app.screen._start_auto_scroll(transcript, 1)
-            assert app.screen._auto_select_scroll_timer is not None
-            await card.body.update("# Replaced During Scroll\n\nBody")
-            await pilot.pause()
-            app.screen._update_select()
+            if case == "detached_before_mouse_up":
+                await body.update("# Replaced Before Up\n\nBody")
+                await pilot.pause()
+                post_mouse(app, MouseUp, h1_end, h1_reg.y)
+            else:
+                app.screen._start_auto_scroll(transcript, 1)
+                assert app.screen._auto_select_scroll_timer is not None
+                await body.update("# Replaced During Scroll\n\nBody")
+                await pilot.pause()
+                app.screen._update_select()
             await pilot.pause()
 
         assert app.screen._auto_select_scroll_timer is None
@@ -529,7 +510,7 @@ async def test_streaming_markdown_replacement_during_drag_does_not_crash_or_copy
         reg = stream_h1.region
         start_off, _ = _heading_span(stream_h1)
 
-        app.post_message(_mouse_event(MouseDown, reg.x + start_off, reg.y))
+        post_mouse(app, MouseDown, reg.x + start_off, reg.y)
         await pilot.pause()
         final_text = initial_text if same_final_text else initial_text + "\n\nFinal chunk"
         final = AssistantMessage([TextContent(final_text)])
@@ -542,11 +523,7 @@ async def test_streaming_markdown_replacement_during_drag_does_not_crash_or_copy
         final_h1 = card.body.query_one("MarkdownH1")
         final_reg = final_h1.region
         final_start, final_end = _heading_span(final_h1)
-        app.post_message(
-            _mouse_event(MouseMove, final_reg.x + final_end, final_reg.y, delta_x=12)
-        )
-        app.post_message(_mouse_event(MouseUp, final_reg.x + final_end, final_reg.y))
-        await pilot.pause()
+        await finish_drag(pilot, final_reg.x + final_end, final_reg.y, delta_x=12)
         assert not copied
         assert not app.screen.selections
 
@@ -564,16 +541,12 @@ async def test_drag_across_session_picker_open_and_close_cancels_gesture(run_app
         assert isinstance(default_screen, SelectionScreen)
         assert default_screen.id == "_default"
 
-        await app.transcript.consume(
-            AgentEvent("message_end", message=AssistantMessage([TextContent("# Gold Standard\n\nBody")]))
-        )
-        await pilot.pause()
-        h1 = app.transcript.query_one(AssistantView).body.query_one("MarkdownH1")
+        _, h1 = await render_heading(pilot, app.transcript)
         reg = h1.region
         start_off, end_off = _heading_span(h1)
 
-        app.post_message(_mouse_event(MouseDown, reg.x + start_off, reg.y))
-        app.post_message(_mouse_event(MouseMove, reg.x + end_off, reg.y, delta_x=end_off - start_off))
+        post_mouse(app, MouseDown, reg.x + start_off, reg.y)
+        post_mouse(app, MouseMove, reg.x + end_off, reg.y, delta_x=end_off - start_off)
         await pilot.pause()
         assert default_screen.get_selected_text()
         default_screen._start_auto_scroll(app.transcript, 1)
@@ -595,16 +568,12 @@ async def test_drag_across_session_picker_open_and_close_cancels_gesture(run_app
         header_reg = header.region
         with app.batch_update():
             await header.remove()
-            app.post_message(_mouse_event(MouseDown, header_reg.x + 1, header_reg.y))
-            app.post_message(_mouse_event(MouseUp, header_reg.x + 1, header_reg.y))
-            await pilot.pause()
+            await click_at(pilot, header_reg.x + 1, header_reg.y)
         assert picker._select_state is None
 
         await pilot.press("escape")
         await wait_for(pilot, lambda: app.screen is default_screen)
-        app.post_message(_mouse_event(MouseMove, reg.x + end_off, reg.y, delta_x=2))
-        app.post_message(_mouse_event(MouseUp, reg.x + end_off, reg.y))
-        await pilot.pause()
+        await finish_drag(pilot, reg.x + end_off, reg.y, delta_x=2)
         assert not copied
 
         await pilot.mouse_down(h1, offset=(start_off, 0))
@@ -634,8 +603,7 @@ raise SystemExit(main(['--ui', 'fullscreen', '--no-extensions', '--no-session', 
 """.replace("CAPTURE", f"Path({str(captured)!r})")
     with PtyClient(project, tmp_path / "shift-enter-home", [sys.executable, "-c", script]) as terminal:
         terminal.wait_for(lambda data: b"No-Limit" in data)
-        start = len(terminal.output)
-        terminal.send(b"first" + sequence + b"second")
+        start = terminal.send(b"first" + sequence + b"second")
         terminal.wait_for(lambda data: "first" in plain(data) and "second" in plain(data), start=start)
         terminal.pump(0.15)
         assert not captured.exists()
@@ -643,13 +611,9 @@ raise SystemExit(main(['--ui', 'fullscreen', '--no-extensions', '--no-session', 
         terminal.wait_for(lambda data: "Received input 1" in plain(data), start=start)
         assert [json.loads(line) for line in captured.read_text().splitlines()] == ["first\nsecond"]
         terminal.wait_for(lambda data: "Worked for" in plain(data), start=start)
-        start = len(terminal.output)
-        terminal.send(b"plain enter\r")
-        terminal.wait_for(lambda data: "Received input 2" in plain(data), start=start)
+        terminal.send_and_expect(b"plain enter\r", "Received input 2")
         assert [json.loads(line) for line in captured.read_text().splitlines()] == [
             "first\nsecond",
             "plain enter",
         ]
-        terminal.send(b"\x04")
-        assert terminal.finish() == 0
-        terminal.assert_restored()
+        terminal.exit_cleanly()

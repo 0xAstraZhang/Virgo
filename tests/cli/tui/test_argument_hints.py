@@ -166,19 +166,16 @@ async def test_hint_undo_redo_and_soft_wrap(run_app):
 
 @pytest.mark.pty
 def test_real_terminal_argument_hint(project, tmp_path):
-    from tests.support.terminal import ENTER_SCREEN, HAS_PTY, PtyClient, plain
+    from tests.support.terminal import ENTER_SCREEN, HAS_PTY, PtyClient
 
     if not HAS_PTY:
         pytest.skip('requires POSIX PTY')
     with PtyClient(project, tmp_path / 'hint-home') as terminal:
         terminal.wait_for(lambda data: ENTER_SCREEN in data and b'No-Limit' in data)
-        terminal.send(b'/model ')
-        terminal.wait_for(lambda data: '[provider/id]' in plain(data))
+        terminal.send_and_expect(b'/model ', '[provider/id]')
         terminal.resize(24, 24)
         terminal.pump(0.2)
         terminal.resize(80, 24)
         terminal.pump(0.2)
         terminal.send(b'\x03')
-        terminal.send(b'/exit\r')
-        assert terminal.finish() == 0
-        terminal.assert_restored()
+        terminal.exit_cleanly(b"/exit\r")
