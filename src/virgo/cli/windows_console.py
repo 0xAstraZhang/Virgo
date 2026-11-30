@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import codecs
+import ctypes
 import msvcrt
 import sys
 import threading
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack
 
-import pywintypes
 import win32con
 import win32console
 import win32event
+
+from .._win32 import DWORD, HANDLE, bind_api
 
 
 def _console(stream):
@@ -19,22 +21,24 @@ def _console(stream):
 
 
 def supports_vt() -> bool:
-    """Temporarily enable VT processing on output and VT input on the keyboard."""
-    def restore(console, mode):
-        with suppress(pywintypes.error):
-            console.SetConsoleMode(mode)
-
-    try:
-        stdin, stdout = _console(sys.stdin), _console(sys.stdout)
-        in_mode, out_mode = stdin.GetConsoleMode(), stdout.GetConsoleMode()
-        with ExitStack() as cleanup:
-            for console, mode, flag in ((stdout, out_mode, 0x0004), (stdin, in_mode, 0x0200)):
-                if not mode & flag:
-                    console.SetConsoleMode(mode | flag)
-                    cleanup.callback(restore, console, mode)
-        return True
-    except pywintypes.error:
-        return False
+    """Probe the borrowed CRT handles and restore every mode we changed."""
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    get_mode = bind_api(kernel, "GetConsoleMode", [HANDLE, ctypes.POINTER(DWORD)])
+    set_mode = bind_api(kernel, "SetConsoleMode", [HANDLE, DWORD])
+    modes = []
+    for stream, flag in ((sys.stdin, 0x0200), (sys.stdout, 0x0004)):
+        handle = msvcrt.get_osfhandle(stream.fileno())
+        mode = DWORD()
+        if not get_mode(handle, ctypes.byref(mode)):
+            return False
+        modes.append((handle, mode.value, flag))
+    with ExitStack() as restore:
+        for handle, mode, flag in reversed(modes):  # Enable output before requesting VT input.
+            if not mode & flag:
+                if not set_mode(handle, mode | flag):
+                    return False
+                restore.callback(set_mode, handle, mode)
+    return True
 
 
 def read_answer(waiting: threading.Event, ready: threading.Event, *, password: bool) -> str | None:

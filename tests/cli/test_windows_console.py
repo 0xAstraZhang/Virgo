@@ -15,12 +15,25 @@ def _exercise_console():
     import win32console
 
     from virgo.cli.console import ConsoleBroker
+    from virgo.cli.main import _windows_console_supports_vt
     from virgo.harness.ui import TIMED_OUT
 
     with open("CONIN$", encoding="utf-8") as stdin, open("CONOUT$", "w", encoding="utf-8") as stdout:
         sys.stdin, sys.stdout = stdin, stdout
         keys = win32console.PyConsoleScreenBufferType(msvcrt.get_osfhandle(stdin.fileno()))
         screen = win32console.PyConsoleScreenBufferType(msvcrt.get_osfhandle(stdout.fileno()))
+
+        modes = keys.GetConsoleMode(), screen.GetConsoleMode()
+        try:
+            for enabled in (False, True):
+                for console, mode, flag in ((keys, modes[0], 0x0200), (screen, modes[1], 0x0004)):
+                    console.SetConsoleMode(mode | flag if enabled else mode & ~flag)
+                before = keys.GetConsoleMode(), screen.GetConsoleMode()
+                assert _windows_console_supports_vt()
+                assert (keys.GetConsoleMode(), screen.GetConsoleMode()) == before
+        finally:
+            keys.SetConsoleMode(modes[0])
+            screen.SetConsoleMode(modes[1])
 
         def type_text(text, *, alt_numpad=False):
             records = []

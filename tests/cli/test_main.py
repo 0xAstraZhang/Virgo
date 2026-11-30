@@ -519,32 +519,27 @@ def test_fullscreen_windows_vt_console_fallback(monkeypatch, platform, term, ind
     ids=["already-vt", "enable-and-restore", "stdin-vt-fails-restores-stdout", "stdout-vt-fails", "not-console"],
 )
 def test_windows_console_vt_probe_restores_modes(monkeypatch, in_init, out_init, fail_on, expected, expected_sets):
+    import ctypes
     import msvcrt
-
-    import pywintypes
-    import win32console
 
     sets = []
     modes = {100: in_init, 200: out_init}
 
-    class Console:
-        def __init__(self, handle):
-            self.handle = handle
+    def get_mode(handle, pointer):
+        if modes[handle] is None:
+            return False
+        pointer._obj.value = modes[handle]
+        return True
 
-        def GetConsoleMode(self):
-            if modes[self.handle] is None:
-                raise pywintypes.error(6, "GetConsoleMode", "Invalid handle")
-            return modes[self.handle]
+    def set_mode(handle, mode):
+        sets.append((handle, mode))
+        return handle != fail_on
 
-        def SetConsoleMode(self, mode):
-            sets.append((self.handle, mode))
-            if self.handle == fail_on:
-                raise pywintypes.error(87, "SetConsoleMode", "Invalid parameter")
-
+    kernel = SimpleNamespace(GetConsoleMode=get_mode, SetConsoleMode=set_mode)
     monkeypatch.setattr(sys, "stdin", SimpleNamespace(fileno=lambda: 10))
     monkeypatch.setattr(sys, "stdout", SimpleNamespace(fileno=lambda: 20))
     monkeypatch.setattr(msvcrt, "get_osfhandle", lambda fd: 100 if fd == 10 else 200)
-    monkeypatch.setattr(win32console, "PyConsoleScreenBufferType", Console)
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *args, **kwargs: kernel)
     assert cli._windows_console_supports_vt() is expected
     assert sets == expected_sets
 
