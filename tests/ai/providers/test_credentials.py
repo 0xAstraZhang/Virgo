@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import threading
-
 import pytest
 
 from virgo.ai.providers import anthropic as anth
@@ -34,7 +32,6 @@ def test_anthropic_saved_key_and_oauth_use_distinct_auth(server, monkeypatch):
     headers = server["requests"][-1]["headers"]
     assert headers.get("x-api-key") == "saved-key" or headers.get("authorization") == "Bearer saved-key"
 
-    server["body"] = sse(ANTHROPIC_EVENTS, named=True)
     model.options = {"apiKey": "saved-access", "authType": "oauth"}
     ctx = Context(
         "SYS",
@@ -91,11 +88,9 @@ def test_kimi_subscription_bearer_and_header_cache_isolation(server, monkeypatch
 
 
 @pytest.mark.parametrize("adapter,api", [(anth, "anthropic"), (oai, "openai")])
-def test_cancelled_request_does_not_send_credentials(server, adapter, api):
-    signal = threading.Event()
-    signal.set()
+def test_cancelled_request_does_not_send_credentials(server, adapter, api, cancelled_signal):
     model = Model("test", "test", api, base_url=server["url"], options={"apiKey": "secret"})
-    result = adapter.stream(model, Context("", [UserMessage("hi")]), StreamOptions(signal=signal)).result()
+    result = adapter.stream(model, Context("", [UserMessage("hi")]), StreamOptions(signal=cancelled_signal)).result()
     assert result.stop_reason == "aborted"
     assert server["requests"] == []
 
@@ -109,13 +104,9 @@ def test_provider_effort_mapping_omits_unsupported_levels():
 
 @pytest.mark.parametrize("effort", ["xhigh", "max"])
 @pytest.mark.parametrize("declared_by", ["supported", "default", "unknown"])
-def test_openai_request_preserves_declared_effort_without_low(effort, declared_by):
+def test_openai_request_preserves_declared_effort_without_low(effort, declared_by, declared_effort):
     model = Model("openai", "test", "openai", reasoning=True)
-    if declared_by == "supported":
-        model.supported_reasoning_levels = ("high", effort)
-    elif declared_by == "default":
-        model.default_reasoning_level = effort
-    params = oai.build_params(model, Context("", [UserMessage("hi")]), StreamOptions(effort=effort))
+    params = declared_effort(oai, model)
     assert params["reasoning_effort"] == ("high" if declared_by == "unknown" else effort)
 
 

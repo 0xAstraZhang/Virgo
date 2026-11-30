@@ -4,14 +4,10 @@ from __future__ import annotations
 
 import copy
 import json
-import threading
-from contextlib import closing
 
 import pytest
 
 from virgo.ai.providers import responses
-from virgo.ai.providers._http import AsyncSDKBridge
-from virgo.ai.transform import normalize
 from virgo.ai.types import (
     AssistantMessage,
     Context,
@@ -25,6 +21,7 @@ from virgo.ai.types import (
     UserMessage,
 )
 
+from tests.ai.providers.responses_wire import OVERLOAD, replay_responses, terminal_response
 from tests.support.http import sse
 
 
@@ -75,15 +72,8 @@ EVENTS = [
     {"type": "response.function_call_arguments.delta", "output_index": 2, "delta": '{"path":'},
     {"type": "response.function_call_arguments.delta", "output_index": 2, "delta": '"README.md"}'},
     {"type": "response.output_item.done", "output_index": 2, "item": CALL},
-    {
-        "type": "response.completed",
-        "response": {
-            "id": "resp_1",
-            "status": "completed",
-            "output": [REASONING, MESSAGE, CALL],
-            "usage": {"input_tokens": 20, "output_tokens": 8, "input_tokens_details": {"cached_tokens": 5}},
-        },
-    },
+    terminal_response(id="resp_1", output=[REASONING, MESSAGE, CALL],
+                      usage={"input_tokens": 20, "output_tokens": 8, "input_tokens_details": {"cached_tokens": 5}}),
 ]
 
 
@@ -109,28 +99,15 @@ def test_responses_account_http_roundtrip(server):
 
 
 def test_responses_read_tool_output(server, responses_read):
-    history, vision, expected = responses_read
-    selected = Model("openai", "reader", "openai-responses", vision=vision, base_url=server["url"], options={"apiKey": "test"})
-    history[1].api = selected.api
-    before = copy.deepcopy(history)
-    ctx = Context("", normalize(history, selected))
+    selected = Model("openai", "reader", "openai-responses", base_url=server["url"], options={"apiKey": "test"})
     server["body"] = sse(EVENTS, named=True)
-    assert responses.stream(selected, ctx, StreamOptions()).result().stop_reason == "tool_use"
-    items = server["requests"][0]["json"]["input"]
-    assert (items[1]["call_id"], items[1]["id"]) == ("call_1", "fc_1")
-    assert items[2:] == [expected]
-    assert history == before
+    responses_read(responses, selected, server, "tool_use")
 
 
 @pytest.mark.parametrize("effort", ["xhigh", "max"])
 @pytest.mark.parametrize("declared_by", ["supported", "default", "unknown"])
-def test_responses_request_preserves_declared_effort_without_low(effort, declared_by):
-    selected = model()
-    if declared_by == "supported":
-        selected.supported_reasoning_levels = ("high", effort)
-    elif declared_by == "default":
-        selected.default_reasoning_level = effort
-    params = responses.build_params(selected, Context("", [UserMessage("hi")]), StreamOptions(effort=effort))
+def test_responses_request_preserves_declared_effort_without_low(effort, declared_by, declared_effort):
+    params = declared_effort(responses, model())
     expected = "xhigh" if declared_by == "unknown" and effort == "max" else effort
     assert params["reasoning"]["effort"] == expected
 
@@ -176,83 +153,46 @@ def test_responses_drops_reasoning_left_without_its_output_item():
     ]
 
 
-@pytest.mark.parametrize(
-    "event,reason",
-    [
-        (
-            {
-                "type": "response.incomplete",
-                "response": {"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}},
-            },
-            "length",
-        ),
-        (
-            {
-                "type": "response.incomplete",
-                "response": {"status": "incomplete", "incomplete_details": {"reason": "content_filter"}},
-            },
-            "refusal",
-        ),
-        (
-            {"type": "response.failed", "response": {"status": "failed", "error": {"message": "failed"}}},
-            "error",
-        ),
-        ({"type": "error", "code": "rate_limit_exceeded", "message": "slow down"}, "error"),
-    ],
-)
+@pytest.mark.parametrize("event,reason", [
+    (terminal_response("incomplete", incomplete_details={"reason": "max_output_tokens"}), "length"),
+    (terminal_response("incomplete", incomplete_details={"reason": "content_filter"}), "refusal"),
+    (terminal_response("failed", error={"message": "failed"}), "error"),
+    ({"type": "error", "code": "rate_limit_exceeded", "message": "slow down"}, "error"),
+])
 def test_responses_terminal_events(event, reason):
-    out = AssistantMessage()
-    parsed = list(responses.parse_events([event], model(), out, StreamOptions()))
+    out, parsed = replay_responses(model(), [event])
     assert out.stop_reason == reason
     assert parsed[-1].type == ("done" if reason == "length" else "error")
 
 
 def test_responses_truncated_stream_is_error():
-    out = AssistantMessage()
-    parsed = list(responses.parse_events(EVENTS[:-1], model(), out, StreamOptions()))
+    out, parsed = replay_responses(model(), EVENTS[:-1])
     assert parsed[-1].type == "error"
     assert out.error_kind == "retryable"
 
 
-def test_responses_cancelled_request_does_not_contact_server(server):
-    signal = threading.Event()
-    signal.set()
+def test_responses_cancelled_request_does_not_contact_server(server, cancelled_signal):
     out = responses.stream(
-        model(server["url"]), Context("", [UserMessage("x")]), StreamOptions(signal=signal)
+        model(server["url"]), Context("", [UserMessage("x")]), StreamOptions(signal=cancelled_signal)
     ).result()
     assert out.stop_reason == "aborted"
     assert not server["requests"]
 
 
 def test_responses_stream_error_redacts_access_token(server):
-    server["body"] = sse(
-        [
-            {
-                "type": "response.failed",
-                "response": {
-                    "status": "failed",
-                    "error": {"message": "Rejected account-token"},
-                },
-            },
-        ],
-        named=True,
-    )
+    server["body"] = sse([terminal_response("failed", error={"message": "Rejected account-token"})], named=True)
     out = responses.stream(model(server["url"]), Context("", [UserMessage("x")]), StreamOptions()).result()
     assert out.stop_reason == "error"
     assert out.error_message == "Rejected [redacted]"
 
 
-_OVERLOAD = {"type": "service_unavailable_error", "code": "server_is_overloaded",
-             "message": "Our servers are currently overloaded. Please try again later."}
-
-
 @pytest.mark.parametrize("event, expected_kind, expected_message", [
-    pytest.param({"type": "response.failed", "response": {"status": "failed", "error": _OVERLOAD}},
-                 "retryable", _OVERLOAD["message"], id="response-failed-overloaded"),
-    pytest.param({"type": "error", "code": _OVERLOAD["code"], "message": _OVERLOAD["message"]},
-                 "retryable", _OVERLOAD["message"], id="flat-error-overloaded"),
-    pytest.param({"type": "error", "error": _OVERLOAD},
-                 "retryable", _OVERLOAD["message"], id="nested-error-overloaded"),
+    pytest.param(terminal_response("failed", error=OVERLOAD),
+                 "retryable", OVERLOAD["message"], id="response-failed-overloaded"),
+    pytest.param({"type": "error", "code": OVERLOAD["code"], "message": OVERLOAD["message"]},
+                 "retryable", OVERLOAD["message"], id="flat-error-overloaded"),
+    pytest.param({"type": "error", "error": OVERLOAD},
+                 "retryable", OVERLOAD["message"], id="nested-error-overloaded"),
     pytest.param({"type": "error", "error": {"code": "server_error", "message": "temporary upstream failure"}},
                  "retryable", "temporary upstream failure", id="nested-error-server-error"),
     pytest.param({"type": "error", "error": {"type": "invalid_request_error", "code": "invalid_request_error",
@@ -260,22 +200,18 @@ _OVERLOAD = {"type": "service_unavailable_error", "code": "server_is_overloaded"
                  "fatal", "bad param", id="nested-error-fatal"),
 ])
 def test_responses_sse_error_classification_and_nested_unwrap(event, expected_kind, expected_message):
-    out = AssistantMessage()
-    parsed = list(responses.parse_events([event], model(), out, StreamOptions()))
+    out, parsed = replay_responses(model(), [event])
     assert parsed[-1].type == "error"
     assert out.stop_reason == "error"
     assert out.error_kind == expected_kind
     assert out.error_message == expected_message
 
 
-def test_responses_reuses_connection_across_chunked_sse_tail_delay(chunked_tail_server):
-    url, peers = chunked_tail_server
-    with closing(AsyncSDKBridge()) as bridge:
-        opts = StreamOptions(io_bridge=bridge)
-        for _ in range(4):
-            result = responses.stream(model(url), Context("", [UserMessage("hi")]), opts).result()
-            assert result.stop_reason == "stop" and result.text() == "ok"
-        assert len(peers) == 4 and len(set(peers)) == 1
+def test_responses_reuses_connection_across_chunked_sse_tail_delay(check_chunked_connection_reuse):
+    def open_stream(url, opts):
+        return responses.stream(model(url), Context("", [UserMessage("hi")]), opts)
+
+    check_chunked_connection_reuse(open_stream)
 
 
 @pytest.mark.parametrize("completed_arguments", [False, True])
@@ -290,8 +226,7 @@ def test_interleaved_argument_deltas_use_each_calls_final_value(completed_argume
     for i, call in enumerate(calls):
         events.append({"type": "response.output_item.done", "output_index": i,
                        "item": {key: value for key, value in call.items() if key != "arguments"}})
-    events.append({"type": "response.completed", "response": {"status": "completed"}})
-    out = AssistantMessage()
-    result = list(responses.parse_events(events, model(), out, StreamOptions()))
+    events.append(terminal_response())
+    out, result = replay_responses(model(), events)
     assert result[-1].type == "done" and out.stop_reason == "tool_use"
     assert [call.arguments for call in out.tool_calls()] == [{"body": 0}, {"body": 8 if completed_arguments else 1}]

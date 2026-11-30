@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-import copy
 import json
 import threading
 import time
 from contextlib import closing
-from http.server import BaseHTTPRequestHandler
 
 import httpx
 import pytest
@@ -18,8 +16,9 @@ from virgo.ai.providers._http import AsyncSDKBridge, ProviderError, _parse_event
 from virgo.ai.transform import normalize
 from virgo.ai.types import Context, Model, StreamOptions, ToolSpec, UserMessage
 
+from tests.ai.providers.responses_wire import OVERLOAD, terminal_response
 from tests.support.harness import RecordingUI
-from tests.support.http import bypass_proxies, serve, sse
+from tests.support.http import sse
 
 
 @pytest.fixture
@@ -46,10 +45,9 @@ def test_codex_account_stream_and_request(account_server):
         {"type": "response.output_item.added", "output_index": 1, "item": {**call, "arguments": ""}},
         {"type": "response.function_call_arguments.delta", "output_index": 1, "delta": '{"path":"a"}'},
         {"type": "response.output_item.done", "output_index": 1, "item": call},
-        {"type": "response.completed", "response": {
-            "status": "completed", "output": [text, call],
-            "usage": {"input_tokens": 100, "output_tokens": 20, "input_tokens_details": {"cached_tokens": 60}},
-        }},
+        terminal_response(output=[text, call], usage={
+            "input_tokens": 100, "output_tokens": 20, "input_tokens_details": {"cached_tokens": 60},
+        }),
     ], done=False)
     model = _model(account_server)
     ctx = Context("SYS", [UserMessage("read a")], [ToolSpec("read", "Read", {"type": "object"})])
@@ -71,18 +69,8 @@ def test_codex_account_stream_and_request(account_server):
 
 
 def test_codex_read_tool_output(account_server, responses_read):
-    history, vision, expected = responses_read
-    model = _model(account_server)
-    model.id, model.vision = "reader", vision
-    history[1].api = model.api
-    before = copy.deepcopy(history)
-    ctx = Context("", normalize(history, model))
-    account_server["body"] = sse([{"type": "response.completed", "response": {"status": "completed", "output": []}}])
-    assert codex.stream(model, ctx, StreamOptions()).result().stop_reason == "stop"
-    items = account_server["requests"][0]["json"]["input"]
-    assert (items[1]["call_id"], items[1]["id"]) == ("call_1", "fc_1")
-    assert items[2:] == [expected]
-    assert history == before
+    account_server["body"] = sse([terminal_response(output=[])])
+    responses_read(codex, _model(account_server), account_server, "stop")
 
 
 def test_codex_workspace_edit_approved_read_outputs(broker_session, project, pixel_png):
@@ -117,13 +105,9 @@ def test_codex_workspace_edit_approved_read_outputs(broker_session, project, pix
 
 @pytest.mark.parametrize("effort", ["xhigh", "max"])
 @pytest.mark.parametrize("declared_by", ["supported", "default", "unknown"])
-def test_codex_request_preserves_declared_effort_without_low(effort, declared_by):
+def test_codex_request_preserves_declared_effort_without_low(effort, declared_by, declared_effort):
     model = Model("openai-codex", "test", "openai-codex", reasoning=True)
-    if declared_by == "supported":
-        model.supported_reasoning_levels = ("high", effort)
-    elif declared_by == "default":
-        model.default_reasoning_level = effort
-    params = codex.build_params(model, Context("", [UserMessage("hi")]), StreamOptions(effort=effort))
+    params = declared_effort(codex, model)
     expected = "xhigh" if declared_by == "unknown" and effort == "max" else effort
     assert params["reasoning"]["effort"] == expected
 
@@ -184,7 +168,7 @@ def test_codex_terminal_event_releases_open_response(account_server, monkeypatch
     monkeypatch.setattr(httpx.Response, "__init__", record_init)
     monkeypatch.setattr(httpx.Response, "close", record_close)
     monkeypatch.setattr(httpx.Response, "aclose", record_aclose)
-    terminal = {"type": "response.completed", "response": {"status": "completed", "output": []}}
+    terminal = terminal_response(output=[])
     account_server.update(stall=True, stall_at="delta", prefix=sse([terminal], done=False), stall_timeout=10)
     opts = StreamOptions(io_bridge=bridge if shared else None)
     result = codex.stream(_model(account_server), Context("", []), opts).result()
@@ -225,9 +209,7 @@ def test_sse_parser_does_not_echo_bad_response_data():
     assert "secret-body" not in str(caught.value)
 
 
-def test_codex_reuses_connection_and_closes_client_on_bridge_shutdown(monkeypatch):
-    bypass_proxies(monkeypatch)
-    peers = []
+def test_codex_reuses_connection_and_closes_client_on_bridge_shutdown(monkeypatch, keepalive_server):
     clients = []
     init = httpx.AsyncClient.__init__
 
@@ -235,23 +217,9 @@ def test_codex_reuses_connection_and_closes_client_on_bridge_shutdown(monkeypatc
         init(client, **kwargs)
         clients.append(client)
 
-    class Handler(BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
-
-        def do_POST(self):
-            self.rfile.read(int(self.headers["Content-Length"]))
-            peers.append(self.client_address)
-            body = sse([{"type": "response.completed", "response": {"status": "completed", "output": []}}])
-            self.send_response(200)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, *_args):
-            pass
-
     monkeypatch.setattr(httpx.AsyncClient, "__init__", observe)
-    with serve(Handler) as url, closing(AsyncSDKBridge()) as bridge:
+    body = sse([terminal_response(output=[])])
+    with keepalive_server(body) as (url, peers), closing(AsyncSDKBridge()) as bridge:
         opts = StreamOptions(prompt_cache_key="one", io_bridge=bridge)
         for _ in range(2):
             assert codex.stream(_model({"url": url}), Context("", []), opts).result().stop_reason == "stop"
@@ -260,26 +228,15 @@ def test_codex_reuses_connection_and_closes_client_on_bridge_shutdown(monkeypatc
     assert clients[0].is_closed
 
 
-def test_codex_reuses_connection_across_chunked_sse_tail_delay(chunked_tail_server):
-    url, peers = chunked_tail_server
-    with closing(AsyncSDKBridge()) as bridge:
-        opts = StreamOptions(prompt_cache_key="chunked", io_bridge=bridge)
-        for _ in range(4):
-            result = codex.stream(_model({"url": url}), Context("", []), opts).result()
-            assert result.stop_reason == "stop" and result.text() == "ok"
-        assert len(peers) == 4 and len(set(peers)) == 1
+def test_codex_reuses_connection_across_chunked_sse_tail_delay(check_chunked_connection_reuse):
+    def open_stream(url, opts):
+        return codex.stream(_model({"url": url}), Context("", []), opts)
+
+    check_chunked_connection_reuse(open_stream, cache_key="chunked")
 
 
 def test_codex_overload_sse_error_triggers_runtime_retry_and_fallback(account_server, make_session, monkeypatch):
-    overload = {
-        "type": "error",
-        "error": {
-            "type": "service_unavailable_error",
-            "code": "server_is_overloaded",
-            "message": "Our servers are currently overloaded. Please try again later.",
-        },
-    }
-    account_server["body"] = sse([overload], done=False)
+    account_server["body"] = sse([{"type": "error", "error": OVERLOAD}], done=False)
     session = make_session(
         settings={
             "compaction": {"enabled": False},
@@ -306,9 +263,7 @@ def test_codex_affinity_is_filtered_scoped_and_expires(monkeypatch):
 
     def respond(request):
         seen.append(request.headers)
-        return httpx.Response(200, headers=reply_headers, content=sse([
-            {"type": "response.completed", "response": {"status": "completed", "output": []}},
-        ]))
+        return httpx.Response(200, headers=reply_headers, content=sse([terminal_response(output=[])]))
 
     init = httpx.AsyncClient.__init__
 

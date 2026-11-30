@@ -20,6 +20,7 @@ from virgo.ai.types import (
     message_to_dict,
 )
 
+from tests.ai.providers.responses_wire import replay_responses, terminal_response
 from tests.support.http import sse
 
 SEARCH = {
@@ -52,10 +53,6 @@ def _context():
     )
 
 
-def _completed(output):
-    return {"type": "response.completed", "response": {"status": "completed", "output": output}}
-
-
 @pytest.mark.parametrize("provider", [responses, codex])
 def test_native_search_is_separate_from_client_functions(provider):
     context = _context()
@@ -78,7 +75,7 @@ def test_native_search_http_roundtrip_keeps_sources_and_history(server, provider
         {"type": "response.output_text.annotation.added", "output_index": 1, "content_index": 0,
          "annotation_index": 0, "annotation": CITATION},
         {"type": "response.output_item.done", "output_index": 1, "item": MESSAGE},
-        _completed([SEARCH, MESSAGE]),
+        terminal_response(output=[SEARCH, MESSAGE]),
     ], named=True)
     selected = _model(provider, server["url"])
     out = provider.stream(selected, _context(), StreamOptions()).result()
@@ -97,15 +94,13 @@ def test_native_search_http_roundtrip_keeps_sources_and_history(server, provider
 def test_terminal_response_can_supply_search_and_late_citations():
     early = copy.deepcopy(MESSAGE)
     early["content"][0]["annotations"] = []
-    out = AssistantMessage(api="openai-responses")
-    list(responses.parse_events([
+    out, _ = replay_responses(_model(responses), [
         {"type": "response.output_item.done", "output_index": 0, "item": SEARCH},
         {"type": "response.output_item.done", "output_index": 1, "item": early},
-        _completed([SEARCH, MESSAGE]),
-    ], _model(responses), out, StreamOptions()))
+        terminal_response(output=[SEARCH, MESSAGE]),
+    ], api="openai-responses")
     assert out.content[1].citations == [CITATION]
-    only_final = AssistantMessage(api="openai-responses")
-    list(responses.parse_events([_completed([SEARCH, MESSAGE])], _model(responses), only_final, StreamOptions()))
+    only_final, _ = replay_responses(_model(responses), [terminal_response(output=[SEARCH, MESSAGE])], api="openai-responses")
     assert only_final.native_started and only_final.content == out.content
 
 
@@ -119,7 +114,7 @@ def test_search_status_streams_before_answer_and_item_done_supplies_action(inclu
         {"type": "response.web_search_call.searching", "output_index": 0, "item_id": "ws_1"},
         {"type": "response.output_item.done", "output_index": 0, "item": SEARCH},
         {"type": "response.output_text.delta", "output_index": 1, "delta": "Release"},
-        _completed([SEARCH, MESSAGE]),
+        terminal_response(output=[SEARCH, MESSAGE]),
     ])
     events = [copy.deepcopy(event) for event in responses.parse_events(
         wire, _model(responses), AssistantMessage(api="openai-responses"), StreamOptions(),
@@ -135,9 +130,7 @@ def test_search_status_streams_before_answer_and_item_done_supplies_action(inclu
 
 
 def test_terminal_only_search_emits_native_events_before_its_text():
-    events = list(responses.parse_events(
-        [_completed([SEARCH, MESSAGE])], _model(responses), AssistantMessage(), StreamOptions(),
-    ))
+    _, events = replay_responses(_model(responses), [terminal_response(output=[SEARCH, MESSAGE])])
     assert [event.type for event in events] == [
         "start", "native_tool_start", "native_tool_end", "text_start", "text_end", "done",
     ]
@@ -147,8 +140,7 @@ def test_multiple_text_parts_adjust_citation_offsets_without_changing_wire_data(
     message = copy.deepcopy(MESSAGE)
     message["content"].insert(0, {"type": "output_text", "text": "See: ", "annotations": []})
     before = copy.deepcopy(message)
-    out = AssistantMessage(api="openai-responses")
-    list(responses.parse_events([_completed([message])], _model(responses), out, StreamOptions()))
+    out, _ = replay_responses(_model(responses), [terminal_response(output=[message])], api="openai-responses")
     assert out.text() == "See: Release"
     assert out.content[0].citations == [{**CITATION, "start_index": 5, "end_index": 12}]
     assert responses.convert_messages([out])[0] == message
@@ -156,12 +148,11 @@ def test_multiple_text_parts_adjust_citation_offsets_without_changing_wire_data(
 
 
 def test_streaming_annotations_survive_truncation():
-    out = AssistantMessage(api="openai-responses")
-    list(responses.parse_events([
+    out, _ = replay_responses(_model(responses), [
         {"type": "response.web_search_call.in_progress", "output_index": 0, "item_id": "ws_1"},
         {"type": "response.output_text.delta", "output_index": 1, "delta": "Release"},
         {"type": "response.output_text.annotation.added", "output_index": 1, "annotation": CITATION},
-    ], _model(responses), out, StreamOptions()))
+    ], api="openai-responses")
     assert out.native_started and out.error_kind == "retryable"
     assert out.content[0] == RawContent("openai-responses", {
         "type": "web_search_call", "id": "ws_1", "status": "in_progress",
@@ -200,7 +191,6 @@ def test_search_rejection_without_native_declaration_is_not_reclassified(server,
     ("rate_limit_exceeded", "web_search rate limit", "retryable"),
 ])
 def test_sse_search_rejection_is_classified_narrowly(code, message, expected):
-    out = AssistantMessage()
-    event = {"type": "response.failed", "response": {"status": "failed", "error": {"code": code, "message": message}}}
-    list(responses.parse_events([event], _model(responses), out, StreamOptions(), web_search=True))
+    event = terminal_response("failed", error={"code": code, "message": message})
+    out, _ = replay_responses(_model(responses), [event], web_search=True)
     assert out.error_kind == expected

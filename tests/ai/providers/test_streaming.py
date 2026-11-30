@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import threading
 from functools import partial
@@ -26,17 +27,30 @@ from tests.support.http import sse
 from tests.support.sdk_streams import chat_chunk
 
 
-def test_anthropic_streaming_roundtrip(server, monkeypatch):
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+@pytest.fixture
+def sdk_stream(server, monkeypatch):
+    """Resolve a catalog model with test credentials and dispatch through its real SDK."""
+    models = {"anthropic": "claude-opus-5-5", "openai": "gpt-5", "deepseek": "deepseek-flash"}
+
+    def send(provider, ctx=None, **options):
+        monkeypatch.setenv(f"{provider.upper()}_API_KEY", "test-key")
+        model = ai.resolve_model(f"{provider}/{models[provider]}")
+        model.base_url = server["url"]
+        if ctx is None:
+            ctx = Context("", [UserMessage("x")])
+        return ai.stream(model, ctx, StreamOptions(**options))
+
+    return send
+
+
+def test_anthropic_streaming_roundtrip(server, sdk_stream):
     server["body"] = sse(ANTHROPIC_EVENTS, named=True)
-    model = ai.resolve_model("anthropic/claude-opus-5-5")
-    model.base_url = server["url"]
     ctx = Context(
         "SYS",
         [UserMessage("read the readme")],
         [ToolSpec("read", "Read a file", {"type": "object", "properties": {"path": {"type": "string"}}})],
     )
-    events = list(ai.stream(model, ctx, StreamOptions(effort="medium")))
+    events = list(sdk_stream("anthropic", ctx, effort="medium"))
     msg = events[-1].partial
     assert events[-1].type == "done" and msg.stop_reason == "tool_use"
     assert isinstance(msg.content[0], ThinkingContent) and msg.content[0].signature == "sig-abc"
@@ -53,21 +67,12 @@ def test_anthropic_streaming_roundtrip(server, monkeypatch):
     assert anth.BETA_BINDING in req["headers"].get("anthropic-beta", "")
 
 
-def test_anthropic_http_errors_are_classified(server, monkeypatch):
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+def test_anthropic_http_errors_are_classified(server, sdk_stream):
     server["status"] = 400
-    server["body"] = json.dumps(
-        {
-            "type": "error",
-            "error": {
-                "type": "invalid_request_error",
-                "message": "prompt is too long: 1200000 tokens > 1000000 maximum",
-            },
-        }
-    ).encode()
-    model = ai.resolve_model("anthropic/claude-opus-5-5")
-    model.base_url = server["url"]
-    msg = ai.stream(model, Context("", [UserMessage("x")]), StreamOptions()).result()
+    server["body"] = json.dumps({"type": "error", "error": {
+        "type": "invalid_request_error", "message": "prompt is too long: 1200000 tokens > 1000000 maximum",
+    }}).encode()
+    msg = sdk_stream("anthropic").result()
     assert msg.stop_reason == "error" and msg.error_kind == "overflow"
 
 
@@ -95,12 +100,8 @@ def test_dispatched_budget_matches_provider_request(server, api, field, expected
     assert start["output_budget"] == {"field": field, "value": expected}
 
 
-def test_sdk_request_build_error_does_not_count_a_model_dispatch(server, monkeypatch):
+def test_sdk_request_build_error_does_not_count_a_model_dispatch(server, sdk_stream, monkeypatch):
     from openai import AsyncOpenAI
-
-    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
-    model = ai.resolve_model("openai/gpt-5")
-    model.base_url = server["url"]
 
     def reject_before_http(self, *args, **kwargs):
         raise ValueError("fixture request validation error")
@@ -108,8 +109,7 @@ def test_sdk_request_build_error_does_not_count_a_model_dispatch(server, monkeyp
     monkeypatch.setattr(AsyncOpenAI, "_build_request", reject_before_http)
     observed = []
     attempts = []
-    msg = ai.stream(model, Context("", [UserMessage("x")]),
-                    StreamOptions(request_observer=observed.append, attempt_observer=attempts.append)).result()
+    msg = sdk_stream("openai", request_observer=observed.append, attempt_observer=attempts.append).result()
     assert msg.stop_reason == "error"
     assert not server["requests"]
     assert observed == []
@@ -119,88 +119,65 @@ def test_sdk_request_build_error_does_not_count_a_model_dispatch(server, monkeyp
 
 
 @pytest.mark.parametrize("provider", ["anthropic", "openai"])
-def test_stream_dropped_mid_response_is_retryable(server, monkeypatch, provider):
+def test_stream_dropped_mid_response_is_retryable(server, sdk_stream, provider):
     # The Anthropic SDK does not wrap transport errors raised while a response is streamed, so the
     # drop was classified as fatal and never retried. (The OpenAI SDK wraps them itself.)
-    monkeypatch.setenv(f"{provider.upper()}_API_KEY", "test-key")
     server["drop"] = True
     if provider == "anthropic":
         server["body"] = sse(ANTHROPIC_EVENTS[:7], named=True)
-        model = ai.resolve_model("anthropic/claude-opus-5-5")
     else:
         server["body"] = sse([openai_chunk({"role": "assistant", "content": "Hel"})], done=False)
-        model = ai.resolve_model("openai/gpt-5")
-    model.base_url = server["url"]
-    msg = ai.stream(model, Context("", [UserMessage("x")]), StreamOptions()).result()
+    msg = sdk_stream(provider).result()
     assert msg.stop_reason == "error" and msg.error_kind == "retryable" and msg.error_message
     assert msg.text()  # the partial output arrived before the drop
 
 
-@pytest.mark.parametrize("mode", ["drop_after_start", "eof_after_delta", "aborted", "closed_early"])
-def test_anthropic_interrupted_stream_preserves_reported_usage(server, monkeypatch, mode):
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
-    start_event = {
-        **ANTHROPIC_EVENTS[0],
-        "message": {
-            **ANTHROPIC_EVENTS[0]["message"],
-            "usage": {
-                "input_tokens": 12,
-                "output_tokens": 1,
-                "cache_read_input_tokens": 100,
-                "cache_creation_input_tokens": 5,
-            },
-        },
+@pytest.mark.parametrize("mode,wire_end,expected_stop,output_tokens", [
+    pytest.param("drop", 7, "error", None, id="drop_after_start"),
+    pytest.param("eof", -1, "error", 40, id="eof_after_delta"),
+    pytest.param("abort", None, "aborted", None, id="aborted"),
+    pytest.param("close", None, "incomplete", None, id="closed_early"),
+])
+def test_anthropic_interrupted_stream_preserves_reported_usage(
+    server, sdk_stream, mode, wire_end, expected_stop, output_tokens,
+):
+    wire = copy.deepcopy(ANTHROPIC_EVENTS[:wire_end])
+    wire[0]["message"]["usage"] = {
+        "input_tokens": 12, "output_tokens": 1, "cache_read_input_tokens": 100, "cache_creation_input_tokens": 5,
     }
-    events_wire = [start_event, *ANTHROPIC_EVENTS[1:]]
-    if mode == "drop_after_start":
-        server["drop"] = True
-        server["body"] = sse(events_wire[:7], named=True)
-    elif mode == "eof_after_delta":
-        server["body"] = sse(events_wire[:-1], named=True)
-    else:
-        server["body"] = sse(events_wire, named=True)
-
-    model = ai.resolve_model("anthropic/claude-opus-5-5")
-    model.base_url = server["url"]
+    server.update(body=sse(wire, named=True), drop=mode == "drop")
     observed = []
     signal = threading.Event()
-    opts = StreamOptions(signal=signal, request_observer=observed.append)
-
-    if mode in ("drop_after_start", "eof_after_delta"):
-        msg = ai.stream(model, Context("", [UserMessage("x")]), opts).result()
+    active = sdk_stream("anthropic", signal=signal, request_observer=observed.append)
+    if mode in ("drop", "eof"):
+        msg = active.result()
         assert msg.stop_reason == "error" and msg.error_kind == "retryable"
-    elif mode == "aborted":
-        with ai.stream(model, Context("", [UserMessage("x")]), opts) as active:
-            for event in active:
-                if event.type == "text_delta":
-                    signal.set()
-            msg = active.result()
-        assert msg.stop_reason == "aborted"
     else:
-        with ai.stream(model, Context("", [UserMessage("x")]), opts) as active:
+        with active:
             for event in active:
                 if event.type == "text_delta":
-                    break
+                    if mode == "close":
+                        break
+                    signal.set()
+            if mode == "abort":
+                assert active.result().stop_reason == "aborted"
 
     assert [e["phase"] for e in observed] == ["start", "end"]
     end = observed[1]
-    expected_stop = {"drop_after_start": "error", "eof_after_delta": "error",
-                     "aborted": "aborted", "closed_early": "incomplete"}[mode]
     assert end["stop_reason"] == expected_stop
     assert end["usage"] == {
         "input_tokens": 117,
         "cached_input_tokens": 100,
         "cache_write_tokens": 5,
-        "output_tokens": 40 if mode == "eof_after_delta" else None,
+        "output_tokens": output_tokens,
         "reasoning_tokens": None,
     }
 
 
 @pytest.mark.parametrize("arguments", ["null", '"src"', "[1, 2]"])
 @pytest.mark.parametrize("provider", ["anthropic", "openai"])
-def test_non_object_tool_arguments_are_marked_invalid(server, monkeypatch, provider, arguments):
+def test_non_object_tool_arguments_are_marked_invalid(server, sdk_stream, provider, arguments):
     # They used to reach the agent loop as None / str / list and crash the run in dict(arguments).
-    monkeypatch.setenv(f"{provider.upper()}_API_KEY", "test-key")
     if provider == "anthropic":
         events = [
             ANTHROPIC_EVENTS[0],
@@ -208,24 +185,16 @@ def test_non_object_tool_arguments_are_marked_invalid(server, monkeypatch, provi
             *ANTHROPIC_EVENTS[-2:],
         ]
         server["body"] = sse(events, named=True)
-        model = ai.resolve_model("anthropic/claude-opus-5-5")
     else:
         call = {"index": 0, "id": "call_1", "type": "function", "function": {"name": "read", "arguments": arguments}}
-        chunks = [
-            openai_chunk({"tool_calls": [call]}),
-            openai_chunk({}, finish="tool_calls"),
-        ]
-        server["body"] = sse(chunks, named=False)
-        model = ai.resolve_model("openai/gpt-5")
-    model.base_url = server["url"]
+        server["body"] = sse([openai_chunk({"tool_calls": [call]}), openai_chunk({}, finish="tool_calls")])
     ctx = Context("", [UserMessage("hi")], [ToolSpec("read", "Read", {"type": "object"})])
-    msg = ai.stream(model, ctx, StreamOptions()).result()
+    msg = sdk_stream(provider, ctx).result()
     assert msg.stop_reason == "tool_use"
     assert msg.tool_calls()[0].arguments == {INVALID_ARGUMENTS: arguments}
 
 
-def test_openai_streaming_roundtrip(server, monkeypatch):
-    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+def test_openai_streaming_roundtrip(server, sdk_stream):
     call = {"index": 0, "id": "call_1", "type": "function", "function": {"name": "read", "arguments": '{"pa'}}
     chunks = [
         openai_chunk({"role": "assistant", "content": "Hel"}),
@@ -236,10 +205,8 @@ def test_openai_streaming_roundtrip(server, monkeypatch):
         openai_chunk(usage={"prompt_tokens": 9, "completion_tokens": 4, "total_tokens": 13}),
     ]
     server["body"] = sse(chunks, named=False)
-    model = ai.resolve_model("openai/gpt-5")
-    model.base_url = server["url"]
     ctx = Context("SYS", [UserMessage("hi")], [ToolSpec("read", "Read", {"type": "object"})])
-    msg = ai.stream(model, ctx, StreamOptions(effort="xhigh")).result()
+    msg = sdk_stream("openai", ctx, effort="xhigh").result()
     assert msg.stop_reason == "tool_use" and msg.text() == "Hello"
     assert msg.tool_calls()[0].arguments == {"path": "a"} and msg.usage.output == 4
     body = server["requests"][0]["json"]
@@ -255,16 +222,13 @@ def test_openai_streaming_roundtrip(server, monkeypatch):
     ({"prompt_tokens_details": {"cached_tokens": 0}, "prompt_cache_hit_tokens": 60}, 0),
     ({}, 0),
 ])
-def test_openai_compatible_cache_usage(server, monkeypatch, cache_fields, expected_cached):
-    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+def test_openai_compatible_cache_usage(server, sdk_stream, cache_fields, expected_cached):
     chunks = [
         openai_chunk({"content": "ok"}, finish="stop"),
         openai_chunk(usage={"prompt_tokens": 100, "completion_tokens": 4, "total_tokens": 104, **cache_fields}),
     ]
     server["body"] = sse(chunks, named=False)
-    model = ai.resolve_model("deepseek/deepseek-flash")
-    model.base_url = server["url"]
-    msg = ai.stream(model, Context("System instructions", [UserMessage("hi")]), StreamOptions()).result()
+    msg = sdk_stream("deepseek", Context("System instructions", [UserMessage("hi")])).result()
     assert msg.stop_reason == "stop" and msg.text() == "ok"
     assert msg.usage.input == 100 - expected_cached
     assert msg.usage.cache_read == expected_cached
