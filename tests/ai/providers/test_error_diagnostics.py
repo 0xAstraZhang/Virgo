@@ -30,6 +30,22 @@ def model_for(api, url=None):
     )
 
 
+@pytest.mark.parametrize("adapter,api", [(responses, "openai-responses"), (codex, "openai-codex")])
+@pytest.mark.parametrize("wire", ["http", "failed", "error"])
+def test_structured_context_overflow_reaches_recovery(server, adapter, api, wire):
+    error = {"code": "context_length_exceeded", "message": "Reduce the input size."}
+    if wire == "http":
+        server.update(status=400, body=json.dumps({"error": error}).encode())
+    elif wire == "failed":
+        server["body"] = sse([{"type": "response.failed", "response": {"status": "failed", "error": error}}],
+                             named=True)
+    else:
+        server["body"] = sse([{"type": "error", "error": error}], named=True)
+    result = adapter.stream(model_for(api, server["url"]), Context("", [UserMessage("hi")]), StreamOptions()).result()
+    assert (result.stop_reason, result.error_kind) == ("error", "overflow")
+    assert result.error_details["context"]["http"]["error_code"] == "context_length_exceeded"
+
+
 @pytest.mark.parametrize("adapter,api", ADAPTERS)
 @pytest.mark.parametrize("status", [429, 500])
 def test_http_failure_has_correlation_without_response_payload(server, adapter, api, status):

@@ -247,7 +247,6 @@ def _events(items, out: AssistantMessage):
     yield StreamEvent("start", out)
     argument_json: dict[int, StringIO] = defaultdict(StringIO)
     index_map: dict[int, int] = {}  # api block index -> out.content index
-    completed = False
     reported = {}
     for ev in items:
         t = ev.type
@@ -360,13 +359,9 @@ def _events(items, out: AssistantMessage):
                 if getattr(ev.usage, "input_tokens", None):
                     out.usage.input = ev.usage.input_tokens
         elif t == "message_stop":
-            completed = True
-    if not completed:
-        raise ProviderError("Anthropic stream ended before message_stop.", "retryable")
-    if out.stop_reason == "refusal":
-        yield StreamEvent("error", out)
-    else:
-        yield StreamEvent("done", out)
+            yield StreamEvent("error" if out.stop_reason == "refusal" else "done", out)
+            return
+    raise ProviderError("Anthropic stream ended before message_stop.", "retryable")
 
 
 def _stream_error(e, request, model, ctx, out):

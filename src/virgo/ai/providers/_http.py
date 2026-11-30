@@ -433,14 +433,17 @@ def classify_error(error: Exception, token: str = "") -> tuple[str, str]:
 def _response_error(response: httpx.Response) -> ProviderError:
     status = response.status_code
     body = None
+    code = None
     try:
         body = response.json()
         error = body.get("error", body)
         message = error.get("message", "") if isinstance(error, dict) else str(error)
+        if isinstance(error, dict):
+            code = error.get("code")
     except (ValueError, AttributeError):
         message = ""
     kind = "retryable" if status in (408, 409, 429) or status >= 500 else "fatal"
-    if status in (400, 413) and re.search(
+    if code == "context_length_exceeded" or status in (400, 413) and re.search(
         r"context.length|context window|too many tokens|prompt is too long|input token.*exceed", message, re.I
     ):
         kind = "overflow"

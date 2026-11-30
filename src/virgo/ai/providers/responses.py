@@ -215,6 +215,8 @@ def parse_events(events: Iterable, model: Model, out: AssistantMessage, opts: St
             or "try again later" in lower
         )
         out.error_kind = "retryable" if retryable else "fatal"
+        if code == "context_length_exceeded":
+            out.error_kind = "overflow"
         if web_search and code in ("invalid_request_error", "unsupported_tool", "unsupported_value", "unknown_tool"):
             exception = ProviderError(out.error_message, body=payload)
             if is_web_unsupported(exception, "search"):

@@ -145,6 +145,8 @@ def classify_error(e: Exception) -> tuple[str, str]:
         return e.kind, str(e)
     status = getattr(e, "status_code", None)
     text = getattr(e, "message", None) or str(e)
+    if getattr(e, "code", None) == "context_length_exceeded":
+        return "overflow", text
     if status in (400, 413) and _OVERFLOW.search(text):
         return "overflow", text
     if isinstance(e, openai.APIConnectionError) or status in (408, 409, 429) or (status and status >= 500):
@@ -230,6 +232,8 @@ def _events(items, out: AssistantMessage):
         yield StreamEvent("text_end", out, text_i)
     if finish is None:
         raise ProviderError("Chat Completions stream ended before a finish reason.", "retryable")
+    if finish in ("insufficient_system_resource", "aborted"):
+        raise ProviderError(f"The provider interrupted generation ({finish}).", "retryable")
     if finish == "content_filter":
         out.stop_reason = "refusal"
         out.error_message = "The response was blocked by the provider's content filter."

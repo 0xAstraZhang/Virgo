@@ -18,7 +18,7 @@ from virgo.ai.types import Context, Model, StreamOptions, ToolSpec, UserMessage
 
 from tests.ai.providers.responses_wire import OVERLOAD, terminal_response
 from tests.support.harness import RecordingUI
-from tests.support.http import sse
+from tests.support.http import bypass_proxies, fake_api, sse
 
 
 @pytest.fixture
@@ -250,6 +250,36 @@ def test_codex_overload_sse_error_triggers_runtime_retry_and_fallback(account_se
 
     assert len(account_server["requests"]) == 2
     assert session.main.agent.last_text == "recovered on fallback"
+
+
+@pytest.mark.parametrize("search_started", [False, True])
+def test_codex_overflow_recovers_unless_hosted_search_already_started(make_session, project, monkeypatch, search_started):
+    bypass_proxies(monkeypatch)
+    marker = "retained tool output"
+    (project / "history.txt").write_text(marker * 400, encoding="utf-8")
+    session = make_session(("read", {"path": "history.txt"}), "Inspected.", first_prompt="Inspect history.txt",
+                           settings={"compaction": {"enabled": False, "keepRecentTokens": 0}})
+    events = []
+    if search_started:
+        events.append({"type": "response.web_search_call.searching", "output_index": 0, "item_id": "ws_1"})
+    events.append(terminal_response("failed", error={"code": "context_length_exceeded", "message": "Reduce the input."}))
+    success = terminal_response(output=[
+        {"type": "message", "content": [{"type": "output_text", "text": "Recovered."}]},
+    ])
+    with fake_api(replies=[{"body": sse(events)}, {"body": sse([success])}]) as server:
+        session.main.model = _model(server)
+        session.main.model.options["nativeSearch"] = True
+        session.prompt("Finish the task.")
+
+    requests = [json.dumps(r["json"]["input"]) for r in server["requests"]]
+    assert marker in requests[0]
+    if search_started:
+        assert {"type": "web_search"} in server["requests"][0]["json"]["tools"]
+        assert len(requests) == 1
+        assert session.main.messages[-1].native_started and session.main.messages[-1].error_kind == "overflow"
+    else:
+        assert len(requests) == 2 and marker not in requests[1] and "Pruned tool result" in requests[1]
+        assert session.main.agent.last_text == "Recovered."
 
 
 def test_codex_affinity_is_filtered_scoped_and_expires(monkeypatch):

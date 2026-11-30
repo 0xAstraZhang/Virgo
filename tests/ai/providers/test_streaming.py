@@ -76,6 +76,13 @@ def test_anthropic_http_errors_are_classified(server, sdk_stream):
     assert msg.stop_reason == "error" and msg.error_kind == "overflow"
 
 
+def test_anthropic_tool_request_finishes_at_message_stop(server, sdk_stream):
+    server.update(stall=True, stall_at="delta", prefix=sse(ANTHROPIC_EVENTS, named=True))
+    msg = sdk_stream("anthropic").result()
+    assert msg.stop_reason == "tool_use" and msg.tool_calls()[0].arguments == {"path": "README.md"}
+    assert server["peer_closed"].wait(1) and not server["expired"].is_set()
+
+
 openai_chunk = partial(chat_chunk, model="gpt-5", chunk_id="c1")
 
 
@@ -212,6 +219,15 @@ def test_openai_streaming_roundtrip(server, sdk_stream):
     body = server["requests"][0]["json"]
     assert body["messages"][0] == {"role": "system", "content": "SYS"}
     assert body["reasoning_effort"] == "high" and "max_completion_tokens" in body
+
+
+@pytest.mark.parametrize("finish", ["insufficient_system_resource", "aborted"])
+def test_deepseek_interrupted_generation_is_retryable(server, sdk_stream, finish):
+    server["body"] = sse([openai_chunk({"content": "Partial"}), openai_chunk({}, finish=finish)])
+    events = list(sdk_stream("deepseek"))
+    msg = events[-1].partial
+    assert (events[-1].type, msg.stop_reason, msg.error_kind) == ("error", "error", "retryable")
+    assert msg.text() == "Partial" and finish in msg.error_message
 
 
 @pytest.mark.parametrize("cache_fields,expected_cached", [
