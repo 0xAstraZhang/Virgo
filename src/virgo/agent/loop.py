@@ -113,9 +113,11 @@ def run_loop(
                 return
             needs_response = bool(calls) or msg.stop_reason == "pause_turn"
             truncated = msg.stop_reason == "length" and not calls
-            if truncated and cfg.max_turns is not None and turns >= cfg.max_turns:
+            turn_available = cfg.max_turns is None or turns < cfg.max_turns
+            if truncated and not turn_available:
                 return
-            pending = steering()
+            # Leave queued input for the next run if this one cannot deliver it.
+            pending = steering() if turn_available else []
             if not truncated or pending:
                 length_continues = 0
                 length_fragments.clear()
@@ -132,7 +134,7 @@ def run_loop(
                 continue
             if signal.is_set():
                 return
-            pending = follow_ups()
+            pending = follow_ups() if turn_available else []
             if pending:
                 length_continues = 0
                 length_fragments.clear()
@@ -142,7 +144,8 @@ def run_loop(
                 return
             cont = cfg.should_stop(messages) if cfg.should_stop else None
             if cont is not None:
-                pending = [UserMessage(cont.text, kind="continue")]
+                if turn_available:
+                    pending = [UserMessage(cont.text, kind="continue")]
                 continue
             return
     finally:

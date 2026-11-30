@@ -512,6 +512,28 @@ def test_max_turns():
     assert "turn limit" in agent.last_text
 
 
+@pytest.mark.parametrize("queue", ["steer", "follow_up"])
+def test_input_on_final_allowed_turn_is_available_to_the_next_run(queue):
+    agent, _ = make_agent([], faux.reply("first answer"), faux.reply("second answer"), max_turns=1)
+    getattr(agent, queue)("second task")
+    agent.prompt("first task")
+
+    waiting = agent.drain_queues()
+    assert [message.text() for message in waiting] == ["second task"]
+    assert agent.last_text == "first answer"
+    assert len(faux.CALLS["loop"]) == 1
+    agent.prompt(waiting)
+    assert faux.CALLS["loop"][1]["messages"][-1]["content"] == "second task"
+    assert agent.last_text == "second answer"
+
+
+def test_stop_hook_cannot_add_an_unanswered_continuation_at_the_turn_limit():
+    agent, _ = run_agent([], faux.reply("candidate"), max_turns=1,
+                         should_stop=lambda messages: Continue("try again"))
+    assert agent.messages[-1].stop_reason == "turn_limit"
+    assert [m.text() for m in agent.messages if isinstance(m, UserMessage)] == ["go"]
+
+
 def test_provider_error_ends_run_without_crash():
     agent, events = run_agent([], faux.error("kaput"))
     assert agent.messages[-1].stop_reason == "error"

@@ -46,7 +46,7 @@ Each full-screen conversation owns its pending approvals, input forms and the re
 
 ## Runtime supervision and task isolation
 
-When an assistant response ends with `length` before a tool call, the loop continues a visible fragment or asks for a concise answer or tool call. If the latter request also yields only whitespace or reasoning, the loop can ask for a smaller, verifiable step when tools are available. Otherwise it ends with `length`. The existing limit of two automatic continuations still applies. Explicit user input starts a fresh recovery sequence.
+When an assistant response ends with `length` before a tool call, the loop continues a visible fragment or asks for a concise answer or tool call. If the latter request also yields only whitespace or reasoning, the loop can ask for a smaller, verifiable step when tools are available. Otherwise it ends with `length`. The existing limit of two automatic continuations still applies. Explicit user input starts a fresh recovery sequence. On the last allowed turn, the agent leaves steering and follow-up messages queued for the caller to deliver in a later run.
 
 - **`AgentSession` and `Runtime`**: `AgentSession` owns user settings, mode selection, extensions, durable stores, and the Core `JobManager`, while `Runtime` runs individual model conversations (main session and delegated subagents).
 - **Immutable execution context**: Every task captures its originating `HostContext` or `SandboxContext` along with its `ExecutionOrigin` (anchored at the active branch leaf). Child subagents and background jobs inherit that captured context and branch accounting even if the user switches mode, branch, or active UI session later.
