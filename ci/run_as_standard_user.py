@@ -80,6 +80,11 @@ _advapi32.CreateProcessWithLogonW.argtypes = [
 ]
 _advapi32.CreateProcessWithLogonW.restype = w.BOOL
 
+# pywin32's CreateJobObject requires a name; the CI launch uses a private unnamed job.
+_create_job = ctypes.WinDLL("kernel32", use_last_error=True).CreateJobObjectW
+_create_job.argtypes = [ctypes.c_void_p, w.LPCWSTR]
+_create_job.restype = w.HANDLE
+
 
 def inspect_current_token() -> dict[str, object]:
     """Include deny-only Administrators membership when checking a split token."""
@@ -135,8 +140,10 @@ def launch_as_user(
     proc_info = _ProcessInformation()
 
     with ExitStack() as handles:
-        job = win32job.CreateJobObject(None, None)
-        handles.callback(job.Close)
+        job = _create_job(None, None)
+        if not job:
+            raise ctypes.WinError(ctypes.get_last_error())
+        handles.callback(win32api.CloseHandle, job)
         info_class = win32job.JobObjectExtendedLimitInformation
         limits = win32job.QueryInformationJobObject(job, info_class)
         limits["BasicLimitInformation"]["LimitFlags"] |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
