@@ -33,8 +33,7 @@ ENGINES = [n for n in ("pwsh", "powershell") if shutil.which(n)] if os.name == "
 
 @pytest.mark.parametrize("engine", ENGINES)
 def test_foreground_spools_before_exit_with_bounded_memory(make_session, engine):
-    session = make_session()
-    session.prompt(f"/shell {engine}")
+    session = make_session(first_prompt=f"/shell {engine}")
     size = 32 * 1024 * 1024
     command = python_command(selected(session), (
         "import sys,time; from pathlib import Path; "
@@ -82,8 +81,7 @@ def test_foreground_spools_before_exit_with_bounded_memory(make_session, engine)
 
 @pytest.mark.parametrize("engine", ENGINES)
 def test_output_bytes_and_tail_are_preserved_on_failure_and_timeout(make_session, engine):
-    session = make_session()
-    session.prompt(f"/shell {engine}")
+    session = make_session(first_prompt=f"/shell {engine}")
     for suffix, expected in (("sys.exit(7)", "ok"), ("time.sleep(20)", "timeout")):
         command = python_command(selected(session), (
             "import sys,time; sys.stdout.buffer.write(b'\\xff\\xe4'); sys.stdout.buffer.flush(); "
@@ -97,8 +95,7 @@ def test_output_bytes_and_tail_are_preserved_on_failure_and_timeout(make_session
 
 @pytest.mark.parametrize("engine", ENGINES)
 def test_unwritable_output_destination_does_not_start_command(make_session, engine):
-    session = make_session()
-    session.prompt(f"/shell {engine}")
+    session = make_session(first_prompt=f"/shell {engine}")
     out_dir = session.main.execution_context.outputs.directory
     out_dir.parent.mkdir(parents=True, exist_ok=True)
     out_dir.write_text("not a directory")
@@ -108,8 +105,7 @@ def test_unwritable_output_destination_does_not_start_command(make_session, engi
 
 @pytest.mark.parametrize("engine", ENGINES)
 def test_background_output_reader_and_notification_are_bounded(make_session, engine):
-    session = make_session()
-    session.prompt(f"/shell {engine}")
+    session = make_session(first_prompt=f"/shell {engine}")
     invoke(session, python_command(selected(session), "import sys; sys.stdout.write('x'*32000000+'\\nFINAL\\n')"), background=True)
     job = next(iter(session.services["jobs"].jobs.values()))
     wait_until(lambda: job.reported, timeout=15)
@@ -134,8 +130,7 @@ def poll_tool(session, name, **args):
 
 @pytest.mark.parametrize("engine", ENGINES)
 def test_background_shell_receipt_opens_live_log_and_query_reports_captured_bytes(make_session, engine):
-    session = make_session()
-    session.prompt(f"/shell {engine}")
+    session = make_session(first_prompt=f"/shell {engine}")
     command = python_command(selected(session), (
         "from pathlib import Path; import sys,time\n"
         "while not Path('print').exists(): time.sleep(0.02)\n"
@@ -162,8 +157,7 @@ def test_background_shell_receipt_opens_live_log_and_query_reports_captured_byte
 
 @pytest.mark.parametrize("engine", ENGINES)
 def test_noisy_daemon_job_output_preview_and_full_spool(make_session, engine):
-    session = make_session()
-    session.prompt(f"/shell {engine}")
+    session = make_session(first_prompt=f"/shell {engine}")
     probes = "".join(f"subsystem_probe_{i:03d} {'x' * 163}\n" for i in range(553))
     payload = ("[BOOT_START]\n" + probes + "界" * 3000 + "[BOOT_READY]\n").encode()
     (session.cwd / "boot.txt").write_bytes(payload)
@@ -264,8 +258,7 @@ def test_foreground_preview_can_be_sized_without_rerunning_the_command(make_sess
 
 @pytest.mark.parametrize("engine", ENGINES)
 def test_foreground_preview_and_read_output_keep_50_kib(make_session, engine):
-    session = make_session()
-    session.prompt(f"/shell {engine}")
+    session = make_session(first_prompt=f"/shell {engine}")
     preview = invoke(session, python_command(selected(session), "print('x' * 60000)"))
     assert preview.details["truncated"] is True and "50KB" in preview.text()
     assert 49 * 1024 < len(preview.text().encode()) <= 50 * 1024
@@ -354,8 +347,7 @@ def tree_command(session, *, parent_exits=False):
 @pytest.mark.parametrize("engine", ENGINES)
 @pytest.mark.parametrize("finish", ["parent-exit", "kill", "shutdown", "timeout"])
 def test_windows_job_owns_children_for_every_completion_path(make_session, engine, finish):
-    session = make_session()
-    session.prompt(f"/shell {engine}")
+    session = make_session(first_prompt=f"/shell {engine}")
     assert selected(session).kind == engine, session.ui.text
     command = tree_command(session, parent_exits=finish == "parent-exit")
     invoke(session, command, background=True, **({"timeout": 2} if finish == "timeout" else {}))
@@ -435,8 +427,7 @@ def test_windows_repeated_commands_release_handles_and_isolate_jobs(make_session
 
 @pytest.mark.parametrize("engine", ENGINES)
 def test_two_sessions_keep_separate_background_logs(make_session, engine):
-    first = make_session()
-    first.prompt(f"/shell {engine}")
+    first = make_session(first_prompt=f"/shell {engine}")
     second = make_session()
     a = first.services["jobs"].start_command(python_command(selected(first), "print('first session')"), first.cwd)
     b = second.services["jobs"].start_command(python_command(selected(second), "print('second session')"), second.cwd)

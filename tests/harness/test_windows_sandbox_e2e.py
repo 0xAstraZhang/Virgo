@@ -194,10 +194,9 @@ def test_reparse_and_shared_file_grants_fail_before_payload(broker_session, proj
         target = project / "alias.txt"
         os.link(protected, target)
     session = broker_session(
-        faux.reply(tools=[("write", {"path": str(target), "content": "bad"})]),
-        faux.reply("done"),
+        ("write", {"path": str(target), "content": "bad"}),
+        "done", first_prompt="Attempt the alias mutation",
     )
-    session.prompt("Attempt the alias mutation")
     if kind in {"junction", "metadata-junction"}:
         assert tool_results(session)[-1].is_error
     else:

@@ -386,7 +386,7 @@ async def test_waiting_for_first_token_animates_and_concurrent_command_does_not_
 
 
 async def test_queued_runs_and_automatic_wake_get_separate_summaries_but_local_commands_do_not(run_app):
-    async with run_app(faux.reply("first"), faux.reply("second"), faux.reply("notification")) as (app, pilot):
+    async with run_app("first", "second", "notification") as (app, pilot):
         session = app.session
         await pilot.pause()
         app._poll_timer.pause()
@@ -424,7 +424,7 @@ async def test_queued_runs_and_automatic_wake_get_separate_summaries_but_local_c
 
 async def test_failure_and_interruption_end_animation_and_next_run_starts_cleanly(ui, make_session):
     session = make_session(
-        faux.error("offline"), faux.reply("cancel me", delay=4), faux.reply("recovered"), ui=ui
+        faux.error("offline"), faux.reply("cancel me", delay=4), "recovered", ui=ui
     )
     app = VirgoApp(session, ui, initial="request that fails")
     async with app.run_test(size=(80, 24)) as pilot:

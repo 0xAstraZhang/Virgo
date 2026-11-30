@@ -36,12 +36,11 @@ def test_subagent_fresh_context_and_no_recursion(make_session):
 @pytest.mark.parametrize("tail", [" from the child", ""], ids=["visible-tail", "empty-tail"])
 def test_subagent_returns_complete_answer_after_length_continuation(make_session, tail):
     session = make_session(
-        faux.reply(tools=[("agent", {"description": "inspect", "prompt": "Inspect the files."})]),
+        ("agent", {"description": "inspect", "prompt": "Inspect the files."}),
         faux.reply("Report", stop_reason="length"),
         faux.reply(tail),
-        faux.reply("main done"),
+        "main done", first_prompt="delegate",
     )
-    session.prompt("delegate")
     (result,) = tool_results(session)
     assert not result.is_error
     assert result.text() == "Report" + tail + "\n\n[agent_id: subagent-1]"
@@ -49,15 +48,14 @@ def test_subagent_returns_complete_answer_after_length_continuation(make_session
 
 def test_subagent_returns_complete_answer_after_overflow_compaction(make_session):
     session = make_session(
-        faux.reply(tools=[("agent", {"description": "inspect", "prompt": "Inspect the files."})]),
+        ("agent", {"description": "inspect", "prompt": "Inspect the files."}),
         faux.reply("First ", stop_reason="length"),
         faux.error("context overflow", kind="overflow"),
-        faux.reply("Earlier progress"),
-        faux.reply("finding"),
-        faux.reply("main done"),
-        settings={"compaction": {"keepRecentTokens": 1}},
+        "Earlier progress",
+        "finding",
+        "main done",
+        settings={"compaction": {"keepRecentTokens": 1}}, first_prompt="delegate",
     )
-    session.prompt("delegate")
 
     continuation = faux.CALLS["test"][-2]["messages"]
     assert continuation[0]["kind"] == "summary"
@@ -100,18 +98,17 @@ def test_subagent_schema_exposes_capabilities_not_types(make_session):
 def test_long_foreground_answer_keeps_resume_id_visible(make_session, answer):
     from virgo.ai.providers.openai import convert_messages
 
-    session = make_session(faux.reply(tools=[("agent", {"description": "read", "prompt": "inspect"})]),
-                           faux.reply(answer), faux.reply("done"))
-    session.prompt("delegate")
+    session = make_session(("agent", {"description": "read", "prompt": "inspect"}),
+                           faux.reply(answer), "done", first_prompt="delegate")
     body = convert_messages("", tool_results(session)[-1:])[0]["content"]
     assert "subagent-1" in body and "read_output" in body and "fixture" in body
     assert "END" not in body
 
 
 def test_cancelled_child_reports_completed_write(make_session, project):
-    session = make_session(faux.reply(tools=[("agent", {"description": "create", "prompt": "save"})]),
-                           faux.reply(tools=[("write", {"path": "marker.txt", "content": "fixture"})]),
-                           faux.reply("done"))
+    session = make_session(("agent", {"description": "create", "prompt": "save"}),
+                           ("write", {"path": "marker.txt", "content": "fixture"}),
+                           "done")
 
     def cancel_after_write(event, runtime):
         if runtime.role == "subagent" and event.type == "tool_execution_end" and event.tool_name == "write":

@@ -5,7 +5,6 @@ import json
 import threading
 
 from virgo.agent.types import ToolContext
-from virgo.ai.providers import faux
 from virgo.harness.resource_rules import ResourceRules
 
 from tests.support.execution import child_runtime
@@ -36,11 +35,10 @@ def test_always_allow_survives_restart_and_can_be_revoked_from_no_limit(broker_s
 
     # Different content on the same granted path succeeds across restarts without re-prompting.
     restored = broker_session(
-        faux.reply(tools=[("write", {"path": str(target), "content": "updated-result"})]),
-        faux.reply("done"),
-        preset="read-only",
+        ("write", {"path": str(target), "content": "updated-result"}),
+        "done",
+        preset="read-only", first_prompt="Write the updated result",
     )
-    restored.prompt("Write the updated result")
     assert not tool_results(restored)[-1].is_error and target.read_text() == "updated-result"
     assert not restored.ui.questions
     restored.prompt("/permissions no-limit")

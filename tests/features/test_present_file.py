@@ -10,8 +10,7 @@ def test_present_verified_path_and_refuse_typo_or_directory(broker_session, proj
     paper.write_bytes(b"%PDF-test")
     paths = [paper.name, paper.name.replace("_", "-"), "."]
     session = broker_session(faux.reply(tools=[("present_file", {"path": path}) for path in paths]),
-                             faux.reply("Done"), persist=True)
-    session.prompt("Deliver the downloaded paper.")
+                             "Done", persist=True, first_prompt="Deliver the downloaded paper.")
     success, missing, directory = tool_results(session)
     assert not success.is_error, success.text()
     assert success.details["presented_file"] == str(paper.resolve())

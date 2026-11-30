@@ -406,8 +406,7 @@ def test_login_fetches_the_provider_directory_once(project, monkeypatch, status,
 def test_custom_login_only_prompts_when_directory_is_unsupported(make_session, monkeypatch, status):
     with directory_server(monkeypatch, status, {"data": []}) as (url, requests):
         ui = LoginUI("local", "OpenAI compatible", url, "secret", "manual/model")
-        s = make_session(ui=ui, refresh_models=False)
-        s.prompt("/login api custom")
+        s = make_session(ui=ui, refresh_models=False, first_prompt="/login api custom")
         inputs = [("Provider ID", False), ("Base URL", False), ("API key", True)]
         assert requests == [("/models", "Bearer secret")]
         if status in (404, 405, 501):
@@ -424,8 +423,7 @@ def test_custom_login_does_not_prompt_for_model_if_a_later_directory_page_is_mis
     first_page = {"data": [{"id": "first"}], "last_id": "first", "has_more": True}
     with directory_server(monkeypatch, 200, first_page, next_status=404) as (url, _):
         ui = LoginUI("local", "OpenAI compatible", url, "secret")
-        s = make_session(ui=ui, refresh_models=False)
-        s.prompt("/login api custom")
+        s = make_session(ui=ui, refresh_models=False, first_prompt="/login api custom")
         assert ui.inputs == [("Provider ID", False), ("Base URL", False), ("API key", True)]
         assert any("Login failed" in line and "404" in line for line in ui.lines)
         assert s.auth.all() == {}

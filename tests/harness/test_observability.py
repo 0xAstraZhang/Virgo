@@ -46,8 +46,7 @@ def test_parallel_auxiliary_calls_are_counted_once(make_session, monkeypatch):
 
 
 def test_retry_usage_includes_failed_attempt_without_double_counting_final(make_session):
-    session = make_session(faux.error("temporary", kind="retryable"), faux.reply("done"))
-    session.prompt("work")
+    session = make_session(faux.error("temporary", kind="retryable"), "done", first_prompt="work")
     records = session.store.custom("model_call")
     assert len(records) == 1 and records[0]["purpose"] == "retry"
     final = session.main.messages[-1]

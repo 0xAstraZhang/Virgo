@@ -72,7 +72,7 @@ def test_offline_session_runs_without_loading_http_transport(project):
 
 def test_session_persists_and_resumes(make_session, project):
     s = make_session(
-        faux.reply(tools=[("read", {"path": "nope.txt"})]), faux.reply("first answer"), persist=True
+        ("read", {"path": "nope.txt"}), "first answer", persist=True
     )
     s.prompt("hello")
     path = s.store.path
@@ -91,7 +91,7 @@ def test_session_persists_and_resumes(make_session, project):
 
 @pytest.mark.parametrize("api", ["anthropic", "openai", "openai-responses", "openai-codex"])
 def test_resumed_image_read_reaches_destination(make_session, pixel_png, monkeypatch, api):
-    session = make_session(faux.reply(tools=[("read", {"path": "pixel.png"}, "read-1")]), faux.reply("done"), persist=True)
+    session = make_session(("read", {"path": "pixel.png"}, "read-1"), "done", persist=True)
     session.prompt("inspect")
     resumed = make_session(session=session.store.path)
     before = deepcopy(resumed.main.messages)
@@ -146,7 +146,7 @@ def test_tool_completion_order_survives_reload_without_changing_model_history(ma
 
     session = make_session(
         faux.reply(tools=[("slow", {}, "slow-id"), ("fast", {}, "fast-id")]),
-        faux.reply("done"),
+        "done",
         persist=True,
     )
     runtime = Runtime(
@@ -237,8 +237,7 @@ def test_store_preserves_extension_result_payloads(project, tmp_path):
 
 
 def test_run_boundaries_preserve_notification_runs_without_entering_context(make_session):
-    session = make_session(faux.reply("First answer"), faux.reply("Notification answer"), persist=True)
-    session.prompt("First request")
+    session = make_session("First answer", "Notification answer", persist=True, first_prompt="First request")
     session.notify("Background task finished", source="jobs")
     assert session.run_pending()
     restored = SessionStore.load(session.store.path)
@@ -313,8 +312,7 @@ def test_child_stream_events_do_not_enter_main_transcript_history(make_session, 
 
 
 def test_session_numbers_outside_the_list_are_rejected(make_session, project, monkeypatch, capsys):
-    s = make_session(faux.reply("one"), persist=True)
-    s.prompt("first conversation")
+    s = make_session("one", persist=True, first_prompt="first conversation")
     saved = s.store.path
     s.new_session()
     for choice in ("0", "-1", "2", "x"):  # 0 and -1 used to open the last listed session
@@ -341,7 +339,7 @@ def test_moved_version_one_session_resumes(make_session, project, tmp_path):
     sessions.mkdir(parents=True)
     migrated = sessions / previous.name
     shutil.copy2(previous, migrated)
-    session = make_session(faux.reply("resumed"), session="continue")
+    session = make_session("resumed", session="continue")
     assert session.store.path == migrated and session.store.id == "previous"
     assert session.main.messages[0].text() == "remember the earlier task"
     session.prompt("continue")
@@ -352,12 +350,11 @@ def test_moved_version_one_session_resumes(make_session, project, tmp_path):
 
 def test_requests_are_append_only(make_session):
     s = make_session(
-        faux.reply(tools=[("bash", {"command": "echo 1"})]),
-        faux.reply("done"),
-        faux.reply(tools=[("glob", {"pattern": "*"})]),
-        faux.reply("done again"),
+        ("bash", {"command": "echo 1"}),
+        "done",
+        ("glob", {"pattern": "*"}),
+        "done again", first_prompt="one",
     )
-    s.prompt("one")
     s.notify("job finished", source="jobs")
     s.run_pending()
     reqs = calls()
@@ -371,7 +368,7 @@ def test_mode_change_applies_to_next_run_not_dispatched_batch(broker_session, pr
     s = broker_session(faux.reply(tools=[
         ("write", {"path": "first.txt", "content": "one"}),
         ("write", {"path": "second.txt", "content": "two"}),
-    ]), faux.reply("Done"), approval="never")
+    ]), "Done", approval="never")
     def select_next(event, session):
         if event.args.get("path") == "second.txt":
             session.services["execution"].select_mode("read-only")
@@ -391,8 +388,7 @@ def test_commands_and_templates(make_session, project):
     (project / ".virgo" / "prompts" / "fix.md").write_text(
         "---\ndescription: fix an issue\n---\nFix issue $1 in ${2:-main}. $@"
     )
-    s = make_session(faux.reply("ok"))
-    s.prompt("/help")
+    s = make_session("ok", first_prompt="/help")
     assert "/fix" in s.ui.text and "/compact" in s.ui.text
     s.prompt("/fix 42")
     assert calls()[0]["messages"][0]["content"] == "Fix issue 42 in main. 42"
@@ -434,15 +430,14 @@ def test_user_extension_registers_tool_and_hook(make_session, project):
             api.on("input", lambda text, s: text.replace("SECRET", "[redacted]"))
     """)
     )
-    s = make_session(faux.reply(tools=[("hello", {})]), faux.reply("ok"))
-    s.prompt("my SECRET plan")
+    s = make_session(("hello", {}), "ok", first_prompt="my SECRET plan")
     assert calls()[0]["messages"][0]["content"] == "my [redacted] plan"
     assert "hello" in calls()[0]["tools"]
     assert any(isinstance(m, ToolResultMessage) and m.text() == "hi from ext" for m in s.main.messages)
 
 
 def test_notify_wakes_idle_session(make_session):
-    s = make_session(faux.reply("handled notification"))
+    s = make_session("handled notification")
     s.notify("background thing done", source="jobs")
     assert s.ui.woken.is_set() and len(s.wakeups) == 1
     assert s.run_pending()
@@ -452,7 +447,7 @@ def test_notify_wakes_idle_session(make_session):
 
 def test_examples_directory_loads(make_session):
     examples = REPO_ROOT / "examples" / "project"
-    s = make_session(faux.reply("ok"), cwd=examples)
+    s = make_session("ok", cwd=examples)
     assert "stats" in s.commands.names() and "inspect" in s.templates
     assert "code-review" in s.services["skills"]
     s.prompt("hi")
@@ -462,7 +457,7 @@ def test_examples_directory_loads(make_session):
 
 
 def test_loop_notices_are_not_recorded_as_model_calls(make_session):
-    session = make_session(faux.reply(tools=[("glob", {"pattern": "*"})]))
+    session = make_session(("glob", {"pattern": "*"}))
     child = Runtime(session, "worker", "subagent", max_turns=1)
     child.agent.prompt([UserMessage("go")])
     assert "turn limit" in child.messages[-1].text()
@@ -475,10 +470,9 @@ def test_post_tool_hook_feedback_keeps_image_results(make_session, project, pyth
     command = python_command("import sys; print('checked', file=sys.stderr); sys.exit(2)")
     hook = {"matcher": "read", "command": command}
     session = make_session(
-        faux.reply(tools=[("read", {"path": "pixel.png"})]), faux.reply("seen"),
-        settings={"hooks": {"PostToolUse": [hook]}},
+        ("read", {"path": "pixel.png"}), "seen",
+        settings={"hooks": {"PostToolUse": [hook]}}, first_prompt="look at the image",
     )
-    session.prompt("look at the image")
     result = next(m for m in session.main.messages if isinstance(m, ToolResultMessage))
     assert any(isinstance(block, ImageContent) for block in result.content)
     assert result.text().endswith("\n\n[hook feedback] checked")
@@ -487,7 +481,7 @@ def test_post_tool_hook_feedback_keeps_image_results(make_session, project, pyth
 def test_post_tool_hook_feedback_keeps_terminate(make_session, python_command):
     command = python_command("import sys; print('noted', file=sys.stderr); sys.exit(2)")
     hook = {"matcher": "finish", "command": command}
-    session = make_session(faux.reply(tools=[("finish", {})]), settings={"hooks": {"PostToolUse": [hook]}})
+    session = make_session(("finish", {}), settings={"hooks": {"PostToolUse": [hook]}})
     session.register_tool(
         AgentTool(
             "finish",
@@ -504,8 +498,7 @@ def test_post_tool_hook_feedback_keeps_terminate(make_session, python_command):
 
 
 def test_reopening_legacy_session_with_search_started_succeeds(make_session, project):
-    session = make_session(faux.reply("first"), faux.reply("second"), persist=True)
-    session.prompt("hello")
+    session = make_session("first", "second", persist=True, first_prompt="hello")
     session.prompt("search")
     path = session.store.path
     assert path is not None
@@ -540,10 +533,10 @@ def test_resume_modes_recover_torn_tail(make_session, project, mode):
     path.write_bytes(prefix + TORN_MESSAGE)
     before = set(directory.iterdir())
     if mode == "interactive":
-        session = make_session(faux.reply("continued"))
+        session = make_session("continued")
         session.open_session(path)
     else:
-        session = make_session(faux.reply("continued"), session="continue" if mode == "continue" else path)
+        session = make_session("continued", session="continue" if mode == "continue" else path)
     assert session.store.id == store.id and session.store.leaf == leaf
     assert path.read_bytes() == prefix
     warning, = session.ui.lines

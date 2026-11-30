@@ -23,28 +23,26 @@ _MODEL_FIELDS = {
 }
 
 
-def small_model_effort_for(model: ai.Model) -> str | None:
+def small_model_effort(model: ai.Model) -> tuple[str | None, str | None]:
+    """Select a reasoning level and explain any fallback from the preferred low level."""
     if not model.reasoning:
-        return None
-    if "low" in (model.supported_reasoning_levels or ()):
-        return "low"
-    default = model.default_reasoning_level
-    if model.supported_reasoning_levels is None or default in model.supported_reasoning_levels:
-        return default
-    return None
+        return None, "model does not support reasoning controls"
+    levels, default = model.supported_reasoning_levels, model.default_reasoning_level
+    if "low" in (levels or ()) or (levels is None and default == "low"):
+        return "low", None
+    if default is not None and (levels is None or default in levels):
+        return default, "low is unavailable; using the declared model default"
+    if levels is None:
+        return None, "reasoning capabilities are unknown; using the server default"
+    return None, "low is unavailable and no valid model default is declared; using the server default"
+
+
+def small_model_effort_for(model: ai.Model) -> str | None:
+    return small_model_effort(model)[0]
 
 
 def small_model_effort_fallback_reason_for(model: ai.Model) -> str | None:
-    if not model.reasoning:
-        return "model does not support reasoning controls"
-    selected = small_model_effort_for(model)
-    if selected == "low":
-        return None
-    if selected is not None:
-        return "low is unavailable; using the declared model default"
-    if model.supported_reasoning_levels is None:
-        return "reasoning capabilities are unknown; using the server default"
-    return "low is unavailable and no valid model default is declared; using the server default"
+    return small_model_effort(model)[1]
 
 
 class ModelRegistry:
@@ -159,16 +157,8 @@ class ModelRegistry:
                 resolved = self._resolve(current.spec)
                 # A directory refresh owns capacity/capability metadata, not the
                 # runtime's transport, credentials or explicit provider options.
-                model = replace(
-                    current,
-                    context_window=resolved.context_window,
-                    max_tokens=resolved.max_tokens,
-                    reasoning=resolved.reasoning,
-                    vision=resolved.vision,
-                    supported_reasoning_levels=resolved.supported_reasoning_levels,
-                    default_reasoning_level=resolved.default_reasoning_level,
-                    automatic_effort=resolved.automatic_effort,
-                )
+                fields = {name: getattr(resolved, name) for name in _MODEL_FIELDS}
+                model = replace(current, **fields, automatic_effort=resolved.automatic_effort)
                 return current if model == current else model
 
             shared_model = current_small is current_model

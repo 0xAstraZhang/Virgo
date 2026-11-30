@@ -14,7 +14,6 @@ from pathlib import Path
 import pytest
 
 from virgo.agent import AgentTool
-from virgo.ai.providers import faux
 from virgo.ai.types import AssistantMessage, TextContent, ToolResultMessage
 from virgo.harness.extensions import ExtensionAPI
 from virgo.harness.store import SessionStore
@@ -25,7 +24,7 @@ from tests.support.persistence import fail_session_write
 
 @pytest.mark.parametrize("failure", ["open", "write", "partial", "close", "serialize"])
 def test_failed_save_stops_requests_and_keeps_history(make_session, monkeypatch, failure):
-    s = make_session(faux.reply("must not run"), persist=True)
+    s = make_session("must not run", persist=True)
     target = s.store.path
     with fail_session_write(monkeypatch, target, failure=failure):
         s.prompt("keep this input")
@@ -49,8 +48,8 @@ def test_failed_save_stops_requests_and_keeps_history(make_session, monkeypatch,
 
 
 def test_result_save_failure_delivers_result_and_blocks_restart(make_session, monkeypatch, project):
-    s = make_session(faux.reply(tools=[("write", {"path": "result.txt", "content": "done"})]),
-                     faux.reply("must not run"), persist=True)
+    s = make_session(("write", {"path": "result.txt", "content": "done"}),
+                     "must not run", persist=True)
     original = builtins.open
 
     def fail_after_tool(path, *args, **kwargs):
@@ -69,7 +68,7 @@ def test_result_save_failure_delivers_result_and_blocks_restart(make_session, mo
 
 
 def test_explicit_policy_preserves_order_and_fails_closed(make_session, project, monkeypatch):
-    s = make_session(faux.reply(tools=[("write", {"path": "blocked.txt", "content": "x"})]), faux.reply("done"))
+    s = make_session(("write", {"path": "blocked.txt", "content": "x"}), "done")
     seen = []
 
     class Policy:
@@ -93,7 +92,7 @@ def test_explicit_policy_preserves_order_and_fails_closed(make_session, project,
 
 
 def test_policy_dispatch_uses_one_handler_snapshot(make_session):
-    s = make_session(faux.reply(tools=[("glob", {"pattern": "*"})]), faux.reply("done"))
+    s = make_session(("glob", {"pattern": "*"}), "done")
     seen = []
 
     def high(*args):
@@ -106,8 +105,7 @@ def test_policy_dispatch_uses_one_handler_snapshot(make_session):
 
 
 def test_candidate_context_and_failed_activation_keep_active_pair(make_session, project):
-    s = make_session(faux.reply("old"))
-    s.prompt("original")
+    s = make_session("old", first_prompt="original")
     old_store, old_main = s.store, s.main
     target = SessionStore(None, project)
     target.append("custom", kind="target", data="new")
@@ -139,8 +137,7 @@ def test_candidate_context_and_failed_activation_keep_active_pair(make_session, 
 def test_generic_request_fallback_matcher_triggers_compaction_fallback_without_mutation(make_session, monkeypatch):
     from tests.support.harness import install_responses
 
-    session = make_session(faux.reply("earlier work"))
-    session.prompt("Build the parser")
+    session = make_session("earlier work", first_prompt="Build the parser")
     mutated = []
     api = ExtensionAPI(session, "custom_capability")
     api.add_request_fallback(

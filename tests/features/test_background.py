@@ -42,7 +42,7 @@ def test_background_job_notifies_idle_session(make_session, python_command):
 
 
 def test_wait_idle_handles_notification_arriving_during_pending_check(make_session):
-    session = make_session(faux.reply("received"))
+    session = make_session("received")
 
     def deliver(_session):
         unsubscribe()
@@ -278,7 +278,7 @@ def test_disabled_background_capability_keeps_the_shell_foreground_only(make_ses
 
 def test_disabled_background_capability_runs_an_agent_synchronously(make_session):
     session = make_session(
-        faux.reply("foreground result"),
+        "foreground result",
         settings={"plugins": {"background": {"enabled": False}}},
     )
     ctx = ToolContext("agent-origin", session.cwd, threading.Event(), origin=session.main.origin)

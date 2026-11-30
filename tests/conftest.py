@@ -14,7 +14,7 @@ from virgo.harness import shell_commands as _shell_commands
 from virgo.harness.session import AgentSession
 from virgo.tools import shell as _shell_tools
 
-from tests.support.harness import RecordingUI
+from tests.support.harness import RecordingUI, faux_replies
 from tests.support.terminal import HAS_PTY
 
 _ORIG_DISCOVER_SHELLS = _shell_tools.discover_shells
@@ -83,8 +83,8 @@ def python_command(tmp_path):
 def make_session(project):
     made = []
 
-    def factory(*responses, ui=None, approval="ask", persist=False, settings=None, **kw) -> AgentSession:
-        faux.script("test", *responses)
+    def factory(*responses, first_prompt=None, ui=None, approval="ask", persist=False, settings=None, **kw) -> AgentSession:
+        faux.script("test", *faux_replies(responses))
         configured = dict(settings or {})
         # Most tests exercise Host command/process behavior directly. Keep the
         # fixture explicit so changing the product default cannot silently turn
@@ -153,6 +153,8 @@ def make_session(project):
             if can_reuse_shells:
                 _shell_commands.probe_shell = orig_probe
         made.append(s)
+        if first_prompt is not None:
+            s.prompt(first_prompt)
         return s
 
     yield factory

@@ -348,7 +348,7 @@ async def test_browser_preserves_pending_input_and_focus(ui, make_session, kind)
 
 @pytest.mark.parametrize("saved", [False, True])
 async def test_ctrl_x_deletes_current_session_and_continues_in_new_session(ui, make_session, trash, saved):
-    session = make_session(faux.reply("old answer"), faux.reply("new answer"), ui=ui, persist=True)
+    session = make_session("old answer", "new answer", ui=ui, persist=True)
     if saved:
         session.prompt("old question")
     original = session.store
@@ -384,8 +384,7 @@ async def test_ctrl_x_deletes_current_session_and_continues_in_new_session(ui, m
 
 
 async def test_ctrl_x_failure_preserves_current_session_and_selection(ui, make_session, monkeypatch):
-    session = make_session(faux.reply("saved answer"), ui=ui, persist=True)
-    session.prompt("saved question")
+    session = make_session("saved answer", ui=ui, persist=True, first_prompt="saved question")
     original = session.store
     contents = original.path.read_bytes()
     app = VirgoApp(session, ui)
@@ -411,8 +410,7 @@ async def test_ctrl_x_failure_preserves_current_session_and_selection(ui, make_s
 async def test_ctrl_x_deletes_other_workspace_without_switching(ui, make_session, tmp_path, trash, startup):
     other = tmp_path / "other-workspace"
     other.mkdir()
-    saved = make_session(faux.reply("other answer"), persist=True, cwd=other)
-    saved.prompt("other question")
+    saved = make_session("other answer", persist=True, cwd=other, first_prompt="other question")
     path = saved.store.path
     saved.shutdown()
 
@@ -440,8 +438,7 @@ async def test_ctrl_x_deletes_other_workspace_without_switching(ui, make_session
 async def test_browser_opens_other_workspace_and_updates_directory(run_app, make_session, tmp_path):
     other = tmp_path / "other-workspace"
     other.mkdir()
-    saved = make_session(faux.reply("other answer"), persist=True, cwd=other)
-    saved.prompt("other question")
+    saved = make_session("other answer", persist=True, cwd=other, first_prompt="other question")
     path = saved.store.path
     saved.shutdown()
 
@@ -468,7 +465,7 @@ async def test_browser_missing_workspace_preserves_conversation_and_draft(ui, ma
     target.mkdir()
     saved = SessionStore.new(Paths(target).sessions, target)
     saved.append_message(UserMessage("stale question"))
-    session = make_session(faux.reply("original answer"), faux.reply("later", delay=30),
+    session = make_session("original answer", faux.reply("later", delay=30),
                            ui=ui, persist=True, settings={"language": "zh-CN"})
     app = VirgoApp(session, ui, initial="original question")
     async with app.run_test() as pilot:
@@ -515,8 +512,7 @@ def test_shutdown_discards_only_visited_empty_sessions(make_session):
 
 
 def test_shutdown_preserves_conversation_and_extension_state(make_session):
-    session = make_session(faux.reply("keep this"), persist=True)
-    session.prompt("saved message")
+    session = make_session("keep this", persist=True, first_prompt="saved message")
     conversation = session.store.path
     session.new_session()
     session.store.append("custom", kind="goal", data={"target": "finish the task"})
@@ -533,8 +529,7 @@ def test_shutdown_hook_state_is_checked_before_empty_cleanup(make_session):
 
 
 def test_invalid_history_keeps_previous_store_and_runtime(make_session):
-    session = make_session(faux.reply("saved answer"), persist=True)
-    session.prompt("saved question")
+    session = make_session("saved answer", persist=True, first_prompt="saved question")
     previous, runtime = session.store, session.main
     broken = SessionStore.new(session.paths.sessions, session.cwd)
     broken.append("message", message={"role": "invalid", "content": "broken"})
@@ -545,8 +540,7 @@ def test_invalid_history_keeps_previous_store_and_runtime(make_session):
 
 
 def test_shutdown_prevents_restarting_a_saved_or_new_session(make_session):
-    session = make_session(faux.reply("saved answer"), persist=True)
-    session.prompt("saved question")
+    session = make_session("saved answer", persist=True, first_prompt="saved question")
     previous = session.store
     starts = []
     session.bus.on("session_start", lambda _: starts.append(True))
@@ -657,7 +651,7 @@ async def test_multiple_live_conversations_isolate_approvals_and_interrupts(ui, 
 
 
 async def test_new_conversation_preserves_no_session_mode(run_app, tmp_path):
-    async with run_app(faux.reply("old", delay=10), faux.reply("new answer"), initial="old question") as (app, pilot):
+    async with run_app(faux.reply("old", delay=10), "new answer", initial="old question") as (app, pilot):
         session = app.session
         await wait_for(pilot, lambda: session.busy)
         await pilot.press("ctrl+r", "n")

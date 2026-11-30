@@ -109,9 +109,8 @@ def test_routine_shell_and_file_errors_only_surface_as_tool_results(make_session
     ("read", {}, "tool_use"), ("read", {"path": "partial"}, "length"),
 ])
 def test_invalid_calls_return_an_inline_error_without_crash_reporting(make_session, name, args, stop_reason):
-    session = make_session(faux.reply(tools=[(name, args)], stop_reason=stop_reason), faux.reply("done"),
-                           persist=True, refresh_models=False)
-    session.prompt("inspect")
+    session = make_session(faux.reply(tools=[(name, args)], stop_reason=stop_reason), "done",
+                           persist=True, refresh_models=False, first_prompt="inspect")
     result, = tool_results(session)
     assert result.is_error and result.text()
     assert result.details["execution"]["started"] is False
@@ -156,7 +155,7 @@ def test_shell_fault_evidence_is_queryable_without_replay(broker_session, monkey
     ("ok", "failed", "fatal"), ("resource_denied", None, "blocked"), ("high_risk_denied", None, "blocked"),
 ])
 def test_returned_execution_faults_and_denials_keep_scoped_evidence(make_session, status, cleanup, kind):
-    session = make_session(faux.reply(tools=[("probe", {})]), faux.reply("done"), persist=True, refresh_models=False)
+    session = make_session(("probe", {}), "done", persist=True, refresh_models=False)
     boundary = ({"payload_started": True, "side_effects": "possible", "cleanup": cleanup} if cleanup else
                 {"payload_started": False, "side_effects": "none", "kind": status})
     tool = AgentTool("probe", "", {"type": "object"}, lambda *_: ToolResult.error(
@@ -255,7 +254,7 @@ def test_log_write_failure_keeps_original_diagnostic_on_stderr(tmp_path, monkeyp
 
 
 def test_retry_failure_survives_success_and_reload_without_prompt_contents(make_session, monkeypatch):
-    session = make_session(faux.error("temporary overload", kind="retryable"), faux.reply("private answer"), persist=True)
+    session = make_session(faux.error("temporary overload", kind="retryable"), "private answer", persist=True)
     monkeypatch.setattr(session.main.agent.signal, "wait", lambda _: False)
     session.prompt("private user prompt")
     calls = SessionStore.load(session.store.path).custom("model_call")
@@ -273,8 +272,7 @@ def test_retry_failure_survives_success_and_reload_without_prompt_contents(make_
 
 
 def test_final_model_error_is_written_once_and_exposed_with_its_log_path(make_session):
-    session = make_session(faux.error("provider unavailable"), persist=True)
-    session.prompt("work")
+    session = make_session(faux.error("provider unavailable"), persist=True, first_prompt="work")
     failure = session.main.messages[-1].error_details
     assert len(session_records(session)) == 1
     assert failure["error_id"] in session.ui.text
@@ -303,7 +301,7 @@ def test_auxiliary_and_child_errors_keep_original_owner_after_session_switch(mak
 
 
 def test_tool_failure_and_recovered_result_hook_keep_original_evidence(make_session):
-    session = make_session(faux.reply(tools=[("broken", {})]), faux.reply("done"), persist=True)
+    session = make_session(("broken", {}), "done", persist=True)
 
     session.register_tool(AgentTool("broken", "failure", {"type": "object"}, raise_tool_error))
     session.bus.on("tool_result", lambda result, *_: ToolResult.text("recovered"))
@@ -318,8 +316,8 @@ def test_tool_failure_and_recovered_result_hook_keep_original_evidence(make_sess
 
 
 def test_policy_exception_stays_fail_closed_and_preserves_diagnostic_id(make_session, project, monkeypatch):
-    session = make_session(faux.reply(tools=[("write", {"path": "blocked.txt", "content": "private"})]),
-                           faux.reply("done"), persist=True)
+    session = make_session(("write", {"path": "blocked.txt", "content": "private"}),
+                           "done", persist=True)
 
     monkeypatch.setattr(session.services["execution"], "before_execute", raise_tool_error)
     session.prompt("write")
@@ -333,7 +331,7 @@ def test_policy_exception_stays_fail_closed_and_preserves_diagnostic_id(make_ses
 
 
 def test_session_save_failure_uses_independent_log_and_keeps_unsaved_history(make_session, monkeypatch):
-    session = make_session(faux.reply("must not run"), persist=True)
+    session = make_session("must not run", persist=True)
     with fail_session_write(monkeypatch, session.store.path):
         session.prompt("accepted prompt")
     failure = session_records(session)[0]
@@ -403,6 +401,5 @@ def test_diagnostics_command_inspects_records_without_changing_model_history(mak
 
 @pytest.mark.parametrize("kind", ["stop", "aborted"])
 def test_success_and_explicit_cancel_do_not_create_error_log(make_session, kind):
-    session = make_session(faux.reply("finished", stop_reason=kind))
-    session.prompt("work")
+    session = make_session(faux.reply("finished", stop_reason=kind), first_prompt="work")
     assert not session.diagnostics.path.exists()

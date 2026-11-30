@@ -183,10 +183,9 @@ def test_shell_background_call_uses_bound_tool_source_after_session_switch(make_
 
 def test_subagent_failure_reaches_parent_tool_with_same_error_id(make_session):
     session = make_session(
-        faux.reply(tools=[("agent", {"description": "private label", "prompt": "private child prompt"})]),
-        faux.error("child provider unavailable"), faux.reply("lead recovered"),
+        ("agent", {"description": "private label", "prompt": "private child prompt"}),
+        faux.error("child provider unavailable"), "lead recovered", first_prompt="delegate",
     )
-    session.prompt("delegate")
     result = tool_results(session)[0]
     assert result.is_error and result.details["error"]["message"] == "child provider unavailable"
     error_id = result.details["error"]["error_id"]
@@ -198,7 +197,7 @@ def test_subagent_failure_reaches_parent_tool_with_same_error_id(make_session):
 
 @pytest.mark.parametrize("before_tools", [False, True])
 def test_subagent_cancellation_before_first_call_or_tools_is_not_a_fault(make_session, before_tools):
-    session = make_session(faux.reply(tools=[("read", {"path": "must-not-be-read"})]))
+    session = make_session(("read", {"path": "must-not-be-read"}))
     signal = threading.Event()
     if before_tools:
         def cancel_before_tools(event, runtime):
@@ -249,8 +248,8 @@ def test_diagnostic_cleanup_failure_cannot_replace_successful_delegation(make_se
     from virgo.diagnostics import capture_error
 
     session = make_session(
-        faux.reply(tools=[("agent", {"description": "inspect", "prompt": "inspect the fixture"})]),
-        faux.reply("child completed successfully"), faux.reply("parent completed"), refresh_models=False,
+        ("agent", {"description": "inspect", "prompt": "inspect the fixture"}),
+        "child completed successfully", "parent completed", refresh_models=False,
     )
 
     def prepare_cleanup_failure(runtime):

@@ -260,7 +260,7 @@ def test_auto_compaction_triggers_before_model_call(make_session):
 ])
 def test_auto_compaction_and_task_share_request_budget(make_session, trigger, budget, expected_requests):
     session = make_session(
-        faux.reply("Prior findings. " * 300),
+        "Prior findings. " * 300,
         persist=True,
         refresh_models=False,
         settings={
@@ -287,11 +287,11 @@ def test_auto_compaction_and_task_share_request_budget(make_session, trigger, bu
 
 
 def test_portable_compaction_reloads_image_in_kept_tail(make_session, pixel_png):
-    session = make_session(faux.reply("earlier answer"), persist=True, settings={"compaction": {"keepRecentTokens": 1250}})
+    session = make_session("earlier answer", persist=True, settings={"compaction": {"keepRecentTokens": 1250}})
     session.prompt("earlier request")
     run_turn(
         session, "Inspect the image. " * 20,
-        faux.reply(tools=[("read", {"path": "pixel.png"}, "read-1")]),
+        ("read", {"path": "pixel.png"}, "read-1"),
         "done",
     )
     faux.push("test", scripted())
@@ -316,7 +316,7 @@ def test_portable_compaction_reloads_image_in_kept_tail(make_session, pixel_png)
 def test_l1_micro_compaction_prunes_old_tool_results_and_skips_l2(make_session, project):
     session = make_session(
         *file_reads(project, ("a.txt", "b.txt", "c.txt", "d.txt"), "{name} line\n", 400),
-        faux.reply("all read"),
+        "all read",
         persist=True,
         settings={
             "providers": {"faux": {"models": {"test": {"contextWindow": 10_000}}}},
@@ -341,10 +341,9 @@ def test_l1_micro_compaction_prunes_old_tool_results_and_skips_l2(make_session, 
 def test_l1_micro_compaction_skips_tiny_reclaim_to_preserve_cache(make_session, project):
     session = make_session(
         *file_reads(project, ("a.txt", "b.txt", "c.txt"), "short content\n", 20),
-        faux.reply("done"),
-        settings={"compaction": {"keepRecentTokens": 50}},
+        "done",
+        settings={"compaction": {"keepRecentTokens": 50}}, first_prompt="Read three short files.",
     )
-    session.prompt("Read three short files.")
     assert prune_tool_results(session.main, model=session.model, reason="auto") is None
 
 
@@ -358,8 +357,7 @@ def test_l1_micro_compaction_skips_tiny_reclaim_to_preserve_cache(make_session, 
     pytest.param(AssistantMessage(stop_reason="error", error_kind="overflow", error_message="too long"), id="overflow"),
 ])
 def test_l2_in_context_falls_back_to_serialized_on_tool_use_or_overflow(make_session, monkeypatch, failure_reply):
-    session = make_session(faux.reply("earlier work"))
-    session.prompt("Build the parser")
+    session = make_session("earlier work", first_prompt="Build the parser")
     seen = install_responses(
         monkeypatch,
         failure_reply,
@@ -442,7 +440,7 @@ def test_reactive_compaction_on_overflow(make_session):
     pytest.param(Usage(input=800, cache_read=4000, cache_write=400, output=150), id="cached-above-trigger"),
 ])
 def test_auto_compaction_waits_for_growth_from_first_reported_input(make_session, project, monkeypatch, usage):
-    previous = make_session(faux.reply("started"), faux.reply("previous progress " * 1600), persist=True)
+    previous = make_session("started", "previous progress " * 1600, persist=True)
     previous.prompt("Start the task.")
     assert previous.main.compact(reason="auto")
     previous.shutdown()
@@ -482,10 +480,9 @@ def test_auto_compaction_waits_for_growth_from_first_reported_input(make_session
 def compacted_with_usage(make_session, monkeypatch):
     """Run a real checkpoint and report the given usage on its first ordinary follow-up."""
     def build(configured_model, window, usage):
-        session = make_session(faux.reply("started"), faux.reply("summary"), settings={
+        session = make_session("started", "summary", settings={
             "providers": {"faux": {"models": {configured_model: {"contextWindow": window}}}},
-        })
-        session.prompt("Start the task.")
+        }, first_prompt="Start the task.")
         assert session.main.compact(reason="auto")
         install_responses(monkeypatch, AssistantMessage(provider="faux", model="test", usage=usage))
         session.prompt("Continue.")
@@ -519,10 +516,9 @@ def test_auto_compaction_growth_respects_context_budget(compacted_with_usage, wi
     pytest.param({"triggerTokens": 20_000}, 20_000, id="deferred-past-window"),
 ])
 def test_auto_compaction_caps_estimated_floor_and_respects_trigger(make_session, monkeypatch, settings, due_at):
-    session = make_session(faux.reply("started"), faux.reply("summary"), settings={
+    session = make_session("started", "summary", settings={
         "compaction": settings,
-    })
-    session.prompt("Start the task.")
+    }, first_prompt="Start the task.")
     runtime = session.main
     target = replace(session.resolve("faux/fallback"), context_window=16_000)
     tokens = 15_900
@@ -557,8 +553,7 @@ def test_auto_compaction_floor_resets_on_model_switch(compacted_with_usage, swit
 
 @pytest.mark.parametrize("window, expected_floor", [(200_000, 32_000), (16_000, 14_400)])
 def test_post_compaction_usage_belongs_to_target_model(make_session, window, expected_floor):
-    session = make_session(faux.reply("started"))
-    session.prompt("Start the task.")
+    session = make_session("started", first_prompt="Start the task.")
     runtime = session.main
     fallback = replace(session.resolve("faux/fallback"), context_window=window)
     faux.push("fallback", faux.reply("summary"))
@@ -580,7 +575,7 @@ def test_post_compaction_usage_belongs_to_target_model(make_session, window, exp
 
 def test_retry_compacts_portable_history_before_smaller_model_call(make_session, monkeypatch):
     session = make_session(
-        faux.reply("started"), faux.reply("initial summary"),
+        "started", "initial summary",
         faux.error("overloaded", kind="retryable"), faux.error("overloaded", kind="retryable"),
         settings={
             "providers": {"faux": {"models": {"small": {"contextWindow": 16_000}}}},
@@ -625,14 +620,13 @@ def test_serialization_applies_only_the_total_budget_with_explicit_omission(monk
 
 def test_freeform_summary_restores_and_can_be_compacted_incrementally(make_session):
     session = make_session(
-        faux.reply("old work " * 1000),
-        faux.reply("Keep the original goal; the user corrected the target to /tmp/new. Pending: verification."),
-        persist=True, settings={"compaction": {"keepRecentTokens": 10}},
+        "old work " * 1000,
+        "Keep the original goal; the user corrected the target to /tmp/new. Pending: verification.",
+        persist=True, settings={"compaction": {"keepRecentTokens": 10}}, first_prompt="original request",
     )
-    session.prompt("original request")
     session.compact()
     restored = make_session(
-        faux.reply("new progress " * 1000), faux.reply("Target /tmp/new is ready; verification still pending."),
+        "new progress " * 1000, "Target /tmp/new is ready; verification still pending.",
         session=session.store.path, settings={"compaction": {"keepRecentTokens": 10}},
     )
     assert "user corrected the target" in restored.main.messages[0].text()
@@ -662,7 +656,7 @@ def test_incremental_compaction_rebuilds_file_lists_once(make_session):
 
 
 def test_stripping_a_thinking_only_tail_does_not_leave_a_bare_request(make_session):
-    session = make_session(faux.reply(thinking="thinking only"), faux.reply("Work in progress"),
+    session = make_session(faux.reply(thinking="thinking only"), "Work in progress",
                            persist=True, settings={"compaction": {"keepRecentTokens": 1}})
     session.prompt("Investigate the issue")
     assert session.compact()["kept"] == 0
@@ -767,7 +761,7 @@ def summary_calls(session):
     pytest.param(-1, 1573, 1024, False, 32_768, id="negative"),
 ])
 def test_prose_and_completion_budgets(make_session, monkeypatch, window, normal, recovery, reasoning, model_max):
-    session = make_session(faux.reply("Earlier work"))
+    session = make_session("Earlier work")
     session.prompt("Original request. " * 20_000)
     target = replace(session.resolve("faux/fallback"), context_window=window, max_tokens=model_max, reasoning=reasoning)
     session.small_model = replace(session.resolve("faux/small"), context_window=200_000, reasoning=reasoning,
@@ -801,7 +795,7 @@ def test_prose_and_completion_budgets(make_session, monkeypatch, window, normal,
     pytest.param(0, 20_000, "manual", 20_000, id="unknown"),
 ])
 def test_initial_tail_budget(make_session, monkeypatch, window, configured, reason, expected):
-    session = make_session(faux.reply("Earlier work"), settings={"compaction": {"keepRecentTokens": configured}})
+    session = make_session("Earlier work", settings={"compaction": {"keepRecentTokens": configured}})
     session.prompt("Original request")
     model = replace(session.resolve("faux/fallback"), context_window=window)
     budgets = []
@@ -824,11 +818,11 @@ def test_chained_checkpoint_budgets_evicted_prefix(make_session, project):
     final_prose = constraint + "\n\n" + "Verified predicate. " * 410 + "Pending: validate exact_query_v2."
     (project / "spec.md").write_text("stable names", encoding="utf-8")
     session = make_session(
-        faux.reply(tools=[("read", {"path": "spec.md"})]), faux.reply(inventory),
-        faux.reply(first_prose + "\n\n" + forged_lists),
-        faux.reply(tools=[("write", {"path": "draft.py", "content": "draft"})]),
-        faux.reply(tools=[("write", {"path": "solution.py", "content": "pass\n" * 200}, "latest-write")]),
-        faux.reply("Done."), faux.reply(final_prose + "\n\n" + forged_lists),
+        ("read", {"path": "spec.md"}), faux.reply(inventory),
+        first_prose + "\n\n" + forged_lists,
+        ("write", {"path": "draft.py", "content": "draft"}),
+        ("write", {"path": "solution.py", "content": "pass\n" * 200}, "latest-write"),
+        "Done.", final_prose + "\n\n" + forged_lists,
         persist=True, settings={"providers": OC_PROVIDERS, "compaction": {"keepRecentTokens": 100}},
     )
     session.prompt(constraint)
@@ -854,7 +848,7 @@ def test_chained_checkpoint_budgets_evicted_prefix(make_session, project):
 
 @pytest.mark.parametrize("locale,limit_label", [("en", "output token limit"), ("zh_CN", "上限")])
 def test_length_diagnostic_and_accounting(make_session, monkeypatch, locale, limit_label):
-    session = make_session(faux.reply("prior work"), persist=True, settings={"language": locale, "providers": OC_PROVIDERS})
+    session = make_session("prior work", persist=True, settings={"language": locale, "providers": OC_PROVIDERS})
     session.prompt("Original task")
     reply = length_limited()
     install_responses(monkeypatch, reply)
@@ -878,8 +872,7 @@ def test_length_diagnostic_and_accounting(make_session, monkeypatch, locale, lim
     ("aborted", "partial", None, "cancel"),
 ])
 def test_compaction_distinguishes_other_failures(make_session, monkeypatch, stop, text, error, expected):
-    session = make_session(faux.reply("prior work"))
-    session.prompt("Original task")
+    session = make_session("prior work", first_prompt="Original task")
     reply = AssistantMessage([TextContent(text)], stop_reason=stop, error_message=error)
     install_responses(monkeypatch, reply)
     assert session.compact() is None
@@ -1045,7 +1038,7 @@ def test_successful_length_recovery_keeps_one_reactive_overflow_guard(make_sessi
 
 @pytest.mark.parametrize(("input_tokens", "target"), [(1500, 375), (80_000, 1573)])
 def test_summary_budget_tracks_evicted_input(make_session, monkeypatch, input_tokens, target):
-    session = make_session(faux.reply("acknowledged"), settings={"compaction": {"keepRecentTokens": 0}})
+    session = make_session("acknowledged", settings={"compaction": {"keepRecentTokens": 0}})
     session.prompt("x" * (input_tokens * 4))
     model = replace(session.model, context_window=1_000_000, max_tokens=32_768)
     seen = install_responses(monkeypatch, AssistantMessage([TextContent("verified state")]))
@@ -1162,7 +1155,7 @@ def test_in_context_compaction_preserves_hosted_web_tools_and_falls_back_if_invo
 
 def test_in_context_compaction_retries_retryable_errors_and_falls_back(make_session, monkeypatch):
     session = make_session(
-        faux.reply("earlier work"),
+        "earlier work",
         settings={"compaction": {"enabled": False}, "retry": {"maxRetries": 2}},
     )
     session.prompt("Build the parser")

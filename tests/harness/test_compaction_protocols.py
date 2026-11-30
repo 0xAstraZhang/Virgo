@@ -4,7 +4,6 @@ import json
 
 import pytest
 
-from virgo.ai.providers import faux
 from virgo.harness.store import SessionStore
 
 from tests.support.http import bypass_proxies, fake_api
@@ -43,8 +42,8 @@ def test_provider_overflow_recovery(make_session, project, monkeypatch, provider
 
     with fake_api(replies=[replies[exchange] for exchange in exchanges]) as server:
         session = make_session(
-            faux.reply(tools=[("read", {"path": "history.txt"}, "historical-read")]),
-            faux.reply("Inspected the file."),
+            ("read", {"path": "history.txt"}, "historical-read"),
+            "Inspected the file.",
             persist=True,
             refresh_models=False,
             settings={

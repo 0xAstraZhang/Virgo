@@ -35,8 +35,7 @@ def no_deepseek_key(monkeypatch):
 
 
 def test_search_status_is_read_only_in_headless_mode(make_session):
-    session = make_session()
-    session.prompt("/search")
+    session = make_session(first_prompt="/search")
     assert "search: auto" in session.ui.text
     assert "/search [auto|duckduckgo|deepseek|off]" in session.ui.text
     assert not (session.paths.user / "settings.json").exists()
@@ -73,8 +72,7 @@ def test_explicit_selection_persists_and_keeps_model(make_session, monkeypatch, 
 
 def test_interactive_selection_and_cancellation(make_session):
     ui = SearchUI("duckduckgo")
-    session = make_session(ui=ui)
-    session.prompt("/search")
+    session = make_session(ui=ui, first_prompt="/search")
     assert [label.split(" — ", 1)[0].lower() for label in ui.offered] == ["auto", "duckduckgo", "deepseek", "off"]
     assert session.services["search"].selection == "duckduckgo"
     path = session.paths.user / "settings.json"
@@ -97,8 +95,7 @@ def test_invalid_selection_leaves_configuration_unchanged(make_session, argument
 
 
 def test_deepseek_selection_without_key_explains_setup_and_keeps_selection(make_session):
-    session = make_session()
-    session.prompt("/search ddg")
+    session = make_session(first_prompt="/search ddg")
     path = session.paths.user / "settings.json"
     saved = path.read_bytes()
     session.prompt("/search ds")
@@ -138,8 +135,7 @@ def test_project_override_is_explained_when_saving_user_default(make_session, pr
     config = project / ".virgo" / "settings.json"
     config.parent.mkdir(exist_ok=True)
     config.write_text(json.dumps({"search": {"mode": "builtin", "backend": "duckduckgo"}}))
-    session = make_session()
-    session.prompt("/search auto")
+    session = make_session(first_prompt="/search auto")
     assert session.services["search"].selection == "auto"
     assert "saved as user default" in session.ui.text
     assert "project/runtime settings take precedence on restart" in session.ui.text

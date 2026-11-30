@@ -1126,8 +1126,7 @@ def test_untrusted_project_shell_is_stripped_in_no_limit_mode(make_session, proj
 
 
 def test_sandbox_status_reports_effective_read_only(broker_session):
-    session = broker_session(preset='read-only')
-    session.prompt('/permissions show')
+    session = broker_session(preset='read-only', first_prompt='/permissions show')
     state = json.JSONDecoder().raw_decode(session.ui.text[session.ui.text.index('{'):])[0]
     assert state['provider'] == 'sandbox'
     assert state['requested']['write_paths'] == []

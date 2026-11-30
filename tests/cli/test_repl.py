@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import threading
 
-from virgo.ai.providers import faux
 from virgo.cli import repl
 
 from tests.support.harness import ReplUI, ScriptedBroker, calls, wait_until
@@ -13,7 +12,7 @@ from tests.support.harness import ReplUI, ScriptedBroker, calls, wait_until
 def test_text_typed_while_a_command_runs_becomes_the_next_prompt(make_session, monkeypatch):
     monkeypatch.setattr(repl, "_setup_readline", lambda *args: None)
     ui, broker = ReplUI(), ScriptedBroker()
-    session = make_session(faux.reply("answer"), ui=ui)
+    session = make_session("answer", ui=ui)
     started, release = threading.Event(), threading.Event()
     session.commands.register("slow", lambda s, args: (started.set(), release.wait(5)))
     runner = threading.Thread(target=repl.run_repl, args=(session, ui, broker), daemon=True)

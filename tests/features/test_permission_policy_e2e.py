@@ -56,10 +56,9 @@ def test_hard_sandbox_denial_does_not_request_approval(broker_session, tmp_path)
     outside = tmp_path / "outside.txt"
     ui = RecordingUI(answers=["y"])
     session = broker_session(
-        faux.reply(tools=[("write", {"path": str(outside), "content": "blocked"})]), faux.reply("done"),
-        ui=ui, preset="read-only", approval="never",
+        ("write", {"path": str(outside), "content": "blocked"}), "done",
+        ui=ui, preset="read-only", approval="never", first_prompt="Try this write",
     )
-    session.prompt("Try this write")
     assert not outside.exists()
     assert tool_results(session)[-1].is_error
     assert not ui.questions

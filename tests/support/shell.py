@@ -5,8 +5,9 @@ import base64
 import shlex
 import sys
 
-from virgo.ai.providers import faux
 from virgo.ai.types import ToolResultMessage
+
+from tests.support.harness import run_tool
 
 
 def python_command(shell, code):
@@ -26,6 +27,5 @@ def result(session):
 
 
 def invoke(session, command, **kwargs):
-    faux.push("test", faux.reply(tools=[(selected(session).tool_name, {"command": command, **kwargs})]), faux.reply("done"))
-    session.prompt("Run the requested command")
-    return result(session)
+    return run_tool(session, "Run the requested command", selected(session).tool_name,
+                    {"command": command, **kwargs}, reset=False)

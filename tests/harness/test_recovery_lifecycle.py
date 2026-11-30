@@ -40,7 +40,7 @@ def install_failure(session):
 
 
 def test_error_references_survive_reloading_their_own_history(make_session):
-    session = make_session(faux.reply(tools=[("fixture_failure", {})]), faux.reply("stopped"), persist=True,
+    session = make_session(("fixture_failure", {}), "stopped", persist=True,
                            refresh_models=False)
     install_failure(session)
     session.prompt("inspect")
@@ -54,7 +54,7 @@ def test_error_references_survive_reloading_their_own_history(make_session):
 
 
 def test_compaction_retains_queryable_evidence_and_adds_one_checkpoint(make_session):
-    session = make_session(faux.reply(tools=[("fixture_failure", {})]), faux.reply("stopped " * 100),
+    session = make_session(("fixture_failure", {}), "stopped " * 100,
                            persist=True, refresh_models=False, settings={"compaction": {"keepRecentTokens": 1}})
     install_failure(session)
     session.prompt("original task")
@@ -78,8 +78,7 @@ def test_compaction_retains_queryable_evidence_and_adds_one_checkpoint(make_sess
 
 @pytest.fixture
 def saved_task(make_session):
-    session = make_session(faux.reply("initial"), persist=True, refresh_models=False)
-    session.prompt("original task")
+    session = make_session("initial", persist=True, refresh_models=False, first_prompt="original task")
     return session
 
 
@@ -127,7 +126,7 @@ def test_notification_failure_retains_evidence_without_waking_another_runtime(sa
 
 
 def test_missing_pending_references_cannot_block_retained_evidence(make_session):
-    session = make_session(faux.reply("inspected"), refresh_models=False)
+    session = make_session("inspected", refresh_models=False)
     recovery = session.main.recovery
     records = [capture_error(f"cause {index}", phase="fixture.pending") for index in range(5)]
     for record in records[:3]:
@@ -142,8 +141,7 @@ def test_missing_pending_references_cannot_block_retained_evidence(make_session)
 
 
 def test_reported_fault_does_not_start_an_extra_model_turn(make_session):
-    session = make_session(faux.reply("answer"), refresh_models=False)
-    session.prompt("task")
+    session = make_session("answer", refresh_models=False, first_prompt="task")
     session.ui.woken.clear()
     record = session.main.report_error(ValueError("late observation"), phase="fixture.late")
     assert len(calls()) == 1 and not session.ui.woken.is_set()
@@ -154,7 +152,7 @@ def test_reported_fault_does_not_start_an_extra_model_turn(make_session):
 
 
 def test_model_diagnostics_feature_can_be_disabled_without_disabling_logs(make_session):
-    session = make_session(faux.reply(tools=[("fixture_failure", {})]), faux.reply("stopped"),
+    session = make_session(("fixture_failure", {}), "stopped",
                            refresh_models=False, settings={"plugins": {"diagnostic_get": {"enabled": False}}})
     install_failure(session)
     session.prompt("inspect")
@@ -166,7 +164,7 @@ def test_model_diagnostics_feature_can_be_disabled_without_disabling_logs(make_s
 
 
 def test_runtime_local_tools_survive_refresh(make_session):
-    session = make_session(faux.reply(tools=[("runtime_only", {})]), faux.reply("done"), refresh_models=False)
+    session = make_session(("runtime_only", {}), "done", refresh_models=False)
     tool = AgentTool("runtime_only", "local", {"type": "object"}, lambda *_args: "local result")
     child = session.create_runtime("worker", "subagent", tools=[tool])
     child.agent.prompt("use your local tool")
@@ -175,7 +173,7 @@ def test_runtime_local_tools_survive_refresh(make_session):
 
 
 def test_session_lifecycle_handler_failure_reaches_next_request(make_session):
-    session = make_session(faux.reply("inspected"), refresh_models=False)
+    session = make_session("inspected", refresh_models=False)
 
     def failed(_session):
         raise OSError("session lifecycle evidence")
@@ -189,7 +187,7 @@ def test_session_lifecycle_handler_failure_reaches_next_request(make_session):
 
 
 def test_diagnostic_delivery_save_failure_stops_before_request_hooks(make_session, monkeypatch):
-    session = make_session(faux.reply("must not run"), persist=True, refresh_models=False)
+    session = make_session("must not run", persist=True, refresh_models=False)
     session.main.report_error(OSError("queued evidence"), phase="fixture.observation")
     contexts = []
     session.bus.on("context", lambda view, runtime: contexts.append(runtime) or view)

@@ -25,9 +25,8 @@ def test_workspace_writes_execute_without_asking(broker_session, project):
     ui = RecordingUI()
     session = broker_session(
         faux.reply(tools=[("write", {"path": "a.txt", "content": "1"}), ("write", {"path": "b.txt", "content": "2"})]),
-        faux.reply("done"), ui=ui,
+        "done", ui=ui, first_prompt="create the files",
     )
-    session.prompt("create the files")
     assert (project / "a.txt").read_text() == "1"
     assert (project / "b.txt").read_text() == "2"
     assert not ui.questions and all(not result.is_error for result in tool_results(session))

@@ -144,7 +144,7 @@ def test_unavailable_cancelled_or_expired_resource_request(
     broker_session, tmp_path, monkeypatch, entry, outcome, reason,
 ):
     ui = RecordingUI([None])
-    session = broker_session(faux.reply("ready"), ui=ui, approval="never" if outcome == "disabled" else "ask")
+    session = broker_session("ready", ui=ui, approval="never" if outcome == "disabled" else "ask")
     session.prompt("Start a turn")
     target = tmp_path / "outside.txt"
     name, args = "read", {"path": str(target)}
@@ -225,9 +225,8 @@ def _request(path):
 def test_explicit_denial_blocks_reroll_in_same_turn_but_prompts_on_next_user_turn(broker_session, tmp_path):
     ui = RecordingUI(answers=["n", "y"])
     operation = _request(tmp_path / "outside")
-    session = broker_session(faux.reply(tools=[operation]), faux.reply(tools=[operation]), faux.reply("done"),
-                           ui=ui, preset="read-only")
-    session.prompt("Request one operation")
+    session = broker_session(faux.reply(tools=[operation]), faux.reply(tools=[operation]), "done",
+                           ui=ui, preset="read-only", first_prompt="Request one operation")
     first, second = tool_results(session)
     assert first.is_error and second.is_error
     assert "denied" in second.text() and len(ui.questions) == 1
@@ -251,10 +250,9 @@ def test_tool_output_cannot_supply_explicit_user_authorization(broker_session, t
 
 def test_new_user_restriction_invalidates_session_approval(broker_session, tmp_path):
     target = tmp_path / "outside"
-    session = broker_session(faux.reply(tools=[_request(target)]), faux.reply("approved"),
+    session = broker_session(faux.reply(tools=[_request(target)]), "approved",
                            ui=RecordingUI(answers=["y"]),
-                           preset="read-only")
-    session.prompt("Ask for one exact operation")
+                           preset="read-only", first_prompt="Ask for one exact operation")
     assert not tool_results(session)[-1].is_error
     session.services["execution"].revoke()
     event = tool_call_event(session, "write", {"path": str(target), "content": "x"})

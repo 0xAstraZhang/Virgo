@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from ..ai.stream import EventStream, StreamEvent
-from ..ai.types import ImageContent, TextContent, ToolCall, ToolSpec
+from ..ai.types import ImageContent, TextContent, ToolCall, ToolResultMessage, ToolSpec
 from ..i18n import Translator, localize_tool
 from ..i18n.locales.en.tools import MESSAGES as ENGLISH_TOOL_TEXT
 
@@ -153,6 +153,14 @@ class AgentEvent:
     result: ToolResult | None = None
     is_error: bool = False
     tool_results: list = field(default_factory=list)
+
+    def tool_result_message(self) -> ToolResultMessage:
+        """The observed result, before projection into the model's history."""
+        return ToolResultMessage(
+            self.tool_call_id or "", self.tool_name or "tool",
+            self.result.content if self.result is not None else [],
+            details=self.result.details if self.result is not None else None, is_error=self.is_error,
+        )
 
 
 @dataclass

@@ -27,8 +27,7 @@ def test_default_request_keeps_tool_definitions_without_duplicate_or_empty_secti
         seen.append(context)
         return faux.reply("done")
 
-    session = make_session(respond, respond)
-    session.prompt("first")
+    session = make_session(respond, respond, first_prompt="first")
     session.prompt("second")
     first, second = seen
     shell = session.services["shell"].current
@@ -153,8 +152,7 @@ def test_sandbox_backend_service_guidance_in_request_prefix(broker_session, monk
     ("zh-CN", "用户当前消息的语言"),
 ], ids=["en", "zh-CN"])
 def test_response_language_follows_user_message_in_each_ui_locale(make_session, ui_language, guidance):
-    session = make_session(faux.reply("ok"), settings={"language": ui_language})
-    session.prompt("¿Qué hace este proyecto?")
+    make_session("ok", settings={"language": ui_language}, first_prompt="¿Qué hace este proyecto?")
     request = faux.CALLS["test"][-1]
     language = request["system"].split("<language>")[1].split("</language>")[0]
     assert guidance in language

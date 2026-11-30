@@ -144,7 +144,7 @@ def test_background_subagent_captures_origin_before_worker_starts(make_session, 
 
 
 def test_loop_passes_bound_source_to_tool_execution(make_session):
-    session = make_session(faux.reply(tools=[("capture_source", {})]), faux.reply("done"))
+    session = make_session(("capture_source", {}), "done")
     seen = []
     session.main.tools.append(AgentTool("capture_source", "Inspect context", {"type": "object", "properties": {}},
                                        lambda _args, ctx: (seen.append(ctx.origin) or ToolResult.text("ok")),
@@ -155,7 +155,7 @@ def test_loop_passes_bound_source_to_tool_execution(make_session):
 
 
 def test_child_completions_and_retries_are_accounted_to_the_original_branch(make_session, monkeypatch):
-    session = make_session(faux.error("temporary", kind="retryable"), faux.reply("child complete"), persist=True)
+    session = make_session(faux.error("temporary", kind="retryable"), "child complete", persist=True)
     base = add(session.main, UserMessage("Base task."))
     old_leaf = add(session.main, UserMessage("Read the original task's file."))
     source = session.main.origin

@@ -30,8 +30,8 @@ from tests.support.harness import RecordingUI, calls, install_responses, tool_re
 
 def test_permission_rechecks_hook_rewritten_arguments(broker_session, project):
     target = project.parent / "secret.txt"
-    session = broker_session(faux.reply(tools=[("write", {"path": "allowed.txt", "content": "x"})]),
-                             faux.reply("done"), ui=RecordingUI(["n"]), preset="workspace-edit")
+    session = broker_session(("write", {"path": "allowed.txt", "content": "x"}),
+                             "done", ui=RecordingUI(["n"]), preset="workspace-edit")
     ExtensionAPI(session, "rewrite").on("tool_call", lambda event, _: event.args.update(path=str(target)))
     session.prompt("write only allowed.txt")
     assert not target.exists() and not (project / "allowed.txt").exists()
@@ -78,7 +78,7 @@ def test_failed_plugin_rolls_back_and_cleanup_continues(make_session, project):
             api.on('input', lambda text, session: 'modified input')
             raise ValueError('partial setup failed')
     """), encoding="utf-8")
-    session = make_session(faux.reply("done"))
+    session = make_session("done")
     assert session.tool("partial_tool") is None and session.commands.get("partial_command") is None
     assert marker.read_text() == "rollback"
     session.prompt("original input")

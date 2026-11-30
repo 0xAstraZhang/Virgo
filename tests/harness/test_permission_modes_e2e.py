@@ -20,9 +20,9 @@ def test_explicit_permission_request_persists_in_session_and_does_not_change_mod
     updated = {"path": "result.txt", "content": "updated"}
     session = broker_session(
         faux.reply(tools=[request(write_paths=["result.txt"]), ("write", args)]),
-        faux.reply(tools=[("write", updated)]),
-        faux.reply(tools=[("write", {"path": "unapproved.txt", "content": "no"})]),
-        faux.reply("done"),
+        ("write", updated),
+        ("write", {"path": "unapproved.txt", "content": "no"}),
+        "done",
         ui=RecordingUI(["y", "n"]), preset="read-only",
     )
     session.prompt("Write the requested file after my permission")
@@ -58,14 +58,13 @@ def test_direct_file_approval_persists_in_session_and_preserves_the_mode(
     target = tmp_path / "result.txt"
     other = tmp_path / "other.txt"
     session = broker_session(
-        faux.reply(tools=[("write", {"path": str(target), "content": "one"})]),
-        faux.reply(tools=[("write", {"path": str(target), "content": "two"})]),
-        faux.reply(tools=[("write", {"path": str(other), "content": "blocked"})]),
-        faux.reply("done"),
+        ("write", {"path": str(target), "content": "one"}),
+        ("write", {"path": str(target), "content": "two"}),
+        ("write", {"path": str(other), "content": "blocked"}),
+        "done",
         preset="read-only",
-        ui=ui,
+        ui=ui, first_prompt="Write the requested result",
     )
-    session.prompt("Write the requested result")
     assert [result.is_error for result in tool_results(session)] == [False, False, True]
     assert target.read_text() == "two"
     assert not other.exists()
@@ -79,12 +78,11 @@ def test_direct_file_approval_persists_in_session_and_preserves_the_mode(
 
 def test_changed_arguments_cannot_consume_another_path_permission(broker_session):
     session = broker_session(
-        faux.reply(tools=[request(write_paths=["result.txt"])]),
-        faux.reply(tools=[("write", {"path": "other.txt", "content": "ok"})]),
-        faux.reply(tools=[("write", {"path": "result.txt", "content": "ok"})]), faux.reply("done"),
-        ui=RecordingUI(["y", "n"]), preset="read-only",
+        request(write_paths=["result.txt"]),
+        ("write", {"path": "other.txt", "content": "ok"}),
+        ("write", {"path": "result.txt", "content": "ok"}), "done",
+        ui=RecordingUI(["y", "n"]), preset="read-only", first_prompt="Write only the requested file",
     )
-    session.prompt("Write only the requested file")
     assert [result.is_error for result in tool_results(session)] == [False, True, False]
     assert not (session.cwd / "other.txt").exists()
     assert (session.cwd / "result.txt").read_text() == "ok"
@@ -92,11 +90,10 @@ def test_changed_arguments_cannot_consume_another_path_permission(broker_session
 
 def test_permission_request_cannot_grant_a_whole_child_runtime(broker_session):
     session = broker_session(
-        faux.reply(tools=[request("agent", {"description": "Implement", "prompt": "Write a file"},
-                                  write_paths=["result.txt"])]), faux.reply("done"),
-        ui=RecordingUI(["y"]), preset="read-only",
+        request("agent", {"description": "Implement", "prompt": "Write a file"},
+                                  write_paths=["result.txt"]), "done",
+        ui=RecordingUI(["y"]), preset="read-only", first_prompt="Request an operation exception",
     )
-    session.prompt("Request an operation exception")
     result = tool_results(session)[0]
     assert result.is_error
     assert "not a child task" in result.text()
@@ -105,7 +102,7 @@ def test_permission_request_cannot_grant_a_whole_child_runtime(broker_session):
 
 
 def test_deny_and_noninteractive_policy_prevent_escalation(broker_session):
-    session = broker_session(faux.reply(tools=[request(write_paths=["result.txt"])]), faux.reply("done"),
+    session = broker_session(request(write_paths=["result.txt"]), "done",
                              approval="never", ui=RecordingUI(["y"]), preset="read-only")
     session.prompt("Request extra permission")
     assert tool_results(session)[0].is_error
@@ -113,7 +110,7 @@ def test_deny_and_noninteractive_policy_prevent_escalation(broker_session):
 
 
 def test_permission_change_during_confirmation_expires_request(broker_session, monkeypatch):
-    session = broker_session(faux.reply(tools=[request(write_paths=["result.txt"])]), faux.reply("done"),
+    session = broker_session(request(write_paths=["result.txt"]), "done",
                            preset="read-only")
     manager = session.services["execution"]
 
@@ -433,8 +430,8 @@ def test_builtin_tool_localization_covers_read_output_and_request_permissions(br
 def test_status_shows_session_and_granted_write_path(broker_session, tmp_path):
     target = tmp_path / "approved.txt"
     session = broker_session(
-        faux.reply(tools=[("write", {"path": str(target), "content": "ok"})]),
-        faux.reply("done"), preset="read-only", ui=RecordingUI(["y"]),
+        ("write", {"path": str(target), "content": "ok"}),
+        "done", preset="read-only", ui=RecordingUI(["y"]),
     )
     session.ui.interactive = True
     session.prompt("Write the file")

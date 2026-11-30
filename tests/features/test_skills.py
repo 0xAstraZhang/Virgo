@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import pytest
 
-from virgo.ai.providers import faux
-
 from tests.support.harness import calls, last_message_text
 
 
@@ -13,8 +11,7 @@ def test_skills_listed_and_forced(make_session, project):
     d = project / ".virgo" / "skills" / "pdf"
     d.mkdir(parents=True)
     (d / "SKILL.md").write_text("---\nname: pdf\ndescription: Work with PDF files\n---\n# PDF\nUse pypdf.")
-    s = make_session(faux.reply("ok"), faux.reply("ok"))
-    s.prompt("hi")
+    s = make_session("ok", "ok", first_prompt="hi")
     assert "<name>pdf</name>" in calls()[0]["system"] and str(d / "SKILL.md") in calls()[0]["system"]
     s.prompt("/skill:pdf merge a.pdf b.pdf")
     assert "Use pypdf." in last_message_text(calls()[1]) and "merge a.pdf" in last_message_text(calls()[1])
@@ -33,7 +30,6 @@ def test_project_resource_aliases_do_not_read_outside_task(broker_session, proje
         root = project/('.agents' if resource == 'agents-skills' else '.virgo')/'skills'
     root.parent.mkdir(exist_ok=True)
     root.symlink_to(outside, target_is_directory=True)
-    session = broker_session(faux.reply('done'))
-    session.prompt('Describe the available project instructions')
+    session = broker_session('done', first_prompt='Describe the available project instructions')
     assert 'private-resource-canary' not in calls()[0]['system']
     assert 'leak' not in session.templates

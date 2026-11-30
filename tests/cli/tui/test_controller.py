@@ -97,7 +97,7 @@ def test_close_releases_waiters_and_refuses_new_requests(ui, ui_workers):
 
 
 def test_fast_initial_prompt_keeps_reset_history_separate(ui, make_session):
-    session = make_session(faux.reply("hello"), ui=ui)
+    session = make_session("hello", ui=ui)
     ui.print("startup extension output")
     controller = RunController(session, ui)
     controller.start("hi")
@@ -109,7 +109,7 @@ def test_fast_initial_prompt_keeps_reset_history_separate(ui, make_session):
 
 
 def test_busy_input_steers_commands_defer_and_readonly_commands_continue(start_controller):
-    session, controller = start_controller(faux.reply("first", delay=0.12), faux.reply("steered"), initial="start")
+    session, controller = start_controller(faux.reply("first", delay=0.12), "steered", initial="start")
     wait_until(lambda: session.main.agent.running)
     controller.submit("also read this")
     controller.submit("/model faux/next")
@@ -133,7 +133,7 @@ def test_cancel_pending_preserves_current_run_and_notifications(start_controller
         assert release.wait(4)
         return faux.reply("current result")
 
-    session, controller = start_controller(response, faux.reply("notification handled"), initial="current task")
+    session, controller = start_controller(response, "notification handled", initial="current task")
     try:
         assert entered.wait(2)
         controller.submit("cancel this queued steering")
@@ -159,7 +159,7 @@ def test_cancel_pending_removes_unconsumed_input_after_worker_finishes(start_con
         assert release.wait(4)
         return faux.reply("interrupted result")
 
-    session, controller = start_controller(response, faux.reply("notification handled"), initial="current task")
+    session, controller = start_controller(response, "notification handled", initial="current task")
     try:
         assert entered.wait(2)
         controller.submit("cancel this queued instruction")
@@ -182,7 +182,7 @@ def test_cancel_pending_removes_unconsumed_input_after_worker_finishes(start_con
 
 
 def test_input_after_worker_finished_before_poll_is_scheduled(start_controller):
-    session, controller = start_controller(faux.reply("first answer"), faux.reply("second answer"), initial="first")
+    session, controller = start_controller("first answer", "second answer", initial="first")
     controller._worker.join(timeout=2)
     assert controller.busy and not session.busy and not session.main.agent.running
     controller.submit("second")
@@ -193,7 +193,7 @@ def test_input_after_worker_finished_before_poll_is_scheduled(start_controller):
 
 
 def test_input_before_run_starts_is_processed_as_a_later_prompt(ui, make_session):
-    session = make_session(faux.reply("first answer"), faux.reply("second answer"), ui=ui)
+    session = make_session("first answer", "second answer", ui=ui)
     entered, release = threading.Event(), threading.Event()
     inputs = []
 
@@ -218,7 +218,7 @@ def test_input_before_run_starts_is_processed_as_a_later_prompt(ui, make_session
 
 
 def test_input_during_new_session_command_preserves_fifo_after_reset(start_controller, monkeypatch):
-    session, controller = start_controller(faux.reply("old answer"), faux.reply("new answer"), initial="old question")
+    session, controller = start_controller("old answer", "new answer", initial="old question")
     pump(controller)
     entered, release = threading.Event(), threading.Event()
     new_command = session.commands.get("new").fn
@@ -248,7 +248,7 @@ def test_input_during_new_session_command_preserves_fifo_after_reset(start_contr
 
 
 def test_background_notification_wakes_idle_session(start_controller):
-    session, controller = start_controller(faux.reply("notification received"))
+    session, controller = start_controller("notification received")
     session.notify("a task finished", source="test")
     updates = pump(controller)
     assert session.main.agent.last_text == "notification received"
@@ -329,7 +329,7 @@ def test_shutdown_is_nonblocking_once_and_prevents_further_work(start_controller
 
 
 def test_new_session_resets_transcript_and_worker_error_is_visible(start_controller):
-    session, controller = start_controller(faux.reply("first answer"), initial="first question")
+    session, controller = start_controller("first answer", initial="first question")
     pump(controller)
     controller.submit("/new")
     updates = pump(controller)

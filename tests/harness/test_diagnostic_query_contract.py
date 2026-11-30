@@ -57,7 +57,7 @@ def test_renamed_query_reference_can_be_followed_by_the_model(make_session):
         })])
 
     session = make_session(
-        faux.reply(tools=[("fixture_failure", {})]), follow_reference, faux.reply("inspected"),
+        ("fixture_failure", {}), follow_reference, "inspected",
         refresh_models=False,
     )
     replace_query(session)
@@ -76,7 +76,7 @@ def test_renamed_query_reference_can_be_followed_by_the_model(make_session):
 
 
 def test_pending_evidence_uses_the_declared_query_name(make_session):
-    session = make_session(faux.reply("inspected"), refresh_models=False)
+    session = make_session("inspected", refresh_models=False)
     replace_query(session)
     record = session.main.report_error("pending observation", phase="fixture.pending")
     assert not calls()
@@ -89,7 +89,7 @@ def test_pending_evidence_uses_the_declared_query_name(make_session):
 
 def test_compaction_checkpoint_uses_the_declared_query_name(make_session):
     session = make_session(
-        faux.reply("completed investigation " * 100), persist=True, refresh_models=False,
+        "completed investigation " * 100, persist=True, refresh_models=False,
         settings={"compaction": {"keepRecentTokens": 1}},
     )
     replace_query(session)
@@ -123,7 +123,7 @@ def test_background_failure_uses_the_calling_runtime_query_name(make_session):
 
 @pytest.mark.parametrize("unavailable", ["undeclared", "other-role", "runtime-restricted", "rolled-back"])
 def test_unavailable_query_is_not_advertised(make_session, unavailable):
-    session = make_session(faux.reply("inspected"), refresh_models=False)
+    session = make_session("inspected", refresh_models=False)
     api = replace_query(
         session, roles=("subagent",) if unavailable == "other-role" else ("main", "subagent"),
         declared=unavailable != "undeclared",
@@ -142,7 +142,7 @@ def test_unavailable_query_is_not_advertised(make_session, unavailable):
 
 
 def test_query_selection_tracks_exposed_tools_after_rollback(make_session):
-    session = make_session(faux.reply("first"), faux.reply("second"), refresh_models=False)
+    session = make_session("first", "second", refresh_models=False)
     first = replace_query(session, "first_query")
     second = ExtensionAPI(session, "second_diagnostics")
     second.register_tool(replace(session.tool("first_query"), name="second_query"))

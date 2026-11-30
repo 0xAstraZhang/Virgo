@@ -479,12 +479,11 @@ async def test_markdown_code_blocks_keep_native_terminal_colors(theme):
 
 
 async def test_presented_path_visible_in_full_during_run_and_replay(make_session, project):
-    from virgo.ai.providers import faux
 
     name = "a long label " * 5 + "[v1]_KV-cache.pdf"
     paper = project / name
     paper.write_bytes(b"paper")
-    session = make_session(faux.reply(tools=[("present_file", {"path": name})]), faux.reply("Done"), persist=True)
+    session = make_session(("present_file", {"path": name}), "Done", persist=True)
     session.prompt("Present the file.")
 
     async with mounted_transcript(size=(50, 20)) as (view, pilot):

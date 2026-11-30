@@ -13,8 +13,7 @@ from virgo.harness import preferences
 
 
 def test_startup_and_end_hooks_belong_to_the_new_run(make_session):
-    session = make_session(faux.reply("first"), faux.reply("second"), refresh_models=False)
-    session.prompt("first turn")
+    session = make_session("first", "second", refresh_models=False, first_prompt="first turn")
     previous_run, previous_call = session.main.run_id, session.main._model_call_id
 
     def before(runtime, prompts):
@@ -38,7 +37,7 @@ def test_startup_and_end_hooks_belong_to_the_new_run(make_session):
 
 
 def test_direct_child_prompt_initializes_a_fresh_run_and_clears_previous_call(make_session):
-    session = make_session(faux.reply("first"), faux.reply("second"), refresh_models=False)
+    session = make_session("first", "second", refresh_models=False)
     child = session.create_runtime("worker", "subagent", tools=[])
     starts = []
 
@@ -56,7 +55,7 @@ def test_direct_child_prompt_initializes_a_fresh_run_and_clears_previous_call(ma
 
 
 def test_recovered_retry_exposes_its_log_reference_in_text_and_json(make_session, monkeypatch):
-    session = make_session(faux.error("temporary", kind="retryable"), faux.reply("recovered"),
+    session = make_session(faux.error("temporary", kind="retryable"), "recovered",
                            refresh_models=False)
     monkeypatch.setattr(session.main.agent.signal, "wait", lambda _: False)
     session.prompt("work")
@@ -73,7 +72,7 @@ def test_recovered_retry_exposes_its_log_reference_in_text_and_json(make_session
 
 
 def test_retry_reports_stderr_fallback_when_its_log_cannot_be_written(make_session, monkeypatch, capsys):
-    session = make_session(faux.error("temporary", kind="retryable"), faux.reply("recovered"),
+    session = make_session(faux.error("temporary", kind="retryable"), "recovered",
                            refresh_models=False)
     monkeypatch.setattr(session.main.agent.signal, "wait", lambda _: False)
 
@@ -95,8 +94,7 @@ def test_in_context_compaction_uses_its_own_call_id_and_actual_api(make_session,
 
     from tests.support.harness import response_stream
 
-    session = make_session(faux.reply("earlier answer"), refresh_models=False)
-    session.prompt("earlier request")
+    session = make_session("earlier answer", refresh_models=False, first_prompt="earlier request")
     runtime = session.main
     generation_call, generation_run = runtime._model_call_id, runtime.run_id
     runtime._attempt_number = 3

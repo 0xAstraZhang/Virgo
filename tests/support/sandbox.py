@@ -9,9 +9,7 @@ import sys
 
 import pytest
 
-from virgo.ai.providers import faux
-
-from tests.support.harness import tool_results
+from tests.support.harness import run_tool
 from tests.support.shell import selected
 
 
@@ -20,13 +18,6 @@ def python_command(session, source):
     if selected(session).tool_name == "powershell":
         return "& " + " ".join("'" + v.replace("'", "''") + "'" for v in argv)
     return shlex.join(argv)
-
-
-def run_tool(session, prompt, tool, arguments):
-    """Dispatch one faux-model tool call through the real session."""
-    faux.script("test", faux.reply(tools=[(tool, arguments)]), faux.reply("done"))
-    session.prompt(prompt)
-    return tool_results(session)[-1]
 
 
 def run(session, command, **arguments):

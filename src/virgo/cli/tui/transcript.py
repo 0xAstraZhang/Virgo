@@ -1048,15 +1048,7 @@ class Transcript(VerticalScroll, inherit_bindings=False):
             row.status = "running"
             self._set_event_activity(row, tr(self, "ui.event.running"))
         elif ev.type == "tool_execution_end" and ev.tool_call_id:
-            await self._result(
-                ToolResultMessage(
-                    ev.tool_call_id,
-                    ev.tool_name or "tool",
-                    ev.result.content if ev.result else [],
-                    details=ev.result.details if ev.result else None,
-                    is_error=ev.is_error,
-                ),
-            )
+            await self._result(ev.tool_result_message())
 
     async def _user_message(self, message: UserMessage) -> None:
         kind = message.kind

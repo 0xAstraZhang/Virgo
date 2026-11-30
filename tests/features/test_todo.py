@@ -40,10 +40,9 @@ def test_incomplete_todos_survive_compaction_and_resume(make_session, persist):
     current = {"todos": [item("already finished", "completed"), item("retain this exact pending task", step="StepB")],
                "explanation": "Keep the entire replacement, including finished work."}
     session = make_session(
-        faux.reply(tools=[("todo_write", current)]), faux.reply("recent work " * 1000),
-        persist=persist, settings={"compaction": {"keepRecentTokens": 1}},
+        ("todo_write", current), "recent work " * 1000,
+        persist=persist, settings={"compaction": {"keepRecentTokens": 1}}, first_prompt="track work",
     )
-    session.prompt("track work")
     assert retained(session.main) is None
     summarize(session)
     assert retained(session.main) == current
@@ -54,7 +53,7 @@ def test_incomplete_todos_survive_compaction_and_resume(make_session, persist):
     if persist:
         session = make_session(session=session.store.path, settings={"compaction": {"keepRecentTokens": 1}})
     assert retained(session.main) == current
-    run_turn(session, "continue", faux.reply("continued " * 1000))
+    run_turn(session, "continue", "continued " * 1000)
     assert current["todos"][1]["content"] in calls()[-1]["system"]
     summarize(session)
     assert retained(session.main) == current
@@ -63,9 +62,8 @@ def test_incomplete_todos_survive_compaction_and_resume(make_session, persist):
 def test_parallel_todos_have_no_size_cap_or_stop_continuation(make_session):
     todos = [item(f"task {i}", "in_progress", "StepA" if i < 30 else "StepAA") for i in range(60)]
     session = make_session(
-        faux.reply(tools=[("todo_write", {"todos": todos})]), faux.reply("waiting for results"),
+        ("todo_write", {"todos": todos}), "waiting for results", first_prompt="track parallel work",
     )
-    session.prompt("track parallel work")
     result, = tool_results(session)
     assert not result.is_error and result.details["todos"] == todos
     assert result.text() == "Todos updated."
@@ -93,11 +91,10 @@ def test_invalid_todos_leave_previous_state_intact(make_session):
     invalid = [item("new"), item("  ")]
     original = {"todos": [item("keep")], "explanation": "original reason"}
     session = make_session(
-        faux.reply(tools=[("todo_write", original)]),
-        faux.reply(tools=[("todo_write", {"todos": invalid})]), faux.reply("done " * 1000),
-        settings={"compaction": {"keepRecentTokens": 1}},
+        ("todo_write", original),
+        ("todo_write", {"todos": invalid}), "done " * 1000,
+        settings={"compaction": {"keepRecentTokens": 1}}, first_prompt="record work",
     )
-    session.prompt("record work")
     assert tool_results(session)[1].is_error
     summarize(session)
     assert retained(session.main) == original
@@ -108,10 +105,9 @@ def test_todos_replace_restore_and_display(make_session):
     old = {"todos": [item("obsolete")], "explanation": "old reason"}
     current = {"todos": [item("keep", "completed"), item("next", "in_progress", "StepB")]}
     session = make_session(
-        faux.reply(tools=[("todo_write", old), ("todo_write", current)]), faux.reply("done " * 1000),
-        persist=True, settings={"compaction": {"keepRecentTokens": 1}},
+        faux.reply(tools=[("todo_write", old), ("todo_write", current)]), "done " * 1000,
+        persist=True, settings={"compaction": {"keepRecentTokens": 1}}, first_prompt="record work",
     )
-    session.prompt("record work")
     assert tool_results(session)[-1].details["todos"] == current["todos"]
     assert "explanation" not in tool_results(session)[-1].details
     summarize(session)
@@ -135,22 +131,21 @@ def test_post_compaction_todo_update_keeps_system_prompt_frozen_until_next_compa
     v2 = {"todos": [item("step one", "completed"), item("step two", "in_progress", "StepB")]}
     done = {"todos": [item("step one", "completed"), item("step two", "completed", "StepB")]}
     session = make_session(
-        faux.reply(tools=[("todo_write", v1)]), faux.reply("initial work " * 1000),
-        settings={"compaction": {"keepRecentTokens": 1}},
+        ("todo_write", v1), "initial work " * 1000,
+        settings={"compaction": {"keepRecentTokens": 1}}, first_prompt="start work",
     )
-    session.prompt("start work")
     summarize(session)
     assert retained(session.main) == v1
 
     # Updating todos mid-epoch must not mutate system prompt (preserves prompt cache prefix).
-    run_turn(session, "advance checklist", tool_reply("todo_write", v2), faux.reply("mid work " * 1000))
+    run_turn(session, "advance checklist", tool_reply("todo_write", v2), "mid work " * 1000)
     before_update_system = calls()[-2]["system"]
     after_update_system = calls()[-1]["system"]
     assert after_update_system == before_update_system
     assert retained(session.main) == v1
 
     # Subsequent turn in the same epoch and the next compaction request stay byte-identical.
-    run_turn(session, "continue", faux.reply("more work " * 1000))
+    run_turn(session, "continue", "more work " * 1000)
     assert calls()[-1]["system"] == before_update_system
     summarize(session)
     assert calls()[-1]["system"] == before_update_system
@@ -158,7 +153,7 @@ def test_post_compaction_todo_update_keeps_system_prompt_frozen_until_next_compa
     assert retained(session.main) == v2
 
     # Completing all todos also stays frozen until the next compaction clears it.
-    run_turn(session, "finish checklist", tool_reply("todo_write", done), faux.reply("all done " * 1000))
+    run_turn(session, "finish checklist", tool_reply("todo_write", done), "all done " * 1000)
     v2_system = calls()[-2]["system"]
     assert calls()[-1]["system"] == v2_system
     assert retained(session.main) == v2
@@ -228,10 +223,9 @@ def test_todo_extension_loading_and_permissions(make_session, broker_session, pr
     (user_ext / "todo.py").unlink()
     (project_ext / "todo.py").unlink()
     session = broker_session(
-        faux.reply(tools=[("todo_write", {"todos": [item("read-only checklist")]})]), faux.reply("done"),
-        preset="read-only",
+        ("todo_write", {"todos": [item("read-only checklist")]}), "done",
+        preset="read-only", first_prompt="track work",
     )
-    session.prompt("track work")
     assert not tool_results(session)[-1].is_error and not session.ui.questions
     assert session.commands.get("todos") is None and session.commands.get("plan") is None
     assert "todo_write" not in {t.name for t in session.tools_for("subagent")}
@@ -241,7 +235,7 @@ def test_todo_extension_loading_and_permissions(make_session, broker_session, pr
 
 def test_retired_todo_name_does_not_exempt_write_tools(broker_session):
     session = broker_session(
-        faux.reply(tools=[("todo_write", {})]), faux.reply("done"), preset="read-only", extensions=False,
+        ("todo_write", {}), "done", preset="read-only", extensions=False,
     )
     executed = []
     ExtensionAPI(session, "test").register_tool(AgentTool(
@@ -256,10 +250,9 @@ def test_retired_todo_name_does_not_exempt_write_tools(broker_session):
 def test_todos_survive_automatic_and_overflow_compaction(make_session, reason):
     current = {"todos": [item("preserve me")]}
     session = make_session(
-        faux.reply(tools=[("todo_write", current)]), faux.reply("work " * 1000),
-        settings={"compaction": {"keepRecentTokens": 1}},
+        ("todo_write", current), "work " * 1000,
+        settings={"compaction": {"keepRecentTokens": 1}}, first_prompt="record work",
     )
-    session.prompt("record work")
     if reason == "auto":
         session.settings.set("compaction.triggerTokens", 1)
     else:
@@ -274,10 +267,9 @@ def test_todos_survive_automatic_and_overflow_compaction(make_session, reason):
 def test_todos_survive_compaction_and_provider_switch(make_session, spec):
     current = {"todos": [item("portable state survives")], "explanation": "exact explanation"}
     session = make_session(
-        faux.reply(tools=[("todo_write", current)]), faux.reply("work " * 1000),
-        persist=True, settings={"compaction": {"keepRecentTokens": 1}},
+        ("todo_write", current), "work " * 1000,
+        persist=True, settings={"compaction": {"keepRecentTokens": 1}}, first_prompt="record work",
     )
-    session.prompt("record work")
     summarize(session)
     assert retained(session.main) == current
     restored = make_session(session=session.store.path, settings={"compaction": {"keepRecentTokens": 1}})
@@ -290,10 +282,9 @@ def test_todos_survive_compaction_and_provider_switch(make_session, spec):
 def test_todos_follow_conversation_and_active_branch(make_session):
     original = {"todos": [item("first conversation")]}
     session = make_session(
-        faux.reply(tools=[("todo_write", original)]), faux.reply("work " * 1000),
-        persist=True, settings={"compaction": {"keepRecentTokens": 1}},
+        ("todo_write", original), "work " * 1000,
+        persist=True, settings={"compaction": {"keepRecentTokens": 1}}, first_prompt="record work",
     )
-    session.prompt("record work")
     summarize(session)
     first, first_path = session.main, session.store.path
     session.new_session()
@@ -344,12 +335,11 @@ def test_retained_tool_pair_avoids_duplicate_snapshot(make_session):
 def test_invalid_explanation_and_failed_compaction_preserve_state(make_session):
     value = {"todos": [item("keep this")], "explanation": "keep this reason"}
     session = make_session(
-        faux.reply(tools=[("todo_write", value)]),
-        faux.reply(tools=[("todo_write", {"todos": [], "explanation": ["not", "a", "string"]})]),
-        faux.reply("work " * 1000),
-        settings={"compaction": {"keepRecentTokens": 1}},
+        ("todo_write", value),
+        ("todo_write", {"todos": [], "explanation": ["not", "a", "string"]}),
+        "work " * 1000,
+        settings={"compaction": {"keepRecentTokens": 1}}, first_prompt="record work",
     )
-    session.prompt("record work")
     assert tool_results(session)[-1].is_error
     faux.push("test", faux.error("summary failed", kind="fatal"))
     assert session.compact() is None
@@ -362,10 +352,9 @@ def test_optional_step_null_explanation_coercion_and_language_ack(make_session):
     # Optional step, explicit null explanation, and JSON-stringified todos all work via validate().
     raw_todos = json.dumps([{"content": "linear task", "status": "pending"}])
     session = make_session(
-        faux.reply(tools=[("todo_write", {"todos": raw_todos, "explanation": None})]),
-        faux.reply("done"),
+        ("todo_write", {"todos": raw_todos, "explanation": None}),
+        "done", first_prompt="track simple work",
     )
-    session.prompt("track simple work")
     result, = tool_results(session)
     assert not result.is_error
     assert result.text() == "Todos updated."
@@ -373,11 +362,10 @@ def test_optional_step_null_explanation_coercion_and_language_ack(make_session):
     assert "explanation" not in result.details
 
     zh_session = make_session(
-        faux.reply(tools=[("todo_write", {"todos": [{"content": "中文任务", "status": "in_progress"}]})]),
-        faux.reply("完成"),
-        settings={"language": "zh-CN"},
+        ("todo_write", {"todos": [{"content": "中文任务", "status": "in_progress"}]}),
+        "完成",
+        settings={"language": "zh-CN"}, first_prompt="记录任务",
     )
-    zh_session.prompt("记录任务")
     zh_result, = tool_results(zh_session)
     assert not zh_result.is_error
     assert zh_result.text() == "Todos 状态更新成功"

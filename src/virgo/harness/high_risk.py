@@ -51,54 +51,30 @@ class HighRiskMatch:
 
 def _split_segments(command: str, *, split_pipes: bool = True) -> list[str]:
     """Split a shell command on top-level control operators without crashing on shell syntax."""
-    segments: list[str] = []
-    current: list[str] = []
-    quote: str | None = None
-    escape = False
-    i = 0
-    n = len(command)
-    while i < n:
+    segments = []
+    quote = None
+    start = i = 0
+    while i < len(command):
         ch = command[i]
-        if escape:
-            current.append(ch)
-            escape = False
-            i += 1
-            continue
         if ch == "\\" and quote != "'":
-            current.append(ch)
-            escape = True
-            i += 1
+            i += 2
             continue
         if quote is not None:
-            current.append(ch)
             if ch == quote:
                 quote = None
-            i += 1
-            continue
-        if ch in {"'", '"'}:
+        elif ch in {"'", '"'}:
             quote = ch
-            current.append(ch)
-            i += 1
-            continue
-        if ch in {";", "\n"} or (ch in {"&", "|"} and i + 1 < n and command[i + 1] == ch):
-            seg = "".join(current).strip()
-            if seg:
-                segments.append(seg)
-            current = []
-            i += 2 if ch in {"&", "|"} else 1
-            continue
-        if ch == "|" and split_pipes:
-            seg = "".join(current).strip()
-            if seg:
-                segments.append(seg)
-            current = []
-            i += 1
-            continue
-        current.append(ch)
+        else:
+            paired = ch in "&|" and command[i + 1:i + 2] == ch
+            if paired or ch in ";\n" or (split_pipes and ch == "|"):
+                if segment := command[start:i].strip():
+                    segments.append(segment)
+                i += 2 if paired else 1
+                start = i
+                continue
         i += 1
-    seg = "".join(current).strip()
-    if seg:
-        segments.append(seg)
+    if tail := command[start:].strip():
+        segments.append(tail)
     return segments
 
 

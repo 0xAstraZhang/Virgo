@@ -12,7 +12,6 @@ import threading
 import pytest
 from textual.widgets import OptionList
 
-from virgo.ai.providers import faux
 from virgo.ai.types import UserMessage
 from virgo.cli.tui.app import VirgoApp
 from virgo.cli.tui.bridge import FullscreenUI
@@ -26,7 +25,7 @@ from tests.support.tui import has_reply, pump, wait_for
 
 def failed_session(make_session, monkeypatch):
     ui = FullscreenUI()
-    session = make_session(faux.reply("unsaved answer"), ui=ui, persist=True)
+    session = make_session("unsaved answer", ui=ui, persist=True)
     with fail_session_write(monkeypatch, session.store.path, failure="partial", containing="unsaved answer"):
         session.prompt("original question")
     assert session.store.save_error is not None

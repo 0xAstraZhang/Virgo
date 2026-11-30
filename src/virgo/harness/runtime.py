@@ -468,14 +468,7 @@ class Runtime:
         elif ev.type == "tool_execution_end" and self.store is not None:
             # Results enter model history in call order, after the whole batch.
             # Retain their arrival order separately for replaying the transcript.
-            result = ev.result
-            message = ToolResultMessage(
-                ev.tool_call_id or "",
-                ev.tool_name or "tool",
-                result.content if result is not None else [],
-                details=result.details if result is not None else None,
-                is_error=ev.is_error,
-            )
+            message = ev.tool_result_message()
             self.store.append(
                 "custom",
                 kind="transcript_tool_result",

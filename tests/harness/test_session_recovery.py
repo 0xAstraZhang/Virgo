@@ -20,8 +20,7 @@ from tests.support.persistence import fail_session_write
 
 
 def test_late_background_save_failure_cannot_be_bypassed(make_session, monkeypatch):
-    s = make_session(faux.reply("original answer"), faux.reply("healthy answer"), persist=True)
-    s.prompt("original question")
+    s = make_session("original answer", "healthy answer", persist=True, first_prompt="original question")
     original = s.main
     path = s.store.path
     entered, release = threading.Event(), threading.Event()
@@ -68,7 +67,7 @@ def test_late_background_save_failure_cannot_be_bypassed(make_session, monkeypat
 
 @pytest.mark.parametrize("partial", [False, True])
 def test_sessions_command_reopens_unsaved_history(make_session, monkeypatch, partial):
-    s = make_session(faux.reply("unsaved answer"), persist=True)
+    s = make_session("unsaved answer", persist=True)
     original, path = s.main, s.store.path
     with fail_session_write(monkeypatch, path, failure="partial" if partial else "write",
                             containing="unsaved answer" if partial else ""):
@@ -94,8 +93,7 @@ def test_sessions_command_reopens_unsaved_history(make_session, monkeypatch, par
 
 
 def test_restored_runtime_uses_selected_model_for_wakeups_and_children(make_session):
-    s = make_session(faux.reply("M1 answer"), persist=True)
-    s.prompt("original question")
+    s = make_session("M1 answer", persist=True, first_prompt="original question")
     original, path = s.main, s.store.path
     s.notify("queued for M2")
     s.prompt("/new")
@@ -111,8 +109,7 @@ def test_restored_runtime_uses_selected_model_for_wakeups_and_children(make_sess
 
 
 def test_trash_removes_retained_session_from_recovery(make_session, monkeypatch, trash):
-    s = make_session(faux.reply("saved answer"), persist=True)
-    s.prompt("saved question")
+    s = make_session("saved answer", persist=True, first_prompt="saved question")
     path = s.store.path
     with fail_session_write(monkeypatch, path, failure="partial"):
         s.prompt("unsaved question")

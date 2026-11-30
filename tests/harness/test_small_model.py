@@ -65,8 +65,7 @@ def test_custom_connection_identity_not_compatible_protocol(make_session, api, e
 
 
 def test_direct_model_command_updates_small_model_and_keeps_main_effort(make_session):
-    session = make_session()
-    session.prompt("/effort max")
+    session = make_session(first_prompt="/effort max")
     session.prompt("/model openai-codex/gpt-6.1-terra")
     assert session.small_model.spec == "openai-codex/gpt-6-luna"
     assert session.small_model_effort == "low"

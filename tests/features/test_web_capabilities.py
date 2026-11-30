@@ -119,8 +119,7 @@ def test_native_fetch_started_disables_model_retry(make_session, monkeypatch):
 
 
 def test_fetch_command_persists_without_chat_message(make_session):
-    s = make_session()
-    s.prompt("/fetch http")
+    s = make_session(first_prompt="/fetch http")
     assert s.settings.get("fetch.mode") == "builtin"
     assert s.settings.get("fetch.backend") == "http"
     assert "saved" in s.ui.text

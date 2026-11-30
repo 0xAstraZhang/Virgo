@@ -234,12 +234,10 @@ def test_redirect_to_hostname_with_private_dns_answer_stops_at_first_request(mak
 
 def test_read_only_web_fetch_needs_no_grant_and_keeps_shell_network_off(broker_session, http):
     """An ordinary web read needs zero grants and leaves Shell network disabled."""
-    from virgo.ai.providers import faux
 
     args = {"url": "https://example.com/article"}
-    session = broker_session(faux.reply(tools=[("web_fetch", args)]), faux.reply(tools=[("web_fetch", args)]),
-                             faux.reply("done"), preset="read-only")
-    session.prompt("Read the selected article twice")
+    session = broker_session(("web_fetch", args), ("web_fetch", args),
+                             "done", preset="read-only", first_prompt="Read the selected article twice")
     results = tool_results(session)
     assert len(results) == 2 and all(not result.is_error for result in results)
     assert len(http["requests"]) == 2

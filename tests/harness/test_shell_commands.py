@@ -35,8 +35,7 @@ SHELLS = [name for name in ("bash", "zsh", "sh", "dash", "pwsh", "powershell")
 
 @pytest.fixture(name="session")
 def selected_shell_session(make_session, name):
-    session = make_session()
-    session.prompt(f"/shell {name}")
+    session = make_session(first_prompt=f"/shell {name}")
     assert selected(session) is not None and selected(session).kind == name, session.ui.text
     return session
 
@@ -182,8 +181,7 @@ def test_failed_save_leaves_executable_and_prompt_unchanged(make_session, monkey
 
 @pytest.mark.skipif(not shutil.which("bash") or not shutil.which("zsh"), reason="requires bash and zsh")
 def test_switch_refreshes_main_but_preserves_other_runtime_and_background(make_session):
-    session = make_session()
-    session.prompt("/shell bash")
+    session = make_session(first_prompt="/shell bash")
     other = make_session(settings={"shell": {"executable": shutil.which("bash")}})
     old = Runtime(session, "child", "subagent")
     invoke(session, "sleep 0.2; printf '%s' \"$BASH_VERSION\"", background=True)
@@ -209,8 +207,7 @@ def test_explicit_path_with_spaces_and_stale_selection(make_session, tmp_path):
     folder.mkdir()
     exe = folder / "bash"
     exe.symlink_to(shutil.which("bash"))
-    session = make_session()
-    session.prompt(f'/shell "{exe}"')
+    session = make_session(first_prompt=f'/shell "{exe}"')
     assert selected(session).executable == str(exe)
     assert not invoke(session, "echo ok").is_error
     exe.unlink()

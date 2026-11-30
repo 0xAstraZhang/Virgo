@@ -80,11 +80,10 @@ def test_codex_workspace_edit_approved_read_outputs(broker_session, project, pix
     image = (project / "pixel.png").rename(project.parent / "pixel.png")
     ui = RecordingUI(["y", "y"])
     session = broker_session(
-        faux.reply(tools=[("read", {"path": str(text)}, "call_text")]),
-        faux.reply(tools=[("read", {"path": str(image)}, "call_image")]),
-        faux.reply("done"), preset="workspace-edit", ui=ui,
+        ("read", {"path": str(text)}, "call_text"),
+        ("read", {"path": str(image)}, "call_image"),
+        "done", preset="workspace-edit", ui=ui, first_prompt="Read the external text and image",
     )
-    session.prompt("Read the external text and image")
     assert len(ui.questions) == 2
 
     model = Model("openai-codex", "reader", "openai-codex")

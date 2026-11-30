@@ -96,7 +96,15 @@ def calls(model_id: str = "test") -> list[dict]:
 
 
 def faux_replies(responses):
-    return [faux.reply(response) if isinstance(response, str) else response for response in responses]
+    """Text and single-tool turns use the same script format across session tests."""
+    def reply(response):
+        if isinstance(response, str):
+            return faux.reply(response)
+        if isinstance(response, tuple):
+            return faux.reply(tools=[response])
+        return response
+
+    return [reply(response) for response in responses]
 
 
 def run_turn(session, prompt, *responses, reset=False):
@@ -109,6 +117,12 @@ def run_turn(session, prompt, *responses, reset=False):
 def tool_reply(name, arguments):
     """A model turn requesting one tool."""
     return faux.reply(tools=[(name, arguments)])
+
+
+def run_tool(session, prompt, tool, arguments, *, reset=True):
+    """Dispatch a tool through the session and return its most recent result."""
+    run_turn(session, prompt, (tool, arguments), "done", reset=reset)
+    return tool_results(session)[-1]
 
 
 def last_message_text(request: dict) -> str:

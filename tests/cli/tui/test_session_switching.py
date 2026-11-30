@@ -36,7 +36,7 @@ def test_switch_workspace_reloads_configuration_tools_and_services(ui, make_sess
     (target / "AGENTS.md").write_text("Use the other workspace's instructions.")
     (target / ".virgo").mkdir()
     (target / ".virgo" / "settings.json").write_text(json.dumps({"effort": "high"}))
-    previous = make_session(faux.reply("continued"), ui=ui, persist=True, extensions=False)
+    previous = make_session("continued", ui=ui, persist=True, extensions=False)
     # The picker has validated this journal. Another writer may append after selection.
     assert SessionStore.list(path.parent)[0]["path"] == path
     writer = SessionStore.load(path)
@@ -179,7 +179,7 @@ def test_close_during_workspace_switch_stops_the_candidate(start_controller, tmp
 
 
 def test_browsing_pauses_wakeups_but_drains_deferred_commands(ui, make_session):
-    session = make_session(faux.reply("notification handled"), ui=ui)
+    session = make_session("notification handled", ui=ui)
     entered, release = threading.Event(), threading.Event()
     session.commands.register("hold", lambda *_: (entered.set(), release.wait(3)))
     controller = RunController(session, ui)

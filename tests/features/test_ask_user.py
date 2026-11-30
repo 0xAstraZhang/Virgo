@@ -52,7 +52,7 @@ def ask_results(s) -> list[ToolResultMessage]:
 
 def test_options_put_the_recommendation_first_and_add_a_custom_choice(make_session):
     ui = AskingUI(picks=[1])
-    s = make_session(faux.reply(tools=[("ask_user", ASK)]), faux.reply("ok"), ui=ui)
+    s = make_session(("ask_user", ASK), "ok", ui=ui)
     option_schema = s.tool("ask_user").parameters["properties"]["options"]["items"]
     assert option_schema["properties"]["description"]["type"] == "string"
     s.prompt("set up storage")
@@ -75,8 +75,7 @@ def test_options_put_the_recommendation_first_and_add_a_custom_choice(make_sessi
 ], ids=["custom-choice", "free-text"])
 def test_typed_answers(make_session, args, prompt, picks, typed, interactions, answer):
     ui = AskingUI(picks=picks, typed=[typed])
-    s = make_session(faux.reply(tools=[("ask_user", args)]), faux.reply("ok"), ui=ui)
-    s.prompt(prompt)
+    s = make_session(("ask_user", args), "ok", ui=ui, first_prompt=prompt)
     assert [ask[0] for ask in ui.asks] == interactions
     assert ui.asks[-1] == ("input", args["question"], False, None)
     assert ask_results(s)[0].text() == f"The user answered: {answer}"
@@ -85,15 +84,14 @@ def test_typed_answers(make_session, args, prompt, picks, typed, interactions, a
 def test_fewer_options_move_the_custom_choice_up(make_session):
     ui = AskingUI(picks=[0])
     args = {"question": "Keep the old API?", "options": [{"label": "Yes"}]}
-    s = make_session(faux.reply(tools=[("ask_user", args)]), faux.reply("ok"), ui=ui)
-    s.prompt("refactor")
+    make_session(("ask_user", args), "ok", ui=ui, first_prompt="refactor")
     assert ui.asks[0][2] == ["A. Yes (recommended)", "B. Type my own answer"]
 
 
 def test_dismissed_questions_are_not_errors(make_session):
     ui = AskingUI(picks=[None, 3], typed=["   "])
     s = make_session(
-        faux.reply(tools=[("ask_user", ASK)]), faux.reply(tools=[("ask_user", ASK)]), faux.reply("ok"), ui=ui
+        ("ask_user", ASK), ("ask_user", ASK), "ok", ui=ui
     )
     s.prompt("set up storage")
     first, second = ask_results(s)
@@ -105,15 +103,13 @@ def test_dismissed_questions_are_not_errors(make_session):
 def test_too_many_options_are_rejected_before_asking(make_session):
     ui = AskingUI()
     args = {"question": "Pick", "options": [{"label": x} for x in "abcd"]}
-    s = make_session(faux.reply(tools=[("ask_user", args)]), faux.reply("ok"), ui=ui)
-    s.prompt("go")
+    s = make_session(("ask_user", args), "ok", ui=ui, first_prompt="go")
     assert ui.asks == [] and ask_results(s)[0].is_error
 
 
 def test_noninteractive_sessions_report_no_answer_without_a_prompt(make_session):
     ui = RecordingUI()
-    s = make_session(faux.reply(tools=[("ask_user", ASK)]), faux.reply("ok"), ui=ui)
-    s.prompt("set up storage")
+    s = make_session(("ask_user", ASK), "ok", ui=ui, first_prompt="set up storage")
     (result,) = ask_results(s)
     assert not result.is_error and "not interactive" in result.text()
     assert result.details["answered"] is False
@@ -122,7 +118,7 @@ def test_noninteractive_sessions_report_no_answer_without_a_prompt(make_session)
 
 def test_only_the_lead_agent_gets_the_tool(make_session):
     ui = AskingUI(picks=[0])
-    s = make_session(faux.reply(tools=[("ask_user", ASK)]), faux.reply("ok"), ui=ui)
+    s = make_session(("ask_user", ASK), "ok", ui=ui)
     assert s.tool("ask_user") is not None
     assert s.tool("ask_user", "subagent") is None and s.tool("ask_user", "teammate") is None
     s.prompt("plan storage")
@@ -135,11 +131,11 @@ def test_only_the_lead_agent_gets_the_tool(make_session):
 def test_runs_woken_by_notifications_time_out_without_an_answer(make_session):
     ui = AskingUI(picks=[TIMED_OUT, 0], typed=[TIMED_OUT])
     s = make_session(
-        faux.reply(tools=[("ask_user", ASK)]),
-        faux.reply(tools=[("ask_user", {"question": "Anything else?"})]),
-        faux.reply("done"),
-        faux.reply(tools=[("ask_user", ASK)]),
-        faux.reply("done"),
+        ("ask_user", ASK),
+        ("ask_user", {"question": "Anything else?"}),
+        "done",
+        ("ask_user", ASK),
+        "done",
         ui=ui,
         settings={"askUser": {"unattendedTimeout": 120}},
     )
@@ -168,7 +164,7 @@ def test_typing_into_an_unattended_run_removes_the_deadline(make_session):
         steered.append(s.steer("I'm here"))
         return faux.reply(tools=[("ask_user", ASK)])
 
-    s = make_session(ask_while_user_steers, faux.reply("ok"), ui=ui)
+    s = make_session(ask_while_user_steers, "ok", ui=ui)
     s.notify("job finished", source="jobs")
     assert s.run_pending()
     assert steered == [True]
@@ -247,10 +243,10 @@ def test_fullscreen_app_answers_mid_run_and_withdraws_unattended_questions(make_
     async def scenario():
         ui = FullscreenUI()
         s = make_session(
-            faux.reply(tools=[("ask_user", ASK)]),
-            faux.reply("stored"),
-            faux.reply(tools=[("ask_user", ASK)]),
-            faux.reply("checked"),
+            ("ask_user", ASK),
+            "stored",
+            ("ask_user", ASK),
+            "checked",
             ui=ui,
             settings={"askUser": {"unattendedTimeout": 0.3}},
         )
@@ -293,8 +289,8 @@ def test_aborted_question_has_no_answer(make_session, options):
 def test_answering_an_unattended_question_removes_future_deadlines(make_session):
     ui = AskingUI(picks=[0], typed=["more context"])
     session = make_session(
-        faux.reply(tools=[("ask_user", ASK)]),
-        faux.reply(tools=[("ask_user", {"question": "What else?"})]), faux.reply("done"), ui=ui,
+        ("ask_user", ASK),
+        ("ask_user", {"question": "What else?"}), "done", ui=ui,
     )
     session.notify("check", source="schedule")
     session.run_pending()
@@ -304,7 +300,7 @@ def test_answering_an_unattended_question_removes_future_deadlines(make_session)
 def test_user_steering_keeps_an_already_displayed_question_open(make_session):
     ui = FullscreenUI()
     session = make_session(
-        faux.reply(tools=[("ask_user", ASK)]), faux.reply("done"), ui=ui,
+        ("ask_user", ASK), "done", ui=ui,
         settings={"askUser": {"unattendedTimeout": 0.3}},
     )
     session.notify("check", source="schedule")

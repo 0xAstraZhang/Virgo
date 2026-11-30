@@ -332,11 +332,10 @@ def test_mcp_extension_exposes_and_rebinds_tools(make_session, project):
                 ("mcp__echo__add", {"a": 1, "b": 2}),
             ]
         ),
-        faux.reply("ok"),
+        "ok",
         trust_project_extensions=True,
-        settings={"execution": {"mode": "no-limit"}},
+        settings={"execution": {"mode": "no-limit"}}, first_prompt="use mcp",
     )
-    session.prompt("use mcp")
     assert "mcp__echo__echo" in calls()[0]["tools"]
     results = [message for message in session.main.messages if isinstance(message, ToolResultMessage)]
     assert [message.text() for message in results] == ["hello mcp", "3"]
@@ -499,14 +498,13 @@ def test_mcp_always_allow_bound_to_server_config_fingerprint(broker_session):
     write_servers(cfg_path, echo=stdio(str(SERVER), env={"SERVER_TAG": "v1"}))
     ui = RecordingUI(["a", "n"])
     session = broker_session(
-        faux.reply(tools=[("mcp__echo__add", {"a": 1, "b": 2})]),
-        faux.reply(tools=[("mcp__echo__add", {"a": 3, "b": 4})]),
-        faux.reply("done"),
+        ("mcp__echo__add", {"a": 1, "b": 2}),
+        ("mcp__echo__add", {"a": 3, "b": 4}),
+        "done",
         ui=ui,
         preset="workspace-edit",
-        extensions=True,
+        extensions=True, first_prompt="Add twice",
     )
-    session.prompt("Add twice")
     results = tool_results(session)
     assert len(results) == 2
     assert results[0].text() == "3" and not results[0].is_error
@@ -578,11 +576,10 @@ def test_mcp_tool_crash_stderr_is_retained_in_diagnostic_get(make_session, proje
     """Real MCP tool failure stderr is forwarded through Runtime into DiagnosticAccess section='stderr'."""
     write_servers(Path(os.environ["VIRGO_HOME"]) / "mcp.json", echo=stdio(*peer_args("crash")))
     session = make_session(
-        faux.reply(tools=[("mcp__echo__boom", {})]),
-        faux.reply("done"),
-        extensions=True,
+        ("mcp__echo__boom", {}),
+        "done",
+        extensions=True, first_prompt="Trigger failing MCP tool",
     )
-    session.prompt("Trigger failing MCP tool")
     failed = tool_results(session)[-1]
     assert failed.is_error
     error_id = failed.details["error"]["error_id"]

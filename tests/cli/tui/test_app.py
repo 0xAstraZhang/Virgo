@@ -28,7 +28,7 @@ from tests.support.tui import has_reply, wait_for
 
 
 async def test_initial_prompt_and_chinese_multiline_paste_submit_once(run_app):
-    async with run_app(faux.reply("初始回答"), faux.reply("收到多行输入"), initial="初始问题") as (app, pilot):
+    async with run_app("初始回答", "收到多行输入", initial="初始问题") as (app, pilot):
         session = app.session
         await wait_for(pilot, lambda: has_reply(app, "初始回答") and not app.controller.busy)
         assert app.transcript.display
@@ -74,7 +74,7 @@ async def test_completion_tab_accepts_escape_closes_and_command_stays_local(run_
 
 
 async def test_alt_enter_and_backslash_continuation_submit_one_message(run_app):
-    async with run_app(faux.reply("received")) as (app, pilot):
+    async with run_app("received") as (app, pilot):
         session = app.session
         await pilot.press("a", "alt+enter", "b", "backslash", "enter")
         assert app.editor.text == "a\nb\n" and app.editor.cursor_location == (2, 0)
@@ -89,7 +89,7 @@ async def test_alt_enter_and_backslash_continuation_submit_one_message(run_app):
 
 
 async def test_backslash_continuation_requires_end_of_line_and_empty_selection(run_app):
-    async with run_app(faux.reply("first"), faux.reply("second")) as (app, pilot):
+    async with run_app("first", "second") as (app, pilot):
         editor = app.editor
         editor.load_text("a\\\nlater")
         editor.move_cursor((0, 2))
@@ -173,7 +173,7 @@ async def test_permissions_summary_fits_initial_viewport_and_show_opens_details(
 
 
 async def test_up_moves_within_wrapped_line_before_recalling_history(run_app):
-    async with run_app(faux.reply("remembered")) as (app, pilot):
+    async with run_app("remembered") as (app, pilot):
         app.post_message(events.Paste("first prompt"))
         await wait_for(pilot, lambda: app.editor.text == "first prompt")
         await pilot.press("enter")
@@ -259,7 +259,7 @@ async def test_tool_and_thinking_shortcuts_and_scroll_navigation(ui, make_sessio
 
 
 async def test_layout_keeps_input_and_status_visible_after_resize(run_app):
-    async with run_app(faux.reply("A short reply."), initial="hello") as (app, pilot):
+    async with run_app("A short reply.", initial="hello") as (app, pilot):
         await wait_for(pilot, lambda: has_reply(app, "A short reply."))
         app.post_message(events.Paste("\n".join("很长的多行输入" for _ in range(30))))
         await wait_for(pilot, lambda: app.editor.document.line_count == 30)
@@ -289,8 +289,8 @@ async def test_resource_approval_controls_one_file_write(ui, broker_session, pro
     args = {"path": str(target), "content": "first"}
     request = ("request_permissions", {"tool": "write", "arguments": args,
                "permissions": {"write_paths": [str(target)]}, "reason": "Write requested result"})
-    session = broker_session(faux.reply(tools=[request]), faux.reply(tools=[("write", args)]),
-                             faux.reply("finished"), ui=ui)
+    session = broker_session(faux.reply(tools=[request]), ("write", args),
+                             "finished", ui=ui)
     app = VirgoApp(session, ui, initial="write file")
     async with app.run_test(size=(80, 24)) as pilot:
         picker = app.query_one(ApprovalPicker)
@@ -312,7 +312,7 @@ async def test_resource_approval_controls_one_file_write(ui, broker_session, pro
 async def test_permission_picker_keeps_transcript_and_draft_and_wraps_selection(run_app, ui, ui_workers):
     start, answers = ui_workers
     async with run_app(
-        faux.reply("Earlier response."), initial="hello", settings={"execution": {"mode": "no-limit"}},
+        "Earlier response.", initial="hello", settings={"execution": {"mode": "no-limit"}},
     ) as (app, pilot):
         session = app.session
         await wait_for(pilot, lambda: has_reply(app, "Earlier response.") and not app.controller.busy)
@@ -705,11 +705,10 @@ async def test_ctrl_c_can_leave_ui_while_shutdown_hook_is_blocked(ui, make_sessi
 
 
 async def test_session_picker_restores_history_before_running_initial_prompt(run_app, make_session):
-    saved = make_session(faux.reply("saved answer"), persist=True)
-    saved.prompt("saved question")
+    saved = make_session("saved answer", persist=True, first_prompt="saved question")
     path = saved.store.path
 
-    async with run_app(faux.reply("continued answer"), initial="continue here", pick_session=True) as (app, pilot):
+    async with run_app("continued answer", initial="continue here", pick_session=True) as (app, pilot):
         session = app.session
         await wait_for(pilot, lambda: isinstance(app.screen, SessionPicker))
         assert not faux.CALLS["test"]
@@ -795,7 +794,7 @@ async def test_manual_scroll_reanchors_at_bottom_during_stream(run_app, wheel):
 
 
 async def test_context_usage_stays_zero_until_submit_and_resets_on_new(run_app):
-    async with run_app(faux.reply("done")) as (app, pilot):
+    async with run_app("done") as (app, pilot):
         session = app.session
         await pilot.pause()
         metrics = app.query_one("#metrics", Static)

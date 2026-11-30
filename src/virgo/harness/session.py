@@ -48,11 +48,7 @@ from .extensions import (
     load_extensions,
 )
 from .jobs import JobManager
-from .model_registry import (
-    ModelRegistry,
-    small_model_effort_fallback_reason_for,
-    small_model_effort_for,
-)
+from .model_registry import ModelRegistry, small_model_effort
 from .origin_context import ExecutionOrigin, source_for
 from .resource_rules import ResourceRules
 from .runtime import Runtime
@@ -434,21 +430,22 @@ class AgentSession:
 
     @property
     def small_model_effort(self) -> str | None:
-        return small_model_effort_for(self.small_model)
+        return small_model_effort(self.small_model)[0]
 
     @property
     def small_model_effort_fallback_reason(self) -> str | None:
-        return small_model_effort_fallback_reason_for(self.small_model)
+        return small_model_effort(self.small_model)[1]
 
     def complete(self, purpose: str, system: str, prompt: str, *, model=None,
                  effort=_DEFAULT_EFFORT, max_tokens=None, signal=None, agent="main", tool_call_id=None,
                  accounting_store=None):
         """Account for a tool-free request separately from the conversation context."""
+        default, reason = small_model_effort(self.small_model) if model is None else (None, None)
         if effort is _DEFAULT_EFFORT:
-            effort = self.small_model_effort if model is None else None
-        uses_small_default = model is None and effort == self.small_model_effort
+            effort = default
+        uses_small_default = model is None and effort == default
         requested_effort = "low" if uses_small_default else effort
-        fallback_reason = self.small_model_effort_fallback_reason if uses_small_default else None
+        fallback_reason = reason if uses_small_default else None
         model = model or self.small_model
         # A caller may bind a background request to its original conversation before a session switch.
         store = accounting_store if accounting_store is not None else self.store

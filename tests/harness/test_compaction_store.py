@@ -36,7 +36,7 @@ def test_retained_result_supersedes_evicted_status(make_session, project, tool, 
     else:
         args = {"path": path.name, "content": content}
     session = make_session(
-        faux.reply(status), faux.reply(tools=[(tool, args, "apply-solution")]), faux.reply("Done."),
+        faux.reply(status), (tool, args, "apply-solution"), "Done.",
         faux.reply(status), persist=True, settings={"compaction": {"keepRecentTokens": 100}},
     )
     session.prompt("Inspect the problem.")
