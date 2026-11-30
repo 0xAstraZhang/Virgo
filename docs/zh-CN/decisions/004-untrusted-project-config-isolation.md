@@ -18,12 +18,12 @@
 
 ## 取舍与约束
 
-- **项目级自动化与路由需显式信任**：上述项目设置和文件都需要信任，包括 `shell.executable`、`search` 与 `fetch` 的后端及其 `apiKeyEnv` 设置。`plugins.web.enabled` 等普通项目选项仍遵循常规的设置优先级。
+- **项目级自动化与路由需显式信任**：上述项目设置和文件都需要信任，包括 `shell.executable`、`search` 与 `fetch` 的后端及其 `apiKeyEnv` 设置。`extensions.web.enabled` 等项目级扩展开关也需要显式信任。
 - **防止合并覆写漏洞**：未来凡是可能触发代码执行、重定向网络端点或削弱用户保护的新配置项，都必须加入 `UNTRUSTED_PROJECT_KEYS`（或在项目级直接禁止），且在合并前剥离。
 - **MCP HTTP 调用不自动跟随重定向重放**：URL 型 MCP 工具调用遇到 HTTP 重定向直接失败，不向其他源重新提交可能带有副作用的请求。
 
 ## 相关文档
 
-- [内置扩展（Todos 与 MCP）](../guides/extensions.md)
+- [扩展](../guides/extensions.md)
 - [权限模式与审批](../guides/permissions.md)
 - [架构概览](../development/architecture.md)

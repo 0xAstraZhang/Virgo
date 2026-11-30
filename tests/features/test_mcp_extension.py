@@ -214,7 +214,7 @@ def test_mcp_builtin_lazy_sdk_and_dynamic_status(make_session, project, tmp_path
                 f"s = AgentSession({str(project)!r}, model='faux/test', session=None, "
                 "refresh_models=False, settings={'execution': {'mode': 'no-limit'}})\n"
                 "try:\n"
-                "    assert 'builtin:mcp' in s.loaded_plugins\n"
+                "    assert 'builtin:mcp' in s.loaded_extensions\n"
                 "    assert s.commands.get('mcp') is not None\n"
                 "    assert s.tool('mcp_status') is None\n"
                 "    assert 'mcp' not in sys.modules\n"
@@ -254,7 +254,7 @@ def test_mcp_builtin_lazy_sdk_and_dynamic_status(make_session, project, tmp_path
 
 
 def test_mcp_builtin_disable_override_and_untrusted_project_isolation(make_session, project):
-    """Built-in mcp respects --no-extensions, extensions.disabled, user overrides, and R5 project trust."""
+    """Built-in mcp respects --no-extensions, extensions.mcp.enabled, user overrides, and R5 project trust."""
     write_servers(Path(os.environ["VIRGO_HOME"]) / "mcp.json", echo=stdio(str(SERVER)))
 
     no_ext = make_session(extensions=False, settings={"execution": {"mode": "no-limit"}})
@@ -263,14 +263,14 @@ def test_mcp_builtin_disable_override_and_untrusted_project_isolation(make_sessi
     assert no_ext.tool("mcp__echo__echo") is None
 
     disabled = make_session(
-        settings={"execution": {"mode": "no-limit"}, "extensions": {"disabled": ["mcp"]}}
+        settings={"execution": {"mode": "no-limit"}, "extensions": {"mcp": {"enabled": False}}}
     )
     assert disabled.commands.get("mcp") is None
     assert disabled.tool("mcp_status") is None
     assert disabled.tool("mcp__echo__echo") is None
 
     # Retired plugin/feature toggles fail clearly instead of silently migrating.
-    with pytest.raises(ValueError, match="Unknown plugin 'mcp'"):
+    with pytest.raises(ValueError, match="Legacy 'plugins' settings are retired"):
         make_session(settings={"plugins": {"mcp": {"enabled": True}}})
     with pytest.raises(ValueError, match="Legacy 'features' settings are retired"):
         make_session(settings={"features": {"mcp": True}})
@@ -278,7 +278,7 @@ def test_mcp_builtin_disable_override_and_untrusted_project_isolation(make_sessi
     # Untrusted project cannot disable built-in mcp via .virgo/settings.json.
     (project / ".virgo").mkdir(parents=True, exist_ok=True)
     (project / ".virgo" / "settings.json").write_text(
-        json.dumps({"extensions": {"disabled": ["mcp"]}}),
+        json.dumps({"extensions": {"mcp": {"enabled": False}}}),
         encoding="utf-8",
     )
     untrusted = make_session(trust_project_extensions=False, settings={"execution": {"mode": "no-limit"}})
@@ -299,8 +299,8 @@ def test_mcp_builtin_disable_override_and_untrusted_project_isolation(make_sessi
         encoding="utf-8",
     )
     overridden = make_session(settings={"execution": {"mode": "no-limit"}})
-    assert "user:mcp" in overridden.loaded_plugins
-    assert "builtin:mcp" not in overridden.loaded_plugins
+    assert "user:mcp" in overridden.loaded_extensions
+    assert "builtin:mcp" not in overridden.loaded_extensions
     assert overridden.tool("mcp__echo__echo") is None
     overridden.prompt("/mcp")
     assert "custom mcp override" in overridden.ui.text

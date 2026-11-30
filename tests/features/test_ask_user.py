@@ -219,7 +219,7 @@ faux.script("t", faux.reply(tools=[("ask_user", ask)]), answer, faux.reply(tools
 faux.handler("t", lambda ctx: faux.reply("echo: " + ctx.messages[-1].text()))
 broker = ConsoleBroker()
 ui = TerminalUI(broker)
-session = AgentSession(ui=ui, model="faux/t", session=None, extensions=False, approval_policy="never")
+session = AgentSession(ui=ui, model="faux/t", session=None, approval_policy="never")
 run_repl(session, ui, broker)
 """
 

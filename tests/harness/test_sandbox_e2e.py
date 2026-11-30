@@ -524,9 +524,9 @@ while not Path('finish-independent-background').exists():
 Path('independent-background-finished').write_text('finished')
 """
     session = make_session(
-        settings={"plugins": {"background": {"enabled": True}},
+        settings={"extensions": {"background": {"enabled": True}},
                   **native.settings.overrides},
-        refresh_models=False, extensions=False,
+        refresh_models=False,
     )
     jobs = session.services["jobs"]
     job = None
@@ -603,8 +603,8 @@ def test_sandbox_rejects_changed_cwd_before_creating_output(broker_session, proj
     outside = project.parent / "outside-cwd"
     outside.mkdir()
     session = broker_session(
-        settings={"plugins": {"background": {"enabled": True}}},
-        refresh_models=False, extensions=False,
+        settings={"extensions": {"background": {"enabled": True}}},
+        refresh_models=False,
     )
 
     def change_cwd(event, _session):
@@ -633,8 +633,8 @@ def test_sandbox_rejects_external_output_symlink_before_spooling(broker_session,
         shutil.rmtree(outputs_root)
     outputs_root.symlink_to(outside, target_is_directory=True)
     session = broker_session(
-        settings={"plugins": {"background": {"enabled": True}}},
-        refresh_models=False, extensions=False,
+        settings={"extensions": {"background": {"enabled": True}}},
+        refresh_models=False,
     )
     result = run(session, "echo sandbox-output", background=background)
     assert result.is_error and result.details["status"] == "execution_unavailable"
@@ -1220,10 +1220,10 @@ def test_wrapper_failure_before_ack_is_execution_unavailable_and_not_replayed(
         lambda _self, executable, _scratch, _cwd, info_fd, **_kw: [str(executable), str(launcher), str(info_fd)],
     )
     session = make_session(
-        settings={"plugins": {"background": {"enabled": True}},
+        settings={"extensions": {"background": {"enabled": True}},
                   "execution": {"mode": "workspace-edit"}},
         approval="never",
-        refresh_models=False, extensions=False,
+        refresh_models=False,
     )
     result = run(session, "echo bad > payload-ran.txt", background=background)
     assert result.is_error and result.details["status"] == "execution_unavailable", result.text()
@@ -1267,10 +1267,10 @@ def test_missing_exec_acknowledgement_does_not_claim_no_effects(make_session, pr
     monkeypatch.setattr(sandbox, "time", SimpleNamespace(
         monotonic=lambda: time.monotonic() + (10 if delayed else 0), sleep=time.sleep))
     session = make_session(
-        settings={"plugins": {"background": {"enabled": True}},
+        settings={"extensions": {"background": {"enabled": True}},
                   "execution": {"mode": "workspace-edit"}},
         approval="never",
-        refresh_models=False, extensions=False,
+        refresh_models=False,
     )
     source = "from pathlib import Path\nwith Path('payload-ran.txt').open('a') as stream: stream.write('once')"
     result = run(session, python_command(session, source), background=background)

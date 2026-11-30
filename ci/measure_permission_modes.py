@@ -119,7 +119,7 @@ def sample(args):
             ui = OfflineUI()
             session = AgentSession(workspace, home=root / "home", session=None, model="faux/measure",
                                    ui=ui, settings=session_settings(args.mode),
-                                   extensions=False, refresh_models=False)
+                                   refresh_models=False)
             ready = time.perf_counter()
             result.update(import_ms=(imported - start) * 1000, construct_ms=(ready - imported) * 1000,
                           cold_start_ms=interpreter_ms + (ready - start) * 1000)

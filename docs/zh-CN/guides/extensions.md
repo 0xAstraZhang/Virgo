@@ -2,47 +2,33 @@
 
 [文档中心](../README.md) · [项目首页](../../../README.zh-CN.md) · [English](../../en/guides/extensions.md)
 
-Virgo 在会话启动时通过统一的 `setup(api)` 接口加载 Python 扩展。内置扩展随包分发（位于
-`virgo.extensions`），无需单独安装或复制；你也可以在 `~/.virgo/extensions/*.py`（或受信任项目的
-`.virgo/extensions/*.py`）中新增自定义扩展，或使用同名文件覆盖内置扩展。
+Virgo 在会话启动时通过 `setup(api)` 加载可选 Python 扩展。随包提供的扩展有 `diagnostic_get`、`skills`、`ask_user`、`subagent`、`background`、`web`、`mcp` 和 `todo`。
 
-| 内置扩展 | 源码 | 用途 |
-| --- | --- | --- |
-| `mcp` | [src/virgo/extensions/mcp/__init__.py](../../../src/virgo/extensions/mcp/__init__.py) | 通过 stdio、Streamable HTTP 或旧版 SSE 连接 MCP 服务器并提供其工具 |
-| `todo` | [src/virgo/extensions/todo.py](../../../src/virgo/extensions/todo.py) | 模型维护的清单（`todo_write`），支持可选执行阶段与压缩保留 |
+## 选择加载哪些扩展
 
-## 优先级与禁用方式
-
-扩展按文件主名（stem）解析，优先级为：
-
-`内置扩展` < `~/.virgo/extensions/<name>.py` < 受信任 `.virgo/extensions/<name>.py`
-
-- **覆盖内置扩展**：将自定义 `todo.py` 或 `mcp.py` 放到 `~/.virgo/extensions/`（或受信任项目的
-  `.virgo/extensions/`）即可覆盖对应的内置扩展。
-- **按名称禁用扩展**：在 `~/.virgo/settings.json`（或受信任 `.virgo/settings.json`）中配置
-  `extensions.disabled`：
+在 `~/.virgo/settings.json` 中设置 `extensions.<id>.enabled`。随包扩展与自定义文件使用同一个开关。自定义文件的 ID 是去掉最后一个 `.py` 的文件名。扩展默认启用。以下配置启用技能，关闭网页工具和任务清单。
 
 ```json
 {
   "extensions": {
-    "disabled": ["todo", "mcp"]
+    "skills": { "enabled": true },
+    "web": { "enabled": false },
+    "todo": { "enabled": false }
   }
 }
 ```
 
-- **单次会话禁用全部扩展**：启动时传入 `--no-extensions`（同时跳过内置、用户及项目 Python 扩展；
-  官方插件仍由 `plugins.<id>.enabled` 控制）。
-- **项目信任边界**：项目级 `.virgo/extensions/`、`.virgo/mcp.json`、`mcpServers` 与
-  `extensions` 配置需要通过用户级 `extensions.trustedProjects` 或
-  `--trust-project-extensions` 显式信任。项目的提供商、Shell 与网页工具设置也遵循同一信任边界。
-  详见[执行边界与沙箱](sandbox.md)。
+配置在下次会话启动时生效。加载器在导入前跳过已禁用的实现。命令行参数 `--no-extensions` 会为本次会话关闭所有可选扩展，包括显式启用的扩展。核心文件工具、Shell 和权限检查仍然可用。
+
+## 来源与项目信任
+
+用户扩展位于 `~/.virgo/extensions/*.py`，项目扩展位于 `.virgo/extensions/*.py`。项目扩展文件和项目级 `extensions` 设置都需要显式信任，可以在用户配置中指定 `extensions.trustedProjects`，或传入 `--trust-project-extensions`。项目 MCP 配置、提供商、Shell 和网页路由也遵循这一信任边界。参见[执行边界与沙箱](sandbox.md)。
+
+对于 `mcp`、`todo` 和自定义 ID，受信任项目中的同名文件优先于用户文件，用户文件优先于随包实现。其余六个随包 ID 和配置键 `trustedProjects` 都是保留名称。自定义扩展遇到重名时需更换文件名。
 
 ## 迁移旧版设置和扩展
 
-从 `settings.json` 中移除 `features`，空的 `features` 对象也要删除。仍受支持的开关迁移到
-`plugins.<id>.enabled`。`features.diagnostics` 改用 `plugins.diagnostic_get.enabled`，`features.search`
-和 `features.fetch` 分别改用 `plugins.web.searchEnabled` 和 `plugins.web.fetchEnabled`。启用任一网页工具时，
-也要保持 `plugins.web.enabled` 启用。禁用 `todo` 或 `mcp` 等内置扩展时，使用 `extensions.disabled`。
+将 `plugins.<id>` 下的配置移至 `extensions.<id>`，包括网页扩展的 `searchEnabled`、`fetchEnabled` 和 `maxCalls`。旧列表中的名称如有 `.py` 后缀，先去掉后缀。将 `extensions.disabled` 列表中的每个扩展改为在对应 ID 下设置 `"enabled": false`，然后删除旧列表。删除旧的 `plugins` 和 `features` 配置段，包括空对象。如果还在使用 `features`，将 `diagnostics` 改为 `extensions.diagnostic_get.enabled`，搜索与抓取开关分别改为 `extensions.web.searchEnabled` 和 `extensions.web.fetchEnabled`。
 
 在 Python 扩展中，构造只读工具时传入 `side_effect="read"`，构造会修改状态的工具时传入
 `side_effect="write"`。`AgentTool` 的 `read_only` 构造参数已移除，检查工具时仍可读取

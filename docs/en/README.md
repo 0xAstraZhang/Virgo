@@ -12,13 +12,13 @@ User-facing behavior, platform setup, and built-in extensions:
 - [Execution boundaries & sandbox](guides/sandbox.md) — Guardrail threat model, credential and `.virgo` protection, temporary directory lifetimes, platform backend overview, and Broker/Host tool boundaries.
 - [Native Windows sandbox](guides/windows-sandbox.md) — Standard AppContainer backend on updated Windows 11, requirements, unsupported-build fallback, and platform caveats.
 - [Windows + WSL2 setup](guides/wsl2.md) — Running Virgo with the Linux `bubblewrap` backend inside WSL2.
-- [Extensions (Todos & MCP)](guides/extensions.md) — Built-in `todo` and `mcp` extensions, precedence, project trust, transports, redaction, and output bounds.
+- [Extensions](guides/extensions.md) — Per-extension settings, override precedence, project trust, transports, redaction, and output bounds.
 
 ## Development & architecture
 
 System layout, internal contracts, and verification:
 
-- [Architecture overview](development/architecture.md) — Package dependency layers, Core tools vs built-in plugins vs built-in extensions, and durable local state stores.
+- [Architecture overview](development/architecture.md) — Package dependency layers, Core tools and optional extensions, and durable local state stores.
 - [Functional requirements & Axiomatic Design](development/axiomatic-design.md) — Overall goal, functional domains, constraints, static DSM scope, and sparse leaf FR–DP impact analysis.
 - [Leaf functional requirements](development/functional-requirements.md) — Observable outcomes, adjustable design mechanisms, and acceptance boundaries.
 - [Functional acceptance](development/functional-acceptance.md) — Requirement-to-test mapping, controlled functional effects, and limits of the evidence.

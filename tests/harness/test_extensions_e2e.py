@@ -1,4 +1,4 @@
-"""Acceptance boundaries for official-plugin assembly.
+"""Acceptance boundaries for extension assembly.
 
 Failure cases: disabled modules execute or start workers; a late hook bypasses
 permission; conflicting/partial registrations leak; schema publication changes an
@@ -61,7 +61,7 @@ def test_owned_publication_preserves_the_running_batch(make_session):
     assert [result.text() for result in tool_results(session)] == ["old", "old", "new"]
 
 
-def test_failed_plugin_rolls_back_and_cleanup_continues(make_session, project):
+def test_failed_extension_rolls_back_and_cleanup_continues(make_session, project):
     home = project.parent / "home"
     directory = home / "extensions"
     directory.mkdir()
@@ -189,19 +189,66 @@ def test_retired_data_stays_untouched_and_history_remains_readable(make_session,
     assert all(path.read_text() == "legacy bytes\n" for path in paths)
 
 
-def test_explicit_plugin_overrides_and_layering(make_session, project):
+def test_explicit_extension_overrides_and_layering(make_session, project):
     home = project.parent / "home"
-    (home / "settings.json").write_text(json.dumps({"plugins": {"ask_user": {"enabled": False}}}))
+    (home / "settings.json").write_text(json.dumps({"extensions": {"ask_user": {"enabled": False}}}))
     (project / ".virgo").mkdir()
-    (project / ".virgo" / "settings.json").write_text(json.dumps({"plugins": {"ask_user": {"enabled": True}}}))
+    (project / ".virgo" / "settings.json").write_text(json.dumps({"extensions": {"ask_user": {"enabled": True}}}))
+    untrusted = make_session(trust_project_extensions=False)
+    assert untrusted.tool("ask_user") is None
     session = make_session()
     assert session.tool("ask_user") is not None
-    disabled = make_session(settings={"plugins": {"ask_user": {"enabled": False},
-                                                   "web": {"enabled": False}}})
+    disabled = make_session(settings={"extensions": {"ask_user": {"enabled": False}, "web": {"enabled": False}}})
     assert disabled.tool("ask_user") is None and disabled.tool("web_search") is None
-    with pytest.raises(ValueError, match="(?i)(unknown|plugin)"):
-        AgentSession(project, model="faux/test", session=None, settings={"plugins": {"typo": {"enabled": True}}},
+    with pytest.raises(ValueError, match=r"extensions\.ask_user\.enabled must be a boolean"):
+        AgentSession(project, model="faux/test", session=None, settings={"extensions": {"ask_user": {"enabled": "yes"}}},
                      refresh_models=False, ui=RecordingUI())
     result = subprocess.run([sys.executable, "-m", "virgo", "--help"], env=os.environ.copy(),
                             capture_output=True, text=True, timeout=20)
     assert result.returncode == 0 and "--no-extensions" in result.stdout
+
+
+def test_no_extensions_skips_all_optional_imports_and_preserves_core(project):
+    home = project.parent / "home"
+    for directory in (home / "extensions", project / ".virgo" / "extensions"):
+        directory.mkdir(parents=True)
+        (directory / "sentinel.py").write_text("raise RuntimeError('optional module was imported')\n")
+    script = """
+import sys
+from virgo.cli.main import main
+status = main(["-C", sys.argv[1], "--no-session", "--no-extensions", "--trust-project-extensions",
+               "--permission", "no-limit", "--model", "faux/demo", "-p", "/help"])
+assert not any(name.startswith("virgo.extensions.") for name in sys.modules)
+raise SystemExit(status)
+"""
+    result = subprocess.run([sys.executable, "-c", script, str(project)], capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0, result.stderr
+    assert "/permissions" in result.stdout
+    assert all(command not in result.stdout for command in ("/skills", "/jobs", "/mcp"))
+    assert "optional module was imported" not in result.stdout + result.stderr
+
+
+def test_disabled_extension_ids_skip_import_and_preserve_core(make_session, project):
+    directory = project / ".virgo" / "extensions"
+    directory.mkdir(parents=True)
+    marker = project / "imported"
+    for name in ("todo", "my.addon"):
+        (directory / f"{name}.py").write_text(f"from pathlib import Path\nPath({str(marker)!r}).touch()\n")
+    settings = {"extensions": {name: {"enabled": False} for name in ("todo", "my.addon", "background")}}
+    session = make_session(settings=settings)
+    assert not marker.exists()
+    assert session.tool("todo_write") is None and session.tool("job_output") is None
+    assert session.tool("read") is not None and session.tool("agent") is not None
+    assert "background" not in session.tool("agent").parameters["properties"]
+
+
+def test_custom_extensions_cannot_replace_fixed_builtins(make_session, project):
+    marker = project / "imported"
+    for directory in (project.parent / "home" / "extensions", project / ".virgo" / "extensions"):
+        directory.mkdir(parents=True)
+        (directory / "web.py").write_text(f"from pathlib import Path\nPath({str(marker)!r}).touch()\n")
+    session = make_session()
+    assert session.tool("web_search") is not None
+    assert "builtin:web" in session.loaded_extensions
+    assert not marker.exists()
+    assert "web.py" in session.ui.text

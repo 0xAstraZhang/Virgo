@@ -6,7 +6,7 @@ gets a notification that is injected before the next model call if the owner is
 busy, or starts a new turn if it is idle.
 
 Core owns the lifecycle, owner accounting, notifications, cancellation,
-cleanup and output budget. Capability plugins wrap this manager with their
+cleanup and output budget. Optional extensions wrap this manager with their
 model-facing tools and commands; they never own the supervision itself.
 """
 
@@ -93,17 +93,15 @@ class JobManager:
         on_background_changed: Callable[[bool], None] | None = None,
     ):
         self.session = session
-        # The background capability stays a plugin switch: disabling the
-        # background plugin removes the model-facing capability exactly as
-        # before, while Core still owns and supervises every started job.
+        # The background extension enables the tool interface. Core supervises started jobs.
         self.background_enabled = background_enabled
         self._default_shell = default_shell
         self._on_background_changed = on_background_changed
         self.jobs: dict[str, Job] = {}
         self._ids = itertools.count(1)
         self._lock = threading.Lock()
-        # Core supervision outlives capability plugins: it is registered first,
-        # so its cleanup runs after those plugins released their own resources.
+        # Core supervision outlives capability extensions: it is registered first,
+        # so its cleanup runs after those extensions released their own resources.
         session.register_cleanup("core.jobs", self.shutdown)
         session.bus.on("runtime_created", self._track_child, owner="core.jobs")
         session.bus.on("runtime_abort", self._abort_runtime, owner="core.jobs")

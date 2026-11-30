@@ -15,15 +15,10 @@ from ..file_access import same_directory
 from ..i18n import DEFAULT_LANGUAGE
 from ..paths import Paths, atomic_text_writer, read_settings, startup_language
 
-PLUGIN_IDS = (
-    "diagnostic_get", "skills", "ask_user", "subagent", "background", "web",
-)
-BUILTIN_EXTENSIONS: tuple[str, ...] = ("mcp", "todo")
 REMOVED_FEATURES = frozenset({
     "schedule", "workflow", "team", "tasks", "memory", "goal", "plan", "code_review", "workMode", "profile",
 })
-RETIRED_PLUGINS = frozenset({"plan", "code_review"})
-UNTRUSTED_PROJECT_KEYS = ("hooks", "mcpServers", "providers", "extensions", "shell", "search", "fetch")
+UNTRUSTED_PROJECT_KEYS = ("hooks", "mcpServers", "providers", "plugins", "extensions", "shell", "search", "fetch")
 
 DEFAULTS: dict[str, Any] = {
     "language": DEFAULT_LANGUAGE,
@@ -35,7 +30,7 @@ DEFAULTS: dict[str, Any] = {
     "permissions": {"approval": "ask", "confirmHighRisk": False},
     "hooks": {},
     "shell": {"executable": "auto"},
-    "plugins": {},
+    "extensions": {},
     "budget": {"maxModelCalls": None},
     "compaction": {"enabled": True, "pruneRatio": 0.6, "triggerRatio": 0.8, "keepRecentTokens": 20000, "triggerTokens": None},
     "retry": {"maxRetries": 3, "fallbackModel": None, "maxWaitSeconds": 120},
@@ -108,20 +103,9 @@ def _normalize_layer(layer: dict, notices: list[str]) -> dict:
         raise ValueError("settings must be a JSON object")
     out = copy.deepcopy(layer)
     _reject_retired_execution(out)
-    if isinstance(out.get("plugins"), dict) and "auto_review" in out["plugins"]:
-        raise ValueError("plugins.auto_review is retired; remove it and select permissions.approval=ask or never")
-    if "features" in out:
-        raise ValueError(
-            "Legacy 'features' settings are retired. Configure 'plugins.<id>.enabled' "
-            "(or 'plugins.web.searchEnabled'/'fetchEnabled') instead."
-        )
-    if "plugins" in out:
-        plugins = out["plugins"]
-        if not isinstance(plugins, dict):
-            raise ValueError("plugins must be an object keyed by plugin ID")
-        for name in sorted(RETIRED_PLUGINS.intersection(plugins)):
-            plugins.pop(name)
-            notices.append(f"plugins.{name} is retired and ignored; existing data is preserved.")
+    if "plugins" in out or "features" in out:
+        key = "plugins" if "plugins" in out else "features"
+        raise ValueError(f"Legacy '{key}' settings are retired. Configure extensions.<id>.enabled instead.")
     for name in sorted(REMOVED_FEATURES.intersection(out)):
         out.pop(name)
         notices.append(f"The retired {name} configuration is ignored; existing data is preserved.")
@@ -153,19 +137,19 @@ def _validate_permissions(value: object) -> None:
 def _validate_extensions(value: object) -> None:
     if not isinstance(value, dict):
         raise ValueError("extensions must be an object")
-    unknown = set(value) - {"trustedProjects", "disabled"}
-    if unknown:
-        raise ValueError(f"Unknown extensions setting(s): {', '.join(sorted(unknown))}")
-    if "disabled" in value:
-        disabled = value["disabled"]
-        if not isinstance(disabled, list) or any(
-            not isinstance(item, str)
-            or "/" in item
-            or "\\" in item
-            or not item.strip().removesuffix(".py")
-            for item in disabled
-        ):
-            raise ValueError("extensions.disabled must be a list of nonempty extension names")
+    for name, config in value.items():
+        if name == "trustedProjects":
+            continue
+        if name == "disabled" and isinstance(config, list):
+            raise ValueError("extensions.disabled is retired. Set extensions.<id>.enabled to false instead.")
+        if not name.strip() or "/" in name or "\\" in name:
+            raise ValueError(f"Invalid extension ID: {name!r}")
+        if not isinstance(config, dict):
+            raise ValueError(f"extensions.{name} must be an object")
+        boolean_keys = ("enabled", "searchEnabled", "fetchEnabled") if name == "web" else ("enabled",)
+        for key in boolean_keys:
+            if key in config and not isinstance(config[key], bool):
+                raise ValueError(f"extensions.{name}.{key} must be a boolean")
 
 
 def _validate(data: dict) -> None:
@@ -176,18 +160,6 @@ def _validate(data: dict) -> None:
         raise ValueError("execution.mode must be read-only, workspace-edit or no-limit")
     if "extensions" in data:
         _validate_extensions(data["extensions"])
-    plugins = data.get("plugins", {})
-    if not isinstance(plugins, dict):
-        raise ValueError("plugins must be an object keyed by plugin ID")
-    for name, config in plugins.items():
-        if name not in PLUGIN_IDS:
-            raise ValueError(f"Unknown plugin {name!r}; known plugins: {', '.join(PLUGIN_IDS)}")
-        if not isinstance(config, dict):
-            raise ValueError(f"plugins.{name} must be an object")
-        boolean_keys = ("enabled", "searchEnabled", "fetchEnabled") if name == "web" else ("enabled",)
-        for key in boolean_keys:
-            if key in config and not isinstance(config[key], bool):
-                raise ValueError(f"plugins.{name}.{key} must be a boolean")
     budget = data.get("budget", {})
     if not isinstance(budget, dict):
         raise ValueError("budget must be an object")
@@ -317,20 +289,12 @@ class Settings:
             _validate(data)
         self.data = data
 
-    def disabled_extensions(self) -> frozenset[str]:
-        raw = self.get("extensions.disabled")
-        if not raw:
-            return frozenset()
-        return frozenset(item.strip().removesuffix(".py") for item in raw)
-
-    def plugin_enabled(self, name: str) -> bool:
-        if name not in PLUGIN_IDS:
-            raise ValueError(f"Unknown plugin {name!r}")
-        explicit = self.get(f"plugins.{name}.enabled")
-        enabled = explicit if explicit is not None else True
-        if name == "web":
-            enabled = enabled and (self.get("plugins.web.searchEnabled", True) or self.get("plugins.web.fetchEnabled", True))
-        return bool(enabled)
+    def extension_enabled(self, name: str) -> bool:
+        # A filename stem can itself contain dots. Look it up as one extension ID.
+        config = self.data["extensions"].get(name, {})
+        if name == "web" and not (config.get("searchEnabled", True) or config.get("fetchEnabled", True)):
+            return False
+        return config.get("enabled", True)
 
     def save_user(self, patch: dict | UserSettingsPatch) -> None:
         """Persist only explicit changes, preserving unrelated user configuration."""

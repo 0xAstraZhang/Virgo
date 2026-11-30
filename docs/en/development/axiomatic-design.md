@@ -22,7 +22,7 @@ The conceptual design relation is $\{FR\}=[A]\{DP\}$. A nonzero $A_{ij}$ means t
 - **C4 — Configured work limits:** Model requests and assistant turns must respect configured caps, including shared model-call and Web-call limits where applicable. The configured cap is a constraint; the counting, scope and admission mechanisms are DPs. Independent unlimited auxiliary budgets would change the resource contract.
 
 - **I1 — Execution correctness invariant:** An unavailable native boundary fails closed. An interactive one-shot No-Limit choice does not change the session mode. A payload that may have started is never automatically replayed ([ADR 002](../decisions/002-execution-boundaries-and-broker-tools.md)).
-- **I2 — Failure-domain invariant:** Plugin loading, diagnostic reporting, and presentation failures must preserve the original operation outcome and session state. Failure of the authoritative session store intentionally stops further work; it is not treated as an optional logging failure ([ADR 005](../decisions/005-runtime-layering-and-durable-state.md)).
+- **I2 — Failure-domain invariant:** Extension loading, diagnostic reporting, and presentation failures must preserve the original operation outcome and session state. Failure of the authoritative session store intentionally stops further work; it is not treated as an optional logging failure ([ADR 005](../decisions/005-runtime-layering-and-durable-state.md)).
 - **I3 — Internal constraint of the current cache design:** Ordinary turns append history; system instructions and retained sections stay frozen between compaction boundaries ([ADR 006](../decisions/006-three-layer-provider-agnostic-compaction.md)).
 
 I1 and I2 are required correctness contracts; their implementations may vary without relaxing those contracts. I3 is conditional on the chosen cache strategy: the product goals are latency, cost and context continuity, not a particular prefix format. Do not treat an internal design constraint as an immutable customer need.
@@ -39,7 +39,7 @@ This is a functional catalog with a top-level design choice, not a claim that th
 
 [`test_architecture_matrix.py`](../../../tests/test_architecture_matrix.py) extracts AST `Import` and `ImportFrom` statements, including top-level, function-local, and `TYPE_CHECKING` statements. It checks module acyclicity, runtime package acyclicity and layer ordering, selected peer import boundaries, and specific cross-boundary access patterns. Removing self-edges and topologically ordering an acyclic graph yields a strictly lower-triangular DSM.
 
-This scope excludes dynamic loading such as `importlib.import_module`, callbacks, shared mutable state, and competition for request budgets. For example, [`harness/extensions.py`](../../../src/virgo/harness/extensions.py) dynamically loads configured plugins. The DSM gate is an implementation-structure check; it neither covers every runtime dependency nor proves FR independence.
+This scope excludes dynamic loading such as `importlib.import_module`, callbacks, shared mutable state, and competition for request budgets. For example, [`harness/extensions.py`](../../../src/virgo/harness/extensions.py) dynamically loads configured extensions. The DSM gate is an implementation-structure check; it neither covers every runtime dependency nor proves FR independence.
 
 ### Sparse leaf FR–DP impact matrix
 
@@ -63,7 +63,7 @@ See [functional acceptance](functional-acceptance.md) for the test scenarios and
 | FR-D.3 | DP-A.4 | 0* | Fix the request, workspace, policy and y/n answers; replace the recording input adapter with TerminalUI. | `test_direct_file_approval_persists_in_session_and_preserves_the_mode` |
 | FR-G.5 | DP-H.1 | 0* | Rename the registered and declared diagnostic query tool; the new reference is followed successfully. | `test_renamed_query_reference_can_be_followed_by_the_model` |
 | FR-G.6 | DP-H.1 | 0* | Rename the declared query tool; pending and checkpoint references use the new name. | `test_pending_evidence_uses_the_declared_query_name`; `test_compaction_checkpoint_uses_the_declared_query_name` |
-| FR-G.4 | DP-H.1 | 0* | Disable the lookup plugin; the diagnostic log remains available. | `test_model_diagnostics_feature_can_be_disabled_without_disabling_logs` |
+| FR-G.4 | DP-H.1 | 0* | Disable the lookup extension; the diagnostic log remains available. | `test_model_diagnostics_feature_can_be_disabled_without_disabling_logs` |
 | FR-G.4 | DP-A.1 | 0* | Inject failure in UI printing of a diagnostic; the persisted original error remains identifiable and deduplicated. | `test_failing_ui_does_not_destroy_original_error_or_recurse` |
 
 For reordering, orient a nonzero off-diagonal entry from the matched DP node to the affected FR node. Both `N` and `U` count as edges; do not discard required effects to obtain a diagonal. The six supported nonzero entries above form the edges E.4 → E.1, F.4 → E.1, E.4 → F.4, F.1 → E.1, D.1 → F.3, and D.6 → H.1. All other entries are omitted from this **known-edge graph**, not assumed zero in the full matrix.

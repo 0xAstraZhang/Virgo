@@ -41,7 +41,7 @@ MESSAGES = {
     "features.web.permissions": "原生能力无法满足权限规则或工具钩子的要求",
     "features.web.rejected": "服务商拒绝了此能力",
     "features.web.requires_capabilities": "组合原生工具需要当前已禁用或尚未分配的能力",
-    "features.web.max_calls": "plugins.web.maxCalls 必须为 null 或正整数。",
+    "features.web.max_calls": "extensions.web.maxCalls 必须为 null 或正整数。",
     "features.web.budget_requires_client": "显式的共享联网调用预算需要使用客户端工具。",
     "features.web.operation_budget_requires_client": "该托管网页工具不支持显式的 {setting} 配额，需要使用客户端工具。",
     "features.search.max_uses": "search.maxUses 必须为 null 或正整数。",

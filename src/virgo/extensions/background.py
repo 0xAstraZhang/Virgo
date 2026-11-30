@@ -2,7 +2,7 @@
 
 ``bash{background:true}`` and ``agent{background:true}`` start a job and return its id at once.
 Core owns the job lifecycle, owner accounting, notifications, cancellation and
-cleanup; this plugin only wraps that manager with tools and a command.
+cleanup; this extension only wraps that manager with tools and a command.
 """
 
 from __future__ import annotations

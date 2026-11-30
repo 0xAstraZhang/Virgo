@@ -69,7 +69,7 @@ def cli_args(home, provider, url):
         "language": "en",
         "providers": {"local": {"api": api_name(provider), "apiKey": "local-test-key",
                                 "baseUrl": url, "models": {"test": {"reasoning": False}}}},
-        "plugins": {"web": {"enabled": False}},
+        "extensions": {"web": {"enabled": False}},
     }
     (home / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
     return [sys.executable, "-m", "virgo", "--model", "local/test", "--no-session",

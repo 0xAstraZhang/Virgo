@@ -156,8 +156,8 @@ def test_generic_request_fallback_matcher_triggers_compaction_fallback_without_m
     assert not mutated
 
 
-def test_diagnostic_query_declaration_rolls_back_on_plugin_failure(make_session):
-    session = make_session(settings={"plugins": {"diagnostic_get": {"enabled": False}}})
+def test_diagnostic_query_declaration_rolls_back_on_extension_failure(make_session):
+    session = make_session(settings={"extensions": {"diagnostic_get": {"enabled": False}}})
     assert session.main.diagnostic_query_tool_name() is None
     api = ExtensionAPI(session, "custom_diag")
     tool = AgentTool("custom_diag_query", "diag", {"type": "object"}, lambda _a, _c: "{}")

@@ -1,9 +1,6 @@
-"""Extension system: an event bus plus the API that built-in features and extensions share.
+"""Extension loading, the event bus and the registration API.
 
-Built-in extensions live in ``virgo.extensions`` (``mcp``, ``todo``) and load
-automatically unless disabled via ``extensions.disabled`` or ``--no-extensions``.
-A user or trusted project extension is a Python file in ``~/.virgo/extensions/``
-or ``.virgo/extensions/`` (overriding any built-in extension with the same stem)::
+Built-in, user and trusted project extensions register through the same API::
 
     from virgo.agent import Block
 
@@ -46,7 +43,10 @@ from ..diagnostics import capture_error, emergency_write, safe_text
 from ..file_access import same_directory
 from ..i18n import english
 from .contracts import ExtensionHost
-from .settings import BUILTIN_EXTENSIONS, PLUGIN_IDS
+
+# These bundled implementations retain their reserved IDs during file discovery.
+FIXED_EXTENSIONS = ("diagnostic_get", "skills", "ask_user", "subagent", "background", "web")
+BUILTIN_EXTENSIONS = (*FIXED_EXTENSIONS, "mcp", "todo")
 
 ROLES_ALL = ("main", "subagent")
 
@@ -144,10 +144,10 @@ class EventBus:
 
 
 class ExtensionAPI:
-    """Owned registration and runtime services for trusted in-process plugins.
+    """Owned registration and runtime services for trusted in-process extensions.
 
     ``session`` is retained only as a compatibility escape hatch for trusted third-party
-    extensions; built-in plugins and extensions use this facade. Python extensions are
+    extensions; built-in extensions use this facade. Python extensions are
     trusted code, not a security sandbox.
     """
 
@@ -279,7 +279,7 @@ class ExtensionAPI:
 
     def create_runtime(self, name: str, role: str, *, parent=None, **kwargs):
         if role == "main":
-            raise ValueError("Plugins create child runtimes; the Host owns main sessions")
+            raise ValueError("Extensions create child runtimes; the Host owns main sessions")
         parent = parent or self.current_runtime()
         if parent.session is not self._session:
             raise ValueError("Child runtime parent belongs to another session")
@@ -321,7 +321,7 @@ class ExtensionAPI:
         self.session.notify(text, mode=mode, source=source or self.name, store=store, diagnostics=diagnostics)
 
     def rollback(self):
-        self._session.cleanup_plugins(owner=self.name)
+        self._session.cleanup_extensions(owner=self.name)
         for undo in reversed(self._undos):
             undo()
         self._session.remove_owned_tools(self.name)
@@ -333,13 +333,26 @@ class ExtensionAPI:
 # ---------------------------------------------------------------------------
 
 
-def _setup(session: ExtensionHost, name: str, setup: Callable[[ExtensionAPI], None], *, context=None) -> None:
-    api = ExtensionAPI(session, name)
+def _load_file(path: Path, api: ExtensionAPI) -> None:
+    spec = importlib.util.spec_from_file_location(f"virgo_ext_{path.stem}", path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    if hasattr(module, "setup"):
+        module.setup(api)
+
+
+def _load_extension(session: ExtensionHost, name: str, source: str, path: Path | None) -> None:
+    owner = f"{source}:{name}"
+    api = ExtensionAPI(session, owner)
     services = dict(session.services)
     tools = session.checkpoint_tools()
     try:
-        setup(api)
-        session.loaded_plugins.append(name)
+        if path is None:
+            importlib.import_module(f"virgo.extensions.{name}").setup(api)
+        else:
+            _load_file(path, api)
+        session.loaded_extensions.append(owner)
     except Exception as error:
         api.rollback()
         # A capability may ask a Core adapter to rebuild its owned tools (shell
@@ -347,61 +360,33 @@ def _setup(session: ExtensionHost, name: str, setup: Callable[[ExtensionAPI], No
         session.restore_tools(tools)
         session.services.clear()
         session.services.update(services)
-        session.report_error(error, phase="extension.load", code="PLUGIN_DEGRADED",
-                             context={"plugin": name, "status": "disabled_after_failure", **(context or {})})
-        session.ui.print(session.t("harness.plugins.degraded", name=name), "warn")
-
-
-def load_builtin_features(session: ExtensionHost) -> None:
-    for name in PLUGIN_IDS:
-        if not session.settings.plugin_enabled(name):
-            continue
-        # The import is inside the transaction: disabled plugins are never imported.
-        _setup(session, name, lambda api, name=name: importlib.import_module(f"virgo.plugins.{name}").setup(api))
-
-
-def _file_loader(path: Path) -> Callable[[ExtensionAPI], None]:
-    def load(api: ExtensionAPI) -> None:
-        spec = importlib.util.spec_from_file_location(f"virgo_ext_{path.stem}", path)
-        assert spec and spec.loader
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        if hasattr(mod, "setup"):
-            mod.setup(api)
-
-    return load
+        session.report_error(error, phase="extension.load", code="EXTENSION_DEGRADED",
+                             context={"owner": owner, "extension": str(path) if path else owner,
+                                      "status": "disabled_after_failure"})
+        session.ui.print(session.t("harness.extensions.degraded", name=owner), "warn")
 
 
 def load_extensions(session: ExtensionHost) -> None:
-    """Load built-in, user, and trusted project extensions with stem-based override."""
-    entries: dict[str, tuple[str, Callable[[ExtensionAPI], None], dict[str, str]]] = {
-        name: (
-            f"builtin:{name}",
-            lambda api, name=name: importlib.import_module(f"virgo.extensions.{name}").setup(api),
-            {"extension": f"builtin:{name}"},
-        )
-        for name in BUILTIN_EXTENSIONS
-    }
-
-    user_dir = session.paths.user / "extensions"
-    if user_dir.is_dir():
-        for path in sorted(user_dir.glob("*.py")):
-            entries[path.stem] = (f"user:{path.stem}", _file_loader(path), {"extension": str(path)})
-
+    """Resolve one implementation per ID before importing any enabled extension."""
+    entries: dict[str, tuple[str, Path | None]] = {name: ("builtin", None) for name in BUILTIN_EXTENSIONS}
+    directories = [("user", session.paths.user / "extensions")]
     project_dir = session.paths.project / "extensions"
-    if not same_directory(session.paths.project, session.paths.user) and project_dir.is_dir():
-        if not (session.trust_project_extensions or session.settings.project_extensions_trusted):
-            if any(project_dir.glob("*.py")):
-                session.ui.print(session.t("harness.extensions.untrusted_project"), "warn")
-        else:
-            for path in sorted(project_dir.glob("*.py")):
-                entries[path.stem] = (f"project:{path.stem}", _file_loader(path), {"extension": str(path)})
+    if not same_directory(session.paths.project, session.paths.user):
+        if session.trust_project_extensions or session.settings.project_extensions_trusted:
+            directories.append(("project", project_dir))
+        elif project_dir.is_dir() and any(project_dir.glob("*.py")):
+            session.ui.print(session.t("harness.extensions.untrusted_project"), "warn")
 
-    disabled = session.settings.disabled_extensions()
-    for stem, (owner, loader, context) in entries.items():
-        if stem in disabled:
-            continue
-        _setup(session, owner, loader, context=context)
+    for source, directory in directories:
+        for path in sorted(directory.glob("*.py")):
+            if path.stem in FIXED_EXTENSIONS or path.stem == "trustedProjects":
+                session.ui.print(session.t("harness.extensions.reserved_name", path=path), "warn")
+                continue
+            entries[path.stem] = (source, path)
+
+    for name, (source, path) in entries.items():
+        if session.settings.extension_enabled(name):
+            _load_extension(session, name, source, path)
 
 
 # ---------------------------------------------------------------------------

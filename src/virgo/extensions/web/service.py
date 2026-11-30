@@ -53,7 +53,7 @@ class Web:
 
     @property
     def max_calls(self):
-        return self.api.settings.get("plugins.web.maxCalls")
+        return self.api.settings.get("extensions.web.maxCalls")
 
     def state_for(self, runtime) -> WebRuntimeState | None:
         if runtime is None:

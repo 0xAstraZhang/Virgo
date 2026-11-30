@@ -265,7 +265,7 @@ def test_queued_child_uses_submitting_runs_approval_and_resources(broker_session
     import threading
 
     from virgo.agent.types import ToolContext
-    from virgo.plugins.subagent import Subagents
+    from virgo.extensions.subagent import Subagents
 
     session = broker_session(ui=RecordingUI(["n"]), preset="read-only", approval="never")
     owner = session.main

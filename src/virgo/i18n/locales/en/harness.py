@@ -90,7 +90,7 @@ MESSAGES = {
     "harness.fetch.choice.http": "HTTP — read public pages directly, no API key required",
     "harness.fetch.choice.off": "Off — disable page reading",
     "harness.fetch.current": "fetch: {selection}{detail}\n{usage}",
-    "harness.fetch.disabled": "Fetch is disabled by plugins.web.fetchEnabled; enable it in settings first.",
+    "harness.fetch.disabled": "Fetch is disabled by extensions.web.fetchEnabled; enable it in settings first.",
     "harness.fetch.failed": "Fetch selection failed: {error}",
     "harness.fetch.kept": "Kept fetch as {selection}",
     "harness.fetch.paths": "Last request paths: {paths}",
@@ -151,7 +151,7 @@ MESSAGES = {
     "harness.search.choice.duckduckgo": "DuckDuckGo — free, no API key required",
     "harness.search.choice.off": "Off — disable web search",
     "harness.search.current": "search: {selection}\n{usage}",
-    "harness.search.disabled": "Search is disabled by plugins.web.searchEnabled; enable it in settings to choose a "
+    "harness.search.disabled": "Search is disabled by extensions.web.searchEnabled; enable it in settings to choose a "
     "backend.",
     "harness.search.failed": "Search selection failed: {error}",
     "harness.search.kept": "Kept search as {selection}",
@@ -185,7 +185,8 @@ MESSAGES = {
     "VIRGO_SHELL take precedence on restart.",
     "harness.shell.unavailable": "Shell unavailable: {error}. Use /shell to select an installed interpreter.",
     "harness.shell.usage": "Usage: /shell [name|absolute path|auto] (quote paths containing spaces)",
-    "harness.plugins.degraded": "Plugin {name!r} is unavailable; the session is running with reduced capabilities.",
+    "harness.extensions.reserved_name": "Skipping {path}: choose a different name for this custom extension.",
+    "harness.extensions.degraded": "Extension {name!r} is unavailable; the session is running with reduced capabilities.",
     "harness.extensions.untrusted_project": "Project Python extensions were not loaded. Trust this workspace with --trust-project-extensions or a user-level extensions.trustedProjects entry.",
     "harness.session.repaired_tail": "{path}, line {line}: discarded {size} bytes from an unterminated trailing record. Last retained record: {last}.",
     "harness.migration.retired_data": "Legacy automation or memory data was found and left untouched. Schedules no longer run; inspect or export the files under .virgo/ manually if needed.",

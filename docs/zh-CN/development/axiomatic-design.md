@@ -22,7 +22,7 @@ FR 说明**需要什么结果**；DP 说明**如何实现该结果，以及允�
 - **C4 — 配置的工作上限：** 模型请求及 assistant 轮次应遵守配置的上限，包括适用的共享模型调用及 Web 调用上限。配置的上限是约束；计数、作用域与准入机制是 DP。为辅助工作另设无限预算会改变资源契约。
 
 - **I1 — 执行正确性不变量：** 原生边界不可用时拒绝执行；交互式单次 No-Limit 选择不改变会话模式；payload 一旦可能启动就禁止自动重放（[ADR 002](../decisions/002-execution-boundaries-and-broker-tools.md)）。
-- **I2 — 故障域不变量：** 插件加载、诊断报告与呈现失败应保留原操作结果和会话状态。作为权威记录的会话存储失败会有意停止后续工作，不能把它当作可忽略的日志失败（[ADR 005](../decisions/005-runtime-layering-and-durable-state.md)）。
+- **I2 — 故障域不变量：** 扩展加载、诊断报告与呈现失败应保留原操作结果和会话状态。作为权威记录的会话存储失败会有意停止后续工作，不能把它当作可忽略的日志失败（[ADR 005](../decisions/005-runtime-layering-and-durable-state.md)）。
 - **I3 — 当前缓存设计的内部约束：** 普通轮次追加历史；系统指令与保留段落在两次压缩边界之间冻结（[ADR 006](../decisions/006-three-layer-provider-agnostic-compaction.md)）。
 
 I1、I2 是必须保持的正确性契约，可以替换实现但不能放松契约。I3 则以当前缓存策略为条件：产品目标是延迟、成本和上下文连续性，而非特定前缀格式。不能将内部设计约束视为不可变的客户需求。
@@ -39,7 +39,7 @@ I1、I2 是必须保持的正确性契约，可以替换实现但不能放松契
 
 [`test_architecture_matrix.py`](../../../tests/test_architecture_matrix.py)提取 AST 中的 `Import` 与 `ImportFrom`，包括顶层、函数局部和 `TYPE_CHECKING` 语句。它检查模块无环、运行时包导入无环与层级顺序、特定同级导入边界，以及特定跨边界访问模式。去掉自依赖后，将无环图拓扑排序即可得到严格下三角 DSM。
 
-此范围不包含 `importlib.import_module` 等动态装配、回调、共享可变状态和请求预算竞争。例如，[`harness/extensions.py`](../../../src/virgo/harness/extensions.py)会动态加载配置的插件。DSM 门禁检查实现结构，既不覆盖全部运行时依赖，也不证明 FR 独立性。
+此范围不包含 `importlib.import_module` 等动态装配、回调、共享可变状态和请求预算竞争。例如，[`harness/extensions.py`](../../../src/virgo/harness/extensions.py)会动态加载配置的扩展。DSM 门禁检查实现结构，既不覆盖全部运行时依赖，也不证明 FR 独立性。
 
 ### 稀疏叶级 FR–DP 影响矩阵
 
@@ -63,7 +63,7 @@ I1、I2 是必须保持的正确性契约，可以替换实现但不能放松契
 | FR-D.3 | DP-A.4 | 0* | 固定请求、工作区、策略与 y/n 回答，将记录式输入适配器替换为 TerminalUI。 | `test_direct_file_approval_persists_in_session_and_preserves_the_mode` |
 | FR-G.5 | DP-H.1 | 0* | 替换已注册且声明的诊断查询工具名称，新引用仍可正确使用。 | `test_renamed_query_reference_can_be_followed_by_the_model` |
 | FR-G.6 | DP-H.1 | 0* | 替换已声明查询工具名称，待投递及检查点引用使用新名称。 | `test_pending_evidence_uses_the_declared_query_name`、`test_compaction_checkpoint_uses_the_declared_query_name` |
-| FR-G.4 | DP-H.1 | 0* | 禁用查询插件，诊断日志仍然可用。 | `test_model_diagnostics_feature_can_be_disabled_without_disabling_logs` |
+| FR-G.4 | DP-H.1 | 0* | 禁用查询扩展，诊断日志仍然可用。 | `test_model_diagnostics_feature_can_be_disabled_without_disabling_logs` |
 | FR-G.4 | DP-A.1 | 0* | 注入诊断 UI 打印失败，已持久化原错误的身份和去重保持有效。 | `test_failing_ui_does_not_destroy_original_error_or_recurse` |
 
 重排序时，将非零非对角元素从对应 DP 节点指向受影响的 FR 节点。`N` 和 `U` 均为边；不能为了得到对角矩阵而去掉必要影响。上述六项有依据的非零元素构成 E.4 → E.1、F.4 → E.1、E.4 → F.4、F.1 → E.1、D.1 → F.3、D.6 → H.1 六条边。其余元素不加入**已知边图**，而非在完整矩阵中假定为零。

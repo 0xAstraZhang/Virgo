@@ -218,6 +218,6 @@ MESSAGES = {
     "ui.subagent.state.running": "Running",
     "ui.subagent.trace_hints": "Esc Back · Ctrl+O Tools · Ctrl+T Thinking · PageUp/PageDown Scroll",
     "ui.subagent.view_trace": "View trace ({id})",
-    "ui.cli.no_extensions_warning": "--no-extensions disables built-in, user, and project Python extensions; official plugins stay enabled unless plugins.<id>.enabled is false.",
+    "ui.cli.no_extensions_warning": "--no-extensions skips all optional extensions for this session.",
     "ui.cli.trust_project_extensions": "Trust and load Python extensions from this project for this session",
 }

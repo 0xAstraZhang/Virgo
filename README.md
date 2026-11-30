@@ -83,7 +83,7 @@ uv run virgo -p --format json "Summarize the README"
 
 Browse the full [documentation hub](docs/en/README.md):
 
-- **Guides**: [Permissions & approvals](docs/en/guides/permissions.md) · [Execution boundaries](docs/en/guides/sandbox.md) · [Native Windows sandbox](docs/en/guides/windows-sandbox.md) · [WSL2 setup](docs/en/guides/wsl2.md) · [Extensions (Todos & MCP)](docs/en/guides/extensions.md)
+- **Guides**: [Permissions & approvals](docs/en/guides/permissions.md) · [Execution boundaries](docs/en/guides/sandbox.md) · [Native Windows sandbox](docs/en/guides/windows-sandbox.md) · [WSL2 setup](docs/en/guides/wsl2.md) · [Extensions](docs/en/guides/extensions.md)
 - **Development**: [Architecture](docs/en/development/architecture.md) · [Execution interface](docs/en/development/execution-interface.md) · [Execution acceptance](docs/en/development/execution-acceptance.md)
 - **Decisions**: [Architectural decisions](docs/en/decisions/README.md)
 - **Examples & community**: [Project examples](examples/README.md) · [Report an issue](https://github.com/0xAstraZhang/Virgo/issues)

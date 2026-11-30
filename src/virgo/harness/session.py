@@ -44,7 +44,6 @@ from .extensions import (
     EventBus,
     Handled,
     install_command_hooks,
-    load_builtin_features,
     load_extensions,
 )
 from .jobs import JobManager
@@ -134,8 +133,8 @@ class AgentSession:
         self._pending_child_work: dict[str, tuple[Runtime, int]] = {}
         self._lock = threading.RLock()
         self._tools = ToolRegistry(self._lock)
-        self._plugin_cleanups: list[tuple[str, object]] = []
-        self.loaded_plugins: list[str] = []
+        self._extension_cleanups: list[tuple[str, object]] = []
+        self.loaded_extensions: list[str] = []
         self._child_runtimes: dict[tuple[str, str], Runtime] = {}
         self._notification_depth = 0
         self.approval_revision = 0
@@ -176,13 +175,12 @@ class AgentSession:
         self.store = self._open_store(session)
         self._visited_stores = [self.store]
         try:
-            load_builtin_features(self)
             if extensions:
                 load_extensions(self)
-            # A plugin that failed setup is not loaded. Background supervision
+            # An extension that failed setup is not loaded. Background supervision
             # must not outlive the capability that exposes its tools.
             jobs = self.services["jobs"]
-            if jobs.background_enabled and "background" not in self.loaded_plugins:
+            if jobs.background_enabled and "builtin:background" not in self.loaded_extensions:
                 jobs.set_background_enabled(False)
             install_command_hooks(self)
             def warn(message: str) -> None:
@@ -193,7 +191,7 @@ class AgentSession:
                                   access=self.main.execution_context, source_paths=self._template_paths,
                                   on_warning=warn))
         except BaseException:
-            self.cleanup_plugins()
+            self.cleanup_extensions()
             raise
         self.main.wakeups = self.wakeups
         for record in self.diagnostics.initial_records():
@@ -265,18 +263,18 @@ class AgentSession:
         with self._lock:
             if self._shutdown_started:
                 raise RuntimeError("Cannot register cleanup after shutdown")
-            self._plugin_cleanups.append((owner, callback))
+            self._extension_cleanups.append((owner, callback))
 
-    def cleanup_plugins(self, *, owner: str | None = None) -> None:
+    def cleanup_extensions(self, *, owner: str | None = None) -> None:
         with self._lock:
-            callbacks = [entry for entry in self._plugin_cleanups if owner is None or entry[0] == owner]
-            self._plugin_cleanups = [entry for entry in self._plugin_cleanups if owner is not None and entry[0] != owner]
-        for plugin, callback in reversed(callbacks):
+            callbacks = [entry for entry in self._extension_cleanups if owner is None or entry[0] == owner]
+            self._extension_cleanups = [entry for entry in self._extension_cleanups if owner is not None and entry[0] != owner]
+        for owner, callback in reversed(callbacks):
             try:
                 callback()
             except Exception as error:
-                self.report_error(error, phase="extension.cleanup", code="PLUGIN_CLEANUP_FAILED",
-                                  context={"plugin": plugin})
+                self.report_error(error, phase="extension.cleanup", code="EXTENSION_CLEANUP_FAILED",
+                                  context={"owner": owner})
 
     def report_error(self, error, *, phase: str, context=None, store=None,
                      notify=True, kind="fatal", code=None) -> dict:
@@ -854,7 +852,7 @@ class AgentSession:
         manager.select_mode(next_mode)
 
     def has_pending_work(self) -> bool:
-        """Return whether any registered background or plugin work is currently pending."""
+        """Return whether any registered background or extension work is currently pending."""
         return any(self.bus.emit("pending_work", self))
 
     def clone_options(self, target_cwd: Path | None = None) -> dict:
@@ -1029,7 +1027,7 @@ class AgentSession:
         return bool(self._failed_stores) or any(store.save_error for store in self._visited_stores)
 
     def reserve_child_work(self, store):
-        """Reserve queued agent work before a plugin publishes or starts it."""
+        """Reserve queued agent work before an extension publishes or starts it."""
         owner = store.id
         with self._lock:
             self.assert_state_change_allowed()
@@ -1243,7 +1241,7 @@ class AgentSession:
                 continue
             if not self.has_pending_work() and not self.wakeups:
                 return
-            # Plugins can also finish pending work without delivering a notification.
+            # Extensions can also finish pending work without delivering a notification.
             self._wakeup.wait(min(0.1, deadline - time.monotonic()))
 
     @property
@@ -1275,7 +1273,7 @@ class AgentSession:
                 self.bus.emit("session_shutdown", self)
         finally:
             try:
-                self.cleanup_plugins()
+                self.cleanup_extensions()
             finally:
                 try:
                     self.cleanup_empty_stores()

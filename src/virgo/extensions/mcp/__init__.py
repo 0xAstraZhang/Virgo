@@ -1,7 +1,7 @@
 """Built-in MCP extension: connect configured stdio and HTTP servers and expose their tools.
 
 Loaded automatically as a built-in extension. Disable with
-``extensions.disabled: ["mcp"]`` or ``--no-extensions``, or override with
+``extensions.mcp.enabled=false`` or ``--no-extensions``, or override with
 ``~/.virgo/extensions/mcp.py`` (or a trusted ``.virgo/extensions/mcp.py``).
 
 Servers are configured in ``~/.virgo/mcp.json`` (or ``.virgo/mcp.json`` in a

@@ -2,53 +2,33 @@
 
 [Documentation](../README.md) · [Project home](../../../README.md) · [简体中文](../../zh-CN/guides/extensions.md)
 
-Virgo loads Python extensions through the shared `setup(api)` interface at
-session start. Built-in extensions ship inside the package (`virgo.extensions`)
-and require no separate installation; you can also add custom extensions—or
-override a built-in extension by filename—in `~/.virgo/extensions/*.py` (or
-`.virgo/extensions/*.py` in a trusted project).
+Virgo loads optional Python extensions through `setup(api)` at session startup. The bundled extensions are `diagnostic_get`, `skills`, `ask_user`, `subagent`, `background`, `web`, `mcp`, and `todo`.
 
-| Built-in extension | Source | Purpose |
-| --- | --- | --- |
-| `mcp` | [src/virgo/extensions/mcp/__init__.py](../../../src/virgo/extensions/mcp/__init__.py) | Expose tools from stdio, Streamable HTTP, and legacy SSE MCP servers |
-| `todo` | [src/virgo/extensions/todo.py](../../../src/virgo/extensions/todo.py) | Model-owned checklist (`todo_write`) with optional phases and compaction retention |
+## Choose which extensions load
 
-## Precedence and disabling
-
-Extensions resolve by filename stem with precedence:
-
-`built-in` < `~/.virgo/extensions/<name>.py` < trusted `.virgo/extensions/<name>.py`
-
-- **Override a built-in extension**: place `todo.py` or `mcp.py` in
-  `~/.virgo/extensions/` (or in a trusted project's `.virgo/extensions/`).
-- **Disable specific extensions**: add their names to `extensions.disabled` in
-  `~/.virgo/settings.json` (or trusted `.virgo/settings.json`):
+Set `extensions.<id>.enabled` in `~/.virgo/settings.json`. The same switch applies to bundled extensions and custom files. A custom file's ID is its filename without the final `.py`. Extensions default to enabled. For example, this configuration keeps skills available and disables web access tools and the checklist:
 
 ```json
 {
   "extensions": {
-    "disabled": ["todo", "mcp"]
+    "skills": { "enabled": true },
+    "web": { "enabled": false },
+    "todo": { "enabled": false }
   }
 }
 ```
 
-- **Disable all extensions for a session**: pass `--no-extensions` (skips
-  built-in, user, and project Python extensions; official plugins remain
-  controlled by `plugins.<id>.enabled`).
-- **Project trust**: project-level `.virgo/extensions/`, `.virgo/mcp.json`,
-  `mcpServers`, and `extensions` settings require trust via user-level
-  `extensions.trustedProjects` or `--trust-project-extensions`. The same trust
-  choice applies to project providers, Shell and web settings. See [Execution
-  boundaries and sandbox](sandbox.md).
+Changes take effect at the next session startup. Disabled implementations are skipped before import. For one session, `--no-extensions` skips all optional extensions, including explicitly enabled ones. Core file tools, Shell, and permission checks remain available.
+
+## Sources and project trust
+
+User extensions live in `~/.virgo/extensions/*.py`. Project extensions live in `.virgo/extensions/*.py`. Project files and project-level `extensions` settings require explicit trust via user-level `extensions.trustedProjects` or `--trust-project-extensions`. This also applies to project MCP configuration, providers, Shell and web routing. See [Execution boundaries and sandbox](sandbox.md).
+
+For `mcp`, `todo`, and custom IDs, a trusted project file takes precedence over a user file, which takes precedence over the bundled implementation. The six other bundled IDs are reserved, as is the configuration key `trustedProjects`. Choose another filename for a custom extension with a reserved name.
 
 ## Upgrading legacy settings and extensions
 
-Remove `features` from `settings.json`, including an empty `features` object.
-Move supported flags to `plugins.<id>.enabled`. Replace `features.diagnostics`
-with `plugins.diagnostic_get.enabled`. Replace `features.search` and `features.fetch`
-with `plugins.web.searchEnabled` and `plugins.web.fetchEnabled`, respectively.
-Keep `plugins.web.enabled` enabled if you use either capability. Use
-`extensions.disabled` to disable built-in extensions such as `todo` and `mcp`.
+Move entries from `plugins.<id>` to `extensions.<id>`, including web options such as `searchEnabled`, `fetchEnabled`, and `maxCalls`. Drop any trailing `.py` from names in the old list. Replace each name in `extensions.disabled` with `"enabled": false` under that ID and remove the old list. Remove the old `plugins` and `features` sections, including empty ones. For older `features` files, map `diagnostics` to `extensions.diagnostic_get.enabled` and the search and fetch flags to `extensions.web.searchEnabled` and `extensions.web.fetchEnabled`.
 
 Pass `side_effect="read"` to `AgentTool` for read-only tools and
 `side_effect="write"` for mutating tools. The `read_only` constructor argument

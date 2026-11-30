@@ -166,14 +166,14 @@ def test_todo_extension_loading_and_permissions(make_session, broker_session, pr
     # Built-in by default with no manual copy required.
     default_session = make_session()
     assert default_session.tool("todo_write") is not None
-    assert "builtin:todo" in default_session.loaded_plugins
+    assert "builtin:todo" in default_session.loaded_extensions
 
-    # Disabled via --no-extensions or extensions.disabled.
+    # Disabled via --no-extensions or extensions.todo.enabled.
     assert make_session(extensions=False).tool("todo_write") is None
-    assert make_session(settings={"extensions": {"disabled": ["todo"]}}).tool("todo_write") is None
+    assert make_session(settings={"extensions": {"todo": {"enabled": False}}}).tool("todo_write") is None
 
     # Retired plugin/feature toggles fail clearly instead of silently migrating.
-    with pytest.raises(ValueError, match="Unknown plugin 'todo'"):
+    with pytest.raises(ValueError, match="Legacy 'plugins' settings are retired"):
         make_session(settings={"plugins": {"todo": {"enabled": True}}})
     with pytest.raises(ValueError, match="Legacy 'features' settings are retired"):
         make_session(settings={"features": {"todo": True}})
@@ -189,13 +189,13 @@ def test_todo_extension_loading_and_permissions(make_session, broker_session, pr
         encoding="utf-8",
     )
     (project / ".virgo" / "settings.json").write_text(
-        json.dumps({"extensions": {"disabled": ["todo"]}}),
+        json.dumps({"extensions": {"todo": {"enabled": False}}}),
         encoding="utf-8",
     )
     untrusted = make_session(trust_project_extensions=False)
     assert untrusted.tool("todo_write") is not None
-    assert "builtin:todo" in untrusted.loaded_plugins
-    assert "project:todo" not in untrusted.loaded_plugins
+    assert "builtin:todo" in untrusted.loaded_extensions
+    assert "project:todo" not in untrusted.loaded_extensions
 
     # User override cleanly replaces built-in todo without collision.
     (project / ".virgo" / "settings.json").unlink()
@@ -209,14 +209,14 @@ def test_todo_extension_loading_and_permissions(make_session, broker_session, pr
         encoding="utf-8",
     )
     overridden = make_session(trust_project_extensions=False)
-    assert "user:todo" in overridden.loaded_plugins
-    assert "builtin:todo" not in overridden.loaded_plugins
+    assert "user:todo" in overridden.loaded_extensions
+    assert "builtin:todo" not in overridden.loaded_extensions
     assert overridden.tool("todo_write").description == "user custom"
 
     # Trusted project override replaces both built-in and user todo.
     trusted_overridden = make_session(trust_project_extensions=True)
-    assert "project:todo" in trusted_overridden.loaded_plugins
-    assert "user:todo" not in trusted_overridden.loaded_plugins
+    assert "project:todo" in trusted_overridden.loaded_extensions
+    assert "user:todo" not in trusted_overridden.loaded_extensions
     assert trusted_overridden.tool("todo_write").description == "custom"
 
     # Clean up overrides and verify built-in read-only permissions & subagent scope.

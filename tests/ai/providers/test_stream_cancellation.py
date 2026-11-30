@@ -42,7 +42,7 @@ def stream(provider, url, cancel):
 
 def sdk_session(make_session, provider, url):
     session = make_session(refresh_models=False, settings={
-        "compaction": {"enabled": False}, "plugins": {"web": {"enabled": False}},
+        "compaction": {"enabled": False}, "extensions": {"web": {"enabled": False}},
     })
     session.main.model = session.model = model(provider, url)
     return session

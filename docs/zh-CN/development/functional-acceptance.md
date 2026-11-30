@@ -32,7 +32,7 @@
 | FR-C.6, FR-C.7 | [test_web_capabilities.py](../../../tests/features/test_web_capabilities.py)：`test_combination_fallback_is_cached_and_no_duplicate_tools`、`test_native_fetch_started_disables_model_retry` | 组合能力回退及托管工作重放限制 |
 | FR-C.6, FR-C.7 | [test_fetch.py](../../../tests/features/test_fetch.py)：`test_shared_web_budget_spans_search_and_fetch_and_resets_on_user_request` | 共享 Web 调用上限及重置行为 |
 | FR-C.7 | [test_fetch.py](../../../tests/features/test_fetch.py)：`test_fetch_result_reaches_model_and_persisted_history` | 内容获取与持久化 |
-| FR-D.1, FR-D.2, FR-D.3, FR-D.4, FR-D.5, FR-D.6 | [权限模式](../../../tests/harness/test_permission_modes_e2e.py)：`test_changed_arguments_cannot_consume_another_path_permission`、`test_deny_and_noninteractive_policy_prevent_escalation`；[插件边界](../../../tests/harness/test_core_plugins_e2e.py)：`test_project_extensions_require_trust_outside_the_project` | Broker 准入、确认与项目信任；原生保证需单独主机套件 |
+| FR-D.1, FR-D.2, FR-D.3, FR-D.4, FR-D.5, FR-D.6 | [权限模式](../../../tests/harness/test_permission_modes_e2e.py)：`test_changed_arguments_cannot_consume_another_path_permission`、`test_deny_and_noninteractive_policy_prevent_escalation`；[扩展边界](../../../tests/harness/test_extensions_e2e.py)：`test_project_extensions_require_trust_outside_the_project` | Broker 准入、确认与项目信任；原生保证需单独主机套件 |
 | FR-D.6 | [Shell 信任](../../../tests/harness/test_sandbox_e2e.py)：`test_untrusted_project_shell_is_stripped_in_no_limit_mode`；[网页工具信任](../../../tests/harness/test_guardrails.py)：`test_untrusted_project_cannot_hijack_web_api_key_env_or_backend` | 项目信任保护所选 Shell 可执行文件、网页工具后端和 API 密钥来源 |
 | FR-D.4 | [test_guardrails.py](../../../tests/harness/test_guardrails.py)：`test_high_risk_approved_once_executes_and_second_call_prompts_again` | 单次高危操作确认及分派前拒绝 |
 | FR-D.5 | [test_guardrails.py](../../../tests/harness/test_guardrails.py)：`test_sandbox_unavailable_offers_one_shot_no_limit_and_preserves_session_mode`、`test_execution_failed_never_offers_no_limit_fallback` | 显式单次回退、会话模式不变及执行失败后禁止回退；不证明原生隔离 |
@@ -41,8 +41,8 @@
 | FR-E.3 | [test_loop.py](../../../tests/agent/test_loop.py)：`test_abort_stops_streaming`、`test_parallel_interrupt_signals_workers_cancels_queue_and_joins` | 流及排队/活动并发调用的取消 |
 | FR-E.4 | [test_loop.py](../../../tests/agent/test_loop.py)：`test_max_turns` | 轮次限制；下文共享预算实验覆盖请求上限 |
 | FR-E.5 | [test_recovery_lifecycle.py](../../../tests/harness/test_recovery_lifecycle.py)：`test_provider_retry_after_uses_existing_attempts_and_wait_budget` | 有界重试 |
-| FR-E.5、FR-H.1 | [核心插件](../../../tests/harness/test_core_plugins_e2e.py)：`test_request_fallback_cannot_replay_started_hosted_work` | 扩展请求回退不能重放已经启动的失败托管工作；启动前仍可正常回退 |
-| FR-E.6、FR-E.7 | [子代理](../../../tests/features/test_subagent.py)：`test_subagent_reuse_survives_session_resume`；[后台工作](../../../tests/features/test_background.py)：`test_job_tools_cannot_borrow_another_conversations_resources`；[核心契约](../../../tests/harness/test_core_plugins_e2e.py)：`test_children_share_budget_permission_ceiling_and_cancellation` | 可隔离复用的子状态、任务归属及继承上限 |
+| FR-E.5、FR-H.1 | [扩展加载](../../../tests/harness/test_extensions_e2e.py)：`test_request_fallback_cannot_replay_started_hosted_work` | 扩展请求回退不能重放已经启动的失败托管工作；启动前仍可正常回退 |
+| FR-E.6、FR-E.7 | [子代理](../../../tests/features/test_subagent.py)：`test_subagent_reuse_survives_session_resume`；[后台工作](../../../tests/features/test_background.py)：`test_job_tools_cannot_borrow_another_conversations_resources`；[核心契约](../../../tests/harness/test_extensions_e2e.py)：`test_children_share_budget_permission_ceiling_and_cancellation` | 可隔离复用的子状态、任务归属及继承上限 |
 | FR-E.8 | [Todos](../../../tests/features/test_todo.py)：`test_incomplete_todos_survive_compaction_and_resume`、`test_invalid_todos_leave_previous_state_intact` | 跨压缩/恢复的有效清单状态及被拒更新 |
 | FR-F.1、FR-F.2 | [会话](../../../tests/harness/test_session.py)：`test_session_persists_and_resumes`、`test_resume_modes_recover_torn_tail`；[恢复生命周期](../../../tests/harness/test_recovery_lifecycle.py)：`test_background_failure_targets_original_runtime_after_switch` | 持久恢复，以及 UI 切换会话后的异步归属 |
 | FR-F.3 | [提示组装](../../../tests/harness/test_prompt.py)：`test_user_system_and_project_context_survive_for_their_roles`、`test_permission_switch_updates_requests_and_restores_the_original_prefix` | 适用指令及受权限影响的请求前缀 |
@@ -54,7 +54,8 @@
 | FR-G.3、FR-G.4 | [诊断](../../../tests/harness/test_diagnostics.py)：`test_redaction_covers_credentials_payloads_urls_and_exception_override`、`test_log_write_failure_keeps_original_diagnostic_on_stderr` | 脱敏、持久化兜底及原故障保留 |
 | FR-G.5 | [作用域访问](../../../tests/features/test_diagnostic_access.py)：`test_shared_accounting_store_does_not_grant_child_or_sibling_evidence`；[查询契约](../../../tests/harness/test_diagnostic_query_contract.py)：`test_renamed_query_reference_can_be_followed_by_the_model`、`test_unavailable_query_is_not_advertised` | 作用域限制，以及从运行时实际暴露且已声明工具中选择查询名称 |
 | FR-G.6 | [恢复生命周期](../../../tests/harness/test_recovery_lifecycle.py)：`test_reported_fault_does_not_start_an_extra_model_turn`；[查询契约](../../../tests/harness/test_diagnostic_query_contract.py)：`test_pending_evidence_uses_the_declared_query_name`、`test_compaction_checkpoint_uses_the_declared_query_name` | 在既有边界投递，以及可用的新检查点引用 |
-| FR-H.1 | [核心插件](../../../tests/harness/test_core_plugins_e2e.py)：`test_failed_plugin_rolls_back_and_cleanup_continues`；[扩展诊断](../../../tests/harness/test_extension_diagnostics.py)：`test_extension_import_failure_is_saved_and_startup_continues` | 注册/加载失败隔离与核心持续可用 |
+| FR-H.1 | [扩展加载](../../../tests/harness/test_extensions_e2e.py)：`test_no_extensions_skips_all_optional_imports_and_preserves_core`、`test_disabled_extension_ids_skip_import_and_preserve_core` | 全局及逐项开关在导入前生效，核心工具继续可用 |
+| FR-H.1 | [扩展加载](../../../tests/harness/test_extensions_e2e.py)：`test_failed_extension_rolls_back_and_cleanup_continues`；[扩展诊断](../../../tests/harness/test_extension_diagnostics.py)：`test_extension_import_failure_is_saved_and_startup_continues` | 注册/加载失败隔离与核心持续可用 |
 
 ## 受控功能影响
 
@@ -87,11 +88,11 @@
 
 [提示组装](../../../tests/harness/test_prompt.py)中的 `test_permission_switch_updates_requests_and_restores_the_original_prefix` 固定会话及空消息列表，将有效模式（DP-D.1）切换为 read-only 后恢复原模式。在该场景中工具 Schema 保持相等，请求中的写入边界随模式变化（FR-F.3）。这是必要的策略传播，不证明原生隔离。
 
-[核心插件](../../../tests/harness/test_core_plugins_e2e.py)中的 `test_project_extensions_require_trust_outside_the_project` 固定项目扩展及项目自声明的信任设置，改变外部显式信任选择（DP-D.6）。仅受信任场景执行扩展的标记文件写入（FR-H.1）。信任是加载的有意前提，而非扩展功能故障。
+[扩展加载](../../../tests/harness/test_extensions_e2e.py)中的 `test_project_extensions_require_trust_outside_the_project` 固定项目扩展及项目自声明的信任设置，改变外部显式信任选择（DP-D.6）。仅受信任场景执行扩展的标记文件写入（FR-H.1）。信任是加载的有意前提，而非扩展功能故障。
 
 ### 故障域边界
 
-可选报告与权威历史有不同契约。[诊断测试](../../../tests/harness/test_diagnostics.py)中的 `test_log_write_failure_keeps_original_diagnostic_on_stderr` 和 `test_failing_ui_does_not_destroy_original_error_or_recurse` 经报告兜底保留原故障。[恢复测试](../../../tests/harness/test_recovery_lifecycle.py)中的 `test_model_diagnostics_feature_can_be_disabled_without_disabling_logs` 验证关闭查询插件后，日志和 Core 面向模型的有界证据仍保留，且不提供不可用工具的查询指引。
+可选报告与权威历史有不同契约。[诊断测试](../../../tests/harness/test_diagnostics.py)中的 `test_log_write_failure_keeps_original_diagnostic_on_stderr` 和 `test_failing_ui_does_not_destroy_original_error_or_recurse` 经报告兜底保留原故障。[恢复测试](../../../tests/harness/test_recovery_lifecycle.py)中的 `test_model_diagnostics_feature_can_be_disabled_without_disabling_logs` 验证关闭查询扩展后，日志和 Core 面向模型的有界证据仍保留，且不提供不可用工具的查询指引。
 
 而 [`test_failed_save_stops_requests_and_keeps_history`](../../../tests/harness/test_harness_boundaries.py)验证权威会话持久化失败会停止后续请求、保留未保存历史。这是 DP-F.1 对 FR-E.1 的有意影响，不是可选诊断隔离失败。
 

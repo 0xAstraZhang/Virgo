@@ -19,7 +19,7 @@
     "triggerRatio": 0.8,
     "keepRecentTokens": 20000
   },
-  "plugins": {
+  "extensions": {
     "web": {
       "enabled": true
     }

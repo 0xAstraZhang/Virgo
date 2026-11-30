@@ -1,4 +1,4 @@
-"""Web plugin entry point: coordinates search and page reading capabilities."""
+"""Web extension entry point: coordinates search and page reading capabilities."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ __all__ = ["GUIDANCE", "Web", "setup", "web_service"]
 def setup(api):
     """Search and page reading share routing, permissions and the optional call budget."""
     web_service(api)
-    if api.settings.get("plugins.web.searchEnabled", True):
+    if api.settings.get("extensions.web.searchEnabled", True):
         setup_search(api)
-    if api.settings.get("plugins.web.fetchEnabled", True):
+    if api.settings.get("extensions.web.fetchEnabled", True):
         setup_fetch(api)

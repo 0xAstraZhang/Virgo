@@ -260,7 +260,7 @@ def test_failed_job_notification_is_reported_and_does_not_hold_print_mode(make_s
     assert "queue gone" in session.ui.text
 
 def test_disabled_background_capability_keeps_the_shell_foreground_only(make_session):
-    session = make_session(settings={"plugins": {"background": {"enabled": False}}})
+    session = make_session(settings={"extensions": {"background": {"enabled": False}}})
     jobs = session.services["jobs"]
     assert not jobs.background_enabled
     assert session.tool("job_output") is None and session.tool("job_kill") is None
@@ -275,7 +275,7 @@ def test_disabled_background_capability_keeps_the_shell_foreground_only(make_ses
 def test_disabled_background_capability_runs_an_agent_synchronously(make_session):
     session = make_session(
         "foreground result",
-        settings={"plugins": {"background": {"enabled": False}}},
+        settings={"extensions": {"background": {"enabled": False}}},
     )
     ctx = ToolContext("agent-origin", session.cwd, threading.Event(), origin=session.main.origin)
     rejected = session.tool("agent").execute(
@@ -291,14 +291,14 @@ def test_disabled_background_capability_runs_an_agent_synchronously(make_session
 
 
 def test_failed_background_setup_keeps_the_shell_foreground_only(make_session, monkeypatch):
-    from virgo.plugins import background
+    from virgo.extensions import background
 
     def broken(api):
         raise ValueError("background setup failed")
 
     monkeypatch.setattr(background, "setup", broken)
     session = make_session()
-    assert "background" not in session.loaded_plugins
+    assert "builtin:background" not in session.loaded_extensions
     assert not session.services["jobs"].background_enabled
     shell_tool = session.tool(selected(session).tool_name)
     assert "background" not in shell_tool.parameters["properties"]
@@ -459,7 +459,7 @@ def test_failed_background_sandbox_command_surfaces_structured_hint_in_notificat
 def test_job_output_respects_disabled_diagnostic_get_for_failed_job(make_session):
     import json
 
-    session = make_session(settings={"plugins": {"diagnostic_get": {"enabled": False}}})
+    session = make_session(settings={"extensions": {"diagnostic_get": {"enabled": False}}})
     job = session.services["jobs"].start_callable("worker", lambda _signal: (_ for _ in ()).throw(RuntimeError("boom")))
     assert job.done.wait(5)
     run_turn(session, "check job", tool_reply("job_output", {"id": job.id}), "done")

@@ -12,13 +12,13 @@
 - [执行边界与沙箱](guides/sandbox.md) — 护栏威胁模型、凭据与 `.virgo` 保护、临时目录生命周期、各平台后端概览以及 Broker/Host 边界。
 - [原生 Windows 沙箱](guides/windows-sandbox.md) — 新版 Windows 11 的标准 AppContainer 后端、运行条件、旧版回退策略及平台限制。
 - [WSL2 使用指南](guides/wsl2.md) — 在 WSL2 中使用 Linux `bubblewrap` 后端运行 Virgo。
-- [内置扩展（Todos 与 MCP）](guides/extensions.md) — 内置 `todo` 与 `mcp` 扩展、解析优先级、项目信任、传输协议、凭据脱敏与输出上限。
+- [扩展](guides/extensions.md) — 逐项启用、同名覆盖、项目信任、传输协议、凭据脱敏与输出上限。
 
 ## 开发与架构
 
 系统分层、内部契约与验收验证：
 
-- [架构概览](development/architecture.md) — 包依赖分层、核心工具 / 内置插件 / 内置扩展的边界，以及本地持久化存储布局。
+- [架构概览](development/architecture.md) — 包依赖分层、核心工具与可选扩展的边界，以及本地持久化存储布局。
 - [功能需求与公理设计分析](development/axiomatic-design.md) — 总体目标、功能域、约束、静态 DSM 范围及稀疏叶级 FR–DP 影响分析。
 - [叶级功能需求](development/functional-requirements.md) — 可观察结果、可调整设计机制与验收边界。
 - [功能验收](development/functional-acceptance.md) — 需求到测试的映射、受控功能影响及证据边界。

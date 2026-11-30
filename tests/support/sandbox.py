@@ -72,7 +72,6 @@ def native_session(make_session, platforms):
     session = make_session(
         settings=settings,
         refresh_models=False,
-        extensions=False,
     )
     result = run(session, python_command(session, "print('sandbox-ready')"))
     assert not result.is_error, result.text()

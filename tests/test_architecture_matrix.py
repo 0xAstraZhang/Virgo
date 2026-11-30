@@ -4,7 +4,7 @@ Enforces two structural invariants across ``src/virgo``:
 1. Macro strict lower-triangular layering (unidirectional DAG across package
    layers, including function-local imports, with zero package or module
    runtime cycles).
-2. Block-diagonal peer independence across sibling plugins, extensions, built-in
+2. Block-diagonal peer independence across sibling extensions, built-in
    tool families, execution leaf components, and AI provider families, plus
    explicit cross-boundary interfaces.
 """
@@ -43,8 +43,7 @@ PACKAGE_LAYERS: dict[str, int] = {
     "virgo.tools": 3,
     # Layer 3: session harness
     "virgo.harness": 4,
-    # Layer 4: transactional plugins & extensions
-    "virgo.plugins": 5,
+    # Layer 4: transactional extensions
     "virgo.extensions": 5,
     # Layer 5: terminal presentation & entry points
     "virgo.cli": 6,
@@ -194,7 +193,7 @@ def test_leaf_packages_have_no_type_checking_upward_imports(edges) -> None:
 def _peer_group(mod: str):
     """Return (group, family) for modules with a peer-independence constraint."""
     package = _top_package(mod)
-    if package in {"virgo.plugins", "virgo.extensions"}:
+    if package == "virgo.extensions":
         parts = mod.split(".")
         return ("integration", tuple(parts[:3])) if len(parts) >= 3 else None
     if package in {"virgo.file_access", "virgo.output_store", "virgo.sandbox"}:
@@ -244,14 +243,14 @@ def _forbidden_literals(rel):
             )
     if rel in {"harness/runtime.py", "harness/compaction.py"}:
         yield from ('"search_unsupported"', '"fetch_unsupported"', "web_fallbacks")
-    if rel in {"harness/runtime.py", "harness/recovery.py", "plugins/background.py"}:
+    if rel in {"harness/runtime.py", "harness/recovery.py", "extensions/background.py"}:
         yield from ('"diagnostic_get"', "'diagnostic_get'")
     if rel.startswith("cli/"):
         yield from (".bus.emit(", ".bus.on(", 'services["execution"]', 'services.get("execution")')
 
 
 def _forbidden_nodes(rel, tree):
-    if rel.startswith(("plugins/", "extensions/")):
+    if rel.startswith("extensions/"):
         for node in ast.walk(tree):
             if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
                 if node.value.id in {"runtime", "rt", "session"} and node.attr.startswith("_"):

@@ -354,7 +354,7 @@ def test_shared_web_budget_spans_search_and_fetch_and_resets_on_user_request(mak
         return '<a class="result__a" href="https://example.com/article">Evidence</a>'
 
     monkeypatch.setattr(search_http, "_fetch", search_page)
-    session = make_session(settings={"plugins": {"web": {"maxCalls": 1}},
+    session = make_session(settings={"extensions": {"web": {"maxCalls": 1}},
                                      "search": {"mode": "builtin"}, "fetch": {"mode": "builtin"},
                                      "compaction": {"enabled": False}})
     install_responses(monkeypatch,

@@ -213,6 +213,6 @@ MESSAGES = {
     "ui.subagent.state.running": "运行中",
     "ui.subagent.trace_hints": "Esc 返回 · Ctrl+O 工具详情 · Ctrl+T 思考过程 · PageUp/PageDown 翻页",
     "ui.subagent.view_trace": "查看完整轨迹（{id}）",
-    "ui.cli.no_extensions_warning": "--no-extensions 禁用内置、用户和项目的 Python 扩展；官方插件仍启用，除非把 plugins.<id>.enabled 设为 false。",
+    "ui.cli.no_extensions_warning": "--no-extensions 已跳过本次会话的所有可选扩展。",
     "ui.cli.trust_project_extensions": "本次会话信任并加载此项目的 Python 扩展",
 }

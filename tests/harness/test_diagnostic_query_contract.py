@@ -36,7 +36,7 @@ def request_text(request):
 def replace_query(session, name="inspect_failure", *, roles=("main",), declared=True):
     original = session.tool("diagnostic_get")
     assert original is not None
-    session.remove_owned_tools("diagnostic_get")
+    session.remove_owned_tools("builtin:diagnostic_get")
     api = ExtensionAPI(session, "replacement_diagnostics")
     api.register_tool(replace(original, name=name), roles=roles)
     if declared:

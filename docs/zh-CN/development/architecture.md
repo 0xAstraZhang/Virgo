@@ -13,7 +13,7 @@ Virgo 在 `src/virgo/` 下按包层级组织静态可见的导入关系。这些
 | **2a. 执行叶子组件** | `file_access`、`output_store`、`sandbox` | 彼此独立的 Broker 文件 I/O（末级 `O_NOFOLLOW` + 原子 `os.replace`）、会话级 Broker 输出存储（`OutputStore`），以及各平台原生沙箱适配器（`bubblewrap`、macOS Seatbelt、Windows 标准 AppContainer） |
 | **2b. 执行装配门面与工具** | `execution`、`tools` | 统一组合门面（`HostContext`、`SandboxContext`、`SandboxExecutor`、`is_windows_sandbox_supported`、`default_execution_mode`）及核心工具实现（`fs`、`shell_env`/`shell`/`bash`、`output`、`web`、`web_fetch`） |
 | **3. 会话运行时** | `harness` | `AgentSession`（组合 `ToolRegistry` 与 `ModelRegistry`）、`Runtime`、`EventBus`/`ExtensionAPI`（含通用请求预处理与回退钩子）、JSONL `SessionStore`、`ModeExecutionProvider`、`ResourceApprovals`/`ResourceRules`、`high_risk` 检查、Core 托管的 `JobManager`、SQLite `DiagnosticLog`、配置与信任加载、统一三层上下文压缩（`CompactionController` + `compaction_records`）、提示词组装、显式能力声明的 `UI` 接口及斜杠命令 |
-| **4. 能力扩展层** | `plugins`、`extensions` | 通过 `setup(api)` 加载的 6 个内置插件（`diagnostic_get`、`skills`、`ask_user`、`subagent`、`background`、`web`）与 2 个内置扩展（`mcp`、`todo`） |
+| **4. 能力扩展层** | `extensions` | 通过 `setup(api)` 加载八个随包扩展（`diagnostic_get`、`skills`、`ask_user`、`subagent`、`background`、`web`、`mcp`、`todo`） |
 | **5. 交互呈现层** | `cli`、`__main__` | 命令行入口（`virgo.cli.main:main`）、逐行 REPL、Textual 全屏 TUI（`cli/tui/`）及非交互/JSON 输出界面 |
 
 文件 grep 和已保存输出搜索通过 `tools.output_text` 共用匹配上下文与限长摘录。文件工具负责文件权限，`tools.read_output` 负责输出记录的分页、字节范围与续读游标。运行时与全屏转录界面通过 `harness.transcript_records` 共用持久化流事件的格式。
@@ -25,21 +25,20 @@ Virgo 在 `src/virgo/` 下按包层级组织静态可见的导入关系。这些
 通过 `tests/test_architecture_matrix.py` 及 `tests/harness/test_permission_modes_e2e.py` 的 AST 校验强制执行。导入提取覆盖 `Import` 和 `ImportFrom`，包括函数局部与 `TYPE_CHECKING` 语句，不解析动态导入、回调或共享状态依赖：
 
 - **可拓扑排序的静态 DSM**：运行时包图和模块图无环，模块图加入 `TYPE_CHECKING` 边后仍无环。顶层与函数局部的运行时导入遵守包层级，Layer 0 额外禁止 `TYPE_CHECKING` 向上导入。`virgo.harness.contracts` 的 Layer-3 协议无同级导入。这些性质允许对提取的图作下三角排序，不覆盖全部运行时交互。
-- **纯策略与核心叶子**：`virgo.execution_policy` 不依赖 `virgo.sandbox`、`virgo.execution` 或 `virgo.harness`（Windows 沙箱能力探测归属 `virgo.execution`）；`virgo.ai` 与 `virgo.agent` 不导入 `execution*`、`process`、`file_access`、`output_store`、`sandbox`、`tools`、`harness`、`plugins`、`extensions` 或 `cli`。
-- **特定同级导入边界**：在提取的图中，同级 AI 提供商家族（`anthropic`、OpenAI 系、`faux`）、执行叶子组件（`file_access`、`output_store`、`sandbox`）、内置工具族（`fs`、`shell`/`bash`、`web`、`web_fetch`）以及同级插件/扩展之间无跨族运行时导入。这不宣称行为独立。
-- **显式跨边界契约**：受检查的仓库内插件/扩展使用 `ExtensionAPI`，不直接访问 `api.session` 或私有 `runtime._*`/`session._*`；受信任第三方 Python 扩展不受此源码扫描隔离。`ShellSelection` 接收 `JobManager` 推送的可选 `BackgroundLauncher`，后者经注入回调解析默认 Shell。请求扩展回退使用 `ExtensionAPI.add_request_fallback(..., matches=...)`。Runtime 在调用任何已注册的回退处理器之前检查提供商托管工作是否已经启动；已启动托管工作的失败请求不会自动重放。诊断查询声明提供候选名称；新工具结果、待投递通知、检查点与后台投影从当前运行时实际暴露工具中选择名称，不重写历史引用。`cli` 使用 `AgentSession`/`Runtime` 公共门面（`observe_events`、`attach_ui`/`detach_ui`、`cancel_signal`、`has_runnable_wakeups`、`run_concurrent_command`）。
+- **纯策略与核心叶子**：`virgo.execution_policy` 不依赖 `virgo.sandbox`、`virgo.execution` 或 `virgo.harness`（Windows 沙箱能力探测归属 `virgo.execution`）；`virgo.ai` 与 `virgo.agent` 不导入 `execution*`、`process`、`file_access`、`output_store`、`sandbox`、`tools`、`harness`、`extensions` 或 `cli`。
+- **特定同级导入边界**：在提取的图中，同级 AI 提供商家族（`anthropic`、OpenAI 系、`faux`）、执行叶子组件（`file_access`、`output_store`、`sandbox`）、内置工具族（`fs`、`shell`/`bash`、`web`、`web_fetch`）以及同级扩展之间无跨族运行时导入。这不宣称行为独立。
+- **显式跨边界契约**：受检查的仓库内扩展使用 `ExtensionAPI`，不直接访问 `api.session` 或私有 `runtime._*`/`session._*`；受信任第三方 Python 扩展不受此源码扫描隔离。`ShellSelection` 接收 `JobManager` 推送的可选 `BackgroundLauncher`，后者经注入回调解析默认 Shell。请求扩展回退使用 `ExtensionAPI.add_request_fallback(..., matches=...)`。Runtime 在调用任何已注册的回退处理器之前检查提供商托管工作是否已经启动；已启动托管工作的失败请求不会自动重放。诊断查询声明提供候选名称；新工具结果、待投递通知、检查点与后台投影从当前运行时实际暴露工具中选择名称，不重写历史引用。`cli` 使用 `AgentSession`/`Runtime` 公共门面（`observe_events`、`attach_ui`/`detach_ui`、`cancel_signal`、`has_runnable_wakeups`、`run_concurrent_command`）。
 
-[`harness/extensions.py`](../../../src/virgo/harness/extensions.py)在装配时动态加载插件和扩展，此类加载不在导入提取器范围内。[公理设计](axiomatic-design.md)说明稀疏叶级 FR–DP 影响分析及其边界，[叶级需求](functional-requirements.md)定义可观察结果，[功能验收](functional-acceptance.md)记录行为证据与适用边界。
+[`harness/extensions.py`](../../../src/virgo/harness/extensions.py)在装配时动态加载扩展，此类加载不在导入提取器范围内。[公理设计](axiomatic-design.md)说明稀疏叶级 FR–DP 影响分析及其边界，[叶级需求](functional-requirements.md)定义可观察结果，[功能验收](functional-acceptance.md)记录行为证据与适用边界。
 
-## 核心工具、内置插件与内置扩展
+## 核心工具与可选扩展
 
-Virgo 将运行时能力划分为三层，对应不同的覆盖优先级与故障隔离边界：
+会话直接装配核心工具，并按配置加载可选扩展。
 
 | 层级 | 加载方式与清单 | 禁用与覆盖规则 | 故障隔离 |
 | --- | --- | --- | --- |
 | **核心工具** | 在 `AgentSession.__init__` 中直接装配：`read`、`write`、`edit`、`glob`、`grep`、`present_file`（显示可读本地文件经核验的绝对路径）、`read_output`、`bash`/`powershell`，以及 `request_permissions`（无法交互审批时自动隐藏） | 不允许按文件名覆盖 | 核心初始化失败直接中止启动 |
-| **内置插件**（`virgo.plugins`） | 由 `load_builtin_features()` 通过 `setup(api)` 加载：`diagnostic_get`、`skills`、`ask_user`、`subagent`、`background`、`web` | 按 ID 通过 `plugins.<id>.enabled` 控制（设为 `false` 时不导入）；不受 `--no-extensions` 影响；不允许按文件名覆盖 | 在可回滚事务中加载；单插件失败仅降级该插件（如 `background` 降级时，`shell` 与 `subagent` 自动去掉 `background` 参数） |
-| **内置与自定义扩展**（`virgo.extensions` + 用户/项目扩展） | 由 `load_extensions()` 通过 `setup(api)` 加载：内置 `mcp`、`todo`，以及 `~/.virgo/extensions/*.py` 和受信任 `.virgo/extensions/*.py` | 按文件主名（stem）解析覆盖：`内置 < 用户 < 受信任项目`；可用 `extensions.disabled` 按名禁用，或用 `--no-extensions` 跳过全部扩展 | 同样通过 `setup(api)` 的可回滚事务隔离故障 |
+| **可选扩展** | `load_extensions()` 通过 `setup(api)` 加载随包、用户和受信任项目的扩展 | `extensions.<id>.enabled` 逐项控制，`--no-extensions` 跳过全部。自定义文件可覆盖 `mcp`、`todo` 和用户自定义实现 | 加载失败时回滚该扩展的注册。关闭 `background` 时，Shell 和子代理工具省略后台参数 |
 
 内置 MCP 扩展负责发布工具和管理重连。`config` 校验端点并计算审批指纹，`connection` 管理 SDK 会话和执行中的调用，`transport` 管理 HTTP 连接和宿主进程管道。
 
@@ -51,7 +50,7 @@ Virgo 将运行时能力划分为三层，对应不同的覆盖优先级与故�
 
 - **`AgentSession` 与 `Runtime`**：`AgentSession` 持有用户设置、权限模式、扩展、持久化存储和 Core `JobManager`；`Runtime` 承载单条模型对话循环（主会话与子 Agent）。
 - **不可变执行上下文**：每次任务启动时捕获原始的 `HostContext` 或 `SandboxContext` 以及锚定在当前分支叶节点的 `ExecutionOrigin`。子 Agent 与后台任务沿用该捕获上下文和分支归属，不受后续 UI 切换模式、分支或会话的影响。
-- **Core 托管后台任务**：`JobManager` 统一负责后台任务的生命周期、完成通知与清理；`background` 和 `subagent` 插件只提供模型工具（`job_output`、`job_kill`、`agent`）和 `/jobs` 命令。
+- **Core 托管后台任务**：`JobManager` 统一负责后台任务的生命周期、完成通知与清理；`background` 和 `subagent` 扩展只提供模型工具（`job_output`、`job_kill`、`agent`）和 `/jobs` 命令。
 
 后台 Shell 命令启动时返回 `job_id` 和可读取实时标准输出、标准错误的 `output_id`。`job_output` 展示已捕获的字节数和有限长度的末尾预览。进程运行期间可用 `read_output` 对同一份日志分页或搜索。后台子代理运行时返回本次运行已收到的工具结果数，以及最近一次观察到的工具请求或结果。最终答复或失败原因在任务结束时可用。两类任务结束时都会发送通知。`job_output` 省略 `wait` 会立即返回快照，传入正数则等待任务结束，最多 600 秒。等待到期时任务可继续运行。Shell 命令自身的 `timeout` 单独控制运行时限，前台默认 300 秒，后台省略时没有预设时限。
 

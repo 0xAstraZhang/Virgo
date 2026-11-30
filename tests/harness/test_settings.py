@@ -168,15 +168,13 @@ def test_retired_task_configuration_is_ignored_with_a_notice(project, tmp_path, 
         "plan": True,
         "profile": "minimal",
         "workMode": "plan",
-        "plugins": {"plan": {"enabled": True}, "code_review": {"enabled": True}},
     }))
     monkeypatch.setenv("VIRGO_HOME", str(user))
     settings = Settings.load(Paths(project))
     assert settings.get("plan") is None
     assert settings.get("profile") is None
-    assert set(settings.get("plugins", {})) == set()
     notices = "\n".join(settings.migration_warnings)
-    for name in ("plan", "profile", "workMode", "plugins.plan", "plugins.code_review"):
+    for name in ("plan", "profile", "workMode"):
         assert name in notices
 
 
@@ -258,19 +256,22 @@ def test_first_user_save_preserves_fresh_default_across_projects_and_cli_overrid
     assert Settings.load(Paths(tmp_path / "other-project")).get("execution.mode") == expected
 
 
-def test_extensions_disabled_validation_and_normalization(project):
-    settings = Settings.load(Paths(project), {"extensions": {"disabled": ["todo", "mcp.py"]}})
-    assert settings.disabled_extensions() == frozenset({"todo", "mcp"})
+def test_extension_settings_validate_ids_and_switches(project):
+    settings = Settings.load(Paths(project), {"extensions": {"my.addon": {"enabled": False}}})
+    assert not settings.extension_enabled("my.addon")
+    assert settings.extension_enabled("todo")
 
     for invalid in (
         {"extensions": "bad"},
-        {"extensions": {"unknownKey": True}},
-        {"extensions": {"disabled": "todo"}},
-        {"extensions": {"disabled": [123]}},
-        {"extensions": {"disabled": ["  "]}},
-        {"extensions": {"disabled": [".py"]}},
-        {"extensions": {"disabled": ["../todo"]}},
-        {"extensions": {"disabled": ["sub\\todo"]}},
+        {"extensions": {"todo": True}},
+        {"extensions": {"todo": {"enabled": "false"}}},
+        {"extensions": {"custom": {"enabled": None}}},
+        {"extensions": {"web": {"searchEnabled": 1}}},
+        {"extensions": {" ../todo": {}}},
+        {"extensions": {"sub\\todo": {}}},
+        {"extensions": {" ": {}}},
+        {"extensions": {"disabled": ["todo"]}},
+        {"plugins": {"plan": {"enabled": True}, "code_review": {"enabled": True}}},
     ):
         with pytest.raises(ValueError):
             Settings.load(Paths(project), invalid)

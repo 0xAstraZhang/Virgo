@@ -83,7 +83,7 @@ uv run virgo -p --format json "总结 README"
 
 浏览完整[文档中心](docs/zh-CN/README.md)：
 
-- **使用指南**：[权限模式与审批](docs/zh-CN/guides/permissions.md) · [执行边界与沙箱](docs/zh-CN/guides/sandbox.md) · [原生 Windows 沙箱](docs/zh-CN/guides/windows-sandbox.md) · [WSL2 使用指南](docs/zh-CN/guides/wsl2.md) · [内置扩展（Todos 与 MCP）](docs/zh-CN/guides/extensions.md)
+- **使用指南**：[权限模式与审批](docs/zh-CN/guides/permissions.md) · [执行边界与沙箱](docs/zh-CN/guides/sandbox.md) · [原生 Windows 沙箱](docs/zh-CN/guides/windows-sandbox.md) · [WSL2 使用指南](docs/zh-CN/guides/wsl2.md) · [扩展](docs/zh-CN/guides/extensions.md)
 - **开发与架构**：[架构概览](docs/zh-CN/development/architecture.md) · [执行接口](docs/zh-CN/development/execution-interface.md) · [原生执行与性能验收](docs/zh-CN/development/execution-acceptance.md)
 - **架构决策**：[决策记录索引](docs/zh-CN/decisions/README.md)
 - **示例与反馈**：[项目示例](examples/README.zh-CN.md) · [反馈问题](https://github.com/0xAstraZhang/Virgo/issues)

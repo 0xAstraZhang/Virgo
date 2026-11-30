@@ -44,14 +44,14 @@ def test_unknown_vendor_adapts_without_planner_changes(make_session, monkeypatch
     {"search": {"mode": "off"}},
     {"fetch": {"mode": "off"}},
     {"fetch": {"mode": "builtin", "backend": "http"}},
-    {"plugins": {"web": {"fetchEnabled": False}}},
+    {"extensions": {"web": {"fetchEnabled": False}}},
 ])
 def test_bundled_offer_is_removed_when_any_capability_conflicts(make_session, settings):
     ctx = context(make_session(settings=settings), Model("openai", "gpt-6-luna", "openai"))
     assert ctx.web_tools == []
     assert ("web_fetch" in {t.name for t in ctx.tools}) is not (
         settings.get("fetch", {}).get("mode") == "off"
-        or settings.get("plugins", {}).get("web", {}).get("fetchEnabled") is False
+        or settings.get("extensions", {}).get("web", {}).get("fetchEnabled") is False
     )
 
 
@@ -143,7 +143,7 @@ def test_fetch_command_persists_without_chat_message(make_session):
 
 
 def test_web_guidance_injected_for_client_and_hosted_tools_and_omitted_when_off(make_session):
-    from virgo.plugins.web import GUIDANCE
+    from virgo.extensions.web import GUIDANCE
 
     # DeepSeek client-side tools
     s_ds = make_session()
