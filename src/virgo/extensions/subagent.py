@@ -16,7 +16,12 @@ from ..agent.types import AgentTool, ToolContext, ToolResult
 from ..ai.types import AssistantMessage, TextContent, ToolResultMessage, UserMessage, message_from_dict
 from ..diagnostics import safe_text
 from ..harness.extensions import ExtensionAPI
-from ..harness.subagents import SubagentBusyError, SubagentHandle, SubagentLookupError
+from ..harness.subagents import (
+    SubagentBusyError,
+    SubagentHandle,
+    SubagentLookupError,
+    SubagentModeConflictError,
+)
 from ..harness.ui import effort_levels
 from ..i18n import english
 from ..tools.output import MAX_BYTES
@@ -217,6 +222,8 @@ class Subagents:
             return ToolResult.error(english("features.agent.unknown_id", id=agent_id))
         except SubagentBusyError as error:
             return _busy_result(error, agent_id)
+        except SubagentModeConflictError as error:
+            return ToolResult.error(str(error))
 
     def run(
         self,
@@ -232,6 +239,7 @@ class Subagents:
         job_id: str | None = None,
         handle: SubagentHandle | None = None,
         resumed: bool = False,
+        read_only: bool | None = None,
         user_instructions=_UNSET,
     ) -> ToolResult:
         """Run a new or reused child with the caller's authority and inherited limits."""
@@ -245,7 +253,7 @@ class Subagents:
         if handle is None:
             acquired = self._acquire(
                 registry, agent_id, description=description, cwd=cwd or parent.cwd,
-                parent_tool_call_id=parent_tool_call_id, job_id=job_id,
+                parent_tool_call_id=parent_tool_call_id, job_id=job_id, read_only=read_only,
             )
             if isinstance(acquired, ToolResult):
                 return acquired
@@ -270,6 +278,26 @@ class Subagents:
                 if effort is not None and effort not in effort_levels(api.model):
                     raise ValueError(f"Unsupported subagents.effort {effort!r} for {api.model.spec}")
                 messages, ids = handle.store.build_context()
+                child_tools = None
+                child_execution_context = execution_context
+                child_system_extra = user_instructions
+                if handle.read_only:
+                    child_tools = [
+                        tool for tool in api.tools_for("subagent")
+                        if tool.read_only and tool.execution_scope != "process" and tool.name != "request_permissions"
+                    ]
+                    base_context = execution_context or parent.execution_context
+                    provider = api.services.get("execution")
+                    narrow = getattr(provider, "read_only_context", None)
+                    child_execution_context = (
+                        narrow(base_context) if callable(narrow) and base_context is not None else base_context
+                    )
+                    child_system_extra = (
+                        "This sub-agent is restricted to read-only tools: file writes, edits, shell commands, "
+                        "and mutating external tools are unavailable."
+                    )
+                    if user_instructions:
+                        child_system_extra += "\n\n" + user_instructions
                 rt = api.create_runtime(
                     name,
                     "subagent",
@@ -278,13 +306,14 @@ class Subagents:
                     store=handle.store,
                     messages=messages,
                     ids=ids,
-                    system_extra=user_instructions,
+                    tools=child_tools,
+                    system_extra=child_system_extra,
                     max_turns=min(int(api.settings.get("subagents.maxTurns", 20)), remaining),
                     effort=effort,
                     signal=signal,
                     compaction=True,
                     origin_parent=origin_parent,
-                    execution_context=execution_context,
+                    execution_context=child_execution_context,
                     parent_tool_call_id=parent_tool_call_id,
                     description=description,
                     job_id=job_id,
@@ -325,6 +354,7 @@ class Subagents:
             "agent": name,
             "agent_id": name,
             "resumed": resumed,
+            "read_only": handle.read_only,
             "description": description,
         }
         if job_id is not None:
@@ -407,12 +437,15 @@ def setup(api: ExtensionAPI) -> None:
         prompt, desc = args["prompt"], args.get("description") or args["prompt"][:60]
         raw_agent_id = args.get("agent_id")
         agent_id = raw_agent_id.strip() if isinstance(raw_agent_id, str) and raw_agent_id.strip() else None
+        read_only = args.get("read_only")
+        if read_only is not None and not isinstance(read_only, bool):
+            return ToolResult.error("read_only must be a boolean.")
         jobs = api.services.get("jobs")
         background_enabled = bool(jobs is not None and jobs.background_enabled)
         allowed_keys = (
-            {"description", "prompt", "agent_id", "background"}
+            {"description", "prompt", "agent_id", "read_only", "background"}
             if background_enabled
-            else {"description", "prompt", "agent_id"}
+            else {"description", "prompt", "agent_id", "read_only"}
         )
         unknown = set(args) - allowed_keys
         if unknown:
@@ -443,7 +476,7 @@ def setup(api: ExtensionAPI) -> None:
                 return ToolResult.error(english("features.agent.background_disabled"))
             registry = api.subagent_store_for(origin_parent.root)
             acquired = subs._acquire(registry, agent_id, description=desc, cwd=ctx.cwd,
-                                     parent_tool_call_id=ctx.call_id)
+                                     parent_tool_call_id=ctx.call_id, read_only=read_only)
             if isinstance(acquired, ToolResult):
                 return acquired
             handle, resumed = acquired
@@ -479,11 +512,12 @@ def setup(api: ExtensionAPI) -> None:
                     "job_id": job.id,
                     "background": True,
                     "resumed": resumed,
+                    "read_only": handle.read_only,
                     "description": desc,
                 },
             )
 
-        return run(ctx.signal, agent_id=agent_id)
+        return run(ctx.signal, agent_id=agent_id, read_only=read_only)
 
     api.register_tool(AgentTool.builtin(
         "agent_send", subs.send,
@@ -498,6 +532,7 @@ def setup(api: ExtensionAPI) -> None:
             "description": {"type": "string"},
             "prompt": {"type": "string", "minLength": 1},
             "agent_id": {"type": "string"},
+            "read_only": {"type": "boolean"},
         }
         if background_enabled:
             properties["background"] = {"type": "boolean"}
@@ -519,7 +554,7 @@ def setup(api: ExtensionAPI) -> None:
         items = api.subagent_store_for(runtime.origin.root).list()
         agents = [
             {"agent_id": item["id"], "description": item["description"],
-             "status": item["status"], "job_id": item["job_id"]}
+             "status": item["status"], "job_id": item["job_id"], "read_only": item["read_only"]}
             for item in items
         ]
         return ToolResult.text(json.dumps(agents, ensure_ascii=False))

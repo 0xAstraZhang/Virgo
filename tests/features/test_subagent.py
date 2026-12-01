@@ -118,7 +118,7 @@ def test_subagent_request_exposes_only_its_own_tools(make_session):
 def test_subagent_schema_exposes_capabilities_not_types(make_session):
     session = make_session()
     properties = session.tool("agent").parameters["properties"]
-    assert "read_only" not in properties
+    assert properties["read_only"]["type"] == "boolean"
     assert "type" not in properties
     assert session.tool("agent").parameters["additionalProperties"] is False
     assert "<agent_types>" not in session.main.system
@@ -244,7 +244,7 @@ def test_subagent_reuse_survives_session_resume(make_session):
     resumed = make_session(session=session_path)
     run_turn(resumed, "recover children", tool_reply("agent_list", {}), "listed")
     assert json.loads(tool_results(resumed)[-1].text()) == [{
-        "agent_id": "subagent-1", "description": "phase 1", "status": "done", "job_id": None,
+        "agent_id": "subagent-1", "description": "phase 1", "status": "done", "job_id": None, "read_only": False,
     }]
     assert resumed.tool("agent_list", role="subagent") is None
     faux.handler(
@@ -780,5 +780,265 @@ def test_originating_user_instructions_skips_middle_message_that_only_fits_befor
     assert _estimate_tokens(block) <= 2000
     assert json.loads(block.splitlines()[-2]) == [messages[0], messages[1], messages[-1]]
     assert "(1 earlier user message(s) omitted for length.)" in block
+
+
+def test_read_only_subagent_exposes_only_read_only_non_shell_tools_even_in_no_limit(make_session, project):
+    from virgo.agent.types import AgentTool, ToolResult
+
+    target = project / "forbidden.txt"
+    (project / "readme.txt").write_text("hello", encoding="utf-8")
+    seen = {}
+
+    def respond(ctx):
+        if "You are a Virgo sub-agent" in ctx.system:
+            seen["system"] = ctx.system
+            seen["tools"] = {tool.name for tool in ctx.tools}
+            if len(ctx.messages) == 1:
+                return faux.reply(tools=[("write", {"path": "forbidden.txt", "content": "nope"})])
+            err = next(m for m in ctx.messages if isinstance(m, ToolResultMessage))
+            assert err.is_error
+            return faux.reply("audited safely")
+        return faux.reply("main done")
+
+    session = make_session(settings={"shell": {"executable": "bash"}})
+    session.register_tool(
+        AgentTool("ext_read", "Read external state", {"type": "object"}, lambda _a, _c: ToolResult.text("ok"),
+                  side_effect="read", execution_scope="external"),
+        roles=("main", "subagent"),
+    )
+    session.register_tool(
+        AgentTool("ext_write", "Mutate external state", {"type": "object"}, lambda _a, _c: ToolResult.text("ok"),
+                  side_effect="write", execution_scope="external"),
+        roles=("main", "subagent"),
+    )
+    faux.push("test", faux.reply(tools=[("agent", {
+        "description": "audit", "prompt": "Inspect files.", "read_only": True,
+    })]))
+    faux.handler("test", respond)
+    user_constraint = "Inspect the current module only."
+    session.prompt(user_constraint)
+
+    _, _, instructions = seen["system"].partition("<originating_user_instructions>")
+    assert user_constraint in instructions.partition("</originating_user_instructions>")[0]
+    assert not target.exists()
+    assert {"read", "glob", "grep", "read_output", "current_time", "diagnostic_get", "ext_read"}.issubset(seen["tools"])
+    assert not ({"write", "edit", "file_changes", "bash", "powershell", "request_permissions", "ext_write"} & seen["tools"])
+    assert "Command shell: not available in this runtime." in seen["system"]
+    assert "No-Limit: Host tools run with the current account's rights." not in seen["system"]
+    assert "read-only" in seen["system"].lower()
+    result = tool_results(session)[0]
+    assert not result.is_error
+    assert result.details["read_only"] is True
+    assert result.text() == "audited safely\n\n[agent_id: subagent-1]"
+
+
+def test_read_only_subagent_narrows_sandbox_boundary_and_hides_request_permissions(broker_session, project):
+    (project / "sample.txt").write_text("workspace data", encoding="utf-8")
+    seen = {}
+
+    def respond(ctx):
+        if "You are a Virgo sub-agent" in ctx.system:
+            seen["system"] = ctx.system
+            seen["tools"] = {tool.name for tool in ctx.tools}
+            if len(ctx.messages) == 1:
+                return faux.reply(tools=[("read", {"path": "sample.txt"})])
+            res = next(m for m in ctx.messages if isinstance(m, ToolResultMessage))
+            assert not res.is_error and "workspace data" in res.text()
+            return faux.reply("read ok")
+        return faux.reply("main done")
+
+    session = broker_session(approval="ask", preset="workspace-edit", settings={"shell": {"executable": "bash"}})
+    session.ui.confirm = lambda *_a, **_kw: "n"
+    faux.push("test", faux.reply(tools=[("agent", {
+        "description": "inspect", "prompt": "Read sample.txt.", "read_only": True,
+    })]))
+    faux.handler("test", respond)
+    session.prompt("inspect workspace")
+
+    assert {"read", "glob", "grep"}.issubset(seen["tools"])
+    assert not ({"write", "edit", "file_changes", "bash", "powershell", "request_permissions"} & seen["tools"])
+    assert '"write_paths": []' in seen["system"]
+    assert '"network_allowed": false' in seen["system"]
+    assert "Use request_permissions" not in seen["system"]
+
+
+@pytest.mark.parametrize("preset", ["workspace-edit", "read-only"])
+@pytest.mark.parametrize("answer", ["y", "a"], ids=["session", "persistent"])
+def test_read_only_subagent_inherits_only_reads_from_parent_grants(broker_session, tmp_path, preset, answer):
+    from virgo.harness.resource_rules import ResourceRules
+
+    from tests.support.execution import request_permission
+    from tests.support.harness import RecordingUI
+
+    readable, writable, other = (tmp_path / name for name in ("read.txt", "write.txt", "other.txt"))
+    for path in (readable, writable, other):
+        path.write_text(path.name)
+    session = broker_session(preset=preset, ui=RecordingUI([answer]))
+    grant = request_permission(session, "read", {"path": str(readable)}, permissions={
+        "read_paths": [str(readable)], "write_paths": [str(writable)], "network_allowed": True,
+    })
+    assert not grant.is_error
+    if answer == "a":
+        session = broker_session(preset=preset)  # Load the saved grant without the original session grant.
+    other_mode = "read-only" if preset == "workspace-edit" else "workspace-edit"
+    ResourceRules(session.paths.user).allow(str(session.cwd), other_mode, [("read_paths", str(other.resolve()))])
+    session.ui.supports_confirm = False
+    run_turn(session, "Delegate inspection",
+             ("agent", {"description": "Inspect", "prompt": "Read the three files.", "read_only": True}),
+             faux.reply(tools=[("read", {"path": str(path)}) for path in (readable, writable, other)]),
+             "inspection complete", "done")
+
+    child = session.subagent_store_for().get(tool_results(session)[-1].details["agent_id"])
+    messages, _ = child.store.build_context()
+    reads = [message for message in messages if isinstance(message, ToolResultMessage)]
+    assert [result.is_error for result in reads] == [False, False, True]
+    for result, path in zip(reads[:2], (readable, writable), strict=True):
+        assert path.name in result.text()
+    effective = reads[2].details["boundary"]["effective"]["file_tools"]
+    assert effective["write_paths"] == []
+    assert effective["network_allowed"] is False
+
+
+def test_read_only_subagent_blocks_late_registered_write_tools_on_refresh(make_session):
+    from virgo.agent.types import AgentTool, ToolResult
+
+    seen_turns = []
+
+    def respond(ctx):
+        if "You are a Virgo sub-agent" in ctx.system:
+            seen_turns.append({tool.name for tool in ctx.tools})
+            if len(seen_turns) == 1:
+                session.register_tool(
+                    AgentTool("late_write", "Late mutating tool", {"type": "object"},
+                              lambda _a, _c: ToolResult.text("mutated"),
+                              side_effect="write", execution_scope="external"),
+                    roles=("main", "subagent"),
+                )
+                return faux.reply(tools=[("glob", {"pattern": "*"})])
+            return faux.reply("done")
+        return faux.reply("main done")
+
+    session = make_session()
+    faux.push("test", faux.reply(tools=[("agent", {
+        "description": "audit", "prompt": "Check files.", "read_only": True,
+    })]))
+    faux.handler("test", respond)
+    session.prompt("audit")
+
+    assert len(seen_turns) == 2
+    assert "late_write" not in seen_turns[1]
+
+
+def test_read_only_subagent_mode_persists_across_reuse_and_resume_and_rejects_conflicts(make_session):
+    child_tools_seen = []
+
+    def make_handler(main_script):
+        main_iter = iter(main_script)
+
+        def respond(ctx):
+            if "You are a Virgo sub-agent" in ctx.system:
+                child_tools_seen.append({tool.name for tool in ctx.tools})
+                return faux.reply(f"reply {len(child_tools_seen)}")
+            return next(main_iter)
+
+        return respond
+
+    first = make_session(persist=True, settings={"shell": {"executable": "bash"}})
+    session_path = first.store.path
+    faux.handler("test", make_handler([
+        faux.reply(tools=[("agent", {"description": "ro 1", "prompt": "Task 1", "read_only": True})]),
+        faux.reply(tools=[("agent", {"description": "ro 2", "prompt": "Task 2", "agent_id": "subagent-1"})]),
+        faux.reply(tools=[("agent", {
+            "description": "escalate", "prompt": "Edit now", "agent_id": "subagent-1", "read_only": False,
+        })]),
+        faux.reply(tools=[("agent", {"description": "rw 1", "prompt": "Normal task"})]),
+        faux.reply(tools=[("agent", {
+            "description": "narrow rw", "prompt": "Switch", "agent_id": "subagent-2", "read_only": True,
+        })]),
+        faux.reply("phase 1 done"),
+    ]))
+    first.prompt("start")
+
+    results = tool_results(first)
+    assert not results[0].is_error and results[0].details["read_only"] is True
+    assert not results[1].is_error and results[1].details["read_only"] is True
+    assert results[2].is_error and "read-only" in results[2].text().lower()
+    assert not results[3].is_error and results[3].details["read_only"] is False
+    assert results[4].is_error and "subagent-2" in results[4].text()
+    assert len(child_tools_seen) == 3
+    assert not ({"write", "edit", "bash"} & child_tools_seen[0])
+    assert not ({"write", "edit", "bash"} & child_tools_seen[1])
+    assert {"write", "edit", "bash"}.issubset(child_tools_seen[2])
+    first.shutdown()
+
+    resumed = make_session(session=session_path, settings={"shell": {"executable": "bash"}})
+    run_turn(resumed, "list agents", tool_reply("agent_list", {}), "listed")
+    listed = {row["agent_id"]: row for row in json.loads(tool_results(resumed)[-1].text())}
+    assert listed["subagent-1"]["read_only"] is True
+    assert listed["subagent-2"]["read_only"] is False
+
+    faux.handler("test", make_handler([
+        faux.reply(tools=[("agent", {"description": "ro 3", "prompt": "Task 3", "agent_id": "subagent-1"})]),
+        faux.reply(tools=[("agent", {
+            "description": "escalate after resume", "prompt": "Edit", "agent_id": "subagent-1", "read_only": False,
+        })]),
+        faux.reply("resumed done"),
+    ]))
+    resumed.prompt("continue")
+    resumed_results = tool_results(resumed)
+    assert not resumed_results[-2].is_error and resumed_results[-2].details["read_only"] is True
+    assert resumed_results[-1].is_error and "read-only" in resumed_results[-1].text().lower()
+    assert len(child_tools_seen) == 4
+    assert not ({"write", "edit", "bash"} & child_tools_seen[3])
+
+
+def test_read_only_background_subagent_persists_mode_and_rejects_conflict(make_session):
+    seen_tools = []
+
+    def respond(ctx):
+        if "You are a Virgo sub-agent" in ctx.system:
+            seen_tools.append({tool.name for tool in ctx.tools})
+            return faux.reply("bg audit done")
+        return None
+
+    session = make_session(settings={"shell": {"executable": "bash"}})
+    main_replies = iter([
+        faux.reply(tools=[("agent", {
+            "description": "bg audit", "prompt": "Check files", "read_only": True, "background": True,
+        })]),
+        faux.reply("launched"),
+        faux.reply("completed"),
+    ])
+    faux.handler("test", lambda ctx: respond(ctx) or next(main_replies))
+    session.prompt("start bg audit")
+    session.wait_idle(timeout=5)
+
+    launch = tool_results(session)[0]
+    assert not launch.is_error and launch.details["read_only"] is True
+    assert len(seen_tools) == 1 and not ({"write", "edit", "bash"} & seen_tools[0])
+
+    run_turn(
+        session, "conflict",
+        tool_reply("agent", {"description": "escalate", "prompt": "write", "agent_id": "subagent-1", "read_only": False}),
+        "handled",
+    )
+    assert tool_results(session)[-1].is_error
+
+
+def test_permission_policy_as_read_only_strips_writes_and_network_while_preserving_denies(tmp_path):
+    from virgo.execution_policy import WORKSPACE_EDIT_MODE, default_deny_rules
+
+    workspace = tmp_path / "workspace"
+    secret = tmp_path / "secret"
+    workspace.mkdir()
+    secret.mkdir()
+    policy = WORKSPACE_EDIT_MODE.resolve(workspace).policy.with_rules(*default_deny_rules(workspace, (secret,)))
+
+    narrowed = policy.as_read_only()
+    assert narrowed.allows(workspace / "a.py", "read")
+    assert not narrowed.allows(workspace / "a.py", "write")
+    assert narrowed.hard_denied(secret / "token")
+    assert not narrowed.network_allowed
+    assert not narrowed.unrestricted
 
 

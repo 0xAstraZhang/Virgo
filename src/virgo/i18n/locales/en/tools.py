@@ -6,7 +6,7 @@ MESSAGES = {
     "(old_text/new_text pairs), create requires content, move requires an unused destination with an existing parent, "
     "delete removes the file. Permissions are checked upfront. On failure completed operations remain applied.",
     "tools.agent_list.label": "List sub-agents",
-    "tools.agent_list.description": "List reusable sub-agents in this session with their IDs, descriptions, status and associated background job ID when available.",
+    "tools.agent_list.description": "List reusable sub-agents in this session with their IDs, descriptions, status, read_only mode and associated background job ID when available.",
     "tools.history_search.label": "Search conversation",
     "tools.history_search.description": "Find recent matches for a substring on this branch, including before compaction. Defaults to conversation text. Use scope=tool_results or an exact tool_name to find saved receipts, call IDs and available output IDs.",
     "tools.history_search.parameters.properties.ignore_case.description": "Perform case-insensitive substring matching (default false).",
@@ -29,8 +29,9 @@ MESSAGES = {
     "context. The child sees its delegated prompt, its own history, and a bounded read-only copy of the "
     "originating user instructions for constraint compliance. Its final answer returns to the caller. "
     "It shares the caller's working directory, execution permissions, and available sub-agent tools "
-    "(including file changes, shell, web, and MCP tools). Independent foreground calls can run together; "
-    "the next model turn receives their results after the batch ends.{background}",
+    "(including file changes, shell, web, and MCP tools). Pass read_only=true to restrict the child to "
+    "read-only tools without shell access. Independent foreground calls can run together. "
+    "The next model turn receives their results after the batch ends.{background}",
     "tools.agent.label": "Agent",
     "tools.agent.parameters.properties.agent_id.description": "Optional existing sub-agent ID from this session to "
     "reuse with its prior context.",
@@ -43,6 +44,9 @@ MESSAGES = {
     "## Constraints\n[Restate every user constraint that applies, including session-wide restrictions. "
     "Add any limits specific to this subtask. Automatic excerpts may omit relevant instructions.]\n\n"
     "## Expected result\n[Specify what the child should return and any verification the task requires.]",
+    "tools.agent.parameters.properties.read_only.description": "Restrict the sub-agent to read-only tools "
+    "(no file writes, edits, shell commands, or mutating external tools). Locked at creation when reusing an "
+    "agent_id.",
     "tools.ask_user.description": "Ask one question and wait for the user. Offer up to 3 options (the first is "
     "shown as recommended), or omit options for free text. A custom-answer choice "
     "is always available. Answers are saved in the conversation; do not request "

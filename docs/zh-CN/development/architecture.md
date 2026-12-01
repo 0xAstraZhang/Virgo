@@ -65,6 +65,8 @@ Virgo 构造模型请求时，会检查最近一条用户消息之后仍在上�
 
 每个子代理单次运行最多使用 `subagents.maxTurns` 个 assistant 轮次（默认 20）。同一会话中，同一 `agent_id` 的所有运行合计最多使用 `subagents.maxTotalTurns` 轮（默认 40）。上下文压缩和会话恢复都会保留累计轮数。`subagents.effort` 默认为 `null`，即继承父级推理强度，也可以指定模型支持的档位。每次运行都会从来源分支的用户消息中提取有界的只读 `<originating_user_instructions>` 区块注入子代理系统提示词（保留压缩前消息及超长消息的首尾内容），在不复制父代理助手回复和工具输出的前提下让用户级禁令持续生效。区块最多收录八条消息摘录。转义后的 JSON、区块标签、说明文字和省略提示均计入 2,000 个估算 token 的上限。
 
+调用 `agent` 时传入 `read_only=true` 会将子代理限制为不含 Shell 的纯只读工具集（`side_effect="read"` 且排除 `request_permissions`），并在沙箱模式下将执行上下文单调收紧为只读文件权限，该模式在续派和会话恢复后保持锁定。每次调用沙箱工具时，授权按发起委派时的权限模式查询，涵盖会话授权和持久授权。只读子代理仅继承文件授权中的读取权限，Shell 网络授权和变更类外部工具授权均不生效。
+
 前台委派会返回子代理的回答以及可复用的 `agent_id`。长回答在首屏保留该 ID，全文可用 `read_output` 读取。后台启动回执分别标明可复用的子代理和本次运行的任务 ID。长完成通知预览开头，同时给出本次运行的 `job_id` 和完整结果的 `output_id`。重新打开持久化会话时仍可用该 `output_id` 读取全文。子代理根据本次运行的日志统计成功回执中的轮数。失败或取消时，回执列出最近的工具结果，包括上下文压缩前成功编辑或写入的路径。已结束的后台任务收到停止请求时返回其终态。
 
 Anthropic 适配器收到 `message_stop` 就结束这条消息，即使 HTTP 连接仍开着。Chat Completions 适配器将 DeepSeek 的 `insufficient_system_resource` 和 `aborted` 结束原因归为可重试的服务端中断。Responses 和 Codex 适配器将明确的 `context_length_exceeded` 错误归为上下文溢出。若服务商已开始执行托管工具，运行时会报告失败并跳过自动重放。
