@@ -46,8 +46,8 @@ def setup(api: ExtensionAPI) -> None:
 
     def answer(session, args):
         question_id, _, reply = args.strip().partition(" ")
-        with session.state_lock:
-            origin = session.main.origin
+        with api.selected_runtime() as runtime:
+            origin = runtime.origin
             entry = pending.get(origin)
             if entry is None or entry[0] != question_id or not reply.strip():
                 session.ui.print(api.t("features.ask_user.reply_usage"), "error")
@@ -59,7 +59,7 @@ def setup(api: ExtensionAPI) -> None:
             api.notify(f"User answered question {question_id} ({question}): {reply}", store=origin.root)
 
     def clear_for(runtime):
-        with api.session.state_lock:
+        with api.selected_runtime():
             pending.pop(runtime.origin, None)
 
     def run_started(rt, prompts) -> None:
@@ -90,8 +90,8 @@ def setup(api: ExtensionAPI) -> None:
                 english("features.ask_user.no_user"), details={"question": question, "answered": False}
             )
         if args.get("async"):
-            with api.session.state_lock:
-                if ctx.origin is None or ctx.origin is not api.current_runtime().origin or ctx.signal.is_set():
+            with api.selected_runtime() as runtime:
+                if ctx.origin is None or ctx.origin is not runtime.origin or ctx.signal.is_set():
                     return ToolResult.error("The question's originating conversation is no longer active.")
                 if ctx.origin in pending:
                     return ToolResult.error(f"Question {pending[ctx.origin][0]} is still pending.")
