@@ -6,6 +6,8 @@ from rich.color import Color
 
 from virgo.cli.tui.app import VirgoApp
 
+from tests.support.tui import wait_for
+
 
 def rendered(app):
     return app.editor.render_line(0).text
@@ -51,11 +53,14 @@ async def test_hint_resolution_and_clipping(ui, make_session):
         app.editor.move_cursor(app.editor.document.end)
         await pilot.pause()
         assert '[provider/id]' in rendered(app)
+        wide_width = app.editor.content_size.width
         height = app.editor.size.height
         await pilot.resize_terminal(16, 24)
+        await wait_for(pilot, lambda: 0 < app.editor.content_size.width <= 16)
         assert app.editor.render_line(0).cell_length <= app.editor.content_size.width
         assert app.editor.size.height == height
         await pilot.resize_terminal(80, 24)
+        await wait_for(pilot, lambda: app.editor.content_size.width == wide_width)
         assert '[provider/id]' in rendered(app)
 
 
@@ -108,7 +113,6 @@ def setup(api):
         app.editor.action_copy()
         assert copied == ['/capture']
         await pilot.press('end', 'enter')
-        from tests.support.tui import wait_for
         await wait_for(pilot, lambda: 'captured' in session.services)
         assert session.services['captured'] == ''
         assert app.history.entries[-1] == '/capture'
@@ -121,7 +125,6 @@ def setup(api):
 
 async def test_workspace_switch_uses_current_command_metadata(run_app, project, tmp_path):
     from tests.cli.tui.test_session_switching import saved_session
-    from tests.support.tui import wait_for
 
     target = tmp_path / 'target'
     path = saved_session(target)
@@ -159,8 +162,10 @@ async def test_hint_undo_redo_and_soft_wrap(run_app):
         assert '[' not in rendered(app)
         await pilot.press('backspace')
         await pilot.resize_terminal(7, 24)
+        await wait_for(pilot, lambda: app.editor.wrapped_document.height > 1)
         assert '[' not in rendered(app)
         await pilot.resize_terminal(80, 24)
+        await wait_for(pilot, lambda: app.editor.wrapped_document.height == 1)
         assert '[provider/id]' in rendered(app)
 
 
