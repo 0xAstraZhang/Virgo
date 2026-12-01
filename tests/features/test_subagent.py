@@ -459,3 +459,36 @@ def test_subagent_effort_reaches_provider_and_usage(make_session, monkeypatch, o
     assert requests == ["high", expected, "high"]
     usage = [e["data"] for e in session.store.entries if e.get("kind") == "model_call"]
     assert [call["effort"] for call in usage if call["agent"] == "subagent-1"] == [expected]
+
+
+def test_agent_send_reaches_next_child_request_once(make_session):
+    import threading
+
+    session = make_session()
+    started, release = threading.Event(), threading.Event()
+    requests = []
+
+    def respond(ctx):
+        if "You are a Virgo sub-agent" in ctx.system:
+            requests.append([m.text() for m in ctx.messages])
+            if len(requests) == 1:
+                started.set()
+                assert release.wait(5)
+                return faux.reply(tools=[("glob", {"pattern": "*"})])
+            return faux.reply("child done")
+        return faux.reply("done")
+
+    faux.handler("test", respond)
+    faux.push("test", tool_reply("agent", {"description": "work", "prompt": "inspect", "background": True}))
+    try:
+        session.prompt("delegate")
+        assert started.wait(5)
+        args = {"agent_id": "subagent-1", "message": "Only inspect tests"}
+        run_turn(session, "redirect", tool_reply("agent_send", args), "done")
+        assert "Queued" in tool_results(session)[-1].text()
+    finally:
+        release.set()
+        session.wait_idle(timeout=5)
+    assert len(requests) == 2 and requests[-1].count("Only inspect tests") == 1
+    run_turn(session, "finished", tool_reply("agent_send", args), "done")
+    assert tool_results(session)[-1].is_error

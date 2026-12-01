@@ -1,6 +1,8 @@
 """English tools messages."""
 
 MESSAGES = {
+    "tools.agent_send.label": "Message child",
+    "tools.agent_send.description": "Queue an additional instruction for a running child agent from this task. A queued instruction expires when that run ends. Use agent with agent_id to continue a finished run.",
     "tools.agent.background": " background=true immediately returns job_id for this run and agent_id for follow-up. "
     "job_output shows tool activity while the child works. Completion sends its result.",
     "tools.agent.description": "Delegate a self-contained task to a sub-agent. Omit agent_id to start a fresh "

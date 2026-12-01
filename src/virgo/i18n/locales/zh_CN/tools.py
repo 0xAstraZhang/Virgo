@@ -1,6 +1,7 @@
 """Simplified Chinese tools messages."""
 
 MESSAGES = {
+    "tools.agent_send.label": "向子 Agent 追加指令",
     "tools.shell.none_available": "没有可用的受支持 Shell；请安装 PowerShell 7 或 Bash，然后使用 /shell。",
     "tools.shell.powershell_version": "PowerShell 需要 Windows PowerShell 5.1 或 PowerShell 7 及以上版本。",
     "tools.shell.probe_failed_details": "Shell 不可用: "
