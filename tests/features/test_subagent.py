@@ -12,6 +12,16 @@ from virgo.ai.types import ToolResultMessage
 from tests.support.harness import run_turn, tool_reply, tool_results
 
 
+def test_parent_receives_delegation_template(make_session):
+    context = make_session().main.request_context([])
+    tool = next(tool for tool in context.tools if tool.name == "agent")
+    prompt = tool.parameters["properties"]["prompt"]
+    assert prompt["type"] == "string"
+    headings = [line for line in prompt["description"].splitlines() if line.startswith("## ")]
+    assert headings == ["## Task", "## Constraints", "## Expected result"]
+    assert "session-wide" in prompt["description"]
+
+
 def test_subagent_fresh_context_and_no_recursion(make_session):
     def respond(ctx):
         if "You are a Virgo sub-agent" in ctx.system:

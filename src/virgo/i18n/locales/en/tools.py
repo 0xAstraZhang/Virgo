@@ -30,8 +30,12 @@ MESSAGES = {
     "tools.agent.parameters.properties.background.description": "Run in the background; job_output/job_kill "
     "manage the job.",
     "tools.agent.parameters.properties.description.description": "Short task label",
-    "tools.agent.parameters.properties.prompt.description": "Complete instructions for the sub-agent, including "
-    "the narrowed subtask scope and any subtask-specific constraints",
+    "tools.agent.parameters.properties.prompt.description": "Write a self-contained delegation using this template. "
+    "Omit Constraints if none apply.\n\n"
+    "## Task\n[State the specific task, its scope, and the context the child needs.]\n\n"
+    "## Constraints\n[Restate every user constraint that applies, including session-wide restrictions. "
+    "Add any limits specific to this subtask. Automatic excerpts may omit relevant instructions.]\n\n"
+    "## Expected result\n[Specify what the child should return and any verification the task requires.]",
     "tools.ask_user.description": "Ask one question and wait for the user. Offer up to 3 options (the first is "
     "shown as recommended), or omit options for free text. A custom-answer choice "
     "is always available. Answers are saved in the conversation; do not request "
