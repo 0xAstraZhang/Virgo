@@ -701,6 +701,7 @@ class _MCPPeer(LoopbackHTTPServer):
         self.stopping = threading.Event()
         self.mode = "ok"
         self.error_message = ""
+        self.tools = [{"name": "update", "inputSchema": {"type": "object", "properties": {}}}]
 
     def config(self, transport):
         return {"url": f"{self.url}/{transport}", "type": transport, "timeout": 4, "callTimeout": 6}
@@ -799,7 +800,7 @@ class _MCPHandler(FixtureHandler):
             result = {"protocolVersion": req["params"]["protocolVersion"], "capabilities": {"tools": {}},
                       "serverInfo": {"name": "peer", "version": "1"}}
         elif method == "tools/list":
-            result = {"tools": [{"name": "update", "inputSchema": {"type": "object", "properties": {}}}]}
+            result = {"tools": self.server.tools}
         else:
             assert method == "tools/call"
             self.server.call_started.set()
@@ -1234,3 +1235,66 @@ def test_opt_in_discovery_selects_mcp_tools_for_only_the_calling_runtime(make_se
     assert tool_results(session)[-1].text() == "No matching MCP tools."
     assert session.tool("mcp__calculator__add") is None
     assert all("mcp__calculator__add" not in req["tools"] for req in calls())
+
+
+def test_deferred_search_accumulates_matches_across_late_publication(make_session, project, monkeypatch):
+    release = threading.Event()
+    connect = mcp_ext._Connection.connect
+
+    def delayed_connect(connection):
+        if connection.name == "reports":
+            assert release.wait(15), "test did not release delayed server"
+        return connect(connection)
+
+    monkeypatch.setattr(mcp_ext._Connection, "connect", delayed_connect)
+    write_servers(project / ".virgo" / "mcp.json", calculator=stdio(str(SERVER)), reports=stdio(*peer_args("report")))
+    add, echo, report = "mcp__calculator__add", "mcp__calculator__echo", "mcp__reports__report"
+    try:
+        session = make_session(settings={"extensions": {"mcp": {"deferTools": True}}})
+        wait_until(lambda: session.tool(add))
+        run_turn(session, "find addition", ("tool_search", {"query": "numbers"}), "done", reset=True)
+        assert add in calls()[-1]["tools"]
+    finally:
+        release.set()
+    wait_until(lambda: session.tool(report))
+    run_turn(session, "find reports", ("tool_search", {"query": "reports"}),
+             ("tool_search", {"query": "unmatched"}), "done", reset=True)
+    before_search, second_match, no_match = calls()
+    assert add in before_search["tools"]
+    for request in (second_match, no_match):
+        assert [name for name in request["tools"] if name.startswith("mcp__")] == [add, report]
+    assert tool_results(session)[-1].text() == "No matching MCP tools."
+
+    child = session.create_runtime("worker", "subagent", parent=session.main)
+    try:
+        result = session.tool("tool_search").execute({"query": "echo"}, context(child))
+        assert result.as_text() == echo
+        assert [t.name for t in child.request_context([]).tools if t.name.startswith("mcp__")] == [echo]
+        assert [t.name for t in session.main.request_context([]).tools if t.name.startswith("mcp__")] == [add, report]
+    finally:
+        session.release_runtime(child)
+
+
+def test_deferred_reconnect_refreshes_selected_schema_and_forgets_removed_names(mcp_peer, make_session):
+    remote = "mcp__remote__update"
+    retired = {"name": "retired", "inputSchema": {"type": "object", "properties": {}}}
+    mcp_peer.tools.append(retired)
+    session = make_session(settings={"extensions": {"mcp": {"deferTools": True}},
+                                     "mcpServers": {"remote": mcp_peer.config("http")}})
+    wait_until(lambda: session.tool(remote))
+    run_turn(session, "find remote tools", ("tool_search", {"query": "remote"}), "done", reset=True)
+    assert {remote, "mcp__remote__retired"} <= set(calls()[-1]["tools"])
+
+    schema = {"type": "object", "properties": {"value": {"type": "integer"}}, "required": ["value"]}
+    mcp_peer.tools = [{"name": "update", "inputSchema": schema}]
+    session.prompt("/mcp reconnect")
+    def list_schemas(ctx):
+        return faux.reply(json.dumps({t.name: t.parameters for t in ctx.tools if t.name.startswith("mcp__")}))
+
+    run_turn(session, "what tools are available?", list_schemas, reset=True)
+    assert json.loads(session.main.messages[-1].text()) == {remote: schema}
+    mcp_peer.tools.append(retired)
+    session.prompt("/mcp reconnect")
+    run_turn(session, "check again", "ready", reset=True)
+    assert session.tool("mcp__remote__retired")
+    assert [name for name in calls()[0]["tools"] if name.startswith("mcp__")] == [remote]
