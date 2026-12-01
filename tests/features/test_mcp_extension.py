@@ -1194,3 +1194,11 @@ def test_opt_in_discovery_selects_mcp_tools_for_only_the_calling_runtime(make_se
         assert "mcp__calculator__add" not in {tool.name for tool in child.request_context([]).tools}
     finally:
         session.release_runtime(child)
+    # Replace the active configuration with an allowlisted catalog. The previous
+    # selection must neither expose nor dispatch the removed operation.
+    write_servers(project / ".virgo" / "mcp.json", calculator=stdio(str(SERVER), includeTools=["echo"]))
+    session.prompt("/mcp reconnect")
+    run_turn(session, "add", tool_reply("tool_search", {"query": "add"}), "done", reset=True)
+    assert tool_results(session)[-1].text() == "No matching MCP tools."
+    assert session.tool("mcp__calculator__add") is None
+    assert all("mcp__calculator__add" not in req["tools"] for req in calls())
