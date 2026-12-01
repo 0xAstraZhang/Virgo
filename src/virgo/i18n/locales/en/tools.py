@@ -334,6 +334,10 @@ MESSAGES = {
     "tools.shell.unsupported": "Unsupported shell {value!r}; supported: {supported}",
     "tools.shell.version_probe_failed": "version probe failed",
     "tools.shell.wsl": "The WSL bash launcher is not a local shell; select Git Bash or PowerShell.",
+    "tools.compact_context.label": "Request context compaction",
+    "tools.compact_context.description": "Request a summary of earlier work at a task boundary. The harness processes one request "
+    "after the entire tool batch and reports the outcome before continuing. Keep working after that report.",
+    "tools.compact_context.parameters.properties.focus.description": "Optional details to prioritize in the summary.",
     "tools.session_info.label": "Current session",
     "tools.session_info.description": "Return the current session ID and authoritative transcript path, context window and estimated remaining tokens (null if unknown). For location requests, report this value directly. A null path means the session is in memory.",
     "tools.session_info.unavailable": "The calling session could not be identified.",

@@ -353,6 +353,7 @@ class Runtime:
         if ev.type == "message_end" and isinstance(ev.message, AssistantMessage):
             self.compactor.on_usage(ev.message)
         if ev.type == "agent_end":
+            self.compactor.finish_run()
             self.execution_active = False
         if ev.type == "agent_start":
             if not self._prepared_run:

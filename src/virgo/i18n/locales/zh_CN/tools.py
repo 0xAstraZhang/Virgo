@@ -1,6 +1,7 @@
 """Simplified Chinese tools messages."""
 
 MESSAGES = {
+    "tools.compact_context.label": "请求上下文压缩",
     "tools.file_changes.label": "跨文件修改",
     "tools.file_changes.description": "按顺序修改普通文件。每项提供 op 和 path，edit 还需 edits，create 需要 content，"
     "move 需要尚不存在的 destination，delete 会删除文件。执行前检查权限，中途失败时报告已完成的操作。",
