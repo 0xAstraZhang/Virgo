@@ -8,7 +8,7 @@ from threading import Event
 
 from ..agent import Block, ToolContext
 from ..execution import HostContext, SandboxExecutor
-from ..execution_policy import DEFAULT_MODES, HOST_MODE
+from ..execution_policy import DEFAULT_MODES, HOST_MODE, READ_ONLY_MODE
 from ..i18n import english
 from ..tools.file_changes import FILE_CHANGES
 from ..tools.fs import EDIT, GLOB, GREP, PRESENT_FILE, READ, WRITE, make_file_tool
@@ -112,6 +112,21 @@ class ModeExecutionProvider(HostExecutionProvider):
     def for_context(self, event):
         base = super().for_context(event)
         return base if base.provider == "host" else self.sandbox.for_context(event)
+
+    def read_only_context(self, context):
+        """Monotonically narrow a sandbox execution context to read-only file access."""
+        if getattr(context, "provider", None) == "host":
+            return context
+        resources = replace(
+            context.resources,
+            id=READ_ONLY_MODE.id,
+            name=READ_ONLY_MODE.name,
+            policy=context.resources.policy.as_read_only(),
+        )
+        snapshot = getattr(context, "permission_snapshot", None)
+        if snapshot is not None:
+            snapshot = replace(snapshot, mode=READ_ONLY_MODE)
+        return replace(context, resources=resources, permission_snapshot=snapshot)
 
     def _approval_allowed(self, base, signal) -> bool:
         caller = self.session.ui.confirmation_handler(prefer_persistent=False)
@@ -243,6 +258,14 @@ class ModeExecutionProvider(HostExecutionProvider):
 
     def instructions(self, runtime):
         if runtime.execution_context.provider == "host":
+            if runtime.role != "main" and not any(
+                not tool.read_only or tool.execution_scope == "process" for tool in runtime.tools
+            ):
+                return (
+                    "<execution_boundary>Read-Only sub-agent (No-Limit host): only read-only tools are "
+                    "available in this runtime; file writes, edits, shell commands, and mutating external "
+                    "tools are disabled.</execution_boundary>"
+                )
             return ("<execution_boundary>No-Limit: Host tools run with the current account's rights. "
                     "Task instructions express user intent.</execution_boundary>")
         return self.sandbox.instructions(runtime)

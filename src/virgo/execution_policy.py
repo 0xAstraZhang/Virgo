@@ -299,6 +299,16 @@ class PermissionPolicy:
         ]
         return replace(self, filesystem=(*kept, *rules))
 
+    def as_read_only(self) -> PermissionPolicy:
+        """Monotonically narrow a policy to read-only file access with no shell network."""
+        rules = tuple(
+            PathRule(rule.path, "read", "allow")
+            if rule.effect == "allow" and rule.access == "write"
+            else rule
+            for rule in self.filesystem
+        )
+        return PermissionPolicy(rules, network_allowed=False, unrestricted=False)
+
 
 @dataclass(frozen=True)
 class ExecutionMode:

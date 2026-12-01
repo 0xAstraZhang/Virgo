@@ -4,7 +4,7 @@
 
 Virgo loads optional Python extensions through `setup(api)` at session startup. The bundled extensions are `diagnostic_get`, `skills`, `ask_user`, `subagent`, `background`, `web`, `mcp`, and `todo`.
 
-Use `agent_send(agent_id, message)` to queue an instruction while a child is working. The run reports delivered and expired counts at completion. Use `agent` with the ID for a finished child. Use `agent_list` to recover child IDs, descriptions, status and available background job IDs, including after reopening the parent session.
+Use `agent_send(agent_id, message)` to queue an instruction while a child is working. The run reports delivered and expired counts at completion. Use `agent` with the ID for a finished child. Use `agent_list` to recover child IDs, descriptions, status, `read_only` mode and available background job IDs, including after reopening the parent session. Pass `read_only: true` on `agent` to restrict the child to read-only tools across all permission modes (removing file writes, edits, `file_changes`, shell commands, mutating external/MCP tools, and `request_permissions`, while keeping read-only file, broker, read-only MCP, and web tools consistent with Virgo's Read-Only mode). The `read_only` mode is locked at creation and survives reuse and session resume.
 
 After reopening, a run with a recorded start but no terminal status appears as `incomplete`. Inspecting a trace leaves it untouched. Reusing the child repairs any incomplete trailing record before new entries are appended.
 

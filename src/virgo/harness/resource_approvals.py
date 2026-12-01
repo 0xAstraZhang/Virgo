@@ -480,6 +480,9 @@ class SandboxExecutionProvider(ResourceApprovals, HostExecutionProvider):
         base = getattr(runtime, "execution_context", None)
         if base is None or getattr(base, "provider", None) == "host":
             return False
+        tools = getattr(runtime, "tools", None)
+        if tools is not None and not any(tool.name == "request_permissions" for tool in tools):
+            return False
         snapshot = getattr(base, "permission_snapshot", None)
         return (
             snapshot is not None

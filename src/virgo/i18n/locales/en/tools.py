@@ -6,7 +6,7 @@ MESSAGES = {
     "(old_text/new_text pairs), create requires content, move requires an unused destination with an existing parent, "
     "delete removes the file. Permissions are checked upfront. On failure completed operations remain applied.",
     "tools.agent_list.label": "List sub-agents",
-    "tools.agent_list.description": "List reusable sub-agents in this session with their IDs, descriptions, status and associated background job ID when available.",
+    "tools.agent_list.description": "List reusable sub-agents in this session with their IDs, descriptions, status, read_only mode and associated background job ID when available.",
     "tools.history_search.label": "Search conversation",
     "tools.history_search.description": "Find up to ten recent matches for a case-sensitive substring on this branch, including before compaction. Defaults to conversation text. Use scope=tool_results or an exact tool_name to find saved receipts, call IDs and available output IDs.",
     "tools.history_read.label": "Read conversation message",
@@ -20,9 +20,9 @@ MESSAGES = {
     "tools.agent.description": "Delegate a self-contained task to a sub-agent. Omit agent_id to start a fresh "
     "context, or pass a previously returned agent_id from this session to reuse that sub-agent with its prior "
     "context. The child sees its delegated prompt and its own history. Its final answer returns to the caller. "
-    "It shares the caller's working directory and execution "
-    "permissions, including allowed file changes. Independent foreground calls can run together; the next "
-    "model turn receives their results after the batch ends.{background}",
+    "It shares the caller's working directory and execution permissions, including allowed file changes; pass "
+    "read_only=true to restrict the child to read-only tools without shell access. Independent foreground calls "
+    "can run together; the next model turn receives their results after the batch ends.{background}",
     "tools.agent.label": "Agent",
     "tools.agent.parameters.properties.agent_id.description": "Optional existing sub-agent ID from this session to "
     "reuse with its prior context.",
@@ -30,6 +30,9 @@ MESSAGES = {
     "manage the job.",
     "tools.agent.parameters.properties.description.description": "Short task label",
     "tools.agent.parameters.properties.prompt.description": "Complete instructions for the sub-agent",
+    "tools.agent.parameters.properties.read_only.description": "Restrict the sub-agent to read-only tools "
+    "(no file writes, edits, shell commands, or mutating external tools). Locked at creation when reusing an "
+    "agent_id.",
     "tools.ask_user.description": "Ask one question and wait for the user. Offer up to 3 options (the first is "
     "shown as recommended), or omit options for free text. A custom-answer choice "
     "is always available. Answers are saved in the conversation; do not request "

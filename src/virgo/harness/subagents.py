@@ -39,12 +39,28 @@ class SubagentBusyError(SubagentError):
         self.job_id = job_id
 
 
+class SubagentModeConflictError(SubagentError):
+    """Requested read_only mode conflicts with an existing sub-agent's creation mode."""
+
+    def __init__(self, agent_id: str, existing_read_only: bool, requested_read_only: bool):
+        existing = "read-only" if existing_read_only else "writable"
+        requested = "true" if requested_read_only else "false"
+        super().__init__(
+            f"Sub-agent {agent_id!r} was created as {existing} and cannot be reused with "
+            f"read_only={requested}. Omit read_only to reuse it or start a new sub-agent."
+        )
+        self.agent_id = agent_id
+        self.existing_read_only = existing_read_only
+        self.requested_read_only = requested_read_only
+
+
 @dataclass
 class SubagentHandle:
     id: str
     store: SessionStore
     description: str = ""
     status: str = "done"  # running | done | error | aborted | incomplete
+    read_only: bool = False
     inspected_only: bool = False
     active: bool = False
     created_at: float = field(default_factory=time.time)
@@ -67,6 +83,7 @@ class SubagentHandle:
             "id": self.id,
             "description": self.description,
             "status": "running" if self.active else self.status,
+            "read_only": self.read_only,
             "active": self.active,
             "runs": self.runs,
             "created_at": self.created_at,
@@ -77,11 +94,12 @@ class SubagentHandle:
         }
 
 
-def _extract_meta(store: SessionStore) -> tuple[str, str, int]:
-    """Read the latest description, status, and run count from a saved trace."""
+def _extract_meta(store: SessionStore) -> tuple[str, str, int, bool]:
+    """Read the latest description, status, run count, and read_only mode from a saved trace."""
     description = ""
     status = "done"
     runs = 0
+    read_only = False
     for entry in store.branch():
         if entry.get("type") == "custom":
             kind = entry.get("kind")
@@ -91,6 +109,8 @@ def _extract_meta(store: SessionStore) -> tuple[str, str, int]:
                 status = "incomplete"
                 if isinstance(data.get("description"), str) and data["description"]:
                     description = data["description"]
+                if isinstance(data.get("read_only"), bool):
+                    read_only = data["read_only"]
             elif kind == "subagent_status":
                 if isinstance(data.get("status"), str) and data["status"]:
                     status = data["status"]
@@ -98,7 +118,7 @@ def _extract_meta(store: SessionStore) -> tuple[str, str, int]:
         description = store.describe().get("title", "")
         if description == "(empty)":
             description = ""
-    return description, status, runs
+    return description, status, runs, read_only
 
 
 class SubagentStore(SessionArtifacts):
@@ -157,12 +177,13 @@ class SubagentStore(SessionArtifacts):
                 store = SessionStore.load(path)
         except (OSError, ValueError):
             return None
-        description, status, runs = _extract_meta(store)
+        description, status, runs, read_only = _extract_meta(store)
         handle = SubagentHandle(
             id=agent_id,
             store=store,
             description=description,
             status=status,
+            read_only=read_only,
             inspected_only=not writable,
             active=False,
             created_at=store.created_at,
@@ -180,6 +201,7 @@ class SubagentStore(SessionArtifacts):
         cwd: Path,
         parent_tool_call_id: str | None = None,
         job_id: str | None = None,
+        read_only: bool | None = None,
     ) -> tuple[SubagentHandle, bool]:
         """Acquire a new or existing sub-agent exclusively for one run."""
         with self._lock:
@@ -191,12 +213,14 @@ class SubagentStore(SessionArtifacts):
                     raise SubagentLookupError(f"Unknown sub-agent {agent_id!r} in this session.")
                 if handle.active:
                     raise SubagentBusyError(agent_id, handle.job_id)
+                if read_only is not None and read_only != handle.read_only:
+                    raise SubagentModeConflictError(agent_id, handle.read_only, read_only)
                 resumed = True
             else:
                 new_id = self._next_id_locked()
                 path = (self.directory / f"{new_id}.jsonl") if (self._persist and not self._deleted) else None
                 store = SessionStore(path, Path(cwd), session_id=new_id)
-                handle = SubagentHandle(id=new_id, store=store, description=description)
+                handle = SubagentHandle(id=new_id, store=store, description=description, read_only=bool(read_only))
                 self._handles[new_id] = handle
                 resumed = False
             handle.active = True
@@ -238,6 +262,7 @@ class SubagentStore(SessionArtifacts):
                     "description": description,
                     "parent_tool_call_id": parent_tool_call_id,
                     "job_id": job_id,
+                    "read_only": handle.read_only,
                 },
             )
 
