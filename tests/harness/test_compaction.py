@@ -447,12 +447,12 @@ def test_reactive_compaction_on_overflow(make_session):
     pytest.param(Usage(input=800, cache_read=4000, cache_write=400, output=150), id="cached-above-trigger"),
 ])
 def test_auto_compaction_waits_for_growth_from_first_reported_input(make_session, project, monkeypatch, usage):
-    previous = make_session("started", "previous progress " * 1600, persist=True)
+    previous = make_session("started", "previous progress " * 1600, persist=True, extensions=False)
     previous.prompt("Start the task.")
     assert previous.main.compact(reason="auto")
     previous.shutdown()
     session = make_session(
-        session="continue",
+        session="continue", extensions=False,
         settings={"compaction": {"triggerTokens": 5000, "pruneRatio": 0.0, "keepRecentTokens": 250}},
     )
     runtime = session.main
