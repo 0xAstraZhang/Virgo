@@ -4,6 +4,8 @@
 
 Virgo loads optional Python extensions through `setup(api)` at session startup. The bundled extensions are `diagnostic_get`, `skills`, `ask_user`, `subagent`, `background`, `web`, `mcp`, and `todo`.
 
+Use `agent_send(agent_id, message)` to queue an instruction while a child is working. The run reports delivered and expired counts at completion. Use `agent` with the ID for a finished child.
+
 ## Choose which extensions load
 
 Set `extensions.<id>.enabled` in `~/.virgo/settings.json`. The same switch applies to bundled extensions and custom files. A custom file's ID is its filename without the final `.py`. Extensions default to enabled. For example, this configuration keeps skills available and disables web access tools and the checklist:

@@ -484,23 +484,28 @@ def test_running_shell_reports_output_since_previous_inspection(make_session, py
         "while not Path('finish').exists(): time.sleep(0.02)", shell=shell,
     )
     run_turn(s, "start", tool_reply(shell.tool_name, {"command": command, "background": True}), "ok")
-    job = s.services["jobs"].get("job1")
+    jobs = s.services["jobs"]
+    job = jobs.get("job1")
+
+    def wait_for_line(line):
+        wait_until(lambda: jobs.output(job).endswith((line + "\n", line + "\r\n")))
 
     def inspect():
         run_turn(s, "inspect", tool_reply("job_output", {"id": job.id}), "ok")
         return tool_results(s)[-1]
 
     try:
-        wait_until(lambda: "ready" in s.services["jobs"].output(job))
+        wait_for_line("ready")
         first = inspect()
         assert "ready" in first.text()
         quiet = inspect()
         assert "0 new bytes" in quiet.text() and "notification" in quiet.text()
         assert str(job.log) in quiet.text()
         (s.cwd / "advance").touch()
-        wait_until(lambda: "second" in s.services["jobs"].output(job))
+        wait_for_line("second")
         changed = inspect()
-        delta = changed.details["output_bytes"] - first.details["output_bytes"]
+        delta = len(jobs.output(job).splitlines(keepends=True)[-1].encode())
+        assert changed.details["output_bytes"] - first.details["output_bytes"] == delta
         assert f"{delta} new bytes" in changed.text() and "second" in changed.text()
     finally:
         (s.cwd / "advance").touch()
