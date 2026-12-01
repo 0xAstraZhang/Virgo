@@ -6,6 +6,8 @@ import os
 import platform
 import re
 import stat
+import sys
+import sysconfig
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -250,6 +252,18 @@ def _first_file(paths: list[Path], *, workspace: Path | None = None, access=None
     return None
 
 
+def _process_architecture() -> str:
+    if sys.platform == "win32":
+        target = sysconfig.get_platform()
+        return "x86" if target == "win32" else target.removeprefix("win-")
+    if sys.platform.startswith("linux"):
+        # A 32-bit interpreter can run on a 64-bit kernel.
+        multiarch = sysconfig.get_config_var("MULTIARCH")
+        if multiarch:
+            return multiarch.split("-", 1)[0]
+    return platform.machine() or "unknown"
+
+
 def build_system(
     session: PromptHost, role: str = "main", extra: str | None = None, cwd: Path | None = None,
     tools: list[AgentTool] | None = None, context: RuntimeContext | None = None,
@@ -328,7 +342,7 @@ def build_system(
     if entries:
         env_lines.append(f"Top-level entries: {entries}")
     env_lines.extend([
-        f"Platform: {platform.system()} {platform.release()}",
+        f"Platform: {platform.system()} {platform.release()} (process arch: {_process_architecture()})",
         shell_info,
         f"Date: {time.strftime('%Y-%m-%d')}",
     ])

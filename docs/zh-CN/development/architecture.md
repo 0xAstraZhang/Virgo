@@ -4,6 +4,8 @@
 
 Virgo 在 `src/virgo/` 下按包层级组织静态可见的导入关系。这些边界支持模型适配、Agent 循环、执行护栏和会话运行时分别实现与测试。运行时装配、回调和共享资源仍需行为契约；这些行为由会话测试覆盖。
 
+系统提示词的 `Platform` 行包含操作系统名称、版本标识和 Virgo 进程的运行架构。
+
 ## 包依赖分层
 
 | 层级 | 包 / 模块 | 核心职责 |
@@ -37,7 +39,7 @@ Virgo 在 `src/virgo/` 下按包层级组织静态可见的导入关系。这些
 
 | 层级 | 加载方式与清单 | 禁用与覆盖规则 | 故障隔离 |
 | --- | --- | --- | --- |
-| **核心工具** | 在 `AgentSession.__init__` 中直接装配：`read`、`write`、`edit`、`glob`、`grep`、`present_file`（显示可读本地文件经核验的绝对路径）、`read_output`、`bash`/`powershell`，以及 `request_permissions`（无法交互审批时自动隐藏） | 不允许按文件名覆盖 | 核心初始化失败直接中止启动 |
+| **核心工具** | 在 `AgentSession.__init__` 中直接装配：`current_time`（主机本地日期、时间和 UTC 偏移）、`read`、`write`、`edit`、`glob`、`grep`、`present_file`（显示可读本地文件经核验的绝对路径）、`read_output`、`bash`/`powershell`，以及 `request_permissions`（无法交互审批时自动隐藏） | 不允许按文件名覆盖 | 核心初始化失败直接中止启动 |
 | **可选扩展** | `load_extensions()` 通过 `setup(api)` 加载随包、用户和受信任项目的扩展 | `extensions.<id>.enabled` 逐项控制，`--no-extensions` 跳过全部。自定义文件可覆盖 `mcp`、`todo` 和用户自定义实现 | 加载失败时回滚该扩展的注册。关闭 `background` 时，Shell 和子代理工具省略后台参数 |
 
 Virgo 构造模型请求时，会检查最近一条用户消息之后仍在上下文中的成功回执。如果工具用相同参数再次执行，且至少 512 个字符的纯文本结果完全一致，模型可以收到对前一次完整结果的引用。每次调用仍实际执行，会话日志保留原文。模型还会看到成功前台 Shell 命令的退出码，以及耗时达到 10 秒的工具所报告的执行时间。
