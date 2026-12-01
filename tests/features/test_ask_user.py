@@ -329,3 +329,17 @@ def test_user_steering_keeps_an_already_displayed_question_open(make_session):
     finally:
         ui.close()
         worker.join(3)
+
+
+def test_async_question_allows_work_and_routes_one_explicit_answer(make_session):
+    ui = AskingUI()
+    s = make_session(("ask_user", {**ASK, "async": True}), ("current_time", {}), "waiting", ui=ui)
+    s.prompt("investigate")
+    result, = ask_results(s)
+    question_id = result.details["question_id"]
+    assert not ui.asks
+    assert any(m.tool_name == "current_time" for m in s.main.messages if isinstance(m, ToolResultMessage))
+    s.prompt(f"/answer {question_id} B")
+    s.prompt(f"/answer {question_id} A")
+    assert len(s.wakeups) == 1
+    assert question_id in s.wakeups[0].text() and "SQLite" in s.wakeups[0].text()
