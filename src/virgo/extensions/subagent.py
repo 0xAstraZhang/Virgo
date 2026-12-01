@@ -8,6 +8,7 @@ can reuse a sub-agent across related tasks.
 
 from __future__ import annotations
 
+import json
 import threading
 
 from ..agent.types import AgentTool, ToolContext, ToolResult
@@ -394,6 +395,22 @@ def setup(api: ExtensionAPI) -> None:
             execution_scope="delegate",
         )
         api.replace_tools("tool:agent", [(tool, ("main",))])
+
+    def list_agents(_args, ctx):
+        runtime = api.runtime_for_context(ctx)
+        if runtime is None or runtime.role != "main":
+            return ToolResult.error("Listing sub-agents requires the originating main conversation.")
+        items = api.subagent_store_for(runtime.origin.root).list()
+        agents = [
+            {"agent_id": item["id"], "description": item["description"],
+             "status": item["status"], "job_id": item["job_id"]}
+            for item in items
+        ]
+        return ToolResult.text(json.dumps(agents, ensure_ascii=False))
+
+    api.register_tool(AgentTool.builtin(
+        "agent_list", list_agents, {}, additional_properties=False, side_effect="read", execution_scope="broker",
+    ), roles=("main",))
 
     def cmd_subagents(session, _args: str) -> None:
         items = session.subagent_store_for().list()

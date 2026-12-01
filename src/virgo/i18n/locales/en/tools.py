@@ -1,6 +1,8 @@
 """English tools messages."""
 
 MESSAGES = {
+    "tools.agent_list.label": "List sub-agents",
+    "tools.agent_list.description": "List reusable sub-agents in this session with their IDs, descriptions, status and associated background job ID when available.",
     "tools.history_search.label": "Search conversation",
     "tools.history_search.description": "Search user and assistant text on this branch, including before compaction. Pass a case-sensitive literal substring. Returns up to ten newest matching message IDs and excerpts.",
     "tools.history_read.label": "Read conversation message",

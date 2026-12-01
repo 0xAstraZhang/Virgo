@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from virgo.ai.providers import faux
@@ -230,6 +232,11 @@ def test_subagent_reuse_survives_session_resume(make_session):
     first.shutdown()
 
     resumed = make_session(session=session_path)
+    run_turn(resumed, "recover children", tool_reply("agent_list", {}), "listed")
+    assert json.loads(tool_results(resumed)[-1].text()) == [{
+        "agent_id": "subagent-1", "description": "phase 1", "status": "done", "job_id": None,
+    }]
+    assert resumed.tool("agent_list", role="subagent") is None
     faux.handler(
         "test",
         make_handler([
@@ -240,6 +247,9 @@ def test_subagent_reuse_survives_session_resume(make_session):
     resumed.prompt("continue")
     assert child_calls[1] == ["Task one", "reply 1", "Task two"]
     assert len(resumed.subagent_store_for().entries("subagent-1")) > 0
+    resumed.new_session()
+    run_turn(resumed, "list children here", tool_reply("agent_list", {}), "listed")
+    assert json.loads(tool_results(resumed)[-1].text()) == []
 
 
 def test_subagent_rejects_unknown_and_busy_agent_id(make_session):
