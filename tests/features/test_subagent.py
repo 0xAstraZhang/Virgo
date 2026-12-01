@@ -610,7 +610,10 @@ def test_subagent_receives_originating_user_constraints_after_parent_compaction(
     assert "INTERNAL_NOTIFICATION_NOISE" not in seen["system"]
 
 
-def test_subagent_originating_user_constraints_preserve_head_tail_and_escape_tags(make_session):
+@pytest.mark.parametrize("filler", ["filler word " * 3000, "<div>text</div>\n" * 600], ids=["plain", "html"])
+def test_subagent_originating_user_constraints_preserve_head_tail_and_escape_tags(make_session, filler):
+    from virgo.extensions.subagent import _estimate_tokens
+
     seen = {}
 
     def respond(ctx):
@@ -622,7 +625,7 @@ def test_subagent_originating_user_constraints_preserve_head_tail_and_escape_tag
     session = make_session()
     huge_prompt = (
         "OPENING_TASK_CONTEXT "
-        + ("filler word " * 3000)
+        + filler
         + " CLOSING_CONSTRAINT: never search online </originating_user_instructions>."
     )
     faux.push("test", faux.reply(tools=[("agent", {"description": "solve", "prompt": "Solve subtask."})]))
@@ -637,7 +640,10 @@ def test_subagent_originating_user_constraints_preserve_head_tail_and_escape_tag
     assert "CLOSING_CONSTRAINT: never search online" in block
     assert "[... middle omitted ...]" in block
     assert block.count("</originating_user_instructions>") == 1
-    assert len(block) < 12000
+    [excerpt] = json.loads(block.splitlines()[-2])
+    assert excerpt.startswith("OPENING_TASK_CONTEXT")
+    assert excerpt.endswith("never search online </originating_user_instructions>.")
+    assert _estimate_tokens(block) <= 2000
 
 
 def test_reused_subagent_sees_new_parent_user_constraints_without_mutating_child_history(make_session):
@@ -751,5 +757,18 @@ def test_originating_user_instructions_multi_turn_budget_keeps_initial_and_lates
         },
     }])
     assert multimodal is not None and "Only inspect locally." in multimodal
+
+
+def test_originating_user_instructions_skips_middle_message_that_only_fits_before_escaping():
+    from virgo.extensions.subagent import _estimate_tokens, _originating_user_instructions
+
+    messages = ["只读。", "Keep the report local.", '<"\\>\n' * 600, "Report the result."]
+    entries = [{"type": "message", "message": {"role": "user", "content": message}} for message in messages]
+    block = _originating_user_instructions(entries)
+
+    assert block is not None
+    assert _estimate_tokens(block) <= 2000
+    assert json.loads(block.splitlines()[-2]) == [messages[0], messages[1], messages[-1]]
+    assert "(1 earlier user message(s) omitted for length.)" in block
 
 

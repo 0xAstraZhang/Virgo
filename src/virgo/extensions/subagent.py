@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import threading
+from collections.abc import Callable
 
 from ..agent.types import AgentTool, ToolContext, ToolResult
 from ..ai.types import AssistantMessage, TextContent, ToolResultMessage, UserMessage, message_from_dict
@@ -27,7 +28,7 @@ _OMISSION_MARKER = "\n[... middle omitted ...]\n"
 
 
 def _estimate_tokens(text: str) -> int:
-    """Estimate tokens with subadditive ceiling rounding (~4 ASCII or ~1.5 non-ASCII chars/tok)."""
+    """Estimate tokens with ceiling rounding (~4 ASCII or ~1.5 non-ASCII chars/tok)."""
     if not text:
         return 0
     char_len = len(text)
@@ -39,50 +40,24 @@ def _estimate_tokens(text: str) -> int:
     return (ascii_chars + 3) // 4 + (non_ascii * 2 + 2) // 3
 
 
-def _fit_prefix(text: str, budget: int) -> int:
-    lo, hi = 0, len(text)
+def _clip_head_tail(text: str, fits: Callable[[str], bool]) -> str:
+    """Find a head/tail excerpt that fits after the caller renders it."""
+    # Even unescaped ASCII takes at least one estimated token per four characters.
+    hi = min(len(text), 4 * _MAX_ORIGINATING_USER_TOKENS)
+    if len(text) == hi and fits(text):
+        return text
+
+    def excerpt(keep: int) -> str:
+        return text[:(keep + 1) // 2] + _OMISSION_MARKER + text[len(text) - keep // 2:]
+
+    lo = 0
     while lo < hi:
         mid = (lo + hi + 1) // 2
-        if _estimate_tokens(text[:mid]) <= budget:
+        if fits(excerpt(mid)):
             lo = mid
         else:
             hi = mid - 1
-    return lo
-
-
-def _fit_suffix(text: str, budget: int) -> int:
-    lo, hi = 0, len(text)
-    while lo < hi:
-        mid = (lo + hi + 1) // 2
-        if _estimate_tokens(text[len(text) - mid:]) <= budget:
-            lo = mid
-        else:
-            hi = mid - 1
-    return lo
-
-
-def _clip_head_tail(text: str, max_tokens: int) -> str:
-    """Bound a single user message while preserving both opening context and closing constraints."""
-    if max_tokens <= 0:
-        return ""
-    if _estimate_tokens(text) <= max_tokens:
-        return text
-    marker_tokens = max(1, _estimate_tokens(_OMISSION_MARKER))
-    available = max_tokens - marker_tokens
-    if available < 2:
-        tail = _fit_suffix(text, max_tokens)
-        return text[len(text) - tail:].lstrip() if tail else ""
-    head_budget = available // 2
-    tail_budget = available - head_budget
-    head = _fit_prefix(text, head_budget)
-    tail = _fit_suffix(text, tail_budget)
-    if head + tail >= len(text):
-        return text
-    left = text[:head].rstrip() if head else ""
-    right = text[len(text) - tail:].lstrip() if tail else ""
-    if left and right:
-        return f"{left}{_OMISSION_MARKER}{right}"
-    return right or left
+    return excerpt(lo)
 
 
 def _user_message_text(entry: dict) -> str | None:
@@ -104,37 +79,13 @@ def _user_message_text(entry: dict) -> str | None:
     return text or None
 
 
-def _originating_user_instructions(entries) -> str | None:
-    """Render a bounded, read-only constraint reference of originating user messages."""
-    messages = [text for entry in entries if (text := _user_message_text(entry)) is not None]
-    if not messages:
-        return None
-    total = _MAX_ORIGINATING_USER_TOKENS
-    count = len(messages)
-    if count == 1:
-        selected = [_clip_head_tail(messages[0], total)]
-        omitted = 0
-    else:
-        first_reserve = min(_estimate_tokens(messages[0]), total // 3)
-        latest = _clip_head_tail(messages[-1], max(1, total - first_reserve))
-        chosen: dict[int, str] = {count - 1: latest}
-        remaining = max(0, total - _estimate_tokens(latest))
-        if remaining > 0:
-            oldest = _clip_head_tail(messages[0], remaining)
-            if oldest:
-                chosen[0] = oldest
-                remaining = max(0, remaining - _estimate_tokens(oldest))
-        for index in range(count - 2, 0, -1):
-            if len(chosen) >= _MAX_ORIGINATING_USER_MESSAGES or remaining <= 0:
-                break
-            tokens = _estimate_tokens(messages[index])
-            if tokens <= remaining:
-                chosen[index] = messages[index]
-                remaining -= tokens
-        selected = [chosen[i] for i in sorted(chosen)]
-        omitted = count - len(selected)
+def _encode_excerpts(excerpts: list[str]) -> str:
+    return json.dumps(excerpts, ensure_ascii=False).replace("<", "\\u003c").replace(">", "\\u003e")
 
-    encoded = json.dumps(selected, ensure_ascii=False).replace("<", "\\u003c").replace(">", "\\u003e")
+
+def _render_instructions(chosen: dict[int, str], count: int) -> str:
+    encoded = _encode_excerpts([chosen[i] for i in sorted(chosen)])
+    omitted = count - len(chosen)
     omission_note = f"\n({omitted} earlier user message(s) omitted for length.)" if omitted else ""
     return (
         "<originating_user_instructions>\n"
@@ -147,6 +98,37 @@ def _originating_user_instructions(entries) -> str | None:
         f"{encoded}\n"
         "</originating_user_instructions>"
     )
+
+
+def _originating_user_instructions(entries) -> str | None:
+    """Render a bounded, read-only constraint reference of originating user messages."""
+    messages = [text for entry in entries if (text := _user_message_text(entry)) is not None]
+    if not messages:
+        return None
+    count = len(messages)
+    chosen: dict[int, str] = {}
+
+    def fits(index: int, excerpt: str) -> bool:
+        if len(excerpt) > 4 * _MAX_ORIGINATING_USER_TOKENS:
+            return False
+        block = _render_instructions({**chosen, index: excerpt}, count)
+        return _estimate_tokens(block) <= _MAX_ORIGINATING_USER_TOKENS
+
+    if count > 1:
+        # Reserve up to a third for the first message before fitting the active one.
+        chosen[0] = _clip_head_tail(
+            messages[0], lambda text: _estimate_tokens(_encode_excerpts([text])) <= _MAX_ORIGINATING_USER_TOKENS // 3,
+        )
+    latest = count - 1
+    chosen[latest] = _clip_head_tail(messages[latest], lambda text: fits(latest, text))
+    if count > 1 and chosen[0] != messages[0]:
+        chosen[0] = _clip_head_tail(messages[0], lambda text: fits(0, text))
+    for index in range(latest - 1, 0, -1):
+        if len(chosen) >= _MAX_ORIGINATING_USER_MESSAGES:
+            break
+        if fits(index, messages[index]):
+            chosen[index] = messages[index]
+    return _render_instructions(chosen, count)
 
 
 def _busy_result(error, agent_id):
