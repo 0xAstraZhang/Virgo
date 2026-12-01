@@ -86,13 +86,13 @@ def test_parallel_interrupt_signals_workers_cancels_queue_and_joins(monkeypatch)
                 queue_cancelled.wait(2)
         return "finished"
 
-    def interrupt(futures):
+    def interrupt(futures, *, return_when):
         ready.wait()
         (pending,) = (future for future in futures if not future.running())
         pending.add_done_callback(lambda f: f.cancelled() and queue_cancelled.set())
         raise KeyboardInterrupt
 
-    monkeypatch.setattr("virgo.agent.loop.as_completed", interrupt)
+    monkeypatch.setattr("virgo.agent.loop.wait", interrupt)
     agent, _ = make_agent(
         [AgentTool("wait", "wait", {"type": "object"}, execute)],
         faux.reply(tools=[("wait", {}, name) for name in ("one", "two", "queued")]),

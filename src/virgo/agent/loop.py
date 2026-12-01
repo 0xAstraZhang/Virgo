@@ -11,7 +11,8 @@ import copy
 import threading
 import time
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from itertools import pairwise
 
 from ..ai.types import AssistantMessage, ImageContent, TextContent, ToolCall, ToolResultMessage, UserMessage
 from ..ai.validate import INVALID_ARGUMENTS, validate
@@ -296,6 +297,27 @@ def _project_content(call: ToolCall, res: ToolResult, cfg: AgentConfig) -> list:
         return res.content
 
 
+def _file_successors(events, todo):
+    """Chain calls to each file touched by a batch write; leave independent reads ready."""
+    if not any(events[i].tool.batch_path and not events[i].tool.read_only for i in todo):
+        return {}
+    groups = {}
+    for i in todo:
+        event = events[i]
+        if event.tool.batch_path is not None:
+            try:
+                path = event.tool.batch_path(event.args, event.cwd)
+            except (ValueError, OSError, RuntimeError):
+                # Execution and admission report invalid paths through their normal tool results.
+                continue
+            groups.setdefault(path, []).append(i)
+    next_call = {}
+    for indices in groups.values():
+        if any(not events[i].tool.read_only for i in indices):
+            next_call.update(pairwise(indices))
+    return next_call
+
+
 def _execute(
     calls: list[ToolCall], msg: AssistantMessage, tools: dict, cfg: AgentConfig, emit: Emit, signal
 ) -> tuple[list, bool]:
@@ -428,11 +450,18 @@ def _execute(
     else:
         pool = ThreadPoolExecutor(max_workers=min(cfg.max_parallel, len(todo)))
         try:
-            futures = {pool.submit(run, i): i for i in todo}
-            for f in as_completed(futures):
-                f.result()
-                i = futures[f]
-                _end(cfg, emit, calls[i], results[i])
+            successors = _file_successors(events, todo)
+            waiting = set(successors.values())
+            futures = {pool.submit(run, i): i for i in todo if i not in waiting}
+            while futures:
+                done, _ = wait(futures, return_when=FIRST_COMPLETED)
+                for future in done:
+                    future.result()
+                    i = futures.pop(future)
+                    _end(cfg, emit, calls[i], results[i])
+                    if i in successors:
+                        following = successors[i]
+                        futures[pool.submit(run, following)] = following
         except BaseException:
             signal.set()
             raise

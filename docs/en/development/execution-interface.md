@@ -22,6 +22,7 @@ Background Shell calls can set `interactive: true` to opt into UTF-8 line input 
 ## Broker file tools, OutputStore, and Host MCP
 
 - **File tools** (`virgo.tools.fs` + `virgo.file_access`) enforce `PermissionPolicy` directly inside the Broker with final-component `O_NOFOLLOW` and atomic temp-file `os.replace`, without a separate OS sandbox helper process (see [ADR 002](../decisions/002-execution-boundaries-and-broker-tools.md)).
+  - Within one model tool batch, Broker file calls targeting the same resolved path run in submission order if any of them writes. Independent paths and read-only batches can run concurrently.
   - `read` streams text pages with 1-based line numbers (`<line>|`). A partial page gives the next offset. Its total line count is available only when the scan reaches EOF.
   - `edit` requires `old_text` and `new_text` for every replacement. An explicit empty `new_text` deletes the match. Edits preserve bytes outside the matched spans. New lines use the first affected line's terminator, or the preceding terminator on an unterminated final line.
   - `glob` and `grep` respect `.gitignore` by default through the policy-checked Python matcher (`include_ignored=true` includes ignored files). Both flag incomplete directory searches when more than 100,000 eligible files are encountered. `grep` supports `content`, `files`, and `count` modes and `fixed_strings`. It reports how many encountered files exceed 5 MiB and how many fail to read during a directory search.
