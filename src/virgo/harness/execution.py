@@ -12,6 +12,7 @@ from ..execution_policy import DEFAULT_MODES, HOST_MODE
 from ..i18n import english
 from ..tools.fs import EDIT, GLOB, GREP, PRESENT_FILE, READ, WRITE, make_file_tool
 from ..tools.output import make_read_output_tool
+from ..tools.shell import ShellTool
 from .high_risk import detect_high_risk_command
 from .resource_approvals import HostExecutionProvider
 
@@ -124,6 +125,7 @@ class ModeExecutionProvider(HostExecutionProvider):
             return None
         command = event.args.get("command", "") if isinstance(event.args, dict) else ""
         receiving_command = ""
+        cwd = event.cwd
         if event.tool_name == "job_input":
             command = event.args.get("line", "")
             job_id = event.args.get("id")
@@ -131,7 +133,8 @@ class ModeExecutionProvider(HostExecutionProvider):
             job = jobs.get(job_id) if jobs is not None and isinstance(job_id, str) else None
             if job is not None and event.origin is not None and job.accounting_store is event.origin.root:
                 receiving_command = job.label
-        match = detect_high_risk_command(command, event.cwd, base.workspace, receiving_command=receiving_command)
+                cwd = job.cwd or event.cwd
+        match = detect_high_risk_command(command, cwd, base.workspace, receiving_command=receiving_command)
         if match is None:
             return None
 
@@ -167,7 +170,7 @@ class ModeExecutionProvider(HostExecutionProvider):
             return None
         question = self.session.t(
             "ui.approval.high_risk", category=match.category, risk=match.reason,
-            command=command, cwd=Path(event.cwd).resolve(),
+            command=command, cwd=Path(cwd).resolve(),
         )
         answer = caller(question, event.agent)
         with self.session.state_lock:
@@ -213,6 +216,8 @@ class ModeExecutionProvider(HostExecutionProvider):
         )
 
     def preflight(self, event):
+        if isinstance(event.tool, ShellTool) and "workdir" in event.args:
+            event = replace(event, cwd=event.tool.working_directory(event.args, event.cwd))
         base = super().for_context(event)
         if base.provider != "host":
             block = self.sandbox.preflight(event)
@@ -221,6 +226,12 @@ class ModeExecutionProvider(HostExecutionProvider):
         return self._check_high_risk(event, base, confirm=False)
 
     def before_execute(self, event):
+        if isinstance(event.tool, ShellTool) and "workdir" in event.args:
+            # Hooks may rewrite arguments after preflight. Pin the directory used
+            # for admission and launch without changing the originating workspace.
+            cwd = event.tool.working_directory(event.args, event.cwd)
+            event.args["workdir"] = str(cwd)
+            event = replace(event, cwd=cwd)
         base = super().for_context(event)
         block = self._check_high_risk(event, base, confirm=True)
         if block is not None:
