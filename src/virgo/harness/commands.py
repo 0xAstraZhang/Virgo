@@ -17,6 +17,7 @@ from pathlib import Path
 from ..agent.types import AgentTool, ToolResult
 from ..i18n import Translator, available_languages, english
 from .contracts import CommandHost
+from .history import install_history_tools
 from .preferences import configure_preference, effort_label
 from .ui import effort_levels
 
@@ -255,6 +256,8 @@ def register_builtins(session: CommandHost) -> None:
     def new(s, args):
         s.new_session()
         s.ui.print(s.t("harness.session.new"))
+
+    install_history_tools(session)
 
     def session_(s, args):
         st = s.store
