@@ -28,7 +28,13 @@ class BackgroundLauncher(Protocol):
         tool_call_id: str | None = None,
         execution_context: Any = None,
         cancellation: Any = None,
+        interactive: bool = False,
+        await_receipt: bool = False,
     ) -> Any: ...
+
+    def await_receipt(self, job: Any, seconds: float, cancellation: threading.Event) -> str | None: ...
+
+    def kill(self, job: Any) -> None: ...
 
 
 class PromptRuntime(Protocol):

@@ -665,3 +665,27 @@ def test_reopened_session_rejects_old_job_handles(make_session):
     finally:
         release.set()
         new.done.wait(5)
+
+
+@pytest.mark.parametrize("seconds", [0, 5])
+def test_yield_time_delivers_once(make_session, python_command, seconds):
+    session = make_session()
+    shell = selected(session)
+    gate = "while not Path('release').exists(): time.sleep(0.01)" if seconds == 0 else "pass"
+    command = python_command(
+        "from pathlib import Path; import time; "
+        "f=Path('runs').open('a'); f.write('x'); f.close(); " + f"exec({gate!r}); print('final-marker')",
+        shell=shell,
+    )
+    run_turn(session, "run once", tool_reply(shell.tool_name, {"command": command, "yield_time": seconds}), "ok")
+    receipt = tool_results(session)[0]
+    job = session.services["jobs"].get(receipt.details["job_id"])
+    (session.cwd / "release").touch()
+    assert job.done.wait(5)
+    if seconds:
+        assert receipt.details["exit_code"] == 0 and "final-marker" in receipt.text()
+        assert not session.wakeups
+    else:
+        assert "Started background job" in receipt.text()
+        assert any("final-marker" in message.text() for message in session.wakeups)
+    assert (session.cwd / "runs").read_text() == "x"

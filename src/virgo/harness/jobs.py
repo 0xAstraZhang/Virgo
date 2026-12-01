@@ -56,6 +56,8 @@ class Job:
     proc: object = None
     input_fd: int | None = None
     input_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    awaiting_receipt: bool = False
+    completion_text: str | None = None
     reported: bool = False  # its completion notification has been delivered
     done: threading.Event = field(default_factory=threading.Event)
     accounting_store: object = field(default=None, repr=False)
@@ -296,6 +298,7 @@ class JobManager:
         execution_context=None,
         cancellation=None,
         interactive=False,
+        await_receipt=False,
     ) -> Job:
         shell = shell or (self._default_shell() if self._default_shell is not None else None)
         if shell is None:
@@ -312,6 +315,7 @@ class JobManager:
             shell.tool_name, command, store=store, agent=agent, tool_call_id=tool_call_id, cwd=cwd
         )
         job.execution_context = execution_context
+        job.awaiting_receipt = await_receipt
         fh = None
         try:
             job.boundary = execution_context.describe() if execution_context is not None else None
@@ -578,6 +582,11 @@ class JobManager:
             # Retain evidence before delivery, so a broken UI/notification path
             # cannot prevent the original lead from querying it on its next run.
             self.session.retain_diagnostics(job.accounting_store, evidence)
+            with self._completed:
+                if job.awaiting_receipt:
+                    job.completion_text = text
+                    self._completed.notify_all()
+                    return
             self.session.notify(text, mode="steer", source="jobs", store=job.accounting_store)
         except Exception as e:  # noqa: BLE001
             # Leaving the job unreported would hold print mode until its idle timeout;
@@ -600,6 +609,18 @@ class JobManager:
         with self._completed:
             job.done.set()
             self._completed.notify_all()
+
+    def await_receipt(self, job: Job, seconds: float, cancellation: threading.Event) -> str | None:
+        """Claim the completion synchronously or hand delivery to the watcher, once."""
+        deadline = time.monotonic() + seconds
+        with self._completed:
+            while job.completion_text is None and not job.done.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or cancellation.is_set():
+                    break
+                self._completed.wait(min(remaining, 0.2))
+            job.awaiting_receipt = False
+            return job.completion_text
 
     def _wake_waiters(self, _text, _session):
         with self._completed:
