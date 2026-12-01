@@ -4,7 +4,7 @@ MESSAGES = {
     "tools.agent_list.label": "List sub-agents",
     "tools.agent_list.description": "List reusable sub-agents in this session with their IDs, descriptions, status and associated background job ID when available.",
     "tools.history_search.label": "Search conversation",
-    "tools.history_search.description": "Search user and assistant text on this branch, including before compaction. Pass a case-sensitive literal substring. Returns up to ten newest matching message IDs and excerpts.",
+    "tools.history_search.description": "Find up to ten recent matches for a case-sensitive substring on this branch, including before compaction. Defaults to conversation text. Use scope=tool_results or an exact tool_name to find saved receipts, call IDs and available output IDs.",
     "tools.history_read.label": "Read conversation message",
     "tools.history_read.description": "Read a message by ID from history_search. For longer messages pass the returned next_offset to continue.",
     "tools.agent_send.label": "Message child",
