@@ -24,6 +24,8 @@ BASH_PARAMS = {
     "type": "object",
     "properties": {
         "command": {"type": "string"},
+        "workdir": {"type": "string", "minLength": 1,
+                    "description": "Directory for this command only. Relative paths start at the task working directory."},
         "preview_kib": {
             "type": "integer", "minimum": 1, "maximum": MAX_BYTES // 1024, "default": DEFAULT_PREVIEW_KIB,
             "description": "Foreground output preview size in KiB. Longer output is available through read_output.",

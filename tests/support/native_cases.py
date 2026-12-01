@@ -54,6 +54,20 @@ else: raise AssertionError('outside write succeeded')
                 stream.close()
 
 
+def shell_workdir(native, project):
+    directory = project / "package with spaces"
+    directory.mkdir()
+    command = python_command(native, "from pathlib import Path; Path('started').touch()")
+    receipt = run(native, command, workdir=directory.name)
+    assert not receipt.is_error and (directory / "started").is_file(), receipt.text()
+    outside = project.parent / "other package"
+    outside.mkdir()
+    rejected = run(native, command, workdir=str(outside))
+    assert rejected.is_error and not (outside / "started").exists()
+    assert rejected.details["boundary"]["payload_started"] is False
+    assert not (project / "started").exists()
+
+
 def interactive_job_input(native, project):
     outside = project.parent / "interactive-grant"
     outside.mkdir()
@@ -238,6 +252,6 @@ def failure_and_timeout_are_not_reclassified(native):
 
 # Every native backend runs these same workspace contracts with its real session fixture.
 WORKSPACE_CASES = (
-    generic_process_stdio, interactive_job_input, live_workspace_reader_observes_edit, readonly_including_child_shell,
+    generic_process_stdio, shell_workdir, interactive_job_input, live_workspace_reader_observes_edit, readonly_including_child_shell,
     readonly_shell_grant_writes_one_existing_file, partial_execution_preserves_denied_file,
 )

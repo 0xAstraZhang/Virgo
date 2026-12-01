@@ -8,6 +8,8 @@ The Windows backend uses pywin32 for operating-system resource queries and handl
 
 Background Shell calls can set `interactive: true` to opt into UTF-8 line input through a pipe. `job_input(id, line)` checks the originating task and execution context, compares current effective grants with the launch permissions, applies Shell high-risk checks to the line including destructive statements sent to a database client, and appends a newline. Use `job_output` to inspect replies. Full-screen and controlling-terminal programs require a PTY and are unsupported.
 
+Foreground and background Shell calls accept `workdir`. Relative directories resolve against the task directory for that call. Command review and launch use the resolved directory under the original workspace permissions. An unavailable directory prevents startup.
+
 ## Policy and process launch
 
 - `virgo.execution_policy.PermissionPolicy` is the single deny-first policy data model shared by Broker file tools and native Shell sandboxes. Core policy definitions (`ExecutionMode`, `DEFAULT_MODES`, `HOST_MODE`, `PermissionSnapshot`, `PROTECTED_NAMES = (".virgo",)`, `PRIVATE_HOME_RELATIVES`, `default_private_paths`, `default_deny_rules`, `filter_sandbox_environment`) remain a pure leaf with no imports from `virgo.sandbox`, `virgo.execution`, or `virgo.harness`. Platform mode probing (`is_windows_sandbox_supported()`, `default_execution_mode()`) and `HostContext` / `SandboxContext` / `SandboxExecutor` composition live in `virgo.execution`. Hard `read`-denies on private credential paths are unoverridable (`hard_denied`), while confirmable `write`-denies on project `.virgo` can be overridden by explicit user grants (`policy.grant(...)`).

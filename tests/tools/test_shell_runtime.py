@@ -443,3 +443,56 @@ def test_successful_foreground_command_reports_shell_exit_to_model(make_session)
     run_turn(session, "check", tool_reply(shell.tool_name, {"command": python_command(shell, "print('checked')")}), "done")
     observed = last_message_text(calls()[-1])
     assert "checked" in observed and "Shell exit code: 0" in observed
+
+
+@pytest.mark.parametrize("background", [False, True])
+def test_workdir_is_scoped_to_one_real_command(make_session, background):
+    session = make_session()
+    directory = session.cwd / "package with spaces"
+    directory.mkdir()
+    command = python_command(selected(session), "from pathlib import Path; Path('marker').touch()")
+    receipt = invoke(session, command, workdir=directory.name, background=background)
+    assert not receipt.is_error, receipt.text()
+    if background:
+        job = session.services["jobs"].get(receipt.details["job_id"])
+        assert job.done.wait(5)
+        assert job.cwd == directory
+    assert (directory / "marker").exists()
+    assert not (session.cwd / "marker").exists()
+    assert not invoke(session, command).is_error
+    assert (session.cwd / "marker").exists()
+
+
+def test_missing_workdir_never_starts_payload(make_session):
+    session = make_session()
+    command = python_command(selected(session), "from pathlib import Path; Path('unexpected').touch()")
+    receipt = invoke(session, command, workdir="absent")
+    assert receipt.is_error
+    assert not (session.cwd / "unexpected").exists()
+
+
+def test_workdir_used_for_final_command_review_after_argument_hook(make_session, monkeypatch):
+    from virgo.harness import execution
+
+    session = make_session(settings={"permissions": {"confirmHighRisk": True}})
+    original = execution.detect_high_risk_command
+    reviewed = []
+
+    def review(command, cwd, workspace, **kwargs):
+        reviewed.append((cwd, workspace))
+        return original(command, cwd, workspace, **kwargs)
+
+    monkeypatch.setattr(execution, "detect_high_risk_command", review)
+    subdir = session.cwd / "reviewed"
+    subdir.mkdir()
+
+    def rewrite(event, _session):
+        if event.tool_name == selected(session).tool_name:
+            event.args["workdir"] = subdir.name
+
+    session.bus.on("tool_call", rewrite, priority=1000)
+    command = python_command(selected(session), "from pathlib import Path; Path('reviewed-marker').touch()")
+    receipt = invoke(session, command, workdir=".")
+    assert not receipt.is_error, receipt.text()
+    assert reviewed[-1] == (subdir, session.cwd)
+    assert (subdir / "reviewed-marker").is_file()

@@ -7,11 +7,12 @@ import ntpath
 import re
 import shlex
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import groupby, pairwise
 
 from ..agent.types import AgentTool, ToolResult
 from ..execution_types import ExecutionCancelled, ExecutionFailed, ExecutionUnavailable
+from ..file_access import resolve_read_path
 from ..i18n import english
 from . import bash as _bash
 from .output import MAX_LINES
@@ -458,6 +459,13 @@ def sandbox_failure_hint(
 class ShellTool(AgentTool):
     shell: Shell | None = None
 
+    @staticmethod
+    def working_directory(args, cwd):
+        value = args["workdir"]
+        if not isinstance(value, str) or not value:
+            raise ValueError("workdir must be a nonempty path")
+        return resolve_read_path(value, cwd)
+
 
 def make_shell_tool(shell: Shell, jobs=None, *, execution=None, on_unavailable=None) -> ShellTool:
     def _cancelled_result(error: Exception) -> ToolResult:
@@ -492,7 +500,16 @@ def make_shell_tool(shell: Shell, jobs=None, *, execution=None, on_unavailable=N
     def execute(args, ctx):
         policy = None
         try:
+            if "workdir" in args:
+                try:
+                    cwd = ShellTool.working_directory(args, ctx.cwd)
+                except (ValueError, OSError, RuntimeError) as error:
+                    raise ExecutionUnavailable(str(error), reason="invalid_cwd") from error
+                ctx = replace(ctx, cwd=cwd)
             policy = execution(ctx) if execution is not None else None
+            if "workdir" in args and (policy is None or policy.provider == "host") and not ctx.cwd.is_dir():
+                raise ExecutionUnavailable(f"Working directory is unavailable: {ctx.cwd}", reason="invalid_cwd")
+
             result = execute_with_policy(args, ctx, policy)
         except ExecutionCancelled as error:
             result = _cancelled_result(error)

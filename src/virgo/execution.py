@@ -232,7 +232,7 @@ class SandboxContext(_BrokerFiles):
                 str(error), reason="invalid_cwd", dimension=error.dimension, target=error.target,
             ) from error
         if not cwd.is_dir():
-            raise ExecutionUnavailable(f"Working directory is unavailable: {cwd}")
+            raise ExecutionUnavailable(f"Working directory is unavailable: {cwd}", reason="invalid_cwd", target=cwd)
         return cwd
 
     def validate_native(self, cwd: Path):
