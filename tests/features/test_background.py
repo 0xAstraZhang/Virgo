@@ -327,6 +327,8 @@ def test_job_tools_cannot_borrow_another_conversations_resources(make_session, p
         context = ToolContext('foreign-job', project, threading.Event(), origin=session.main.origin)
         output = session.tool('job_output').execute({'id': job.id}, context)
         assert output.is_error and 'private work' not in output.as_text()
+        forwarded = session.tool('job_input').execute({'id': job.id, 'line': 'hello'}, context)
+        assert forwarded.is_error and 'another task' in forwarded.as_text()
         stopped = session.tool('job_kill').execute({'id': job.id}, context)
         assert stopped.is_error and not job.signal.is_set()
         release.set()
@@ -508,13 +510,16 @@ def test_running_shell_reports_output_since_previous_inspection(make_session, py
 
 
 def test_interactive_job_receives_two_lines_and_rejects_stale_input(make_session, python_command):
-    session = make_session()
+    session = make_session(settings={"permissions": {"confirmHighRisk": True}})
     shell = selected(session)
     command = python_command("print('Ready', flush=True); print(input(), flush=True); print(input())", shell=shell)
     run_turn(session, "start", tool_reply(shell.tool_name, {"command": command, "background": True,
                                                           "interactive": True}), "started")
     job = session.services["jobs"].get("job1")
     wait_until(lambda: "Ready" in supervision.read_output(job.log, execution_context=job.execution_context).text)
+    run_turn(session, "send", tool_reply("job_input", {"id": job.id, "line": "git reset --hard"}), "denied")
+    denied = tool_results(session)[-1]
+    assert denied.is_error and denied.details["status"] == "high_risk_denied"
     for line in ("first", "second"):
         run_turn(session, "send", tool_reply("job_input", {"id": job.id, "line": line}), "sent")
         result = tool_results(session)[-1]
