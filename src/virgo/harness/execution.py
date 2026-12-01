@@ -133,7 +133,7 @@ class ModeExecutionProvider(HostExecutionProvider):
             job = jobs.get(job_id) if jobs is not None and isinstance(job_id, str) else None
             if job is not None and event.origin is not None and job.accounting_store is event.origin.root:
                 receiving_command = job.label
-                cwd = job.cwd
+                cwd = job.cwd or event.cwd
         match = detect_high_risk_command(command, cwd, base.workspace, receiving_command=receiving_command)
         if match is None:
             return None
