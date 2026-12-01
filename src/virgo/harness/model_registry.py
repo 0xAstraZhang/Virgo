@@ -12,7 +12,6 @@ from .. import ai
 from ..ai.auth_presets import DEEPSEEK_FLASH_ALIASES
 from ..ai.model_metadata import cache_path, clean_metadata, read_catalog, write_metadata
 from ..ai.models import base_url
-from .ui import effort_levels
 
 _MODEL_FIELDS = {
     "context_window": "contextWindow",
@@ -22,18 +21,6 @@ _MODEL_FIELDS = {
     "supported_reasoning_levels": "supportedReasoningLevels",
     "default_reasoning_level": "defaultReasoningLevel",
 }
-
-
-def subagent_effort(model: ai.Model, configured: str | None, inherited: str | None) -> str | None:
-    """Choose a level the child adapter can actually send without remapping."""
-    levels = effort_levels(model) if model.reasoning else ()
-    supported = {level for level in levels if ai.resolved_effort(model, level).wire == level}
-    if configured is not None:
-        if configured not in supported:
-            raise ValueError(f"Unsupported subagents.effort {configured!r} for {model.spec}")
-        return configured
-    candidates = (inherited, model.default_reasoning_level, model.automatic_effort)
-    return next((level for level in candidates if level in supported), None)
 
 
 def small_model_effort(model: ai.Model) -> tuple[str | None, str | None]:

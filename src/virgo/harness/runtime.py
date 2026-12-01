@@ -29,7 +29,6 @@ from . import compaction as compaction_mod
 from .compaction_records import compacted_message, summary_message, summary_user_notes
 from .contracts import RuntimeHost
 from .diagnostic_view import project_tool_result
-from .model_registry import subagent_effort
 from .origin_context import ExecutionOrigin
 from .prompt import RuntimeContext, build_system
 from .recovery import RuntimeDiagnostics, message_diagnostics
@@ -37,6 +36,7 @@ from .runtime_limits import RequestBudget
 from .store import SessionSaveError, SessionStore
 from .telemetry import record_call
 from .transcript_records import transcript_record
+from .ui import effort_levels
 
 
 def _classify_tool_error(res, default_kind: str | None) -> str | None:
@@ -56,6 +56,18 @@ def _classify_tool_error(res, default_kind: str | None) -> str | None:
     if kind == "blocked" and res.as_text().strip().lower() == "sub-agent was aborted.":
         return None
     return kind
+
+
+def _subagent_effort(model: ai.Model, configured: str | None, inherited: str | None) -> str | None:
+    """Choose a level the child adapter can actually send without remapping."""
+    levels = effort_levels(model) if model.reasoning else ()
+    supported = {level for level in levels if ai.resolved_effort(model, level).wire == level}
+    if configured is not None:
+        if configured not in supported:
+            raise ValueError(f"Unsupported subagents.effort {configured!r} for {model.spec}")
+        return configured
+    candidates = (inherited, model.default_reasoning_level, model.automatic_effort)
+    return next((level for level in candidates if level in supported), None)
 
 
 class Runtime:
@@ -114,7 +126,7 @@ class Runtime:
                 self._model = replace(self._model, options={**self._model.options, "fallbacks": False})
             parent_model = self.parent.model
             inherited = ai.resolved_effort(parent_model, self.parent.effort_for(parent_model)).effective
-            self._effort = subagent_effort(self._model, effort, inherited)
+            self._effort = _subagent_effort(self._model, effort, inherited)
         self.compactor = compaction_mod.CompactionController(self)
         self.system_extra = system_extra
         self.tools = tools if tools is not None else session.tools_for(role)
