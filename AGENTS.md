@@ -1,5 +1,6 @@
 # Development
 
+- Keep runtime code, tests, and benchmarks portable across user devices. Never hard-code paths from a developer machine. Honor explicitly configured paths, otherwise discover executables and modules through the selected runtime or operating system and allocate temporary directories with platform APIs.
 - Install locked dependencies: `uv sync --locked --dev`.
 - Lint changed Python files with `uv run --no-sync ruff check <paths>`.
 - Run affected existing tests with `uv run --no-sync pytest -q <paths>`. Prefer assembled-session or real-process acceptance for execution changes.

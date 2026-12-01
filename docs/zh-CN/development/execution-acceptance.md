@@ -98,7 +98,7 @@ uv run --no-sync python ci/measure_permission_modes.py \
 
 使用同一份测量脚本和锁定依赖的解释器对比两个源码版本。脚本使用持久化的 Workspace-Edit 会话和脚本模型，每轮核对内置工具的注册情况及调用结果。本地 stdio 服务使按配置启用的 `mcp_status` 工具参与测试。JSON 同时记录从工具分派到结果写入会话并发布的耗时，以及整个提示轮次的耗时。每个进程先预热一轮，再开始采样。
 
-使用 `--bash PATH` 和 `--powershell PATH` 指定已安装的 Shell。交互客户端即时作答。网页工具默认使用固定的 HTTP 传输响应，另加 `--live-web` 可测量访问 DuckDuckGo 和 Cloudflare 的真实公网耗时。原始样本保留失败请求及其耗时，中位数由成功调用计算。
+可通过 `--bash` 和 `--powershell` 指定已安装的解释器，传入命令名或由测试设备提供的路径。例如，`--powershell pwsh` 从该设备的搜索路径中查找 PowerShell。交互客户端即时作答。网页工具默认使用固定的 HTTP 传输响应，另加 `--live-web` 可测量访问 DuckDuckGo 和 Cloudflare 的真实公网耗时。原始样本保留失败请求及其耗时，中位数由成功调用计算。
 
 ```sh
 uv run --no-sync python ci/measure_builtin_tools.py --samples 9 --output builtin-tools.json
