@@ -13,11 +13,11 @@ model-facing tools and commands; they never own the supervision itself.
 from __future__ import annotations
 
 import contextlib
-import itertools
 import os
 import subprocess
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -103,7 +103,6 @@ class JobManager:
         self._default_shell = default_shell
         self._on_background_changed = on_background_changed
         self.jobs: dict[str, Job] = {}
-        self._ids = itertools.count(1)
         self._lock = threading.Lock()
         self._completed = threading.Condition(self._lock)
         # Core supervision outlives capability extensions: it is registered first,
@@ -151,7 +150,7 @@ class JobManager:
                 store = runtime.origin.root
         with self._lock:
             job = Job(
-                f"job{next(self._ids)}",
+                f"job_{uuid.uuid4().hex}",
                 kind,
                 label,
                 accounting_store=store,

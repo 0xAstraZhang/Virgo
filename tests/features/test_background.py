@@ -33,12 +33,13 @@ def test_background_job_notifies_idle_session(make_session, python_command):
         tool_reply(shell.tool_name, {"command": command, "background": True}),
         "started",
     )
-    assert "Started background job job1" in tool_results(s)[0].text()
+    job_id = tool_results(s)[0].details["job_id"]
+    assert f"Started background job {job_id}" in tool_results(s)[0].text()
     assert ui.woken.wait(5)
     faux.push("test", faux.reply("saw the result"))
     assert s.run_pending()
     note = last_message_text(calls()[-1])
-    assert "job1" in note and "completed" in note and "built" in note
+    assert job_id in note and "completed" in note and "built" in note
 
 
 def test_wait_idle_handles_notification_arriving_during_pending_check(make_session):
@@ -74,7 +75,8 @@ def test_running_child_reports_only_this_runs_observed_tool_results(make_session
             return faux.reply("final finding")
         return faux.reply("done")
 
-    def query(job_id="job1", **kwargs):
+    def query(**kwargs):
+        job_id = next(r.details["job_id"] for r in reversed(tool_results(session)) if r.tool_name == "agent")
         run_turn(session, "inspect", tool_reply("job_output", {"id": job_id, **kwargs}))
         return last_message_text(calls()[-1])
 
@@ -84,7 +86,7 @@ def test_running_child_reports_only_this_runs_observed_tool_results(make_session
         session.prompt("delegate")
         assert before_read.wait(5)
         first = query(wait=0.01)
-        assert "job1 [running]" in first and "Tool results returned: 0" in first
+        assert f'{tool_results(session)[0].details["job_id"]} [running]' in first and "Tool results returned: 0" in first
         assert "Final answer pending" in first
         allow_read.set()
         assert after_read.wait(5)
@@ -106,7 +108,7 @@ def test_running_child_reports_only_this_runs_observed_tool_results(make_session
     try:
         session.prompt("continue the child")
         assert after_read.wait(5)
-        assert "Tool results returned: 0" in query("job2")
+        assert "Tool results returned: 0" in query()
     finally:
         allow_finish.set()
     session.wait_idle(timeout=5)
@@ -145,9 +147,10 @@ def test_long_child_notification_allows_query_and_followup(make_session):
         release.set()
     session.wait_idle(timeout=5)
     note = next(m.text() for m in session.main.messages if getattr(m, "kind", None) == "notification")
-    assert "Background job job1" in note
-    assert len(note.encode()) < 8 * 1024 and all(key in note for key in ("job1", "subagent-1", "job_output"))
-    run_turn(session, "read the job", tool_reply("job_output", {"id": "job1"}), "done")
+    job_id = tool_results(session)[0].details["job_id"]
+    assert f"Background job {job_id}" in note
+    assert len(note.encode()) < 8 * 1024 and all(key in note for key in (job_id, "subagent-1", "job_output"))
+    run_turn(session, "read the job", tool_reply("job_output", {"id": job_id}), "done")
     result = tool_results(session)[-1]
     assert "END" in result.text() and "read_output" in result.text()
     oid = result.details["output_id"]
@@ -155,7 +158,7 @@ def test_long_child_notification_allows_query_and_followup(make_session):
     path = session.store.path
     session.shutdown()
     resumed = make_session(session=path)
-    assert resumed.services["jobs"].get("job1") is None
+    assert resumed.services["jobs"].get(job_id) is None
     run_turn(resumed, "read the start", tool_reply("read_output", {"output_id": oid, "limit": 100}), "done")
     assert "FIRST" in tool_results(resumed)[-1].text()
 
@@ -488,7 +491,7 @@ def test_running_shell_reports_output_since_previous_inspection(make_session, py
     )
     run_turn(s, "start", tool_reply(shell.tool_name, {"command": command, "background": True}), "ok")
     jobs = s.services["jobs"]
-    job = jobs.get("job1")
+    job = jobs.get(tool_results(s)[-1].details["job_id"])
 
     def wait_for_line(line):
         wait_until(lambda: jobs.output(job).endswith((line + "\n", line + "\r\n")))
@@ -523,7 +526,7 @@ def test_interactive_job_receives_two_lines_and_rejects_stale_input(make_session
     command = python_command("print('Ready', flush=True); print(input(), flush=True); print(input())", shell=shell)
     run_turn(session, "start", tool_reply(shell.tool_name, {"command": command, "background": True,
                                                           "interactive": True}), "started")
-    job = session.services["jobs"].get("job1")
+    job = session.services["jobs"].get(tool_results(session)[-1].details["job_id"])
     wait_until(lambda: "Ready" in supervision.read_output(job.log, execution_context=job.execution_context).text)
     run_turn(session, "send", tool_reply("job_input", {"id": job.id, "line": "git reset --hard"}), "denied")
     denied = tool_results(session)[-1]
@@ -637,3 +640,28 @@ def test_job_wait_only_observes_user_input_for_its_origin(make_session):
         assert json.loads(response.as_text())["completed"][0]["job_id"] == job.id
     finally:
         release.set()
+
+
+def test_reopened_session_rejects_old_job_handles(make_session):
+    from tests.support.harness import run_tool
+
+    first = make_session(persist=True)
+    old = first.services["jobs"].start_callable("old", lambda _: "first result")
+    assert old.done.wait(5)
+    assert "first result" in run_tool(first, "inspect", "job_output", {"id": old.id}).text()
+    path = first.store.path
+    first.shutdown()
+
+    resumed = make_session(session=path)
+    release = threading.Event()
+    new = resumed.services["jobs"].start_callable("new", lambda _: release.wait(10) and "second result")
+    try:
+        for name, args in [("job_output", {"id": old.id}), ("job_input", {"id": old.id, "line": "hello"}),
+                           ("job_kill", {"id": old.id})]:
+            result = run_tool(resumed, "inspect the old job", name, args)
+            assert result.is_error and old.id in result.text()
+        assert not new.signal.is_set()
+        assert not run_tool(resumed, "inspect new job", "job_output", {"id": new.id}).is_error
+    finally:
+        release.set()
+        new.done.wait(5)
