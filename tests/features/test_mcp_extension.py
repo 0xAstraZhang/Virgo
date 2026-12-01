@@ -1197,3 +1197,14 @@ def test_resource_only_servers_route_overlapping_uris_and_paginate(make_session,
     assert template["uriTemplate"].replace("{version}", "v1") == uri
     for server, text in (("first", "one"), ("second", "two")):
         assert invoke("read_mcp_resource", server=server, uri=uri)["contents"][0]["text"] == text
+    run_turn(session, "large resource", tool_reply("read_mcp_resource", {"server": "first", "uri": "schema://local/large"}), "done")
+    large = tool_results(session)[-1]
+    assert not large.is_error
+    record_id = output_id(large.text())
+    store = session.main.execution_context.outputs
+    payload, _, _ = store.read(store.lookup(record_id), limit=200_000)
+    assert json.loads(payload)["contents"][0]["text"] == "one" * 40_000
+    run_turn(session, "disconnect", tool_reply("read_mcp_resource", {"server": "first", "uri": "schema://local/disconnect"}), "done")
+    failed = tool_results(session)[-1]
+    assert failed.is_error and "reconnect" in failed.text().lower()
+    assert invoke("read_mcp_resource", server="second", uri=uri)["contents"][0]["text"] == "two"

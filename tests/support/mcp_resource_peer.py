@@ -23,6 +23,9 @@ for line in sys.stdin:
         case "resources/templates/list":
             reply(rid, {"resourceTemplates": [{"name": "schema", "uriTemplate": "schema://local/{version}"}]})
         case "resources/read":
-            reply(rid, {"contents": [{"uri": params["uri"], "text": sys.argv[1]}]})
+            if params["uri"].endswith("/disconnect"):
+                sys.exit()
+            text = sys.argv[1] * (40_000 if params["uri"].endswith("/large") else 1)
+            reply(rid, {"contents": [{"uri": params["uri"], "text": text}]})
         case _:
             reply(rid, error={"code": -32601, "message": "unknown method"})
