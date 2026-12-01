@@ -153,7 +153,7 @@ PRESENT_FILE = AgentTool.builtin(
 # ---------------------------------------------------------------------------
 
 
-def _write(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
+def _write(args: dict, ctx: ToolContext, *, access=None, exclusive=False) -> ToolResult:
     access = access or HostContext(ctx.cwd)
     try:
         p = resolve_write_path(args["path"], ctx.cwd)
@@ -163,9 +163,14 @@ def _write(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
     with file_lock(p):
         try:
             with access.open_mutation(p, create=True) as (stream, existed, commit):
+                if exclusive and existed:
+                    raise FileExistsError(f"Create target already exists: {p}")
                 stream.write(data)
                 stream.truncate()
-                commit()
+                if exclusive:
+                    commit(exclusive=True)
+                else:
+                    commit()
         except IsADirectoryError:
             return ToolResult.error(english("tools.fs.is_directory", path=args["path"]))
     n = len(data)
@@ -403,11 +408,11 @@ def make_file_tool(tool: AgentTool, execution) -> AgentTool:
         except FileAccessDenied as error:
             facts = {**access.describe(), "kind": "resource_denied", "dimension": error.dimension,
                      "target": error.target, "payload_started": False,
-                     "side_effects": "unknown" if tool.name in {"write", "edit"} else "none"}
+                     "side_effects": "unknown" if not tool.read_only else "none"}
             return ToolResult.error(str(error), details={"status": "resource_denied", "boundary": facts})
         result.details = {**(result.details or {}), "boundary": {
             **access.describe(), "payload_started": True,
-            "side_effects": "possible" if tool.name in {"write", "edit"} else "none",
+            "side_effects": "possible" if not tool.read_only else "none",
         }}
         return result
 

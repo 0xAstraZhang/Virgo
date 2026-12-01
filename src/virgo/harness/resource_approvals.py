@@ -19,6 +19,7 @@ from ..execution_policy import (
 )
 from ..file_access import resolve_read_path, resolve_write_path
 from ..i18n import english
+from ..tools.file_changes import change_paths
 from .origin_context import source_for
 from .resource_rules import ResourceRules, external_tool_target
 
@@ -183,25 +184,30 @@ class ResourceApprovals:
             return self._denial(policy, "This external operation can modify host state; approve this tool.",
                                 "unmanaged_tool", event.tool_name, escalatable=True)
         if scope == "file":
-            path = event.args.get("path", ".")
-            if not isinstance(path, str):
-                return self._denial(policy, "File operations require a path", "filesystem")
             try:
-                target = (resolve_read_path(path, event.cwd) if event.tool.read_only
-                          else resolve_write_path(path, event.cwd))
-            except ValueError as error:
-                return self._denial(policy, str(error), "filesystem", path)
-            try:
-                (policy.check_read if event.tool.read_only else policy.check_write)(target)
-            except FileAccessDenied as error:
-                return self._denial(
-                    policy,
-                    error,
-                    error.dimension,
-                    error.target,
-                    escalatable=error.dimension != "protected_path",
-                    reason="protected_path" if error.dimension == "protected_path" else None,
-                )
+                if event.tool_name == "file_changes":
+                    targets = list(change_paths(event.args, event.cwd))
+                else:
+                    path = event.args.get("path", ".")
+                    if not isinstance(path, str):
+                        raise ValueError("File operations require a path")
+                    targets = ([("read", resolve_read_path(path, event.cwd))] if event.tool.read_only
+                               else [("write", resolve_write_path(path, event.cwd))])
+            except (KeyError, TypeError, ValueError) as error:
+                return self._denial(policy, str(error), "filesystem")
+            missing = []
+            for mode, target in targets:
+                try:
+                    (policy.check_read if mode == "read" else policy.check_write)(target)
+                except FileAccessDenied as error:
+                    if error.dimension == "protected_path":
+                        return self._denial(policy, error, error.dimension, error.target, reason="protected_path")
+                    missing.append((error.dimension, str(error.target), str(error)))
+            if missing:
+                dimension, target, reason = missing[0]
+                result = self._denial(policy, reason, dimension, target, escalatable=True)
+                result.details["boundary"]["missing_resources"] = list(dict.fromkeys((d, t) for d, t, _ in missing))
+                return result
         return None
 
     def _external_write(self, event) -> bool:
@@ -268,7 +274,8 @@ class ResourceApprovals:
             if missing[0] in self._effective_grants(event, base):
                 return None
         elif dimension in {"read_paths", "write_paths", "network_allowed"}:
-            missing = ((dimension, "true" if dimension == "network_allowed" else boundary["target"]),)
+            missing = tuple(boundary.get("missing_resources") or
+                            ((dimension, "true" if dimension == "network_allowed" else boundary["target"]),))
         else:
             return block
         caller = self.session.ui.confirmation_handler()
