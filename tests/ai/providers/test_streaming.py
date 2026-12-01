@@ -107,6 +107,25 @@ def test_dispatched_budget_matches_provider_request(server, api, field, expected
     assert start["output_budget"] == {"field": field, "value": expected}
 
 
+@pytest.mark.parametrize("api", ["openai", "openai-responses", "anthropic", "openai-codex"])
+def test_raw_http_error_body_is_retained_per_attempt(server, tmp_path, api):
+    from contextlib import closing
+
+    from virgo.ai.providers._http import AsyncSDKBridge
+
+    server.update(status=400, body=b'{ "error": { "message": "bad request" }, "extra": 42 }')
+    model = ai.Model(provider=api, id="fixture", api=api, base_url=server["url"],
+                     options={"apiKey": "test-key", "authMetadata": {"accountId": "fixture"}})
+    events = []
+    with closing(AsyncSDKBridge(tmp_path)) as bridge:
+        opts = StreamOptions(io_bridge=bridge, request_observer=events.append)
+        for _ in range(2):
+            assert ai.stream(model, Context("", [UserMessage("fixture")]), opts).result().stop_reason == "error"
+    paths = [tmp_path / f"{event['id']}.1.body" for event in events if event["phase"] == "start"]
+    assert len(set(paths)) == 2
+    assert all(path.read_bytes() == server["body"] for path in paths)
+
+
 def test_sdk_request_build_error_does_not_count_a_model_dispatch(server, sdk_stream, monkeypatch):
     from openai import AsyncOpenAI
 

@@ -1258,7 +1258,7 @@ class AgentSession:
             if self._io_bridge is None:
                 from ..ai.providers._http import AsyncSDKBridge
 
-                self._io_bridge = AsyncSDKBridge()
+                self._io_bridge = AsyncSDKBridge(self.paths.state / "responses" if self.retain_eval_outputs else None)
                 if self._shutdown_started:
                     self._io_bridge.close()
             return self._io_bridge

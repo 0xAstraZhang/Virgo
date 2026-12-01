@@ -253,6 +253,7 @@ class StreamOptions:
     request_observer: Callable[[dict], None] | None = field(default=None, repr=False, compare=False)
     attempt_observer: Callable[[dict], None] | None = field(default=None, repr=False, compare=False)
     on_dispatch: Callable[[], None] | None = field(default=None, repr=False, compare=False)
+    observation_id: str | None = field(default=None, repr=False, compare=False)
     # ai.stream gives each observed attempt its own options before calling the adapter.
     dispatch_budget: dict | None = field(default=None, init=False, repr=False, compare=False)
 

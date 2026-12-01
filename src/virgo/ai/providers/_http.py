@@ -4,16 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import queue
 import re
 import sys
 import threading
+import uuid
 from collections.abc import Iterator
 from concurrent.futures import Future
 from contextlib import AsyncExitStack, closing, contextmanager
 from contextvars import ContextVar
 from http.cookiejar import CookieJar
 from itertools import chain
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..stream import EventStream, StreamEvent, aborted_event
@@ -138,7 +141,8 @@ class _CodexRoute:
 class AsyncSDKBridge:
     """One lazy I/O thread and SDK client pool shared by a session's requests."""
 
-    def __init__(self):
+    def __init__(self, response_dir: Path | None = None):
+        self.response_dir = response_dir
         self._lock = threading.Lock()
         self._ready = Future()
         self._thread = None
@@ -148,13 +152,39 @@ class AsyncSDKBridge:
         self._codex_routes = {}
         self._requests = set()
 
+    def _http_hooks(self):
+        hooks = {"request": [_trace_request]}
+        if self.response_dir is not None:
+            hooks["response"] = [self._capture_response]
+        return hooks
+
+    async def _capture_response(self, response):
+        # Both SDKs expose the decoded HTTP body here, before SSE framing and model parsing.
+        request = _request.get()
+        request.response_count += 1
+        self.response_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path = self.response_dir / f"{request.observation_id}.{request.response_count}.body"
+        read_bytes = response.aiter_bytes
+
+        async def recorded_bytes(chunk_size=None):
+            # A later read of a cached response must not duplicate the received bytes.
+            response.aiter_bytes = read_bytes
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o600)
+            with os.fdopen(fd, "wb") as output:
+                async for chunk in read_bytes(chunk_size):
+                    output.write(chunk)
+                    output.flush()
+                    yield chunk
+
+        response.aiter_bytes = recorded_bytes
+
     def http_client(self):
         if self._http_client is None:
             import httpx
 
             self._http_client = httpx.AsyncClient(
                 timeout=httpx.Timeout(60.0, connect=15.0),
-                event_hooks={"request": [_trace_request]},
+                event_hooks=self._http_hooks(),
                 cookies=_NoClientCookies(),
             )
         return self._http_client
@@ -171,7 +201,7 @@ class AsyncSDKBridge:
         # Only called by request tasks on the owner loop. Use the SDK's transport
         # defaults (including proxy mounts and timeouts) with a request-local trace.
         if key not in self._clients:
-            http = sdk.DefaultAsyncHttpxClient(event_hooks={"request": [_trace_request]})
+            http = sdk.DefaultAsyncHttpxClient(event_hooks=self._http_hooks())
             self._clients[key] = factory(http_client=http, **kwargs)
         return self._clients[key]
 
@@ -267,7 +297,7 @@ class _SDKRequest:
     end = object()
     drain_timeout = 0.2
 
-    def __init__(self, bridge, signal, open_stream, on_dispatch=None):
+    def __init__(self, bridge, signal, open_stream, on_dispatch=None, observation_id=None):
         self.bridge = bridge
         self.signal = signal
         self.aborted = threading.Event()
@@ -275,6 +305,8 @@ class _SDKRequest:
         self._drain_timeout = 0.0
         self._drain_timer = None
         self.open_stream = open_stream
+        self.observation_id = observation_id or uuid.uuid4().hex
+        self.response_count = 0
         self.on_dispatch = on_dispatch
         self.items = queue.SimpleQueue()
         self.room = asyncio.Event()
@@ -386,7 +418,7 @@ def sdk_stream(out, opts, get_client, create, parse, on_error):
 
     def events():
         bridge = opts.io_bridge or AsyncSDKBridge()
-        request = _SDKRequest(bridge, opts.signal, open_stream, opts.on_dispatch)
+        request = _SDKRequest(bridge, opts.signal, open_stream, opts.on_dispatch, opts.observation_id)
         failure = terminal = None
         try:
             request.check_signal()
@@ -482,7 +514,7 @@ def _parse_events(lines) -> Iterator[dict]:
 
 @contextmanager
 def json_events(url: str, headers: dict, body: dict, signal=None, *, io_bridge=None,
-                codex_session: str | None = None, on_dispatch=None):
+                codex_session: str | None = None, on_dispatch=None, observation_id=None):
     """Yield the SSE iterator and a callback permitting a brief drain after successful completion."""
     async def open_stream(request, resources):
         request.check_signal()
@@ -503,7 +535,7 @@ def json_events(url: str, headers: dict, body: dict, signal=None, *, io_bridge=N
         return response.aiter_lines()
 
     bridge = io_bridge or AsyncSDKBridge()
-    request = _SDKRequest(bridge, signal, open_stream, on_dispatch)
+    request = _SDKRequest(bridge, signal, open_stream, on_dispatch, observation_id)
 
     def iterate() -> Iterator[dict]:
         try:

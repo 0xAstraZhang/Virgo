@@ -102,3 +102,5 @@ Codex 账号适配器的请求共享会话 HTTP 连接池。只有在账号、�
 对已派发的 HTTP 请求，`model_call_start.output_budget` 记录最终请求参数中的输出额度字段名和整数值。请求省略额度时，`field` 与 `value` 均为 null。模拟调用的预算为 null。`run_telemetry.model_calls` 保留每次派发的同一项观测。
 
 评测程序可在 JSON 打印模式下设置 `VIRGO_EVAL_ARTIFACTS`，将会话、子 Agent 状态、截断输出和诊断 SQLite 文件写入评测产物目录。用户配置和凭据仍位于 `VIRGO_HOME`。`--no-session` 模式关闭后仍保留截断输出，由评测程序管理保留期限。受限执行模式将该目录视为私有状态。收集诊断证据时，将 SQLite 的 WAL 文件与数据库主文件一并保留。
+
+此模式下，每个模型 HTTP 响应写入 `responses/<尝试 ID>.<响应序号>.body`。尝试 ID 对应 JSONL 中 `model_call_start` 的 `id`。文件保存 HTTP 内容解码后、SDK 解析前的响应正文，包含提供方独有的字段和 SSE 分隔符。每个读到的数据块在解析前刷入文件。进程中断时，文件会保留已写入的前缀，最后一个事件可能不完整。请结合对应的调用事件判断结束状态。响应正文可能含有敏感的模型输出，请按评测产物管理访问权限和保留期限。

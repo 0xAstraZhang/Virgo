@@ -113,7 +113,7 @@ def stream(model: Model, context: Context, options: StreamOptions | None = None)
             })
 
         if request_id is not None:
-            options = replace(options, on_dispatch=dispatch)
+            options = replace(options, on_dispatch=dispatch, observation_id=request_id)
         result = impl.stream(model, context, options)
     except Exception as e:  # noqa: BLE001 - e.g. optional dependency missing
         msg = AssistantMessage(api=model.api, provider=model.provider, model=model.id, stop_reason="error")

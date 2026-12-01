@@ -81,3 +81,50 @@ def test_retry_has_linked_attempts_and_diagnostics_stay_with_evaluation(project,
         payload, = db.execute("SELECT payload FROM errors").fetchone()
     assert json.loads(payload)["context"]["model_call_id"] == starts[0]["model_call_id"]
     assert not (Path(os.environ["VIRGO_HOME"]) / "logs").exists()
+
+
+@pytest.fixture
+def server(monkeypatch):
+    from tests.support.http import bypass_proxies, fake_api
+
+    bypass_proxies(monkeypatch)
+    def reply(request):
+        if request["json"] is None:
+            return {"stall": False, "body": b'{"data":[]}', "content_type": "application/json"}
+        return {}
+
+    with fake_api(replies=reply) as state:
+        yield state
+
+
+@pytest.mark.parametrize(("provider", "hard_stop"), [("openai", False), ("openai", True),
+                                                   ("responses", False), ("anthropic", False)])
+def test_raw_provider_response_is_readable_before_cli_finishes(project, tmp_path, server, provider, hard_stop):
+    from tests.support.sdk_streams import cli_args, text_reply
+
+    home = tmp_path / "home"
+    artifacts = tmp_path / "evaluation"
+    prefix, suffix = text_reply(provider, "received")
+    # SSE comments and the original finish reason disappear during SDK parsing.
+    prefix = b": provider heartbeat\r\n\r\n" + prefix
+    server.update(stall=True, stall_at="delta", stall_timeout=20, prefix=prefix, body=suffix)
+    argv = cli_args(home, provider, server["url"]) + ["-p", "--format", "json", "fixture"]
+    env = dict(os.environ, VIRGO_HOME=str(home), VIRGO_EVAL_ARTIFACTS=str(artifacts))
+    with subprocess.Popen(argv, cwd=project, env=env, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+        try:
+            assert server["started"].wait(10)
+            wait_until(lambda: any(f.read_bytes() == prefix for f in
+                                   (artifacts / "responses").glob("*.body")), timeout=2)
+            assert process.poll() is None
+            if hard_stop:
+                process.kill()
+            server["release"].set()
+            stdout, stderr = process.communicate(timeout=10)
+        finally:
+            process.kill()
+            server["release"].set()
+    if not hard_stop:
+        assert process.returncode == 0, stderr
+    start, = (event for line in stdout.splitlines() if (event := json.loads(line))["type"] == "model_call_start")
+    assert (artifacts / "responses" / f"{start['id']}.1.body").read_bytes() == (prefix if hard_stop else prefix + suffix)
