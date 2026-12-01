@@ -3,24 +3,25 @@
 import json
 
 from ..agent.types import AgentTool, ToolResult
-from .store import text_of_dict
 
 
 def install_history_tools(session):
     def messages(ctx):
-        runtime = session.runtime_for_context(ctx)
-        if runtime is None or runtime.role != "main":
-            return
         for entry in reversed(ctx.origin.root.entries()):
             if entry["type"] != "message":
                 continue
             message = entry["message"]
             if message["role"] in {"user", "assistant"}:
-                text = text_of_dict(message)
+                text = message["content"]
+                if isinstance(text, list):
+                    separator = "\n" if message["role"] == "user" else ""
+                    text = separator.join(block["text"] for block in text if block["type"] == "text")
                 if text:
                     yield entry["id"], message["role"], text
 
     def search(args, ctx):
+        if session.runtime_for_context(ctx) is None or ctx.agent != "main":
+            return ToolResult.error("History requires the originating main conversation.")
         query = args["query"]
         matches = []
         for entry_id, role, text in messages(ctx):
@@ -33,6 +34,8 @@ def install_history_tools(session):
         return ToolResult.text(json.dumps(matches, ensure_ascii=False))
 
     def read(args, ctx):
+        if session.runtime_for_context(ctx) is None or ctx.agent != "main":
+            return ToolResult.error("History requires the originating main conversation.")
         offset = args.get("offset", 0)
         for entry_id, role, text in messages(ctx):
             if entry_id == args["id"]:
