@@ -411,7 +411,11 @@ def make_file_tool(tool: AgentTool, execution) -> AgentTool:
         }}
         return result
 
-    return replace(tool, execute=execute, execution_scope="file")
+    def batch_path(args, cwd):
+        resolve = resolve_read_path if tool.read_only else resolve_write_path
+        return resolve(args.get("path") or ".", cwd)
+
+    return replace(tool, execute=execute, execution_scope="file", batch_path=batch_path)
 
 # ---------------------------------------------------------------------------
 # glob / grep
