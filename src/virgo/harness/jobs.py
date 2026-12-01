@@ -105,6 +105,7 @@ class JobManager:
         self.jobs: dict[str, Job] = {}
         self._ids = itertools.count(1)
         self._lock = threading.Lock()
+        self._completed = threading.Condition(self._lock)
         # Core supervision outlives capability extensions: it is registered first,
         # so its cleanup runs after those extensions released their own resources.
         session.register_cleanup("core.jobs", self.shutdown)
@@ -280,7 +281,7 @@ class JobManager:
         with self._lock:
             self.jobs.pop(job.id, None)
         job.reported = True
-        job.done.set()
+        self._signal_done(job)
 
     def start_command(
         self,
@@ -593,7 +594,22 @@ class JobManager:
             # Idle detection waits for this flag, not the status: the notification
             # must be queued (or its failure reported) before print mode can finish.
             job.reported = True
+            self._signal_done(job)
+
+    def _signal_done(self, job: Job) -> None:
+        with self._completed:
             job.done.set()
+            self._completed.notify_all()
+
+    def wait_any(self, jobs: list[Job], timeout: float, signal: threading.Event) -> list[Job]:
+        deadline = time.monotonic() + timeout
+        with self._completed:
+            while True:
+                completed = [job for job in jobs if job.done.is_set()]
+                remaining = deadline - time.monotonic()
+                if completed or remaining <= 0 or signal.is_set():
+                    return completed
+                self._completed.wait(min(remaining, 0.2))
 
     def shutdown(self) -> None:
         """Stop every owned job and bound the wait for its notification."""
