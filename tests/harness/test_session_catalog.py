@@ -19,7 +19,7 @@ from tests.support.harness import TORN_MESSAGE, write_legacy_session, write_sess
 def test_global_catalog_sorts_updates_and_keeps_workspace_creation_order(tmp_path):
     root = tmp_path / "sessions"
     older, newer = root / "older", root / "newer"
-    paths = [older / "first.jsonl", newer / "second.jsonl", older / "third.jsonl"]
+    paths = [older / "20250101-000000_first" / "session.jsonl", newer / "20250101-000000_second" / "session.jsonl", older / "20250101-000000_third" / "session.jsonl"]
     write_legacy_session(paths[0], tmp_path / "older", "2025-01-01T12:00:00", "first\n  task")
     write_legacy_session(paths[1], tmp_path / "newer", "2025-02-01T12:00:00", "second task")
     write_legacy_session(paths[2], tmp_path / "older", "2025-03-01T12:00:00", "third task")
@@ -70,7 +70,7 @@ def test_new_store_registers_workspace_before_first_message_and_keeps_marker(tmp
 
 def test_first_write_migrates_legacy_workspace_using_oldest_creation(tmp_path):
     directory = tmp_path / "sessions"
-    old_path = directory / "saved.jsonl"
+    old_path = directory / "20250101-000000_saved" / "session.jsonl"
     write_legacy_session(old_path, tmp_path, "2020-01-02T03:04:05")
     expected = datetime.fromisoformat("2020-01-02T03:04:05").timestamp()
     resumed = SessionStore.load(old_path)
@@ -84,11 +84,11 @@ def test_first_write_migrates_legacy_workspace_using_oldest_creation(tmp_path):
 @pytest.mark.parametrize("contents", ["{broken", "[]\n", '{}\n', '{"type":"session"}\nnull\n', '{"type":"session"}\n{"type":"message","message":null}\n'])
 def test_corrupt_session_does_not_hide_other_workspaces(tmp_path, contents):
     root = tmp_path / "sessions"
-    good_path = root / "good" / "saved.jsonl"
+    good_path = root / "good" / "20250101-000000_saved" / "session.jsonl"
     write_legacy_session(good_path, tmp_path, "2020-01-01T00:00:00")
     bad = root / "bad"
-    bad.mkdir()
-    (bad / "corrupt.jsonl").write_text(contents)
+    (bad / "20250101-000000_corrupt").mkdir(parents=True)
+    (bad / "20250101-000000_corrupt" / "session.jsonl").write_text(contents)
     assert [row["path"] for row in SessionStore.list_all(root)] == [good_path]
 
 
@@ -104,24 +104,26 @@ def test_continue_with_non_directory_sessions_path(make_session, project):
     directory.parent.mkdir(parents=True, exist_ok=True)
     directory.touch()
     store = make_session(session="continue").store
-    assert store.path.parent == directory and not store.entries
+    assert store.path.parent.parent == directory and not store.entries
 
 
 def test_continue_skips_disappearing_candidate(make_session, project, monkeypatch):
     directory = Paths(project).sessions
-    saved = directory / "saved.jsonl"
+    saved = directory / "20250101-000000_saved" / "session.jsonl"
     write_legacy_session(saved, project, "2025-01-01")
-    removed = directory / "removed.jsonl"
+    removed = directory / "20250101-000000_removed" / "session.jsonl"
+    removed.parent.mkdir()
     removed.touch()
-    iterdir = Path.iterdir
+    from virgo.harness import session as session_module
+
+    discover = session_module.session_journals
 
     def discard_after_listing(path):
-        entries = list(iterdir(path))
-        if path == directory:
-            removed.unlink(missing_ok=True)
-        return iter(entries)
+        entries = list(discover(path))
+        removed.unlink()
+        return entries
 
-    monkeypatch.setattr(Path, "iterdir", discard_after_listing)
+    monkeypatch.setattr(session_module, "session_journals", discard_after_listing)
     assert make_session(session="continue").store.path == saved
 
 
@@ -136,7 +138,7 @@ def test_registration_failure_keeps_in_memory_catalog_available(tmp_path, monkey
     monkeypatch.setattr(Path, "open", reject_marker)
     store = SessionStore.new(tmp_path / "sessions", tmp_path)
     store.append_message(UserMessage("saved without metadata"))
-    assert SessionStore.list(store.path.parent)[0]["title"] == "saved without metadata"
+    assert SessionStore.list(store.path.parent.parent)[0]["title"] == "saved without metadata"
 
 
 @pytest.mark.parametrize("kind,data", [
@@ -159,7 +161,7 @@ def test_cleanup_removes_header_only_and_model_only_records(tmp_path):
         ("model", [{"type": "model_change", "id": "change", "model": "faux/test", "parent_id": None}]),
         ("leaf", [{"type": "leaf", "id": "move", "parent_id": None, "target": None}]),
     ]:
-        path = tmp_path / f"{suffix}.jsonl"
+        path = tmp_path / f"20250101-000000_{suffix}" / "session.jsonl"
         write_session_records(path, tmp_path, *entries)
         store = SessionStore.load(path)
         assert store.discard_if_empty()
@@ -179,10 +181,10 @@ def test_cleanup_rechecks_file_for_another_instances_messages(tmp_path):
 
 def test_cleanup_preserves_legacy_workspace_creation_when_oldest_record_is_empty(tmp_path):
     directory = tmp_path / "sessions"
-    empty = directory / "empty.jsonl"
+    empty = directory / "20250101-000000_empty" / "session.jsonl"
     created = "2020-01-01T00:00:00"
     write_session_records(empty, tmp_path, timestamp=created)
-    write_legacy_session(directory / "later.jsonl", tmp_path, "2025-01-01T00:00:00")
+    write_legacy_session(directory / "20250101-000000_later" / "session.jsonl", tmp_path, "2025-01-01T00:00:00")
     expected = datetime.fromisoformat(created).timestamp()
     assert SessionStore.list(directory)[0]["workspace_created_at"] == expected
     assert not (directory / ".workspace.json").exists()
@@ -209,13 +211,13 @@ def test_describe_in_memory_session_tracks_title_and_messages(tmp_path):
     pytest.param(b'{"text":"\xe4\xb8', id="split-utf8"),
 ])
 def test_catalog_reads_torn_tail_without_mutation(tmp_path, fragment):
-    path = tmp_path / "sessions" / "workspace" / "saved.jsonl"
+    path = tmp_path / "sessions" / "workspace" / "20250101-000000_saved" / "session.jsonl"
     write_legacy_session(path, tmp_path, "2025-01-01", "earlier task")
     original = path.read_bytes() + b"\r\n" + fragment
     path.write_bytes(original)
     mtime = path.stat().st_mtime_ns
     for _ in range(2):
-        for row in (SessionStore.list(path.parent)[0], SessionStore.list_all(path.parent.parent)[0], _session_info(path)):
+        for row in (SessionStore.list(path.parent.parent)[0], SessionStore.list_all(path.parent.parent.parent)[0], _session_info(path)):
             assert (row["id"], row["title"], row["messages"]) == ("saved", "earlier task", 1)
         saved = SessionStore.load(path)
         assert saved.leaf == "user" and saved.build_context()[0][0].text() == "earlier task"
@@ -256,10 +258,11 @@ def test_catalog_reads_torn_tail_without_mutation(tmp_path, fragment):
 ])
 def test_unrecoverable_session_is_reported_on_selection(make_session, project, has_header, suffix, number, reason):
     directory = Paths(project).sessions
-    good, bad = directory / "older.jsonl", directory / "broken.jsonl"
+    good, bad = directory / "20250101-000000_older" / "session.jsonl", directory / "20250101-000000_broken" / "session.jsonl"
     write_legacy_session(good, project, "2025-01-01")
     # Equal mtimes also exercise the catalog's path tiebreaker (broken < older).
     original = (good.read_bytes() + b"\r\n" if has_header else b"") + suffix
+    bad.parent.mkdir(exist_ok=True)
     bad.write_bytes(original)
     for path in (good, bad):
         os.utime(path, (100, 100))
@@ -273,3 +276,16 @@ def test_unrecoverable_session_is_reported_on_selection(make_session, project, h
         assert str(bad) in message and f"line {number}" in message and reason.lower() in message.lower()
         assert "another saved session" in message.lower()
         assert bad.read_bytes() == original and set(directory.iterdir()) == before
+
+
+def test_flat_journal_is_ignored_and_cannot_be_recycled(make_session, project):
+    directory = Paths(project).sessions
+    old = directory / "history.jsonl"
+    write_legacy_session(old, project, "2020-01-01")
+    original = old.read_bytes()
+    session = make_session(session="continue")
+    assert session.store.path != old and not session.list_sessions()
+    for operation in (session.open_session, session.trash_session):
+        with pytest.raises(ValueError, match="session directory"):
+            operation(old)
+    assert old.read_bytes() == original

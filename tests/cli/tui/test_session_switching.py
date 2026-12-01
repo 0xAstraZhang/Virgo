@@ -39,7 +39,7 @@ def test_switch_workspace_reloads_configuration_tools_and_services(ui, make_sess
     (target / ".virgo" / "settings.json").write_text(json.dumps({"effort": "high"}))
     previous = make_session("continued", ui=ui, persist=True, extensions=False)
     # The picker has validated this journal. Another writer may append after selection.
-    assert SessionStore.list(path.parent)[0]["path"] == path
+    assert SessionStore.list(path.parent.parent)[0]["path"] == path
     writer = SessionStore.load(path)
     clone_options = previous.clone_options
 
@@ -124,7 +124,7 @@ def test_invalid_target_retains_previous_session_and_does_not_send_initial(start
         path.unlink()
     elif failure == "corrupt-history":
         # A valid picker row cannot vouch for different bytes at selection time.
-        assert SessionStore.list(path.parent)[0]["path"] == path
+        assert SessionStore.list(path.parent.parent)[0]["path"] == path
         writer = SessionStore.load(path)
         writer.append("compaction", mode="summary", summary={})
     else:

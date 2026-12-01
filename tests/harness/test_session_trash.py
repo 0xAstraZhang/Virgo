@@ -20,19 +20,19 @@ def test_trash_preserves_complete_file_and_stops_later_writes(tmp_path, trash):
     store.append("custom", kind="extension", data={"saved": True})
     path = store.path
     original = path.read_bytes()
-    marker = (path.parent / ".workspace.json").read_bytes()
+    marker = (path.parent.parent / ".workspace.json").read_bytes()
 
     store.trash()
 
     assert not path.exists()
     assert store.path is None
-    assert len(trash) == 1 and trash[0][0] == path
-    assert trash[0][1].read_bytes() == original
-    assert (path.parent / ".workspace.json").read_bytes() == marker
-    assert SessionStore.list(path.parent) == []
+    assert len(trash) == 1 and trash[0][0] == path.parent
+    assert (trash[0][1] / path.name).read_bytes() == original
+    assert (path.parent.parent / ".workspace.json").read_bytes() == marker
+    assert SessionStore.list(path.parent.parent) == []
     store.append_message(UserMessage("late extension write"))
     assert not path.exists()
-    assert trash[0][1].read_bytes() == original
+    assert (trash[0][1] / path.name).read_bytes() == original
     store.trash()
     assert len(trash) == 1
 
@@ -103,7 +103,7 @@ def test_absolute_delete_matches_session_reopened_with_relative_path(make_sessio
 
     session.trash_session(path)
 
-    assert len(trash) == 1 and trash[0][0] == path
+    assert len(trash) == 1 and trash[0][0] == path.parent
     assert session.store is not second and session.main is not runtime
     assert not session.main.messages
     assert_late_writes_stay_detached(session, path, (first, second))
@@ -120,7 +120,7 @@ def test_trashing_reopened_session_detaches_all_visited_stores(make_session, tra
 
     session.trash_session(path)
 
-    assert len(trash) == 1 and trash[0][0] == path
+    assert len(trash) == 1 and trash[0][0] == path.parent
     assert session.cwd == first.cwd
     if current:
         assert session.store is not previous and session.main is not runtime
@@ -150,8 +150,8 @@ def test_trashing_unsaved_current_session_keeps_new_session_persistent(make_sess
 
 def test_trashing_oldest_legacy_session_preserves_workspace_order(tmp_path, trash):
     directory = tmp_path / "sessions"
-    oldest = directory / "oldest.jsonl"
-    latest = directory / "latest.jsonl"
+    oldest = directory / "20250101-000000_oldest" / "session.jsonl"
+    latest = directory / "20250101-000000_latest" / "session.jsonl"
     write_legacy_session(oldest, tmp_path, "2020-01-02T03:04:05")
     write_legacy_session(latest, tmp_path, "2025-01-02T03:04:05")
     expected = datetime.fromisoformat("2020-01-02T03:04:05").timestamp()
@@ -159,7 +159,7 @@ def test_trashing_oldest_legacy_session_preserves_workspace_order(tmp_path, tras
 
     SessionStore.load(oldest).trash()
 
-    assert len(trash) == 1 and trash[0][0] == oldest
+    assert len(trash) == 1 and trash[0][0] == oldest.parent
     assert json.loads((directory / ".workspace.json").read_text())["created_at"] == expected
     remaining = SessionStore.list(directory)
     assert [item["path"] for item in remaining] == [latest]
@@ -178,8 +178,27 @@ def test_trashing_other_workspace_does_not_switch_current_session(make_session, 
 
     session.trash_session(path)
 
-    assert len(trash) == 1 and trash[0][0] == path
-    assert trash[0][1].read_bytes() == original
+    assert len(trash) == 1 and trash[0][0] == path.parent
+    assert (trash[0][1] / path.name).read_bytes() == original
     assert not path.exists()
     assert session.store is current and session.main is runtime
     assert session.cwd == current.cwd
+
+
+def test_session_directory_recycles_all_artifacts(make_session, trash):
+    session, store, path = saved_conversation(make_session, "first conversation")
+    assert path.name == "session.jsonl"
+    outputs = session.output_store_for(store)
+    record, pipe = outputs.create()
+    pipe.close()
+    agents = session.subagent_store_for(store)
+    child, _ = agents.acquire(None, description="inspect", cwd=store.cwd)
+    child.store.append_message(UserMessage("child history"))
+    session.new_session()
+    session.store.append_message(UserMessage("other conversation"))
+    session.trash_session(path)
+    source, destination = trash[0]
+    assert source == path.parent and not source.exists()
+    assert (destination / "outputs" / (record.id + ".log")).exists()
+    assert (destination / "subagents" / (child.id + ".jsonl")).exists()
+    assert session.store.path.exists()

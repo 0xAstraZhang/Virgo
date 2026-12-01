@@ -64,7 +64,7 @@ def test_restored_session_rebinds_same_id_to_new_runtime(make_session, trash):
 
     # Simulate an explicit restore from the user's trash, preserving the session
     # header identity. Opening it must not revive the deleted in-process Runtime.
-    trash[-1][1].rename(path)
+    trash[-1][1].rename(path.parent)
     session.open_session(path)
     restored = session.main
     assert restored is not original and restored.store.id == owner.id

@@ -167,7 +167,7 @@ def install_responses(monkeypatch, *messages) -> list[tuple]:
 def write_session_records(path, cwd, *entries, **header_fields):
     """Write literal v1 records without passing through the current store's encoder."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    header = {"type": "session", "version": 1, "id": path.stem, "cwd": str(cwd), **header_fields}
+    header = {"type": "session", "version": 1, "id": path.parent.name.split("_")[-1] if path.name == "session.jsonl" else path.stem, "cwd": str(cwd), **header_fields}
     body = "\n".join(json.dumps(row) for row in [header, *entries]) + "\n"
     path.write_text(body)
     return body

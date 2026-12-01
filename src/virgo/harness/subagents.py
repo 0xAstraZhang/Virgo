@@ -1,7 +1,7 @@
 """Per-session sub-agent trace storage and reuse registry.
 
 Each sub-agent gets its own ``SessionStore`` under
-``<user_dir>/subagents/session-<session_id>/<agent_id>.jsonl`` (or in memory for
+``<session_dir>/subagents/<agent_id>.jsonl`` (or in memory for
 ephemeral sessions). Storing sub-agent transcripts separately keeps the main
 session JSONL small and failure-isolated while allowing:
 
@@ -109,14 +109,17 @@ class SubagentStore(SessionArtifacts):
         self._deleted = False
         self._handles: dict[str, SubagentHandle] = {}
 
-    def delete_all(self) -> None:
+    def detach(self) -> None:
         with self._lock:
             self._deleted = True
             handles = list(self._handles.values())
             self._handles.clear()
             for handle in handles:
                 handle.store.detach()
-            shutil.rmtree(self.directory, ignore_errors=True)
+
+    def delete_all(self) -> None:
+        self.detach()
+        shutil.rmtree(self.directory, ignore_errors=True)
 
     @staticmethod
     def is_valid_id(agent_id: str) -> bool:

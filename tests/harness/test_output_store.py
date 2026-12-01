@@ -1,9 +1,7 @@
 """Tests for session-persisted Broker OutputStore, piped shell capture, and read_output."""
 from __future__ import annotations
 
-import os
 import re
-import time
 from contextlib import contextmanager
 from io import BytesIO
 
@@ -253,7 +251,7 @@ def test_utf8_pagination_on_a_seekable_snapshot(tmp_path):
     assert store.read(record, offset=2, limit=3, align_utf8=True) == (b"BC", 6, 4)
 
 
-def test_utf8_pagination_and_ttl_and_cross_session_isolation(tmp_path):
+def test_utf8_pagination_and_cross_session_isolation(tmp_path):
     """UTF-8 boundary alignment, TTL pruning, and cross-session output isolation."""
     outputs_root = tmp_path / "outputs"
     store_a = OutputStore(outputs_root / "session-a")
@@ -280,18 +278,6 @@ def test_utf8_pagination_and_ttl_and_cross_session_isolation(tmp_path):
     # Cross-session isolation.
     with pytest.raises(FileAccessDenied):
         store_b.lookup(rec.id)
-
-    # TTL pruning removes old session dirs while preserving recent ones.
-    old_dir = outputs_root / "session-expired"
-    old_dir.mkdir(parents=True)
-    (old_dir / "old.log").write_text("stale")
-    old_time = time.time() - 3600 * 48
-    os.utime(old_dir, (old_time, old_time))
-    removed = OutputStore.prune_expired(outputs_root, max_age_seconds=3600)
-    assert removed == 1
-    assert not old_dir.exists()
-    assert (outputs_root / "session-a").exists()
-
 
 def test_read_output_search_tail_and_line_paging(saved_queries):
     lines = [f"line-{i:03d} payload" for i in range(1, 26)]

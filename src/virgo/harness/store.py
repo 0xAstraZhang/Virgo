@@ -16,6 +16,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import secrets
 import threading
 import time
@@ -247,6 +248,24 @@ def _session_info(path: Path) -> dict | None:
         return None
 
 
+def session_journals(directory: Path):
+    return (path for path in directory.glob("*/session.jsonl") if _journal_layout(path))
+
+
+def _journal_layout(path: Path) -> bool:
+    return (path.name == "session.jsonl" and not path.is_symlink() and not path.parent.is_symlink()
+            and re.fullmatch(r"\d{8}-\d{6}_[a-zA-Z0-9-]+", path.parent.name) is not None)
+
+
+def session_journal(path: Path) -> Path:
+    path = path.absolute()
+    if path.is_dir():
+        path = path / "session.jsonl"
+    if not _journal_layout(path):
+        raise ValueError(f"Expected a session directory or its session.jsonl: {path}")
+    return path
+
+
 def _workspace_created_at(directory: Path, items: list[dict] | None = None) -> float:
     try:
         metadata = json.loads((directory / ".workspace.json").read_text(encoding="utf-8"))
@@ -256,7 +275,7 @@ def _workspace_created_at(directory: Path, items: list[dict] | None = None) -> f
     except (OSError, UnicodeError, ValueError, TypeError, KeyError):
         pass
     if items is None:
-        items = [item for path in directory.glob("*.jsonl") if (item := _session_info(path)) is not None]
+        items = [item for path in session_journals(directory) if (item := _session_info(path)) is not None]
     if items:
         return min(item["created_at"] for item in items)
     try:
@@ -298,6 +317,7 @@ class SessionStore:
         self, path: Path | None, cwd: Path, session_id: str | None = None, entries: list | None = None
     ):
         self.path = Path(path).absolute() if path is not None else None  # None -> in memory only
+        self.artifact_root = self.path.parent if self.path is not None else None
         self.cwd = Path(cwd)
         self.id = session_id or uuid.uuid4().hex[:12]
         self.entries: list[dict] = entries or []
@@ -305,6 +325,7 @@ class SessionStore:
         self.leaf: str | None = self.entries[-1]["id"] if self.entries else None
         self.created_at = time.time()
         self.updated_at = self.created_at
+        self._create_directory = entries is None
         self._tail: _IncompleteTail | None = None
         self._lock = threading.RLock()
         self.save_error: SessionSaveError | None = None
@@ -320,7 +341,7 @@ class SessionStore:
         path = None
         if sessions_dir is not None:
             _register_workspace(Path(sessions_dir), Path(cwd))
-            path = Path(sessions_dir) / f"{time.strftime('%Y%m%d-%H%M%S')}_{sid}.jsonl"
+            path = Path(sessions_dir) / f"{time.strftime('%Y%m%d-%H%M%S')}_{sid}" / "session.jsonl"
         return cls(path, cwd, sid)
 
     @classmethod
@@ -387,7 +408,7 @@ class SessionStore:
     def list(sessions_dir: Path) -> list[dict]:
         """List one workspace's saved sessions, newest update first."""
         directory = Path(sessions_dir)
-        items = [item for path in directory.glob("*.jsonl") if (item := _session_info(path)) is not None]
+        items = [item for path in session_journals(directory) if (item := _session_info(path)) is not None]
         created = _workspace_created_at(directory, items)
         for item in items:
             item["workspace_created_at"] = created
@@ -412,7 +433,7 @@ class SessionStore:
         if item is None:
             item = self._catalog_item()
         item["workspace_created_at"] = (
-            _workspace_created_at(self.path.parent) if self.path is not None else self.created_at
+            _workspace_created_at(self.path.parent.parent) if self.path is not None else self.created_at
         )
         return item
 
@@ -430,8 +451,11 @@ class SessionStore:
                 saved = self.load(self.path)
                 if saved._tail is not None or saved.id != self.id or any(entry.get("type") not in {"model_change", "leaf"} for entry in saved.entries):
                     return False
-                _register_workspace(self.path.parent, self.cwd)
+                _register_workspace(self.path.parent.parent, self.cwd)
+                if any(item != self.path for item in self.path.parent.iterdir()):
+                    return False
                 self.path.unlink()
+                self.path.parent.rmdir()
                 return True
             except (OSError, UnicodeError, ValueError, TypeError, KeyError, AttributeError):
                 return False
@@ -462,6 +486,7 @@ class SessionStore:
         """Stop persisting further entries to disk without touching any existing file."""
         with self._lock:
             self.path = None
+            self.artifact_root = None
 
     def branch_snapshot(self) -> list[dict]:
         """Return a thread-safe deep copy of the active branch."""
@@ -500,15 +525,16 @@ class SessionStore:
             if self.path is None:
                 return
             try:
-                self.path.stat()
+                session_journal(self.path).parent.stat()
             except FileNotFoundError:
                 pass  # A new, empty session may not have been written yet.
             else:
                 from send2trash import send2trash
 
-                _register_workspace(self.path.parent, self.cwd)
-                send2trash(str(self.path))
+                _register_workspace(self.path.parent.parent, self.cwd)
+                send2trash(str(self.path.parent))
             self.path = None
+            self.artifact_root = None
 
     @classmethod
     def trash_all(cls, stores: Sequence[SessionStore]) -> None:
@@ -520,7 +546,7 @@ class SessionStore:
                 locks.enter_context(store._lock)
             stores[0].trash()
             for store in stores[1:]:
-                store.path = None
+                store.detach()
 
     # -- writing --------------------------------------------------------------
     def _write(self, obj: dict) -> None:
@@ -529,7 +555,11 @@ class SessionStore:
         if self._tail is not None:
             raise ValueError(f"Resume {self.path} before appending to its incomplete trailing record")
         line = json.dumps(_entry_for_disk(obj), ensure_ascii=False, default=str).encode("utf-8") + b"\n"
-        _register_workspace(self.path.parent, self.cwd)
+        if self.path.name == "session.jsonl":
+            _register_workspace(self.path.parent.parent, self.cwd)
+        if self._create_directory:
+            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            self._create_directory = False
         with _locked_file(self.path, "a+b") as handle:
             if handle.seek(0, os.SEEK_END):
                 handle.seek(-1, os.SEEK_END)

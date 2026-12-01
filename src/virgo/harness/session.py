@@ -55,7 +55,7 @@ from .runtime import Runtime
 from .runtime_limits import ChildCancellation
 from .settings import Paths, Settings
 from .shell_commands import ShellSelection
-from .store import SessionSaveError, SessionStore
+from .store import SessionSaveError, SessionStore, session_journal, session_journals
 from .subagents import SubagentStore
 from .telemetry import record_call
 from .tool_registry import ToolRegistry
@@ -93,6 +93,7 @@ class AgentSession:
             "trust_project_extensions": trust_project_extensions,
             "home": home,
             "refresh_models": False,
+            "eval_artifacts": eval_artifacts,
         }
         self.paths = Paths(Path(cwd), Path(home) if home else None, eval_artifacts)
         self.retain_eval_outputs = eval_artifacts is not None
@@ -103,7 +104,7 @@ class AgentSession:
         self.cwd = self.paths.cwd
         self.ui = ui or UI()
         self.run_telemetry = run_telemetry
-        self.diagnostics = DiagnosticLog(self.paths.state / "logs")
+        self.diagnostics = DiagnosticLog(self.paths.user / "logs")
         self._diagnostic_lock = threading.RLock()
         self._notified_errors: set[str] = set()
         self.settings = Settings.load(
@@ -201,8 +202,6 @@ class AgentSession:
             if context.get("session_id") == self.store.id and context.get("agent") in (None, "main"):
                 self.main.recovery.safely("queue", record)
         self.bus.emit("session_start", self)
-        if not self.retain_eval_outputs:
-            OutputStore.prune_expired(self.paths.state / "outputs")
         if ResourceRules.purge_legacy(self.paths.user):
             self.ui.print(
                 "Removed legacy saved resource grants (resource-grants.sqlite3); "
@@ -493,11 +492,11 @@ class AgentSession:
         return message
 
     def _artifact_store(self, cache, kind, store, *, retain_ephemeral=False):
-        session_id = store.id if store is not None else "ephemeral"
-        if session_id not in cache:
-            persist = retain_ephemeral or (store is not None and store.path is not None)
-            cache[session_id] = kind.for_session(self.paths.state, session_id, persist=persist)
-        return cache[session_id]
+        if store.id not in cache:
+            root = store.artifact_root
+            directory = (root or (self.paths.state / "temporary" / store.id)) / kind.category
+            cache[store.id] = kind(directory, persist=store.path is not None or retain_ephemeral)
+        return cache[store.id]
 
     def output_store_for(self, store) -> OutputStore:
         """Return the per-session OutputStore for ``store``."""
@@ -511,30 +510,29 @@ class AgentSession:
             target = store if store is not None else self.store
             return self._artifact_store(self._subagent_stores, SubagentStore, target)
 
-    def _discard_artifacts(self, session_id, *, include_unopened=False, keep_outputs=False):
-        for cache, kind, keep in (
-            (self._output_stores, OutputStore, keep_outputs),
-            (self._subagent_stores, SubagentStore, False),
-        ):
+    def _discard_artifacts(self, session_id, *, recycled=False, keep_outputs=False):
+        for cache, keep in ((self._output_stores, keep_outputs), (self._subagent_stores, False)):
             handle = cache.pop(session_id, None)
-            if handle is not None:
-                if not keep:
+            if handle is not None and not keep:
+                if recycled:
+                    handle.detach()
+                else:
                     handle.delete_all()
-            elif include_unopened:
-                kind.delete_session(self.paths.state, session_id)
+
+    def _memory_store(self):
+        store = SessionStore(None, self.cwd)
+        if self.retain_eval_outputs:
+            store.artifact_root = self.paths.state / "runs" / store.id
+            store.artifact_root.mkdir(mode=0o700, parents=True)
+        return store
 
     def _open_store(self, session) -> SessionStore:
         if session is None:
-            return SessionStore(None, self.cwd)
+            return self._memory_store()
         if session == "continue":
-            try:
-                paths = list(self.paths.sessions.iterdir())
-            except (FileNotFoundError, NotADirectoryError):
-                paths = []
+            paths = session_journals(self.paths.sessions)
             candidates = {}
             for path in paths:
-                if not path.match("*.jsonl"):
-                    continue
                 try:
                     stat = path.stat()
                 except FileNotFoundError:
@@ -544,7 +542,7 @@ class AgentSession:
             session = min(candidates, key=lambda path: (-candidates[path], str(path)), default="new")
         if session == "new":
             return SessionStore.new(self.paths.sessions, self.cwd)
-        store, tail = SessionStore.resume(Path(session))
+        store, tail = SessionStore.resume(session_journal(Path(session)))
         if tail is not None:
             self.ui.warn(self.t(
                 "harness.session.repaired_tail", path=store.path, line=tail.line, size=tail.size,
@@ -615,7 +613,7 @@ class AgentSession:
 
     def live_store(self, path: str | Path) -> SessionStore | None:
         """Resolve an owned conversation before consulting its possibly damaged file."""
-        path = Path(path).absolute()
+        path = session_journal(Path(path))
         with self._lock:
             if self.store.path == path:
                 return self.store
@@ -639,7 +637,7 @@ class AgentSession:
         return sorted(items.values(), key=lambda item: (-item["mtime"], str(item["path"])))
 
     def open_session(self, path: str | Path) -> None:
-        path = Path(path).absolute()
+        path = session_journal(Path(path))
         with self._lock:
             self.assert_state_change_allowed()
             if self.store.path == path:
@@ -653,11 +651,11 @@ class AgentSession:
 
     def new_session(self) -> None:
         self.assert_state_change_allowed()
-        self._activate_store(SessionStore.new(self.paths.sessions if self.store.path else None, self.cwd))
+        self._activate_store(SessionStore.new(self.paths.sessions, self.cwd) if self.store.path else self._memory_store())
 
     def trash_session(self, path: str | Path) -> None:
         """Trash a conversation, replacing the active one with a new saved session."""
-        path = Path(path).absolute()
+        path = session_journal(Path(path))
         with self._lock:
             self.assert_state_change_allowed()
             if self._shutdown_started:
@@ -665,6 +663,12 @@ class AgentSession:
             stores = [store for store in self._visited_stores if store.path == path]
             if not stores:
                 stores = [SessionStore.load(path)]
+            owner = stores[0].id
+            runtime = self._main_runtimes.get(owner)
+            jobs = [job.id for job in self.services["jobs"].active()
+                    if job.accounting_store is not None and job.accounting_store.id == owner]
+            if jobs or (runtime is not None and self.runtime_is_busy(runtime)):
+                raise ValueError(f"Session {owner} has active work: {', '.join(jobs) or 'agent request'}")
             current = self.store in stores
             if current:
                 replacement = SessionStore.new(self.paths.sessions, self.cwd)
@@ -682,7 +686,7 @@ class AgentSession:
             self._retained_sessions.pop(path, None)
             for store in stores:
                 self._main_runtimes.pop(store.id, None)
-                self._discard_artifacts(store.id, include_unopened=True)
+                self._discard_artifacts(store.id, recycled=True)
             if current:
                 self._activate_store(replacement, runtime=runtime)
 

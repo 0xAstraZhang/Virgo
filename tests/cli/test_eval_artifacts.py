@@ -58,12 +58,12 @@ def test_no_session_retains_spilled_output_and_request_events(project, tmp_path,
     ends = {event["id"] for event in events if event["type"] == "model_call_end"}
     assert (starts[-1]["id"] in ends) is not hard_stop
     assert (events[-1]["type"] == "run_telemetry") is not hard_stop
-    [output] = (artifacts / "outputs").glob("session-*/*.log")
+    [output] = artifacts.glob("runs/*/outputs/*.log")
     assert output.stat().st_size == 70_000
     assert not (Path(os.environ["VIRGO_HOME"]) / "outputs").exists()
 
 
-def test_retry_has_linked_attempts_and_diagnostics_stay_with_evaluation(project, tmp_path, monkeypatch, capsys):
+def test_retry_has_linked_attempts_and_diagnostics_stay_global(project, tmp_path, monkeypatch, capsys):
     artifacts = tmp_path / "evaluation"
     monkeypatch.setenv("VIRGO_EVAL_ARTIFACTS", str(artifacts))
     monkeypatch.setattr(sys, "stdin", io.StringIO())
@@ -77,10 +77,10 @@ def test_retry_has_linked_attempts_and_diagnostics_stay_with_evaluation(project,
     assert starts[0]["id"] != starts[1]["id"]
     first_end = next(event for event in events if event["type"] == "model_call_end" and event["id"] == starts[0]["id"])
     assert first_end["error_kind"] == "retryable"
-    with sqlite3.connect(artifacts / "logs" / "diagnostics.sqlite3") as db:
+    with sqlite3.connect(Path(os.environ["VIRGO_HOME"]) / "logs" / "diagnostics.sqlite3") as db:
         payload, = db.execute("SELECT payload FROM errors").fetchone()
     assert json.loads(payload)["context"]["model_call_id"] == starts[0]["model_call_id"]
-    assert not (Path(os.environ["VIRGO_HOME"]) / "logs").exists()
+    assert not (artifacts / "logs").exists()
 
 
 @pytest.fixture

@@ -132,7 +132,7 @@ def _fullscreen_available() -> bool:
     )
 
 
-def _startup_error(error: Exception, cwd: str, *, t: Translator | None = None, eval_artifacts=None) -> None:
+def _startup_error(error: Exception, cwd: str, *, t: Translator | None = None) -> None:
     """Initialization can fail before an AgentSession owns a diagnostic sink."""
     from ..diagnostics import capture_error, emergency_write, error_summary
     from ..harness.diagnostics import DiagnosticLog
@@ -142,7 +142,7 @@ def _startup_error(error: Exception, cwd: str, *, t: Translator | None = None, e
         details = capture_error(error, phase="cli.startup", context={"cwd": cwd})
     try:
         if not details.get("log_path") and not details.get("logging_error"):
-            with DiagnosticLog(Paths(Path(cwd), state=eval_artifacts).state / "logs") as log:
+            with DiagnosticLog(Paths(Path(cwd)).user / "logs") as log:
                 details = log.record(details)
         print(f"virgo: {error_summary(details, t=t)}", file=sys.stderr)
     except Exception as reporting_error:
@@ -163,11 +163,9 @@ def main(argv: list[str] | None = None) -> int:
     bootstrap = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     bootstrap.add_argument("--language")
     bootstrap.add_argument("-C", "--cwd")
-    bootstrap.add_argument("-p", "--print", action="store_true")
-    bootstrap.add_argument("--format")
     early, _ = bootstrap.parse_known_args(argv)
     cwd = early.cwd if early.cwd is not None else "."
-    artifact_env = os.environ.get("VIRGO_EVAL_ARTIFACTS") if early.print and early.format == "json" else None
+    artifact_env = os.environ.get("VIRGO_EVAL_ARTIFACTS")
     eval_artifacts = Path(artifact_env) if artifact_env else None
     use_home_workspace = False
     try:
@@ -182,7 +180,7 @@ def main(argv: list[str] | None = None) -> int:
         language = early.language or startup_language(Paths(Path(cwd)))
         t = Translator(language)
     except (OSError, ValueError) as error:
-        _startup_error(error, cwd, eval_artifacts=eval_artifacts)
+        _startup_error(error, cwd)
         return 2
     parser = build_parser(t.language)
     parser.set_defaults(cwd=cwd)
@@ -210,7 +208,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             Path(cwd).mkdir(exist_ok=True)
         except OSError as error:
-            _startup_error(error, cwd, t=t, eval_artifacts=eval_artifacts)
+            _startup_error(error, cwd, t=t)
             return 2
     pick_session = False
     if args.no_session:
@@ -269,7 +267,7 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         return 130
     except Exception as error:
-        _startup_error(error, args.cwd, t=t, eval_artifacts=eval_artifacts)
+        _startup_error(error, args.cwd, t=t)
         return 2 if isinstance(error, (ValueError, OSError)) else 1
 
     if not args.print:
