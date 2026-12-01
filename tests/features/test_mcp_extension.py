@@ -1176,3 +1176,24 @@ def test_mcp_delivers_structured_fields_alongside_summary_once(report_session):
     assert json.loads(result.content[1].text) == fields
     duplicate = query("Five matches", json.dumps(fields, indent=2, sort_keys=True))
     assert len(duplicate.content) == 2
+
+
+def test_resource_only_servers_route_overlapping_uris_and_paginate(make_session, project):
+    peer = str(SUPPORT / "mcp_resource_peer.py")
+    write_servers(project / ".virgo" / "mcp.json", first=stdio(peer, "one"), second=stdio(peer, "two"))
+    session = make_session()
+    def invoke(name, **args):
+        run_turn(session, "inspect schema", tool_reply(name, args), "done")
+        result = tool_results(session)[-1]
+        assert not result.is_error, result.text()
+        return json.loads(result.text())
+
+    wait_until(lambda: session.tool("read_mcp_resource") and
+               len(session.tool("read_mcp_resource").parameters["properties"]["server"]["enum"]) == 2)
+    page = invoke("list_mcp_resources", server="first")
+    uri = page["resources"][0]["uri"]
+    assert invoke("list_mcp_resources", server="first", cursor=page["nextCursor"])["resources"] == []
+    template, = invoke("list_mcp_resource_templates", server="second")["resourceTemplates"]
+    assert template["uriTemplate"].replace("{version}", "v1") == uri
+    for server, text in (("first", "one"), ("second", "two")):
+        assert invoke("read_mcp_resource", server=server, uri=uri)["contents"][0]["text"] == text
