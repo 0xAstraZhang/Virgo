@@ -146,4 +146,4 @@ JSON 也按块计量。超过任一上限时，该块会显示预览和一个 `o
 
 声明 MCP resources 能力的服务器提供 `list_mcp_resources`、`list_mcp_resource_templates` 和 `read_mcp_resource`。每次调用都指定服务器，将返回的 nextCursor 作为 cursor 获取下一页，并在同一服务器读取 URI。支持仅提供资源的服务器。大响应沿用普通输出预算，可用 `read_output` 分页读取。
 
-设置 `extensions.mcp.deferTools` 为 `true` 可在有 MCP 工具时启用 `tool_search`。按服务器、名称或描述搜索后，同一运行时的后续请求会带上最多五个匹配的工具定义，再次搜索会替换选择。默认直接提供所有已配置工具。
+设置 `extensions.mcp.deferTools` 为 `true` 可在有 MCP 工具时启用 `tool_search`。每次按服务器、名称或描述搜索，最多可将五个匹配的工具加入后续模型请求。没有匹配项时保留先前的选择。服务器重连或完成启动后，目录中仍存在的已选工具使用最新定义，已下线工具从选择中移除。主 Agent 和每个子 Agent 各自在其运行时存续期间维护选择。工具发现控制模型可见的定义，调用仍遵循现有权限和配置指纹审批规则。默认直接提供所有已配置工具。

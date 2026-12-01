@@ -20,8 +20,8 @@ class ToolDiscovery:
         self.selected = weakref.WeakKeyDictionary()
         self.lock = threading.Lock()
         self.tool = AgentTool(
-            "tool_search", "Find MCP tools by server, tool name or description. Matching definitions become "
-            "available on your next request. Search again to change the selection.",
+            "tool_search", "Find MCP tools by server, tool name or description. Each search adds up to five "
+            "matching definitions to future requests from this agent while the tools remain available.",
             {"type": "object", "properties": {"query": {"type": "string", "minLength": 1}},
              "required": ["query"], "additionalProperties": False},
             self.search, side_effect="read", execution_scope="broker",
@@ -32,7 +32,8 @@ class ToolDiscovery:
         catalog = {tool.name: (tool, _terms(tool.name), _terms(tool.description)) for tool, _ in entries}
         with self.lock:
             self.catalog = catalog
-            self.selected.clear()
+            for selected in self.selected.values():
+                selected.intersection_update(catalog)
         if catalog:
             entries.append((self.tool, ("main", "subagent")))
 
@@ -53,7 +54,8 @@ class ToolDiscovery:
                 if score:
                     ranked.append((tool.name != query, -score, tool.name))
             names = [name for _, _, name in sorted(ranked)[:5]]
-            self.selected[runtime] = frozenset(names)
+            if names:
+                self.selected.setdefault(runtime, set()).update(names)
         return ToolResult.text("\n".join(names) or "No matching MCP tools.")
 
     def prepare(self, runtime, context, _model):
