@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
 from threading import Event
 
+import pytest
 from textual.widgets import OptionList
 
 from virgo.cli.tui.path_completion import (
@@ -177,3 +179,126 @@ async def test_reopening_picker_refreshes_files(run_app, project):
         await pilot.press("@")
         await wait_for(pilot, lambda: "new.txt" in app.completion_names)
         assert "old.txt" not in app.completion_names
+
+
+async def test_recursive_search_reuses_unchanged_tree_and_refreshes_nested_changes(run_app, project, monkeypatch):
+    folder = project / "src"
+    folder.mkdir()
+    old = folder / "target_old.py"
+    old.touch()
+    ignored = folder / ".gitignore"
+    ignored.write_text("target_hidden.py\n", encoding="utf-8")
+    (folder / "target_hidden.py").touch()
+
+    async with run_app() as (app, pilot):
+        async def search(query, expected):
+            app.editor.load_text("@" + query)
+            app.editor.move_cursor(app.editor.document.end)
+            await wait_for(pilot, lambda: app.completion_names == expected)
+            await pilot.press("escape")
+
+        await search("old", ["src/target_old.py"])
+        scanned = []
+        scandir = os.scandir
+
+        def count_scan(directory):
+            scanned.append(directory)
+            return scandir(directory)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "scandir", count_scan)
+            await search("target", ["src/target_old.py"])
+        assert folder not in scanned
+
+        old.rename(folder / "target_new.py")
+        await search("new", ["src/target_new.py"])
+        ignored.write_text("target_new.py\n", encoding="utf-8")
+        await search("target", ["src/target_hidden.py"])
+
+
+def test_ranked_search_across_blocks(project, tmp_path):
+    # More than one page of weaker matches must not hide an exact or prefix match.
+    names = [f"extra_ab_{i:03}.txt" for i in range(150)]
+    for relative in (*names, "ab", "d/AB", "abc", "ab-dir/file", "xab", "zab/file", "axb", "a/b"):
+        path = project / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    scope = SearchScope(project, True)
+    result = scan_paths(scope, project, tmp_path / "private", Event())
+    matches = [choice.relative for choice in matching_paths(result, scope, "aB")]
+    assert matches == ["ab", "d/AB", "abc", "ab-dir", "ab-dir/file", "xab", "zab", *names[:93]]
+    for relative in names:
+        (project / relative).unlink()
+    result = scan_paths(scope, project, tmp_path / "private", Event(), result)
+    assert [choice.relative for choice in matching_paths(result, scope, "ab")] == [
+        "ab", "d/AB", "abc", "ab-dir", "ab-dir/file", "xab", "zab", "zab/file", "axb", "a/b",
+    ]
+
+
+def test_refresh_git_excludes_private_roots_and_cancelled_scans(project, tmp_path):
+    (project / "Straße.txt").touch()
+    (project / "api.key").touch()
+    private = tmp_path / "private"
+    scope = SearchScope(project, True)
+    result = scan_paths(scope, project, private, Event())
+    assert [choice.relative for choice in matching_paths(result, scope, "STRASSE")] == ["Straße.txt"]
+    git_info = project / ".git" / "info"
+    git_info.mkdir(parents=True)
+    result = scan_paths(scope, project, private, Event(), result)
+    exclude = git_info / "exclude"
+    exclude.write_text("api.key\n", encoding="utf-8")
+    result = scan_paths(scope, project, private, Event(), result)
+    assert not matching_paths(result, scope, "api")
+    exclude.write_text("*.txt\n", encoding="utf-8")
+    result = scan_paths(scope, project, private, Event(), result)
+    assert [choice.relative for choice in matching_paths(result, scope, "api")] == ["api.key"]
+    assert not matching_paths(result, scope, "strasse")
+    result = scan_paths(scope, project, project / "api.key", Event(), result)
+    assert not matching_paths(result, scope, "api")
+    cancel = Event()
+    cancel.set()
+    assert not scan_paths(scope, project, private, cancel, result).entries
+
+
+def test_linked_ignore_rules_and_directory_replacement_refresh(project, tmp_path):
+    private = tmp_path / "private"
+    private.mkdir()
+    (private / "secret").touch()
+    scope = SearchScope(project, True)
+    folder = project / "public"
+    folder.mkdir()
+    (folder / "visible").touch()
+    rules = project / "rules"
+    rules.write_text("", encoding="utf-8")
+    try:
+        (project / ".gitignore").symlink_to(rules)
+    except OSError as error:
+        pytest.skip(f"Creating symbolic links is unavailable: {error}")
+    result = scan_paths(scope, project, private, Event())
+    assert matching_paths(result, scope, "visible")
+    rules.write_text("visible\n", encoding="utf-8")
+    result = scan_paths(scope, project, private, Event(), result)
+    assert not matching_paths(result, scope, "visible")
+    (project / ".gitignore").unlink()
+    result = scan_paths(scope, project, private, Event(), result)
+    assert matching_paths(result, scope, "visible")
+    folder.rename(tmp_path / "moved")
+    folder.symlink_to(private, target_is_directory=True)
+    result = scan_paths(scope, project, private, Event(), result)
+    assert not matching_paths(result, scope, "visible")
+    assert not matching_paths(result, scope, "secret")
+
+
+async def test_refining_same_choices_restores_first_visible_option(run_app, project):
+    for name in ("session_a.py", "session_b.py"):
+        (project / name).touch()
+    async with run_app(size=(80, 24)) as (app, pilot):
+        await pilot.press("@", "s")
+        await wait_for(pilot, lambda: app.completion_names == ["session_a.py", "session_b.py"])
+        await pilot.press("down", "e")
+        options = app.query_one("#completions", OptionList)
+        await wait_for(pilot, lambda: options.highlighted == 0 and app.editor.text == "@se")
+        screen = "\n".join(strip.text for strip in app.screen._compositor.render_strips())
+        assert "session_a.py" in screen and "session_b.py" in screen
+        await pilot.press("enter")
+        assert app.editor.text == "session_a.py "

@@ -35,6 +35,7 @@ from .editor import ChatEditor, InputHistory
 from .path_completion import (
     Mention,
     PathCompletion,
+    ScanResult,
     SearchScope,
     display_path,
     matching_paths,
@@ -238,6 +239,7 @@ class VirgoApp(SelectionCopyMixin, App[int]):
         self.theme = "virgo-terminal"
         self.last_status = 0.0
         self._polling = False
+        self._workspace_paths: ScanResult | None = None
         self._pane = ConversationPane(RunController(session, ui, history=history))
         self._panes = [self._pane]
         self._pending_switch = None
@@ -990,14 +992,13 @@ class VirgoApp(SelectionCopyMixin, App[int]):
             self.state.path_completion = completion
         completion.mention = mention
         options = self._pane.query_one("#completions", ChoiceList)
-        options.clear_options()
-        completion.choices = []
-        self.state.completion_names = []
         try:
             scope, query = search_scope(self.session.cwd, mention.query)
         except (ValueError, OSError):
             scope, query = None, ""
+        previous_scope = completion.scope
         completion.scope = scope
+        choices = []
         if scope is None:
             hint = "ui.paths.unavailable"
         elif scope not in completion.cache:
@@ -1007,23 +1008,32 @@ class VirgoApp(SelectionCopyMixin, App[int]):
                 self.run_worker(self._scan_path_candidates(self._pane, completion, scope), group="path-completion")
         else:
             result = completion.cache[scope]
-            completion.choices = matching_paths(result, scope, query)
+            choices = matching_paths(result, scope, query)
             hint = "ui.paths.no_matches" if result.available else "ui.paths.unavailable"
-        if completion.choices:
+        if choices and choices == completion.choices and scope == previous_scope and completion.restore is None:
+            if options.highlighted != 0:
+                options.highlighted = 0
+                options.scroll_to_highlight()
+            return
+        completion.choices = choices
+        options.clear_options()
+        self.state.completion_names = []
+        if choices:
             rows = []
-            for index, choice in enumerate(completion.choices):
-                label = display_path(choice.path, self.session.cwd, choice.is_dir)
-                self.state.completion_names.append(label)
-                if scope is not None and not scope.recursive:
-                    label = "./" if choice.path == scope.directory else choice.path.name + ("/" if choice.is_dir else "")
-                if choice.is_dir and (scope is None or choice.path != scope.directory):
+            for index, choice in enumerate(choices):
+                label = choice.relative + ("/" if choice.is_dir else "")
+                self.state.completion_names.append(
+                    label if scope.recursive else display_path(choice.path, self.session.cwd, choice.is_dir)
+                )
+                if choice.is_dir and choice.relative != ".":
                     label += "  ›"
-                rows.append(Option(Text(label), id=str(index)))
+                rows.append(Option(label, id=str(index)))
             options.add_options(rows)
             restore = completion.restore
-            options.highlighted = next(
-                (i for i, choice in enumerate(completion.choices) if choice.path == restore), 0
-            )
+            highlighted = 0
+            if restore is not None:
+                highlighted = next((i for i, choice in enumerate(choices) if choice.path == restore), 0)
+            options.highlighted = highlighted
             completion.restore = None
             options.scroll_to_highlight()
         else:
@@ -1034,9 +1044,13 @@ class VirgoApp(SelectionCopyMixin, App[int]):
 
     async def _scan_path_candidates(self, pane: ConversationPane, completion: PathCompletion, scope: SearchScope):
         session = pane.controller.session
-        result = await asyncio.to_thread(scan_paths, scope, session.cwd, session.paths.user, completion.cancel)
+        result = await asyncio.to_thread(
+            scan_paths, scope, session.cwd, session.paths.user, completion.cancel, self._workspace_paths,
+        )
         if pane.state.path_completion is not completion:
             return
+        if scope.recursive:
+            self._workspace_paths = result if result.snapshot else None
         completion.pending.discard(scope)
         completion.cache[scope] = result
         if completion.scope == scope:

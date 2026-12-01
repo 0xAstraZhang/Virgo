@@ -7,7 +7,10 @@ import json
 import os
 import re
 import stat
+from bisect import bisect_left, bisect_right
+from collections.abc import Iterator
 from dataclasses import dataclass, field
+from itertools import islice, zip_longest
 from pathlib import Path
 from threading import Event
 
@@ -17,6 +20,7 @@ from ...file_access import IGNORE_DIRS, MAX_WALK_FILES, check_read, walk_files
 # Do not interpret email addresses or identifiers containing @ as mentions.
 _MENTION = re.compile(r'(?<![\w@])@(?:"(?:\\.|[^"\\])*"?|[^\s"]*)')
 MAX_CHOICES = 100
+_SEARCH_BLOCK_SIZE = 64
 
 
 @dataclass(frozen=True)
@@ -80,97 +84,232 @@ def search_scope(cwd: Path, query: str) -> tuple[SearchScope, str]:
     return SearchScope(cwd, recursive=bool(query)), query
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PathChoice:
-    path: Path
+    directory: Path
     is_dir: bool
     relative: str
+
+    @property
+    def path(self) -> Path:
+        return self.directory / self.relative
+
+
+def _subsequence(needle: str, value: str) -> bool:
+    chars = iter(value)
+    return all(char in chars for char in needle)
+
+
+class _SearchColumn:
+    """Blocks of folded names or paths in tie-break order."""
+
+    def __init__(self, values: list[str]):
+        self.blocks: list[tuple[int, str, str]] = []
+        for start in range(0, len(values), _SEARCH_BLOCK_SIZE):
+            block = values[start:start + _SEARCH_BLOCK_SIZE]
+            # Each record is a subsequence of the summary: all characters at
+            # position n precede those at n+1. A miss rules out the whole block.
+            summary = "".join("".join(dict.fromkeys(column)) for column in zip_longest(*block, fillvalue=""))
+            # NUL cannot occur in a filename and marks the start of each record.
+            self.blocks.append((start, "\0" + "\0".join(block), summary))
+
+    def containing(self, needle: str, *, prefix: bool = False) -> Iterator[int]:
+        pattern = "\0" + needle if prefix else needle
+        matches = str.startswith if prefix else str.__contains__
+        for start, records, _ in self.blocks:
+            if pattern in records:
+                for rank, value in enumerate(records[1:].split("\0"), start):
+                    if matches(value, needle):
+                        yield rank
+
+    def subsequences(self, needle: str) -> Iterator[int]:
+        for start, records, summary in self.blocks:
+            if _subsequence(needle, summary):
+                for rank, value in enumerate(records[1:].split("\0"), start):
+                    if _subsequence(needle, value):
+                        yield rank
+
+
+class _PathIndex:
+    def __init__(self, entries: list[PathChoice]):
+        def order(choice: PathChoice):
+            folded = choice.relative.casefold()
+            return (folded.count("/"), len(folded), folded, choice.relative)
+
+        entries.sort(key=order)
+        self.entries = tuple(entries)
+        names = [entry.relative.rpartition("/")[2].casefold() for entry in entries]
+        self.names = _SearchColumn(names)
+        paths = [entry.relative.casefold() for entry in entries]
+        self.paths = self.names if paths == names else _SearchColumn(paths)
+        self.alphabet = {char for _, _, summary in self.paths.blocks for char in summary}
+        # A basename prefix occupies one lexical range. Keep each block's
+        # tie-break ranks sorted so even a broad prefix only merges its top hits.
+        self.by_name = sorted((name, rank) for rank, name in enumerate(names))
+        self.name_ranks = [
+            sorted(rank for _, rank in self.by_name[start:start + _SEARCH_BLOCK_SIZE])
+            for start in range(0, len(names), _SEARCH_BLOCK_SIZE)
+        ]
+
+    def _name_matches(self, needle: str) -> Iterator[int]:
+        start = bisect_left(self.by_name, (needle,))
+        while start < len(self.by_name) and self.by_name[start][0] == needle:
+            yield self.by_name[start][1]
+            start += 1
+        end = bisect_right(self.by_name, needle, lo=start, key=lambda item: item[0][:len(needle)])
+        groups = []
+        while start < end:
+            block, offset = divmod(start, _SEARCH_BLOCK_SIZE)
+            stop = min(end, (block + 1) * _SEARCH_BLOCK_SIZE)
+            if offset == 0 and stop - start == len(self.name_ranks[block]):
+                groups.append(self.name_ranks[block])
+            else:
+                groups.append(sorted(rank for _, rank in self.by_name[start:stop]))
+            start = stop
+        yield from heapq.merge(*groups)
+
+    def matches(self, query: str) -> Iterator[PathChoice]:
+        if not query:
+            for directories in (True, False):
+                yield from (entry for entry in self.entries if entry.is_dir == directories)
+            return
+        needle = query.casefold()
+        if not self.alphabet.issuperset(needle):
+            return
+        # search_scope splits off explicit directories, so equality against a
+        # relative path is already covered by basename equality.
+        tiers = (
+            self._name_matches(needle), self.paths.containing(needle, prefix=True),
+            self.names.containing(needle), self.paths.containing(needle),
+            self.names.subsequences(needle), self.paths.subsequences(needle),
+        )
+        seen = set()
+        for tier in tiers:
+            for rank in tier:
+                if rank not in seen:
+                    seen.add(rank)
+                    yield self.entries[rank]
+
+
+def _stamp(info: os.stat_result) -> tuple[int, ...]:
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_mtime_ns, info.st_ctime_ns, info.st_size)
+
+
+class _TreeSnapshot:
+    """Filesystem inputs to one recursive name scan, observed before enumeration."""
+
+    def __init__(self, root: Path, private: tuple[Path, ...]):
+        self.root = root
+        self.private = private
+        self.files: dict[Path, tuple[int, ...]] = {}
+        self.reusable = True
+
+    def record(self, path: Path) -> bool:
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            # Adding a missing input changes its containing directory.
+            return False
+        except OSError:
+            self.reusable = False
+            return False
+        is_reparse_point = getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        if stat.S_ISLNK(info.st_mode) or is_reparse_point:
+            self.reusable = False
+            return False
+        self.files[path] = _stamp(info)
+        return stat.S_ISDIR(info.st_mode)
+
+    def directory(self, path: Path, policy: PermissionPolicy) -> None:
+        if self.reusable and self.record(path):
+            ignore = path / ".gitignore"
+            if not policy.denied(ignore, "read"):
+                self.record(ignore)
+
+    def git_exclude(self, policy: PermissionPolicy) -> None:
+        path = self.root
+        for component in (".git", "info", "exclude"):
+            path = path / component
+            if policy.denied(path, "read") or not self.record(path):
+                break
+
+    def current(self, root: Path, private: tuple[Path, ...], cancel: Event) -> bool:
+        if (root, private) != (self.root, self.private):
+            return False
+        try:
+            return all(not cancel.is_set() and _stamp(path.lstat()) == stamp for path, stamp in self.files.items())
+        except OSError:
+            return False
 
 
 @dataclass(frozen=True)
 class ScanResult:
-    entries: tuple[PathChoice, ...] = ()
+    index: _PathIndex | None = None
     available: bool = True
     limited: bool = False
+    snapshot: _TreeSnapshot | None = None
+
+    @property
+    def entries(self) -> tuple[PathChoice, ...]:
+        return self.index.entries if self.index is not None else ()
 
 
-def scan_paths(scope: SearchScope, cwd: Path, user_dir: Path, cancel: Event) -> ScanResult:
-    """Collect only names and metadata, using a disposable discovery policy.
-
-    Explicit external directory browsing is a trusted user operation, not an
-    agent read grant. Keep credential paths excluded, avoid following directory
-    symlinks, and reuse the Broker's ignore-aware bounded traversal.
-    """
+def scan_paths(scope: SearchScope, cwd: Path, user_dir: Path, cancel: Event,
+               previous: ScanResult | None = None) -> ScanResult:
+    """Collect names using the Broker's ignore-aware, policy-checked traversal."""
     try:
         root = scope.directory.resolve(strict=True)
         if not root.is_dir():
             return ScanResult(available=False)
         in_workspace = root.is_relative_to(cwd)
+        private = default_private_paths(user_dir)
         policy = PermissionPolicy((
             PathRule(cwd if in_workspace else root, "read"),
-            *(PathRule(path, "read", "deny") for path in default_private_paths(user_dir)),
+            *(PathRule(path, "read", "deny") for path in private),
         ), False)
         check_read(root, policy)
-        # os.walk skips unreadable roots; distinguish them from empty ones.
+        # The walker skips unreadable roots; distinguish them from empty ones.
         with os.scandir(root):
             pass
+        snapshot = None
+        if scope.recursive and root == cwd == scope.directory:
+            if previous and previous.snapshot and previous.snapshot.current(root, private, cancel):
+                return previous
+            snapshot = _TreeSnapshot(root, private)
+            snapshot.directory(root, policy)
+            snapshot.git_exclude(policy)
+        prefix = root.as_posix().rstrip("/") + "/"
         entries = []
         scanned = 0
         for path, info in walk_files(
             root, policy, IGNORE_DIRS if in_workspace else set(),
             max_depth=None if scope.recursive else 1,
             respect_gitignore=in_workspace, gitignore_root=cwd if in_workspace else root,
-            include_directories=True,
+            include_directories=True, signal=cancel,
         ):
-            if cancel.is_set():
-                return ScanResult()
             scanned += 1
             if info is None or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
                 continue
-            relative = path.relative_to(root)
-            entries.append(PathChoice(scope.directory / relative, stat.S_ISDIR(info.st_mode), relative.as_posix()))
-        return ScanResult(tuple(entries), limited=scanned >= MAX_WALK_FILES)
+            is_dir = stat.S_ISDIR(info.st_mode)
+            if is_dir and snapshot:
+                snapshot.directory(path, policy)
+            relative = path.as_posix()[len(prefix):]
+            entries.append(PathChoice(scope.directory, is_dir, relative))
+        if cancel.is_set():
+            return ScanResult()
+        limited = scanned >= MAX_WALK_FILES
+        # The bounded walk may not have observed every directory dependency.
+        return ScanResult(_PathIndex(entries), limited=limited,
+                          snapshot=snapshot if snapshot and snapshot.reusable and not limited else None)
     except (OSError, ValueError, RuntimeError):
         return ScanResult(available=False)
 
 
-def _subsequence(query: str, text: str) -> bool:
-    chars = iter(text)
-    return all(char in chars for char in query)
-
-
 def matching_paths(result: ScanResult, scope: SearchScope, query: str) -> list[PathChoice]:
-    if not result.available:
+    if not result.available or result.index is None:
         return []
-    needle = query.casefold()
-
-    def score(choice: PathChoice):
-        relative = choice.relative
-        name = choice.path.name.casefold()
-        path = relative.casefold()
-        if not needle:
-            quality = 0 if choice.is_dir else 1
-        elif needle in (name, path):
-            quality = 0
-        elif name.startswith(needle):
-            quality = 1
-        elif path.startswith(needle):
-            quality = 2
-        elif needle in name:
-            quality = 3
-        elif needle in path:
-            quality = 4
-        elif _subsequence(needle, name):
-            quality = 5
-        elif _subsequence(needle, path):
-            quality = 6
-        else:
-            return None
-        return (quality, relative.count("/"), len(path), path, relative)
-
-    scored = ((rank, choice) for choice in result.entries if (rank := score(choice)) is not None)
-    matches = [choice for _, choice in heapq.nsmallest(MAX_CHOICES, scored, key=lambda item: item[0])]
-    if not needle and not scope.recursive:
+    matches = list(islice(result.index.matches(query), MAX_CHOICES))
+    if not query and not scope.recursive:
         matches.insert(0, PathChoice(scope.directory, True, "."))
     return matches
 

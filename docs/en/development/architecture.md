@@ -51,6 +51,8 @@ The built-in MCP extension publishes tools and manages reconnects. Its `config` 
 
 Each full-screen conversation owns its pending approvals, input forms and the request currently on screen. When the composer becomes available, the oldest pending approval takes precedence. The bridge owns worker responses and cancellation.
 
+The fullscreen `@` picker keeps one recursive workspace index in memory. Reopening a name search checks the workspace, protected paths, directory metadata and Git ignore inputs before reusing it. A truncated scan or an ignore input reached through a symbolic link requires a fresh walk. The index contains names and directory flags. Run `uv run --no-sync python ci/measure_path_completion.py` to measure matching, editor-to-options latency and the following screen refresh on a 50,000-file tree.
+
 ## Runtime supervision and task isolation
 
 When an assistant response ends with `length` before a tool call, the loop continues a visible fragment or asks for a concise answer or tool call. If the latter request also yields only whitespace or reasoning, the loop can ask for a smaller, verifiable step when tools are available. Otherwise it ends with `length`. The existing limit of two automatic continuations still applies. Explicit user input starts a fresh recovery sequence. On the last allowed turn, the agent leaves steering and follow-up messages queued for the caller to deliver in a later run.
