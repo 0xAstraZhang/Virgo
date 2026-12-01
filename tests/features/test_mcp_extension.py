@@ -1176,3 +1176,21 @@ def test_mcp_delivers_structured_fields_alongside_summary_once(report_session):
     assert json.loads(result.content[1].text) == fields
     duplicate = query("Five matches", json.dumps(fields, indent=2, sort_keys=True))
     assert len(duplicate.content) == 2
+
+
+def test_opt_in_discovery_selects_mcp_tools_for_only_the_calling_runtime(make_session, project):
+    write_servers(project / ".virgo" / "mcp.json", calculator=stdio(str(SERVER)))
+    session = make_session(settings={"extensions": {"mcp": {"deferTools": True}}})
+    wait_until(lambda: session.tool("tool_search"))
+    run_turn(session, "add", tool_reply("tool_search", {"query": "add numbers"}),
+             tool_reply("mcp__calculator__add", {"a": 3, "b": 2}), "done", reset=True)
+    assert tool_results(session)[-1].text() == "5"
+    initial, discovered, _ = calls()
+    assert "mcp__calculator__add" not in initial["tools"]
+    assert "mcp__calculator__add" in discovered["tools"]
+    assert "mcp__calculator__echo" not in discovered["tools"]
+    child = session.create_runtime("worker", "subagent", parent=session.main)
+    try:
+        assert "mcp__calculator__add" not in {tool.name for tool in child.request_context([]).tools}
+    finally:
+        session.release_runtime(child)

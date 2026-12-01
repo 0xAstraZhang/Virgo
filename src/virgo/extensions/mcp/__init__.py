@@ -162,6 +162,11 @@ class _Manager:
         self.api = api
         self._lock = threading.Lock()
         self._publish_lock = threading.Lock()
+        self.discovery = None
+        if api.settings.get("extensions.mcp.deferTools") is True:
+            from .discovery import ToolDiscovery
+
+            self.discovery = ToolDiscovery(api)
         self.connections: dict[str, _Connection] = {}
         self.failures: dict[str, str] = {}
         self.configured: list[str] = []
@@ -333,6 +338,8 @@ class _Manager:
                 if self._closed:
                     return
                 self._published_counts = counts
+            if self.discovery is not None:
+                self.discovery.publish(entries)
             self.api.replace_tools("mcp", entries)
             self._sync_status_tool_locked()
 

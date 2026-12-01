@@ -154,3 +154,5 @@ dynamically whenever at least one server is configured (hidden otherwise to
 save tool schema tokens) and reads local state without contacting servers.
 
 See also: [Permissions & approvals](permissions.md) · [Architecture](../development/architecture.md) · [ADR 004](../decisions/004-untrusted-project-config-isolation.md)
+
+Set `extensions.mcp.deferTools` to `true` to expose `tool_search` in sessions with MCP tools. Search by server, name or description to expose up to five matching definitions on subsequent requests in the same runtime. A new search replaces that selection. The default exposes all configured tools directly.

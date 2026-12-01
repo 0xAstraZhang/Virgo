@@ -135,3 +135,5 @@ JSON 也按块计量。超过任一上限时，该块会显示预览和一个 `o
 暴露（未配置时隐藏以节省工具上下文），读取本地状态而不联系服务器。
 
 另见：[权限模式与审批](permissions.md) · [架构概览](../development/architecture.md) · [决策 004](../decisions/004-untrusted-project-config-isolation.md)
+
+设置 `extensions.mcp.deferTools` 为 `true` 可在有 MCP 工具时启用 `tool_search`。按服务器、名称或描述搜索后，同一运行时的后续请求会带上最多五个匹配的工具定义，再次搜索会替换选择。默认直接提供所有已配置工具。
