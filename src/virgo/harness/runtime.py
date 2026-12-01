@@ -36,6 +36,7 @@ from .runtime_limits import RequestBudget
 from .store import SessionSaveError, SessionStore
 from .telemetry import record_call
 from .transcript_records import transcript_record
+from .ui import effort_levels
 
 
 def _classify_tool_error(res, default_kind: str | None) -> str | None:
@@ -55,6 +56,18 @@ def _classify_tool_error(res, default_kind: str | None) -> str | None:
     if kind == "blocked" and res.as_text().strip().lower() == "sub-agent was aborted.":
         return None
     return kind
+
+
+def _subagent_effort(model: ai.Model, configured: str | None, inherited: str | None) -> str | None:
+    """Choose a level the child adapter can actually send without remapping."""
+    levels = effort_levels(model) if model.reasoning else ()
+    supported = {level for level in levels if ai.resolved_effort(model, level).wire == level}
+    if configured is not None:
+        if configured not in supported:
+            raise ValueError(f"Unsupported subagents.effort {configured!r} for {model.spec}")
+        return configured
+    candidates = (inherited, model.default_reasoning_level, model.automatic_effort)
+    return next((level for level in candidates if level in supported), None)
 
 
 class Runtime:
@@ -105,8 +118,15 @@ class Runtime:
             self.accounting_store = origin_parent.root
         self.construction_context = RuntimeContext(role, self.cwd, store, self.accounting_store, origin_parent)
         self.ids: list = list(ids or [])
-        self._model = model or session.model
+        self._model = model or (self.parent or session).model
         self._effort = effort
+        if role == "subagent":
+            # A locked child cannot opt into a provider-selected refusal fallback.
+            if self._model.api == "anthropic":
+                self._model = replace(self._model, options={**self._model.options, "fallbacks": False})
+            parent_model = self.parent.model
+            inherited = ai.resolved_effort(parent_model, self.parent.effort_for(parent_model)).effective
+            self._effort = _subagent_effort(self._model, effort, inherited)
         self.compactor = compaction_mod.CompactionController(self)
         self.system_extra = system_extra
         self.tools = tools if tools is not None else session.tools_for(role)
@@ -294,7 +314,7 @@ class Runtime:
                                    tools=self.tools, context=self.construction_context, runtime=self)
 
     def effort_for(self, model: ai.Model) -> str | None:
-        if self._effort is not None:
+        if self.role == "subagent" or self._effort is not None:
             return self._effort
         return (self.parent or self.session).effort_for(model)
 
@@ -639,7 +659,7 @@ class Runtime:
                 if "overload" in text or "529" in text:
                     overloaded += 1
                     fb = s.settings.get("retry.fallbackModel")
-                    if overloaded >= 2 and fb and model.spec != fb:
+                    if self.role != "subagent" and overloaded >= 2 and fb and model.spec != fb:
                         model = s.resolve(fb)
                         s.ui.print(s.t("harness.retry.fallback", model=model.spec), "warn")
                 delay = min(32.0, 0.5 * 2**retries) * (1 + random.random() * 0.25)

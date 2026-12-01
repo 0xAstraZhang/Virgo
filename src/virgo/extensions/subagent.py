@@ -22,7 +22,6 @@ from ..harness.subagents import (
     SubagentLookupError,
     SubagentModeConflictError,
 )
-from ..harness.ui import effort_levels
 from ..i18n import english
 from ..tools.output import MAX_BYTES
 
@@ -214,10 +213,16 @@ class Subagents:
             agent.steer(UserMessage(args["message"], kind="agent_send"))
         return ToolResult.text("Queued for this run. Its completion reports how many instructions reached the child.")
 
-    @staticmethod
-    def _acquire(registry, agent_id, **options):
+    def _acquire(self, registry, agent_id, parent, **options):
+        model = parent.model
+        configured = self.api.settings.get("subagents.model")
+        if agent_id is None and configured is not None:
+            try:
+                model = self.api.resolve(configured)
+            except ValueError as error:
+                return ToolResult.error(f"Cannot resolve subagents.model {configured!r}: {error}")
         try:
-            return registry.acquire(agent_id, **options)
+            return registry.acquire(agent_id, model=model.spec, **options)
         except SubagentLookupError:
             return ToolResult.error(english("features.agent.unknown_id", id=agent_id))
         except SubagentBusyError as error:
@@ -252,7 +257,7 @@ class Subagents:
         registry = api.subagent_store_for(owner)
         if handle is None:
             acquired = self._acquire(
-                registry, agent_id, description=description, cwd=cwd or parent.cwd,
+                registry, agent_id, parent, description=description, cwd=cwd or parent.cwd,
                 parent_tool_call_id=parent_tool_call_id, job_id=job_id, read_only=read_only,
             )
             if isinstance(acquired, ToolResult):
@@ -274,9 +279,7 @@ class Subagents:
                 job_id=job_id,
             )
             if remaining > 0:
-                effort = api.settings.get("subagents.effort")
-                if effort is not None and effort not in effort_levels(api.model):
-                    raise ValueError(f"Unsupported subagents.effort {effort!r} for {api.model.spec}")
+                model = parent.model if parent.model.spec == handle.model else api.resolve(handle.model)
                 messages, ids = handle.store.build_context()
                 child_tools = None
                 child_execution_context = execution_context
@@ -309,7 +312,8 @@ class Subagents:
                     tools=child_tools,
                     system_extra=child_system_extra,
                     max_turns=min(int(api.settings.get("subagents.maxTurns", 20)), remaining),
-                    effort=effort,
+                    model=model,
+                    effort=api.settings.get("subagents.effort"),
                     signal=signal,
                     compaction=True,
                     origin_parent=origin_parent,
@@ -477,7 +481,7 @@ def setup(api: ExtensionAPI) -> None:
             if not background_enabled:
                 return ToolResult.error(english("features.agent.background_disabled"))
             registry = api.subagent_store_for(origin_parent.root)
-            acquired = subs._acquire(registry, agent_id, description=desc, cwd=ctx.cwd,
+            acquired = subs._acquire(registry, agent_id, runtime, description=desc, cwd=ctx.cwd,
                                      parent_tool_call_id=ctx.call_id, read_only=read_only)
             if isinstance(acquired, ToolResult):
                 return acquired

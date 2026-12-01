@@ -466,7 +466,10 @@ def test_subagent_total_turns_survive_compaction_and_session_resume(make_session
 
 @pytest.mark.parametrize("override,expected", [(None, "high"), ("low", "low")])
 def test_subagent_effort_reaches_provider_and_usage(make_session, monkeypatch, override, expected):
-    session = make_session(settings={"effort": "high", "subagents": {"effort": override}})
+    session = make_session(settings={
+        "effort": "high", "subagents": {"effort": override},
+        "providers": {"faux": {"models": {"test": {"reasoning": True}}}},
+    })
     requests = []
     stream = faux.stream
 

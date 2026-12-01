@@ -61,6 +61,7 @@ class SubagentHandle:
     description: str = ""
     status: str = "done"  # running | done | error | aborted | incomplete
     read_only: bool = False
+    model: str | None = None
     inspected_only: bool = False
     active: bool = False
     created_at: float = field(default_factory=time.time)
@@ -94,17 +95,27 @@ class SubagentHandle:
         }
 
 
-def _extract_meta(store: SessionStore) -> tuple[str, str, int, bool]:
-    """Read the latest description, status, run count, and read_only mode from a saved trace."""
+def _extract_meta(store: SessionStore) -> tuple[str, str, int, bool, str | None]:
+    """Recover creation identity and run state from a saved child trace."""
     description = ""
     status = "done"
     runs = 0
     read_only = False
+    model = None
     for entry in store.branch():
+        if model is None and entry["type"] == "message":
+            # Earlier traces did not record creation, but provider replies carry their origin.
+            msg = entry["message"]
+            if msg["role"] == "assistant" and msg.get("provider") and msg.get("model"):
+                model = f"{msg['provider']}/{msg['model']}"
         if entry.get("type") == "custom":
             kind = entry.get("kind")
             data = entry.get("data") or {}
-            if kind == "subagent_run":
+            if kind == "subagent_identity":
+                model = data["model"]
+                read_only = data["read_only"]
+                status = "incomplete"
+            elif kind == "subagent_run":
                 runs += 1
                 status = "incomplete"
                 if isinstance(data.get("description"), str) and data["description"]:
@@ -118,7 +129,7 @@ def _extract_meta(store: SessionStore) -> tuple[str, str, int, bool]:
         description = store.describe().get("title", "")
         if description == "(empty)":
             description = ""
-    return description, status, runs, read_only
+    return description, status, runs, read_only, model
 
 
 class SubagentStore(SessionArtifacts):
@@ -177,13 +188,14 @@ class SubagentStore(SessionArtifacts):
                 store = SessionStore.load(path)
         except (OSError, ValueError):
             return None
-        description, status, runs, read_only = _extract_meta(store)
+        description, status, runs, read_only, model = _extract_meta(store)
         handle = SubagentHandle(
             id=agent_id,
             store=store,
             description=description,
             status=status,
             read_only=read_only,
+            model=model,
             inspected_only=not writable,
             active=False,
             created_at=store.created_at,
@@ -202,6 +214,7 @@ class SubagentStore(SessionArtifacts):
         parent_tool_call_id: str | None = None,
         job_id: str | None = None,
         read_only: bool | None = None,
+        model: str | None = None,
     ) -> tuple[SubagentHandle, bool]:
         """Acquire a new or existing sub-agent exclusively for one run."""
         with self._lock:
@@ -223,6 +236,9 @@ class SubagentStore(SessionArtifacts):
                 handle = SubagentHandle(id=new_id, store=store, description=description, read_only=bool(read_only))
                 self._handles[new_id] = handle
                 resumed = False
+            if handle.model is None and model is not None:
+                handle.store.append("custom", kind="subagent_identity", data={"model": model, "read_only": handle.read_only})
+                handle.model = model
             handle.active = True
             handle.status = "running"
             if description:
