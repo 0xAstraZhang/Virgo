@@ -82,7 +82,7 @@ def test_sessions_command_reopens_unsaved_history(make_session, monkeypatch, par
         assert rows[0]["messages"] < len(original.messages)
     s.ui.lines.clear()
     s.prompt("/sessions")
-    assert path.name in s.ui.text
+    assert path.parent.name in s.ui.text
     s.prompt("/sessions 1")
     assert s.main is original and list(s.wakeups) == pending
     if partial:

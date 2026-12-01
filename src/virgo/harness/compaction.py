@@ -558,10 +558,9 @@ def _in_context_summarize(
         attempt += 1
         started = time.monotonic()
         rt.request_budget.consume()
-        if session.run_telemetry is not None:
-            opts = replace(opts, attempt_observer=session.run_telemetry.observer(
-                "compaction", rt.name, model_call_id=model_call_id, attempt=attempt,
-            ))
+        opts = replace(opts, **session.attempt_options(
+            rt.accounting_store, "compaction", rt.name, model_call_id=model_call_id, attempt=attempt,
+        ))
         msg = ai.stream(model, ctx, opts).result()
         msg.request_metadata = ai.completion_request_metadata(model, effort, limit)
 

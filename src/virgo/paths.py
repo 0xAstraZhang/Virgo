@@ -3,14 +3,12 @@ from __future__ import annotations
 
 import json
 import os
-import re
-import shutil
 import tempfile
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Self, TextIO
+from typing import TextIO
 
 from .i18n import DEFAULT_LANGUAGE
 
@@ -45,19 +43,6 @@ class SessionArtifacts:
         self.directory = Path(directory)
         self._persist = persist
         self._lock = threading.RLock()
-
-    @classmethod
-    def session_directory(cls, user_dir: Path, session_id: str) -> Path:
-        safe = re.sub(r"[^A-Za-z0-9._-]", "_", str(session_id or "ephemeral"))[:128] or "ephemeral"
-        return Path(user_dir) / cls.category / f"session-{safe}"
-
-    @classmethod
-    def for_session(cls, user_dir: Path, session_id: str, *, persist: bool = True) -> Self:
-        return cls(cls.session_directory(user_dir, session_id), persist=persist)
-
-    @classmethod
-    def delete_session(cls, user_dir: Path, session_id: str) -> None:
-        shutil.rmtree(cls.session_directory(user_dir, session_id), ignore_errors=True)
 
 
 class Paths:

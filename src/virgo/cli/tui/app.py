@@ -376,7 +376,7 @@ class VirgoApp(SelectionCopyMixin, App[int]):
         self.open_subagent_trace(event.agent_id)
 
     def session_browser_items(self) -> list[dict]:
-        items = {session_key(item): item for item in SessionStore.list_all(self.session.paths.user / "sessions")}
+        items = {session_key(item): item for item in SessionStore.list_all(self.session.paths.state / "sessions")}
         for pane in self._panes:
             for store in pane.controller.session.retained_stores():
                 item = store.describe()

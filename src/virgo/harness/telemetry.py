@@ -27,6 +27,8 @@ def record_call(store, model, message, *, purpose, started, effort=None, agent="
         "stop_reason": message.stop_reason,
         "usage": asdict(message.usage),
     }
+    if attempt_id := getattr(message, "attempt_id", None):
+        data["attempt_id"] = attempt_id
     if request_metadata is not None:
         data.update(request_metadata)
     if message.error_kind or message.error_message or message.error_details:

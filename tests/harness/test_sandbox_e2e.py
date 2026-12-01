@@ -628,14 +628,14 @@ def test_sandbox_rejects_external_output_symlink_before_spooling(broker_session,
     """Broker OutputStore must not follow a symlinked outputs directory outside VIRGO_HOME."""
     outside = project.parent / "outside-outputs"
     outside.mkdir()
-    outputs_root = Path(os.environ["VIRGO_HOME"]) / "outputs"
-    if outputs_root.exists():
-        shutil.rmtree(outputs_root)
-    outputs_root.symlink_to(outside, target_is_directory=True)
     session = broker_session(
         settings={"extensions": {"background": {"enabled": True}}},
         refresh_models=False,
+        persist=True,
     )
+    outputs_root = session.store.path.parent / "outputs"
+    outputs_root.parent.mkdir(exist_ok=True)
+    outputs_root.symlink_to(outside, target_is_directory=True)
     result = run(session, "echo sandbox-output", background=background)
     assert result.is_error and result.details["status"] == "execution_unavailable"
     assert result.details["boundary"]["reason"] == "invalid_output_dir"

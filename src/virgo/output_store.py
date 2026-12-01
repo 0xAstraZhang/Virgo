@@ -12,7 +12,6 @@ import secrets
 import shutil
 import stat
 import threading
-import time
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -20,7 +19,6 @@ from pathlib import Path
 from .execution_types import ExecutionUnavailable, FileAccessDenied
 from .paths import SessionArtifacts, atomic_text_writer
 
-DEFAULT_TTL_SECONDS = 7 * 24 * 3600
 _REGISTRY_FILE = "registry.json"
 
 
@@ -133,6 +131,7 @@ class OutputStore(SessionArtifacts):
 
     def __init__(self, directory: Path, *, persist: bool = True):
         super().__init__(directory, persist=persist)
+        self._detached = False
         self._records: dict[str, OutputRecord] = {}
         if self._persist:
             self._load_registry()
@@ -175,6 +174,8 @@ class OutputStore(SessionArtifacts):
 
     def create(self, prefix: str = "output") -> tuple[OutputRecord, OutputPipe]:
         # prefix is descriptive only and never participates in a filesystem path.
+        if self._detached:
+            raise ValueError("Output store belongs to a deleted session")
         _harden_dir(self.directory.parent)
         _harden_dir(self.directory)
         identifier = "out_" + secrets.token_hex(6)
@@ -257,33 +258,14 @@ class OutputStore(SessionArtifacts):
                             continue
         return data, total, start
 
-    def delete_all(self) -> None:
+    def detach(self) -> None:
         with self._lock:
+            self._detached = True
             self._records.clear()
-        shutil.rmtree(self.directory, ignore_errors=True)
 
-    @staticmethod
-    def prune_expired(outputs_root: Path, *, max_age_seconds: float = DEFAULT_TTL_SECONDS) -> int:
-        """Delete expired output directories older than ``max_age_seconds``."""
-        root = Path(outputs_root)
-        if not root.is_dir():
-            return 0
-        cutoff = time.time() - max_age_seconds
-        removed = 0
-        try:
-            entries = list(root.iterdir())
-        except OSError:
-            return 0
-        for entry in entries:
-            try:
-                if entry.is_symlink() or not entry.is_dir():
-                    continue
-                if entry.stat().st_mtime < cutoff:
-                    shutil.rmtree(entry, ignore_errors=True)
-                    removed += 1
-            except OSError:
-                continue
-        return removed
+    def delete_all(self) -> None:
+        self.detach()
+        shutil.rmtree(self.directory, ignore_errors=True)
 
 
 def private_output_store() -> OutputStore:

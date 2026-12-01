@@ -25,7 +25,7 @@ Windows 后端使用 pywin32 查询系统资源并管理句柄。Virgo 负责授
   - `read` 按块读取文本页，每行以从 1 开始的 `<行号>|` 为前缀。还有内容时会给出下一页的偏移量，扫描到文件末尾时才能得到总行数。
   - `edit` 的每项替换都必须提供 `old_text` 和 `new_text`。显式传入空字符串会删除匹配片段。匹配范围外的字节原样保留。替换文本中的新行沿用首个受影响行的换行符。若文件末行没有换行符，则沿用前一个换行符。
   - `glob` 和 `grep` 默认通过受权限策略约束的 Python 匹配器遵守 `.gitignore`，可用 `include_ignored=true` 包含被忽略的文件。目录中符合遍历条件的文件超过 10 万个时，两者都会提示搜索不完整。`grep` 支持 `content`、`files`、`count` 模式及 `fixed_strings` 字面量搜索，并分别报告遇到的超出 5 MiB 的文件数和目录搜索中读取失败的文件数。
-- **命令输出**（`virgo.output_store.OutputStore`）通过管道回传 Broker，按会话持久化在 `<VIRGO_HOME>/outputs/session-<id>` 下，使用紧凑的 16 字符 ID（`out_<12-hex>`，兼容旧版 48 位十六进制 ID），通过 `read_output` 提供模式搜索、尾部读取、按行分页与 UTF-8 字符边界对齐的字节分页，支持会话回收清理与 7 天 TTL。未截断的前台命令会立即删除临时落盘文件。
+- **命令输出**（`virgo.output_store.OutputStore`）通过管道回传 Broker，按会话持久化在 `<session-dir>/outputs` 下，使用紧凑的 16 字符 ID（`out_<12-hex>`，兼容旧版 48 位十六进制 ID），通过 `read_output` 提供模式搜索、尾部读取、按行分页与 UTF-8 字符边界对齐的字节分页，支持会话回收清理。未截断的前台命令会立即删除临时落盘文件。
 - **MCP 服务器**在主会话与子 Agent 间共享连接。Virgo 通过 `HostContext.unrestricted` 和 `SandboxExecutor` 启动 stdio 服务器；URL 端点由 Host 客户端连接。两类端点均执行项目信任校验与配置指纹绑定的工具授权（见 [MCP 配置](../guides/extensions.md#mcpmcp)）。
 - 每个 POSIX Host 命令拥有独立的进程组（`HostProcess`）；Windows Host 命令运行在关闭即终止的 Job Object（`WindowsProcess`）中。
 

@@ -70,6 +70,7 @@ def _events(model: Model, ctx: Context, opts: StreamOptions, out: AssistantMessa
         with json_events(
             _endpoint(model), headers, opts.request_params(body), opts.signal,
             io_bridge=opts.io_bridge, codex_session=opts.prompt_cache_key or "", on_dispatch=opts.on_dispatch,
+            observation_id=opts.observation_id, response_dir=opts.response_dir,
         ) as (events, allow_drain):
             for event in responses.parse_events(
                 _normalize_events(events), model, out, opts, web_search=bool(ctx.web_tools),

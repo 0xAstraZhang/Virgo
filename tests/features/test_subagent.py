@@ -364,7 +364,7 @@ def test_background_subagent_in_previous_session_does_not_block_new_session_suba
         session.wait_idle(timeout=5)
 
 
-def test_trashing_session_detaches_active_background_subagent_writer(make_session):
+def test_trashing_session_waits_for_active_background_subagent_writer(make_session, trash):
     import threading
 
     started = threading.Event()
@@ -392,13 +392,15 @@ def test_trashing_session_detaches_active_background_subagent_writer(make_sessio
         assert trace_dir.is_dir()
 
         # Trash the parent session while the background subagent is still running.
-        session.trash_session(session_path)
-        assert not trace_dir.exists()
+        with pytest.raises(ValueError, match="active"):
+            session.trash_session(session_path)
+        assert trace_dir.exists()
     finally:
         release.set()
         session.wait_idle(timeout=5)
 
-    # Late events and handle release must not recreate the deleted trace directory.
+    session.trash_session(session_path)
+    assert (trash[0][1] / "subagents" / "subagent-1.jsonl").exists()
     assert not trace_dir.exists()
 
 

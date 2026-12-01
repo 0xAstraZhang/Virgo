@@ -77,11 +77,11 @@ Codex 账号适配器的请求共享会话 HTTP 连接池。只有在账号、�
 | `AGENTS.md`、`SYSTEM.md`、`APPEND_SYSTEM.md` | 用户级提示词上下文与系统提示词覆盖 |
 | `extensions/`、`skills/`、`prompts/` | 用户 Python 扩展、`SKILL.md` 技能及 Markdown 斜杠命令模板 |
 | `sessions/<workspace-slug>/` | 追加写入的 JSONL 会话树（`session`、`message`、`compaction`、`model_change`、`leaf`、`custom` 记录），带跨平台文件锁与恢复时截断尾部自动修复。会话列表和工作区切换在读锁内计算文件内容哈希，复用已验证的会话元数据。从磁盘恢复时重新读取当前日志，为运行时重建对应分支 |
-| `outputs/session-<id>/` | Broker 私有的 `OutputStore` 输出存储（`out_<12-hex>`、通过 `read_output` 支持模式搜索、尾部读取、按行分页及按 UTF-8 字符边界字节分页、7 天 TTL、随会话回收清理） |
+| `<session-dir>/outputs/` | Broker 私有的 `OutputStore` 输出存储（`out_<12-hex>`、通过 `read_output` 支持模式搜索、尾部读取、按行分页及按 UTF-8 字符边界字节分页、随会话回收清理） |
 | `logs/diagnostics.sqlite3` | WAL 模式持久化诊断错误库（与会话存储故障隔离；通过 `diagnostic_get` 向模型暴露当前运行时范围的诊断证据） |
 | `permission-grants.sqlite3` | 持久化的**始终允许**资源授权（`resource_grants` 表，按 `(project, mode, resource, target)` 索引） |
 
-输出存储和子代理存储通过 `paths.SessionArtifacts` 共用会话目录规则。各存储自行管理记录，并决定何时解除活动句柄的绑定。会话日志与 Broker 文件工具从 `paths` 获取同一路径的进程内锁。会话日志还使用操作系统文件锁协调跨进程访问。
+SessionStore 统一分配会话目录，包含 session.jsonl、outputs/ 和 subagents/。目录列表跳过旧版平铺日志。恢复沿用原目录，回收移动整个目录。
 
 主代理可通过 `session_info` 获取与 `/session` 相同的会话 ID 和轨迹文件路径。仅保存在内存中的会话返回空路径（`null`）。 同时返回模型上下文窗口和估算的剩余 token 数，窗口未知时两项均为 null。
 
@@ -101,4 +101,8 @@ Codex 账号适配器的请求共享会话 HTTP 连接池。只有在账号、�
 
 对已派发的 HTTP 请求，`model_call_start.output_budget` 记录最终请求参数中的输出额度字段名和整数值。请求省略额度时，`field` 与 `value` 均为 null。模拟调用的预算为 null。`run_telemetry.model_calls` 保留每次派发的同一项观测。
 
-评测程序可在 JSON 打印模式下设置 `VIRGO_EVAL_ARTIFACTS`，将会话、子 Agent 状态、截断输出和诊断 SQLite 文件写入评测产物目录。用户配置和凭据仍位于 `VIRGO_HOME`。`--no-session` 模式关闭后仍保留截断输出，由评测程序管理保留期限。受限执行模式将该目录视为私有状态。收集诊断证据时，将 SQLite 的 WAL 文件与数据库主文件一并保留。
+VIRGO_EVAL_ARTIFACTS 可指定产物根目录。设置、凭据和诊断数据库保存在 VIRGO_HOME。显式指定产物根目录时，--no-session 在 runs/<id>/ 下保留工具输出，不保存主对话日志。普通内存会话退出时清理临时输出。
+
+持久会话的 HTTP 原始正文保存在 `responses/<尝试ID>.<响应序号>.body`。评测使用 `--no-session` 时在独立运行目录中保留正文。普通 `--no-session` 关闭采集。文件保存 HTTP 内容解码后的字节，包含 SSE 分隔符。每块数据先刷新到磁盘，再交由 SDK 解析。强制终止进程可能留下不完整事件。正文可能包含敏感模型输出，创建时使用私有权限。
+
+每次尝试在请求发出前向所属主会话写入 `custom/model_attempt_start`。其中 `attempt_id` 对应正文文件名和打印事件 ID。重试沿用逻辑调用的 `model_call_id`，每次使用新的尝试 ID；同次尝试的多个 HTTP 响应从 1 开始编号。`custom/model_attempt_end` 记录观测到的结束原因，缺少结束记录时结果未知。

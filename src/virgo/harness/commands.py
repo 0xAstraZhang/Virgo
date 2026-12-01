@@ -333,7 +333,7 @@ def register_builtins(session: CommandHost) -> None:
         choice = args.strip()
         if not choice:
             for i, it in enumerate(listed, 1):
-                s.ui.print(s.t("harness.sessions.row", index=i, title=it["title"], messages=it["messages"], file=it["path"].name))
+                s.ui.print(s.t("harness.sessions.row", index=i, title=it["title"], messages=it["messages"], file=it["path"].parent.name))
             s.ui.print(s.t("harness.sessions.help"))
             return
         # Only listed numbers are valid: 0 or a negative value must not index from the end.
@@ -342,7 +342,7 @@ def register_builtins(session: CommandHost) -> None:
             return
         it = listed[int(choice) - 1]
         s.open_session(it["path"])
-        s.ui.print(s.t("harness.sessions.resumed", file=it["path"].name, messages=len(s.main.messages)))
+        s.ui.print(s.t("harness.sessions.resumed", file=it["path"].parent.name, messages=len(s.main.messages)))
 
     c.register("help", help_, "show commands", description_key="harness.commands.help", concurrent=True)
     c.register("language", configure_language, "show or change the interface language",

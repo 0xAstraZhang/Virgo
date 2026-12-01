@@ -77,11 +77,11 @@ By default, Virgo stores user state under `~/.virgo` (overrideable via `VIRGO_HO
 | `AGENTS.md`, `SYSTEM.md`, `APPEND_SYSTEM.md` | User-level prompt context and system prompt overrides |
 | `extensions/`, `skills/`, `prompts/` | User Python extensions, `SKILL.md` skills, and Markdown slash-command templates |
 | `sessions/<workspace-slug>/` | Append-only JSONL session trees (`session`, `message`, `compaction`, `model_change`, `leaf`, `custom` records) with cross-platform file locking and incomplete-tail recovery on resume. The picker and workspace switch reuse validated catalog metadata after hashing the locked file. Resuming from disk reads the current journal and builds the runtime's branch |
-| `outputs/session-<id>/` | Broker-private `OutputStore` spools (`out_<12-hex>`, searchable / tail / line- or UTF-8-aligned byte-paged inspection via `read_output`, 7-day TTL, cleaned on session trash) |
+| `<session-dir>/outputs/` | Broker-private `OutputStore` spools (`out_<12-hex>`, searchable / tail / line- or UTF-8-aligned byte-paged inspection via `read_output`, cleaned on session trash) |
 | `logs/diagnostics.sqlite3` | WAL-mode durable diagnostic error store (isolated from session saves; runtime-scoped evidence exposed to the model via `diagnostic_get`) |
 | `permission-grants.sqlite3` | Saved **Always allow** resource grants (`resource_grants` table keyed by `(project, mode, resource, target)`) |
 
-The output and subagent stores share the session-directory layout in `paths.SessionArtifacts`. Each store owns its records and decides when to detach live handles. Session journals and Broker file tools acquire their in-process path lock from `paths`. The journal also uses an OS file lock across processes.
+SessionStore owns the directory containing session.jsonl, outputs/ and subagents/. The catalog skips older flat journals. Resuming reuses the directory and trash moves it as a unit.
 
 The main agent can use `session_info` to obtain the same session ID and transcript path as `/session`. A memory-only conversation returns a null path. It also reports the model context window and estimated remaining tokens, both null when the window is unknown.
 
@@ -101,4 +101,8 @@ Every JSON line carries a process-level `run_id`, a sequential `seq`, and monoto
 
 On a dispatched HTTP request, `model_call_start.output_budget` records the output-limit field and integer value from the final provider request parameters. A request with no output limit has null `field` and `value`. Synthetic calls have a null budget. Each entry in `run_telemetry.model_calls` retains the same observation.
 
-The evaluation harness can set `VIRGO_EVAL_ARTIFACTS` in JSON print mode to place sessions, subagent state, spilled outputs and the diagnostic SQLite files under its artifact directory. User configuration and credentials stay in `VIRGO_HOME`. Spilled output remains available after shutdown in `--no-session` mode, and the harness controls retention. Restricted execution modes treat this directory as private state. Keep any SQLite WAL files beside the database when collecting diagnostic evidence.
+VIRGO_EVAL_ARTIFACTS selects the artifact root. Settings, credentials and the diagnostic database stay in VIRGO_HOME. With --no-session, an explicit artifact root retains outputs in runs/<id>/ without a conversation journal. Ordinary memory-only runs discard temporary output on shutdown.
+
+Every saved conversation records HTTP bodies under `responses/<attempt-id>.<response-number>.body`. Evaluation runs with `--no-session` capture bodies under their run directory. Ordinary `--no-session` disables capture. The file contains HTTP content-decoded bytes, including SSE framing. Each chunk is flushed before SDK parsing. A killed process can leave an incomplete event. Bodies may contain sensitive model output and are created with private permissions.
+
+Each attempt writes a `custom/model_attempt_start` to the originating conversation before dispatch. The `attempt_id` identifies its body files and matches the print event ID. Retries share a logical `model_call_id` and use fresh attempt IDs. HTTP responses within one attempt are numbered from one. A `custom/model_attempt_end` reports the observed stop reason. A missing end record leaves the outcome unknown.

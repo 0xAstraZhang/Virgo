@@ -664,10 +664,10 @@ def test_fullscreen_route_and_resume_picker(monkeypatch, ui, session_args, expec
 def test_print_resume_reports_recovery_on_stderr(project, monkeypatch, capsys, mode, damage):
     monkeypatch.setattr(sys, "stdin", io.StringIO())
     directory = cli.Paths(project).sessions
-    path = directory / "latest.jsonl"
+    path = directory / "20250101-000000_latest" / "session.jsonl"
     directory.mkdir(parents=True)
     if damage != "empty-dir":
-        older = directory / "older.jsonl"
+        older = directory / "20250101-000000_older" / "session.jsonl"
         write_legacy_session(older, project, "2025-01-01")
         os.utime(older, (100, 100))
         write_legacy_session(path, project, "2025-01-02", "prior question")
@@ -681,19 +681,19 @@ def test_print_resume_reports_recovery_on_stderr(project, monkeypatch, capsys, m
     if damage == "corrupt":
         assert code == 2 and output.out == "" and not faux.CALLS["test"]
         assert str(path) in output.err and "line 3" in output.err
-        assert path.read_bytes() == original and set(directory.glob("*.jsonl")) == {path, older}
+        assert path.read_bytes() == original and set(directory.glob("*/session.jsonl")) == {path, older}
         return
     assert code == 0
     events = [json.loads(line) for line in output.out.splitlines()]
     assert events[0]["type"] == "agent_start" and events[-2]["type"] == "agent_end"
     assert events[-1]["type"] == "run_telemetry"
     if damage == "empty-dir":
-        assert output.err == "" and len(list(directory.glob("*.jsonl"))) == 1
+        assert output.err == "" and len(list(directory.glob("*/session.jsonl"))) == 1
     else:
         warning, = output.err.splitlines()
         assert "line 3" in warning and "83 bytes" in warning and "user" in warning
         assert [msg["content"] for msg in faux.CALLS["test"][0]["messages"]] == ["prior question", "next question"]
-        assert SessionStore.load(path).id == "latest" and set(directory.glob("*.jsonl")) == {path, older}
+        assert SessionStore.load(path).id == "latest" and set(directory.glob("*/session.jsonl")) == {path, older}
 
 def test_json_telemetry_counts_dispatched_requests_and_local_tools(project, monkeypatch, capsys):
     monkeypatch.setattr(sys, "stdin", io.StringIO())

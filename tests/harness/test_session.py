@@ -97,7 +97,7 @@ def test_session_persists_and_resumes(make_session, project):
     assert [type(m).__name__ for m in s2.main.messages] == [type(m).__name__ for m in s.main.messages]
     s2.prompt("again")
     assert s2.main.agent.last_text == "second answer"
-    assert SessionStore.list(path.parent)[0]["title"] == "hello"
+    assert SessionStore.list(path.parent.parent)[0]["title"] == "hello"
     s2.shutdown()
 
 
@@ -254,8 +254,10 @@ def test_run_boundaries_preserve_notification_runs_without_entering_context(make
     assert session.run_pending()
     restored = SessionStore.load(session.store.path)
     assert [entry.get("kind", entry["type"]) for entry in restored.branch()] == [
-        "transcript_run_start", "message", "request_header", "transcript_stream", "message", "transcript_run_end",
-        "transcript_run_start", "message", "transcript_stream", "message", "transcript_run_end",
+        "transcript_run_start", "message", "model_attempt_start", "request_header", "transcript_stream",
+        "model_attempt_end", "message", "transcript_run_end",
+        "transcript_run_start", "message", "model_attempt_start", "transcript_stream",
+        "model_attempt_end", "message", "transcript_run_end",
     ]
     assert restored.custom("transcript_run_start") == [{"agent": "main"}, {"agent": "main"}]
     assert restored.custom("transcript_run_end") == [{"agent": "main"}, {"agent": "main"}]
@@ -336,12 +338,12 @@ def test_session_numbers_outside_the_list_are_rejected(make_session, project, mo
 
     for choice, expected in (("0", None), ("-1", None), ("2", None), ("1", saved)):
         monkeypatch.setattr("builtins.input", lambda _prompt, choice=choice: choice)
-        assert cli._pick_session(saved.parent) == expected
+        assert cli._pick_session(saved.parent.parent) == expected
     capsys.readouterr()
 
 
 def test_moved_version_one_session_resumes(make_session, project, tmp_path):
-    previous = tmp_path / "previous-project" / "saved.jsonl"
+    previous = tmp_path / "previous-project" / "20250101-000000_saved" / "session.jsonl"
     original = write_session_records(
         previous, previous.parent,
         {"type": "message", "id": "u1", "parent_id": None, "message": {"role": "user", "content": "remember the earlier task"}},
@@ -349,7 +351,8 @@ def test_moved_version_one_session_resumes(make_session, project, tmp_path):
     )
     sessions = Paths(project).sessions
     sessions.mkdir(parents=True)
-    migrated = sessions / previous.name
+    migrated = sessions / previous.parent.name / previous.name
+    migrated.parent.mkdir()
     shutil.copy2(previous, migrated)
     session = make_session("resumed", session="continue")
     assert session.store.path == migrated and session.store.id == "previous"
@@ -532,7 +535,7 @@ def test_reopening_legacy_session_with_search_started_succeeds(make_session, pro
 @pytest.mark.parametrize("mode", ["continue", "path", "interactive"])
 def test_resume_modes_recover_torn_tail(make_session, project, mode):
     directory = Paths(project).sessions
-    older = directory / "older.jsonl"
+    older = directory / "20250101-000000_older" / "session.jsonl"
     write_legacy_session(older, project, "2025-01-01", "other conversation")
     os.utime(older, (100, 100))
     store = SessionStore.new(directory, project)
@@ -576,12 +579,12 @@ def test_resume_modes_recover_torn_tail(make_session, project, mode):
     pytest.param(False, b"\n", b"\n\t ", id="whitespace-suffix"),
 ])
 def test_append_preserves_valid_unterminated_record(make_session, project, header_only, eol, ending):
-    path = Paths(project).sessions / "saved.jsonl"
+    path = Paths(project).sessions / "20250101-000000_saved" / "session.jsonl"
     write_legacy_session(path, project, "2025-01-01", "preserved")
     rows = path.read_bytes().splitlines()
     prefix = eol.join(rows[:1] if header_only else rows) + ending
     path.write_bytes(prefix)
-    assert SessionStore.list(path.parent)[0]["messages"] == int(not header_only)
+    assert SessionStore.list(path.parent.parent)[0]["messages"] == int(not header_only)
     session = make_session(session=path)
     assert path.read_bytes() == prefix and session.ui.lines == []
     store = session.store
@@ -600,7 +603,7 @@ def test_append_preserves_valid_unterminated_record(make_session, project, heade
 
 @pytest.mark.parametrize("outcome", ["completed", "repair-io-error"])
 def test_tail_repair_revalidates_before_truncation(make_session, project, monkeypatch, outcome):
-    path = Paths(project).sessions / "race.jsonl"
+    path = Paths(project).sessions / "20250101-000000_race" / "session.jsonl"
     write_legacy_session(path, project, "2025-01-01")
     record = b'{"type":"message","id":"late","parent_id":"user","message":{"role":"user","content":"late"}}\n'
     prefix = path.read_bytes()
@@ -631,7 +634,7 @@ def test_tail_repair_revalidates_before_truncation(make_session, project, monkey
 
 
 def test_session_readers_can_overlap_across_processes(project):
-    path = Paths(project).sessions / "readers.jsonl"
+    path = Paths(project).sessions / "20250101-000000_readers" / "session.jsonl"
     write_legacy_session(path, project, "2025-01-01")
     with _locked_file(path, "rb"):
         subprocess.run(
@@ -653,7 +656,7 @@ def _append_from_threads(path, writer, barrier):
 
 
 def test_concurrent_appends_share_one_boundary(project):
-    path = Paths(project).sessions / "workers.jsonl"
+    path = Paths(project).sessions / "20250101-000000_workers" / "session.jsonl"
     write_legacy_session(path, project, "2025-01-01")
     path.write_bytes(path.read_bytes().rstrip(b"\r\n"))
     ctx = multiprocessing.get_context("spawn")
@@ -671,7 +674,8 @@ def test_concurrent_appends_share_one_boundary(project):
     entries = SessionStore.load(path).entries
     records = [tuple(e["data"]) for e in entries if e["type"] == "custom"]
     assert sorted(records) == [(w, t, i) for w in ("child", "parent") for t in range(2) for i in range(12)]
-    assert set(path.parent.iterdir()) == {path, path.parent / ".workspace.json"}
+    assert set(path.parent.iterdir()) == {path}
+    assert (path.parent.parent / ".workspace.json").is_file()
 
 
 def test_legacy_grants_db_purged_on_startup(make_session, project):

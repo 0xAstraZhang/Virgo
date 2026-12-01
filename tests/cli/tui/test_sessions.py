@@ -369,7 +369,7 @@ async def test_ctrl_x_deletes_current_session_and_continues_in_new_session(ui, m
         assert original.path is None and not path.exists()
         assert len(trash) == int(saved)
         if saved:
-            assert trash[0][1].read_bytes() == contents
+            assert (trash[0][1] / "session.jsonl").read_bytes() == contents
         await pilot.press("ctrl+x", "escape")
         assert app.editor.text == "draft stays here"
         app.editor.load_text("new question")
