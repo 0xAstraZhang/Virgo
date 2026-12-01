@@ -458,7 +458,8 @@ def test_auto_compaction_waits_for_growth_from_first_reported_input(make_session
     assert runtime.compacted_at == 1
     (project / "small.txt").write_text("s" * 200)
     (project / "large.txt").write_text("L" * 4000)
-    summary = AssistantMessage([TextContent("progress " * 500)])
+    # Keep the compacted estimate well below the synthetic usage threshold across tool catalogs.
+    summary = AssistantMessage([TextContent("progress " * 150)])
     install_responses(
         monkeypatch, summary,
         AssistantMessage([ToolCall("1", "read", {"path": "small.txt"})], provider="faux", model="test",
