@@ -10,6 +10,8 @@ Windows 后端使用 pywin32 查询系统资源并管理句柄。Virgo 负责授
 
 前台和后台 Shell 均支持 `workdir`。相对目录按当前任务目录解析，仅对本次调用生效。命令检查和启动使用同一解析目录，仍沿用原工作区权限。目录不可用时不会启动命令。
 
+启用后台任务时，Shell 可用 `yield_time` 指定启动后等待的秒数（0–60）。等待期间结束的命令直接返回结果和退出状态，仍在运行的命令返回 job ID，结束后异步通知。整个过程使用同一进程。`timeout` 单独限制进程运行时间。
+
 ## 策略与进程启动
 
 - `virgo.execution_policy.PermissionPolicy` 是 Broker 文件工具与原生 Shell 沙箱共用的单一 deny-first 策略数据模型。核心策略定义（`ExecutionMode`、`DEFAULT_MODES`、`HOST_MODE`、`PermissionSnapshot`、`PROTECTED_NAMES = (".virgo",)`、`PRIVATE_HOME_RELATIVES`、`default_private_paths`、`default_deny_rules`、`filter_sandbox_environment`）作为纯叶子模块不导入 `virgo.sandbox`、`virgo.execution` 或 `virgo.harness`；平台默认模式探测（`is_windows_sandbox_supported()`、`default_execution_mode()`）与 `HostContext`/`SandboxContext`/`SandboxExecutor` 装配位于 `virgo.execution`。针对私有凭据路径的硬性读拒绝不可覆盖（`hard_denied`），而针对项目 `.virgo` 的可确认写拒绝可在用户明确授权后通过 `policy.grant(...)` 放行。

@@ -540,9 +540,12 @@ def make_shell_tool(shell: Shell, jobs=None, *, execution=None, on_unavailable=N
 
     def execute_with_policy(args, ctx, policy):
         timeout = min(float(args.get("timeout") or _bash.DEFAULT_TIMEOUT), _bash.MAX_TIMEOUT)
-        if args.get("interactive") and not args.get("background"):
+        yield_time = args.get("yield_time")
+        if yield_time is not None and args.get("background"):
+            return ToolResult.error("Choose yield_time or background=true.")
+        if args.get("interactive") and not args.get("background") and yield_time is None:
             return ToolResult.error("interactive requires background=true.")
-        if jobs is not None and args.get("background"):
+        if jobs is not None and (args.get("background") or yield_time is not None):
             job = jobs.start_command(
                 args["command"],
                 ctx.cwd,
@@ -552,8 +555,20 @@ def make_shell_tool(shell: Shell, jobs=None, *, execution=None, on_unavailable=N
                 agent=ctx.agent,
                 tool_call_id=ctx.call_id,
                 execution_context=policy, cancellation=ctx.signal,
+                **({"await_receipt": True} if yield_time is not None else {}),
                 **({"interactive": True} if args.get("interactive") else {}),
             )
+            if yield_time is not None:
+                receipt = jobs.await_receipt(job, yield_time, ctx.signal)
+                if ctx.signal.is_set():
+                    jobs.kill(job)
+                    return ToolResult.error(f"Cancelled job {job.id}.", details={"job_id": job.id, "cancelled": True})
+                if receipt is not None:
+                    return ToolResult.text(
+                        receipt, is_error=job.status != "completed",
+                        details={"status": job.status, "exit_code": job.exit_code, "job_id": job.id,
+                                 "output_id": str(job.log), "boundary": dict(job.boundary or {})},
+                    )
             return ToolResult.text(
                 english("tools.shell.job_started", id=job.id, kind=shell.kind, version=shell.version, output_id=str(job.log)),
                 details={"job_id": job.id, "output_id": str(job.log), "boundary": dict(job.boundary or {})},
@@ -579,6 +594,11 @@ def make_shell_tool(shell: Shell, jobs=None, *, execution=None, on_unavailable=N
     params = {**_bash.BASH_PARAMS, "properties": {**_bash.BASH_PARAMS["properties"]}}
     params["properties"]["timeout"] = {**params["properties"]["timeout"], "exclusiveMinimum": 0}
     if jobs is not None:
+        params["properties"]["yield_time"] = {
+            "type": "number", "minimum": 0, "maximum": 60,
+            "description": "Wait this many seconds after launch. Returns completion or a running job_id. "
+                           "timeout limits the process lifetime independently.",
+        }
         params["properties"]["interactive"] = {
             "type": "boolean",
             "description": "Enable line input through job_input for a background process. Uses a pipe.",
