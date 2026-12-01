@@ -7,6 +7,7 @@ cleanup; this extension only wraps that manager with tools and a command.
 
 from __future__ import annotations
 
+import json
 import os
 import time
 from dataclasses import replace
@@ -88,6 +89,17 @@ def setup(api: ExtensionAPI) -> None:
         )
 
     def output(args: dict, ctx: ToolContext) -> ToolResult:
+        if isinstance(args["id"], list):
+            selected = []
+            for job_id in dict.fromkeys(args["id"]):
+                job = find({"id": job_id}, ctx)
+                if isinstance(job, ToolResult):
+                    return job
+                selected.append(job)
+            wait = min(float(args.get("wait") or 0), 600)
+            completed = jobs.wait_any(selected, wait, ctx.signal)
+            items = [{"job_id": job.id, "status": job.status} for job in completed]
+            return ToolResult.text(json.dumps({"completed": items}))
         job = find(args, ctx)
         if isinstance(job, ToolResult):
             return job
@@ -235,7 +247,11 @@ def setup(api: ExtensionAPI) -> None:
         return ToolResult.text(english("features.jobs.stopping", id=job.id))
 
     api.register_tool(AgentTool.builtin(
-        "job_output", output, {"id": {"type": "string"}, "wait": {"type": "number"}},
+        "job_output", output, {
+            "id": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"},
+                                                  "minItems": 1, "maxItems": 64}]},
+            "wait": {"type": "number"},
+        },
         required=["id"], label="", side_effect="read", execution_scope="broker",
     ), roles=("main",))
     api.register_tool(AgentTool.builtin(

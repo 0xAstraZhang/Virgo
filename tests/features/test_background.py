@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 
 import pytest
@@ -327,6 +328,8 @@ def test_job_tools_cannot_borrow_another_conversations_resources(make_session, p
         context = ToolContext('foreign-job', project, threading.Event(), origin=session.main.origin)
         output = session.tool('job_output').execute({'id': job.id}, context)
         assert output.is_error and 'private work' not in output.as_text()
+        group = session.tool('job_output').execute({'id': [job.id]}, context)
+        assert group.is_error and 'private work' not in group.as_text()
         forwarded = session.tool('job_input').execute({'id': job.id, 'line': 'hello'}, context)
         assert forwarded.is_error and 'another task' in forwarded.as_text()
         stopped = session.tool('job_kill').execute({'id': job.id}, context)
@@ -552,3 +555,21 @@ def test_db_input_requires_confirmation_only_for_the_owned_database_job(make_ses
         run_turn(session, "check input", tool_reply("job_input", {"id": job.id, "line": line}), "done")
         result = tool_results(session)[-1]
         assert ((result.details or {}).get("category") == "database_destruction") == expected
+
+def test_group_output_returns_finished_jobs_without_waiting_for_slow_first_job(make_session):
+    session = make_session()
+    jobs = session.services["jobs"]
+    release = threading.Event()
+    slow = jobs.start_callable("slow", lambda _: release.wait(10) and "slow output")
+    ctx = ToolContext("wait", session.cwd, threading.Event(), origin=session.main.origin)
+    query = session.tool("job_output")
+    try:
+        assert json.loads(query.execute({"id": [slow.id], "wait": 0.01}, ctx).as_text()) == {"completed": []}
+        fast = jobs.start_callable("fast", lambda _: "fast output")
+        run_turn(session, "wait for either", tool_reply("job_output", {"id": [slow.id, fast.id], "wait": 3}), "done")
+        result = next(result for result in tool_results(session) if result.tool_name == "job_output")
+        assert json.loads(result.text()) == {"completed": [{"job_id": fast.id, "status": fast.status}]}
+        assert not slow.done.is_set()
+    finally:
+        release.set()
+        slow.done.wait(5)
