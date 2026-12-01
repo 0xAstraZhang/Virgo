@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import platform
 from dataclasses import asdict
+from types import SimpleNamespace
 
 import pytest
 
 from virgo.ai.providers import faux
+from virgo.harness import prompt
 from virgo.harness.session import Runtime
 
 from tests.support.harness import RecordingUI
@@ -15,8 +18,8 @@ from tests.support.harness import RecordingUI
 MAIN_TOOLS = {
     "present_file",
     "read", "write", "edit", "glob", "grep", "read_output", "web_search", "web_fetch",
-    "ask_user", "agent", "agent_send", "bash", "job_output", "job_kill", "diagnostic_get", "todo_write",
-    "session_info",
+    "ask_user", "agent_send", "agent", "bash", "job_output", "job_kill", "diagnostic_get", "todo_write",
+    "session_info", "current_time",
 }
 
 
@@ -216,6 +219,17 @@ def test_permission_switch_updates_requests_and_restores_the_original_prefix(bro
     restored = session.main.request_context([])
     assert '"write_paths": [' in restored.system
     assert restored.tools == original.tools
+
+
+@pytest.mark.parametrize(("system", "expected"), [("win32", "x86"), ("linux", "i686"), ("darwin", "arm64")])
+def test_environment_reports_process_architecture(make_session, monkeypatch, system, expected):
+    monkeypatch.setattr(prompt, "sys", SimpleNamespace(platform=system))
+    monkeypatch.setattr(prompt, "sysconfig", SimpleNamespace(
+        get_platform=lambda: "win32", get_config_var=lambda name: "i686-linux-gnu",
+    ))
+    monkeypatch.setattr(prompt.platform, "machine", lambda: "arm64")
+    context = make_session().main.request_context([])
+    assert f"Platform: {platform.system()} {platform.release()} (process arch: {expected})" in context.system.splitlines()
 
 
 def test_environment_includes_git_branch_and_bounded_top_level_entries(broker_session, project):
