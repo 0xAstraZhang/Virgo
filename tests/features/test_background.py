@@ -198,6 +198,118 @@ def test_stop_completed_job_reports_terminal_state(make_session):
     assert not job.signal.is_set()
 
 
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_stop_background_child_reports_release_and_cleanup(make_session, monkeypatch, cleanup_fails):
+    session = make_session(persist=True)
+    cleanup_started, finish_cleanup = threading.Event(), threading.Event()
+    release_runtime = session.release_runtime
+
+    def cleanup(runtime):
+        cleanup_started.set()
+        assert finish_cleanup.wait(5)
+        release_runtime(runtime)
+        if cleanup_fails:
+            raise OSError("child cleanup unavailable")
+
+    monkeypatch.setattr(session, "release_runtime", cleanup)
+    context = ToolContext("start-child", session.cwd, threading.Event(), origin=session.main.origin)
+    faux.handler("test", lambda ctx: faux.reply("checkpoint recorded"))
+    started = session.tool("agent").execute({"prompt": "original assignment", "background": True}, context)
+    agent_id, job_id = started.details["agent_id"], started.details["job_id"]
+    job = session.services["jobs"].get(job_id)
+    try:
+        assert cleanup_started.wait(5)
+        run_turn(session, "interrupt the child", tool_reply("job_kill", {"id": job_id}), "waiting")
+        pending = tool_results(session)[-1]
+        assert not pending.is_error and job.signal.is_set()
+        assert agent_id in pending.text() and "after" in pending.text()
+        assert pending.details["agent_id"] == agent_id and pending.details["job_id"] == job_id
+        assert not pending.details["resumable"]
+        busy = session.tool("agent").execute({"agent_id": agent_id, "prompt": "continue"}, context)
+        assert busy.is_error and "already running" in busy.as_text()
+    finally:
+        finish_cleanup.set()
+        assert job.done.wait(5)
+
+    run_turn(session, "check the stop", tool_reply("job_kill", {"id": job_id}), "checked")
+    stopped = tool_results(session)[-1]
+    assert agent_id in stopped.text() and stopped.details["agent_id"] == agent_id
+    if cleanup_fails:
+        assert stopped.is_error and "child cleanup unavailable" in stopped.text()
+        assert stopped.details["status"] == job.status == "failed"
+        return
+    assert not stopped.is_error and stopped.details["resumable"]
+    assert stopped.details["status"] == job.status == "killed"
+    assert "history" in stopped.text() and "agent" in stopped.text()
+
+    def resume(ctx):
+        assert any(message.text() == "original assignment" for message in ctx.messages)
+        return faux.reply("continued from checkpoint")
+
+    faux.handler("test", resume)
+    resumed = session.tool("agent").execute({"agent_id": agent_id, "prompt": "continue"}, context)
+    assert not resumed.is_error and "continued from checkpoint" in resumed.as_text()
+
+
+def test_child_stop_request_failure_retains_both_ids(make_session, monkeypatch):
+    session = make_session()
+    jobs = session.services["jobs"]
+    context = ToolContext("start", session.cwd, threading.Event(), origin=session.main.origin)
+    entered, finish = threading.Event(), threading.Event()
+
+    def child(ctx):
+        entered.set()
+        assert finish.wait(5)
+        return faux.reply("finished")
+
+    def fail_stop(job):
+        raise RuntimeError("stop request unavailable")
+
+    faux.handler("test", child)
+    started = session.tool("agent").execute({"prompt": "first", "background": True}, context)
+    job = jobs.get(started.details["job_id"])
+    try:
+        assert entered.wait(5)
+        monkeypatch.setattr(jobs, "kill", fail_stop)
+        run_turn(session, "interrupt the run", tool_reply("job_kill", {"id": job.id}), "failed")
+        failed = tool_results(session)[-1]
+        assert failed.is_error and not job.signal.is_set()
+        assert job.id in failed.text() and started.details["agent_id"] in failed.text()
+        assert "stop request unavailable" in failed.text() and not failed.details["resumable"]
+    finally:
+        finish.set()
+        assert job.done.wait(5)
+
+
+def test_old_job_kill_observes_a_new_run_of_the_same_child(make_session):
+    session = make_session()
+    second_started, release = threading.Event(), threading.Event()
+    context = ToolContext("start", session.cwd, threading.Event(), origin=session.main.origin)
+    tool = session.tool("agent")
+    faux.handler("test", lambda ctx: faux.reply("first answer"))
+    first = tool.execute({"prompt": "first", "background": True}, context)
+    assert session.services["jobs"].get(first.details["job_id"]).done.wait(5)
+
+    def second_reply(ctx):
+        second_started.set()
+        assert release.wait(5)
+        return faux.reply("second answer")
+
+    faux.handler("test", second_reply)
+    agent_id = first.details["agent_id"]
+    second = tool.execute({"prompt": "second", "agent_id": agent_id, "background": True}, context)
+    second_job = session.services["jobs"].get(second.details["job_id"])
+    try:
+        assert second_started.wait(5)
+        stopped = session.tool("job_kill").execute({"id": first.details["job_id"]}, context)
+        assert not stopped.is_error and not second_job.signal.is_set()
+        assert stopped.details["status"] == "completed" and not stopped.details["resumable"]
+        assert agent_id in stopped.as_text() and "another run" in stopped.as_text().lower()
+    finally:
+        release.set()
+        assert second_job.done.wait(5)
+
+
 def test_failed_result_spill_keeps_answer_in_notification(make_session, monkeypatch):
     session = make_session()
     answer = "first" + "x" * 2000 + "last"

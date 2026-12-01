@@ -297,11 +297,48 @@ def setup(api: ExtensionAPI) -> None:
         job = find(args, ctx)
         if isinstance(job, ToolResult):
             return job
-        jobs.kill(job)
-        if job.status != "running":
-            return ToolResult.text(english("features.jobs.terminal", id=job.id,
-                                         state=english("features.jobs.state." + job.status)))
-        return ToolResult.text(english("features.jobs.stopping", id=job.id))
+        agent_id = job.child_agent_id
+        if agent_id is None:
+            jobs.kill(job)
+            if job.status != "running":
+                return ToolResult.text(english("features.jobs.terminal", id=job.id,
+                                             state=english("features.jobs.state." + job.status)))
+            return ToolResult.text(english("features.jobs.stopping", id=job.id))
+
+        details = {"job_id": job.id, "agent_id": agent_id, "resumable": False}
+        try:
+            jobs.kill(job)
+        except Exception as exc:
+            error = api.report_error(exc, phase="background.cancel", store=job.accounting_store)
+            return ToolResult.error(
+                f"Stop request failed for {job.id} (agent_id={agent_id}). " + error_summary(error),
+                {**details, "status": job.status, "error": error},
+            )
+
+        status = job.status
+        details["status"] = status
+        if status == "running":
+            return ToolResult.text(
+                f"Stop requested for {job.id} (agent_id={agent_id}). "
+                "Resume its history with agent after this run finishes and releases the child.", details,
+            )
+        head = f"{job.id} ended ({status}, agent_id={agent_id})."
+        child = api.subagent_store_for(job.accounting_store).summary(agent_id)
+        if child is None:
+            return ToolResult.error(f"{head} The child history is unavailable.", details)
+        if child["active"] and child["job_id"] == job.id:
+            return ToolResult.error(f"{head} Cleanup failed to release the child.", details)
+        details["resumable"] = not child["active"]
+        guidance = (
+            "Another run is using this child's history." if child["active"]
+            else f"Resume its history with agent using agent_id={agent_id}."
+        )
+        if status == "failed":
+            errors = [e for e in (job.error_details, *job.related_errors) if e]
+            cause = next((e for e in errors if e.get("phase") == "subagent.cleanup"), job.error_details)
+            diagnostic = error_summary(cause) if cause else "See job_output for the failure."
+            return ToolResult.error(f"{head} {diagnostic}\n{guidance}", {**details, "error": cause})
+        return ToolResult.text(f"{head} {guidance}", details)
 
     api.register_tool(AgentTool.builtin(
         "job_output", output, {

@@ -365,8 +365,10 @@ class Subagents:
             details["error"] = last.error_details
         elif cleanup_error is not None:
             details["error"] = cleanup_error
-        if cleanup_error is not None and cleanup_error != details.get("error"):
-            details["related_errors"] = [cleanup_error]
+        if cleanup_error is not None:
+            details["status"] = "cleanup_failed"
+            if cleanup_error != details.get("error"):
+                details["related_errors"] = [cleanup_error]
 
         delivered = sum(isinstance(m, UserMessage) and m.kind == "agent_send" for m in new_messages)
         receipt = ""
@@ -482,6 +484,7 @@ def setup(api: ExtensionAPI) -> None:
             handle, resumed = acquired
 
             def bind_job(job):
+                job.child_agent_id = handle.id
                 handle.job_id = job.id
 
             def run_background(signal):

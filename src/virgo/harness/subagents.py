@@ -270,6 +270,11 @@ class SubagentStore(SessionArtifacts):
         with self._lock:
             return self._load_handle_locked(agent_id, writable=False)
 
+    def summary(self, agent_id: str) -> dict | None:
+        with self._lock:
+            handle = self._load_handle_locked(agent_id, writable=False)
+            return handle.summary() if handle is not None else None
+
     def entries(self, agent_id: str) -> list[dict]:
         with self._lock:
             handle = self._load_handle_locked(agent_id, writable=False)
