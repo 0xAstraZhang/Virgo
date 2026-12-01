@@ -1,6 +1,10 @@
 """English tools messages."""
 
 MESSAGES = {
+    "tools.file_changes.label": "File changes",
+    "tools.file_changes.description": "Apply ordered regular-file changes. Each takes op and path: edit requires edits "
+    "(old_text/new_text pairs), create requires content, move requires an unused destination with an existing parent, "
+    "delete removes the file. Permissions are checked upfront. On failure completed operations remain applied.",
     "tools.agent_list.label": "List sub-agents",
     "tools.agent_list.description": "List reusable sub-agents in this session with their IDs, descriptions, status and associated background job ID when available.",
     "tools.history_search.label": "Search conversation",

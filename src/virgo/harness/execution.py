@@ -10,6 +10,7 @@ from ..agent import Block, ToolContext
 from ..execution import HostContext, SandboxExecutor
 from ..execution_policy import DEFAULT_MODES, HOST_MODE
 from ..i18n import english
+from ..tools.file_changes import FILE_CHANGES
 from ..tools.fs import EDIT, GLOB, GREP, PRESENT_FILE, READ, WRITE, make_file_tool
 from ..tools.output import make_read_output_tool
 from ..tools.shell import ShellTool
@@ -339,7 +340,7 @@ def install_execution(session):
     session.register_cleanup("core.execution", provider.close)
     if provider.selected_mode != HOST_MODE:
         provider.load_sandbox()
-    for tool in (READ, GLOB, GREP, WRITE, EDIT):
+    for tool in (READ, GLOB, GREP, WRITE, EDIT, FILE_CHANGES):
         session.replace_tools(f"tool:{tool.name}", [(make_file_tool(tool, provider.for_context), ("main", "subagent"))],
                               owner="core")
     session.register_tool(make_file_tool(PRESENT_FILE, provider.for_context), owner="core")

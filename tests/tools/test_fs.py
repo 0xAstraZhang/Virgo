@@ -499,3 +499,29 @@ def test_ambiguous_edit_reports_candidate_lines_and_preserves_file(project):
     result = EDIT.execute({"path": path.name, "edits": [{"old_text": "target", "new_text": "replacement"}]}, ctx(project))
     assert result.is_error and "lines: 2, 4" in result.as_text()
     assert path.read_text() == content
+
+
+def test_ordered_file_changes_and_partial_receipt(project):
+    from virgo.tools.file_changes import FILE_CHANGES
+
+    (project / "old").write_bytes(b"hello\r\n")
+    changes = [{"op": "move", "path": "old", "destination": "new"},
+               {"op": "edit", "path": "new", "edits": [{"old_text": "hello", "new_text": "world"}]},
+               {"op": "create", "path": "obsolete", "content": "delete me"},
+               {"op": "delete", "path": "obsolete"},
+               {"op": "create", "path": "new", "content": "must not overwrite"}]
+    res = FILE_CHANGES.execute({"changes": changes}, ctx(project))
+    assert res.is_error and [x["op"] for x in res.details["applied"]] == ["move", "edit", "create", "delete"]
+    assert (project / "new").read_bytes() == b"world\r\n"
+    assert not (project / "old").exists() and not (project / "obsolete").exists()
+
+
+def test_file_changes_denied_destination_prevents_earlier_create(project):
+    from virgo.tools.file_changes import FILE_CHANGES
+
+    policy = file_policy(project, write_paths=[project])
+    tool = make_file_tool(FILE_CHANGES, lambda _: policy)
+    res = tool.execute({"changes": [{"op": "create", "path": "local", "content": "example"},
+                                    {"op": "move", "path": "local", "destination": "../outside"}]}, ctx(project))
+    assert res.is_error and res.details["status"] == "resource_denied"
+    assert not (project / "local").exists()

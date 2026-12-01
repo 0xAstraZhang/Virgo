@@ -26,6 +26,7 @@ Windows 后端使用 pywin32 查询系统资源并管理句柄。Virgo 负责授
 - **文件工具**（`virgo.tools.fs` + `virgo.file_access`）直接在 Broker 进程内按 `PermissionPolicy` 强制执行权限校验，配合末级组件 `O_NOFOLLOW` 与临时文件原子 `os.replace`，不引入独立的 OS 沙箱辅助进程（见[决策 002](../decisions/002-execution-boundaries-and-broker-tools.md)）。
   - 同一批模型工具调用中，指向同一解析路径的 Broker 文件操作只要包含写入，就按提交顺序执行。不同路径的操作和纯读取批次可以并行。
   - `read` 按块读取文本页，每行以从 1 开始的 `<行号>|` 为前缀。还有内容时会给出下一页的偏移量，扫描到文件末尾时才能得到总行数。
+  - `file_changes` 按顺序编辑、创建、移动和删除普通文件。Broker 在首次写入前检查所有声明路径。移动要求源文件有读写权限、目标有写权限。创建和移动要求目标尚不存在。后续操作失败时，回执列出已经生效的操作。包含此工具的调用批次按顺序运行。
   - `edit` 的每项替换都必须提供 `old_text` 和 `new_text`。显式传入空字符串会删除匹配片段。匹配范围外的字节原样保留。替换文本中的新行沿用首个受影响行的换行符。若文件末行没有换行符，则沿用前一个换行符。
   - `glob` 和 `grep` 默认通过受权限策略约束的 Python 匹配器遵守 `.gitignore`，可用 `include_ignored=true` 包含被忽略的文件。目录中符合遍历条件的文件超过 10 万个时，两者都会提示搜索不完整。`grep` 支持 `content`、`files`、`count` 模式及 `fixed_strings` 字面量搜索，并分别报告遇到的超出 5 MiB 的文件数和目录搜索中读取失败的文件数。
 - **命令输出**（`virgo.output_store.OutputStore`）通过管道回传 Broker，按会话持久化在 `<session-dir>/outputs` 下，使用紧凑的 16 字符 ID（`out_<12-hex>`，兼容旧版 48 位十六进制 ID），通过 `read_output` 提供模式搜索、尾部读取、按行分页与 UTF-8 字符边界对齐的字节分页，支持会话回收清理。未截断的前台命令会立即删除临时落盘文件。
