@@ -12,6 +12,7 @@ import json
 import os
 import shlex
 import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -250,6 +251,25 @@ def test_error_timeout_and_truncation_through_agent_loop(session):
     assert "truncated" in truncated.text().lower()
     record = session.main.execution_context.outputs.lookup(truncated.details["output_id"])
     assert record._path.is_file()
+
+
+@pytest.mark.parametrize("name", [n for n in SHELLS if n in ("pwsh", "powershell")])
+def test_powershell_utf8_setup_preserves_initial_module_state(session):
+    shell = selected(session)
+    state = "[Console]::WriteLine([bool](Get-Module Microsoft.PowerShell.Utility))"
+    initial = subprocess.check_output(
+        [shell.executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", state],
+        stdin=subprocess.DEVNULL, text=True,
+    ).strip()
+    command = state + """
+foreach ($encoding in @([Console]::InputEncoding, [Console]::OutputEncoding, $OutputEncoding)) {
+    [Console]::WriteLine($encoding.WebName + '/' + $encoding.GetPreamble().Length)
+}
+[Console]::WriteLine('编码✓')
+"""
+    output = invoke(session, command)
+    assert not output.is_error
+    assert output.text().strip().splitlines() == [initial, "utf-8/0", "utf-8/0", "utf-8/0", "编码✓"]
 
 
 @pytest.mark.parametrize("name", [n for n in SHELLS if n in ("pwsh", "powershell")])

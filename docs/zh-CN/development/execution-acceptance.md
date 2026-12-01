@@ -100,6 +100,10 @@ uv run --no-sync python ci/measure_permission_modes.py \
 
 可通过 `--bash` 和 `--powershell` 指定已安装的解释器，传入命令名或由测试设备提供的路径。例如，`--powershell pwsh` 从该设备的搜索路径中查找 PowerShell。交互客户端即时作答。网页工具默认使用固定的 HTTP 传输响应，另加 `--live-web` 可测量访问 DuckDuckGo 和 Cloudflare 的真实公网耗时。原始样本保留失败请求及其耗时，中位数由成功调用计算。
 
+PowerShell 包装脚本使用 Windows PowerShell 5.1 和 PowerShell 7 均支持的 .NET 构造器，将控制台输入、输出及管道编码设为无 BOM 的 UTF-8。命令需要 cmdlet 时，由所选解释器使用自身的模块搜索机制加载。
+
+包装脚本变更时，`powershell-timing.yml` 在 Linux、macOS 和 Windows 上分别用同一台运行器对比 PR 的基线与候选提交。每个版本分四批交错运行，每批预热一次，再测四个 Workspace-Edit 会话。负载包括首次和重复执行 `echo`、控制台输出及外部 Python 进程。作业发布中位数和原始样本。在候选版本的检出目录中运行 `uv run --no-sync python ci/compare_powershell.py --baseline BASE --candidate HEAD --output timings.json` 即可用两份检出复现；可通过 `--powershell` 按名称或路径选择已安装的解释器。
+
 ```sh
 uv run --no-sync python ci/measure_builtin_tools.py --samples 9 --output builtin-tools.json
 ```

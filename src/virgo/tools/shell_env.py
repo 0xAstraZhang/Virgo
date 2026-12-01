@@ -62,7 +62,7 @@ class Shell:
                 "$ErrorActionPreference = 'Stop'\n"
                 "$ProgressPreference = 'SilentlyContinue'\n"
                 "[Console]::InputEncoding = [Console]::OutputEncoding = $OutputEncoding = "
-                "New-Object System.Text.UTF8Encoding $false\n"
+                "[System.Text.UTF8Encoding]::new($false)\n"
                 "$PSNativeCommandUseErrorActionPreference = $true\n"
                 "$LASTEXITCODE = 0\n"
                 "try {\n" + command + "\n"

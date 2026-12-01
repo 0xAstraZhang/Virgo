@@ -100,6 +100,10 @@ Run the same driver and locked interpreter against both source trees. It uses a 
 
 Use `--bash` and `--powershell` to select an installed interpreter by command name or by a path supplied for the device under test. For example, `--powershell pwsh` selects PowerShell from that device’s search path. The interactive client answers immediately. Web requests use fixed HTTP transport responses by default. Add `--live-web` to measure public requests to DuckDuckGo and Cloudflare separately. The raw samples retain failed requests and their elapsed times. Medians summarize successful calls.
 
+The PowerShell wrapper sets console input, console output and pipeline encoding to BOM-free UTF-8 using the .NET constructor available in Windows PowerShell 5.1 and PowerShell 7. Cmdlets load through the selected interpreter’s normal module search when the command needs them.
+
+For changes to the wrapper, `powershell-timing.yml` compares the PR base and head on the same Linux, macOS and Windows runners. Four batches per revision run in balanced order. Each includes a warm-up and four measured Workspace-Edit sessions. The workloads cover first and repeat `echo`, console output and an external Python process. The job publishes medians and raw samples. To reproduce with two checkouts, run `uv run --no-sync python ci/compare_powershell.py --baseline BASE --candidate HEAD --output timings.json` from the candidate checkout. Use `--powershell` to select an installed interpreter by name or path.
+
 ```sh
 uv run --no-sync python ci/measure_builtin_tools.py --samples 9 --output builtin-tools.json
 ```
