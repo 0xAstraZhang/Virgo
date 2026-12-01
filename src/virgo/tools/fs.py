@@ -337,8 +337,11 @@ def _edit(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
             if not found:
                 return ToolResult.error(english("tools.fs.edit_missing", index=n, path=args["path"]))
             if len(found) > 1:
+                lines = [str(content.count("\n", 0, start) + 1) for start, _ in found[:5]]
+                if len(found) > len(lines):
+                    lines.append("…")
                 return ToolResult.error(
-                    english("tools.fs.edit_ambiguous", index=n, count=len(found), path=args["path"])
+                    english("tools.fs.edit_ambiguous", index=n, count=len(found), path=args["path"], lines=", ".join(lines))
                 )
             start, end = found[0]
             if how != "exact":
@@ -564,6 +567,7 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
     skipped_large = 0
     needle = literal_bytes(args["pattern"], fixed_strings=bool(args.get("fixed_strings")),
                            ignore_case=bool(args.get("ignore_case")))
+    unreadable = 0
     for f in files:
         if glob_segments:
             rel = f.relative_to(base).as_posix() if base_is_dir else f.name
@@ -579,6 +583,7 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
         except OSError as error:
             if not base_is_dir:
                 return ToolResult.error(str(error))
+            unreadable += 1
             continue
         if b"\x00" in raw[:8192] or (needle is not None and needle not in raw):
             continue
@@ -623,6 +628,9 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
         details = {"matches": min(matches, limit), "mode": "content"}
     if skipped_large:
         out.append(english("tools.fs.grep_skipped_large", count=skipped_large, mib=MAX_GREP_FILE_BYTES // (1024 * 1024)))
+    if unreadable:
+        out.append(english("tools.fs.grep_unreadable", count=unreadable))
+        details["unreadable_files"] = unreadable
     return ToolResult.text("\n".join(notices + out), details=details)
 
 

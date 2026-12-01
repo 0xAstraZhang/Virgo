@@ -92,9 +92,24 @@ def _content(result: types.CallToolResult, cwd: Path, name: str, *, execution_co
         else:
             payload = item.model_dump(mode="json", by_alias=True, exclude_none=True)
             add_text(json.dumps(payload, ensure_ascii=False))
+    fields = getattr(result, "structured_content", None)
+    if fields is not None:
+        structured = json.dumps(fields, ensure_ascii=False, sort_keys=True)
+        # MCP servers may also provide the same JSON as a compatibility text block.
+        for item in result.content:
+            if item.type != "text" or not item.text.lstrip().startswith("{"):
+                continue
+            if item.text == structured:
+                break
+            try:
+                if json.dumps(json.loads(item.text), ensure_ascii=False, sort_keys=True) == structured:
+                    break
+            except (ValueError, RecursionError):
+                continue
+        else:
+            add_text(structured)
     if not converted.content:
-        structured = result.structured_content
-        add_text(json.dumps(structured, ensure_ascii=False) if structured is not None else "(no content)")
+        add_text("(no content)")
     return converted
 
 
