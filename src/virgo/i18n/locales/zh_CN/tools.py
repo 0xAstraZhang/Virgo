@@ -1,6 +1,10 @@
 """Simplified Chinese tools messages."""
 
 MESSAGES = {
+    "tools.history_search.label": "搜索对话",
+    "tools.history_read.label": "读取对话消息",
+    "tools.agent_send.label": "向子 Agent 追加指令",
+    "tools.job_input.label": "向进程发送输入",
     "tools.shell.none_available": "没有可用的受支持 Shell；请安装 PowerShell 7 或 Bash，然后使用 /shell。",
     "tools.shell.powershell_version": "PowerShell 需要 Windows PowerShell 5.1 或 PowerShell 7 及以上版本。",
     "tools.shell.probe_failed_details": "Shell 不可用: "

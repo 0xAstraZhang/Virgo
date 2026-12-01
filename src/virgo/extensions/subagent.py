@@ -8,8 +8,10 @@ can reuse a sub-agent across related tasks.
 
 from __future__ import annotations
 
+import threading
+
 from ..agent.types import AgentTool, ToolContext, ToolResult
-from ..ai.types import AssistantMessage, TextContent, ToolResultMessage, message_from_dict
+from ..ai.types import AssistantMessage, TextContent, ToolResultMessage, UserMessage, message_from_dict
 from ..diagnostics import safe_text
 from ..harness.extensions import ExtensionAPI
 from ..harness.subagents import SubagentBusyError, SubagentHandle, SubagentLookupError
@@ -82,6 +84,19 @@ def _failure_progress(messages, details):
 class Subagents:
     def __init__(self, api: ExtensionAPI):
         self.api = api
+        self._lock = threading.Lock()
+        self._running = {}
+
+    def send(self, args, ctx):
+        parent = self.api.runtime_for_context(ctx)
+        if parent is None:
+            return ToolResult.error("Missing originating runtime.")
+        with self._lock:
+            agent = self._running.get((parent.origin.root, args["agent_id"]))
+            if agent is None or agent.signal.is_set():
+                return ToolResult.error("Child is not accepting input. Check the job status before sending a follow-up.")
+            agent.steer(UserMessage(args["message"], kind="agent_send"))
+        return ToolResult.text("Queued for this run. Its completion reports how many instructions reached the child.")
 
     @staticmethod
     def _acquire(registry, agent_id, **options):
@@ -123,6 +138,7 @@ class Subagents:
             handle, resumed = acquired
         name = handle.id
         rt = None
+        pending = 0
         failure = cleanup_error = None
         final_status = "error"
         trace_start = len(handle.store.entries)
@@ -158,7 +174,15 @@ class Subagents:
                     description=description,
                     job_id=job_id,
                 )
-                rt.agent.prompt(prompt)
+                key = (owner, name)
+                with self._lock:
+                    self._running[key] = rt.agent
+                try:
+                    rt.agent.prompt(prompt)
+                finally:
+                    with self._lock:
+                        self._running.pop(key)
+                        pending = rt.agent.discard_steering(lambda m: getattr(m, "kind", None) == "agent_send")
         except Exception as error:
             failure = api.report_error(
                 error, phase="subagent.run", store=owner, context={"agent": name, "role": "subagent"}
@@ -199,8 +223,13 @@ class Subagents:
         if cleanup_error is not None and cleanup_error != details.get("error"):
             details["related_errors"] = [cleanup_error]
 
+        delivered = sum(isinstance(m, UserMessage) and m.kind == "agent_send" for m in new_messages)
+        receipt = ""
+        if delivered or pending:
+            receipt = f"\n[agent_send: {delivered} delivered to conversation, {pending} expired]"
+
         def failed(text: str) -> ToolResult:
-            text += _failure_progress(new_messages, details)
+            text += receipt + _failure_progress(new_messages, details)
             return ToolResult.error(f"{text}\n\n[agent_id: {name}]", details=details)
 
         try:
@@ -244,7 +273,7 @@ class Subagents:
                 return failed(english("features.agent.no_answer"))
             turns = sum(isinstance(m, AssistantMessage) for m in new_messages)
             final_status = "done"
-            tag = f"[agent_id: {name}]"
+            tag = f"[agent_id: {name}]{receipt}"
             details["turns"] = turns
             if len(answer.encode("utf-8")) + 2 + len(tag) > MAX_BYTES:
                 # Budget the answer independently so a long first line still has a useful preview.
@@ -338,6 +367,12 @@ def setup(api: ExtensionAPI) -> None:
             )
 
         return run(ctx.signal, agent_id=agent_id)
+
+    api.register_tool(AgentTool.builtin(
+        "agent_send", subs.send,
+        {"agent_id": {"type": "string"}, "message": {"type": "string", "minLength": 1}},
+        required=["agent_id", "message"], additional_properties=False, execution_scope="delegate",
+    ))
 
     def install_tools() -> None:
         jobs = api.services.get("jobs")

@@ -4,6 +4,8 @@
 
 Virgo 在会话启动时通过 `setup(api)` 加载可选 Python 扩展。随包提供的扩展有 `diagnostic_get`、`skills`、`ask_user`、`subagent`、`background`、`web`、`mcp` 和 `todo`。
 
+子 Agent 工作期间可用 `agent_send(agent_id, message)` 排队追加指令。结束时回执报告进入子对话和到期的指令数。已结束的子 Agent 仍可通过 `agent` 携带原 ID 续派。
+
 ## 选择加载哪些扩展
 
 在 `~/.virgo/settings.json` 中设置 `extensions.<id>.enabled`。随包扩展与自定义文件使用同一个开关。自定义文件的 ID 是去掉最后一个 `.py` 的文件名。扩展默认启用。以下配置启用技能，关闭网页工具和任务清单。
