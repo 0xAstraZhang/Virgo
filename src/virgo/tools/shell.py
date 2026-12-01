@@ -541,10 +541,12 @@ def make_shell_tool(shell: Shell, jobs=None, *, execution=None, on_unavailable=N
     def execute_with_policy(args, ctx, policy):
         timeout = min(float(args.get("timeout") or _bash.DEFAULT_TIMEOUT), _bash.MAX_TIMEOUT)
         yield_time = args.get("yield_time")
+        if yield_time is not None and jobs is None:
+            return ToolResult.error("yield_time requires background job support.")
         if yield_time is not None and args.get("background"):
             return ToolResult.error("Choose yield_time or background=true.")
         if args.get("interactive") and not args.get("background") and yield_time is None:
-            return ToolResult.error("interactive requires background=true.")
+            return ToolResult.error("interactive requires background=true or yield_time.")
         if jobs is not None and (args.get("background") or yield_time is not None):
             job = jobs.start_command(
                 args["command"],
