@@ -183,26 +183,17 @@ def make_shell_tool(shell: Shell, jobs=None, *, execution=None, on_unavailable=N
                 **({"await_receipt": True} if yield_time is not None else {}),
                 **({"interactive": True} if args.get("interactive") else {}),
             )
+            started = english(
+                "tools.shell.job_started", id=job.id, kind=shell.kind, version=shell.version, output_id=str(job.log),
+            )
             if yield_time is not None:
-                receipt = jobs.await_receipt(job, yield_time, ctx.signal)
+                claimed = jobs.await_receipt(job, yield_time, ctx.signal)
                 if ctx.signal.is_set():
                     jobs.kill(job)
                     return ToolResult.error(f"Cancelled job {job.id}.", details={"job_id": job.id, "cancelled": True})
-                if receipt is not None:
-                    return ToolResult.text(
-                        receipt, is_error=job.status != "completed",
-                        details={"status": job.status, "exit_code": job.exit_code, "job_id": job.id,
-                                 "output_id": str(job.log), "boundary": dict(job.boundary or {})},
-                    )
+                return jobs.process_receipt(job, "" if claimed else started)
             return ToolResult.text(
-                english(
-                    "tools.shell.job_started",
-                    id=job.id,
-                    kind=shell.kind,
-                    version=shell.version,
-                    output_id=str(job.log),
-                ),
-                details={"job_id": job.id, "output_id": str(job.log), "boundary": dict(job.boundary or {})},
+                started, details={"job_id": job.id, "output_id": str(job.log), "boundary": dict(job.boundary or {})},
             )
         preview_bytes = int(args.get("preview_kib", _bash.DEFAULT_PREVIEW_KIB)) * 1024
         out, code, status = _bash.run_command(

@@ -76,19 +76,32 @@ def interactive_job_input(native, project):
         "reason": "Write the response outside the workspace", "permissions": {"write_paths": [str(outside)]},
     })
     assert not grant.is_error, grant.text()
-    source = f"from pathlib import Path; Path({str(outside / 'echo')!r}).write_text(input()); input()"
+    source = f"""import sys
+from pathlib import Path
+print('waiting for characters', flush=True)
+value = sys.stdin.buffer.read(5)
+Path({str(outside / 'echo')!r}).write_bytes(value)
+print('received-' + value.decode(), flush=True)
+sys.stdin.buffer.read(1)
+"""
     command = python_command(native, source)
-    response = run(native, command, background=True, interactive=True)
+    response = run(native, command, yield_time=2, interactive=True)
     assert not response.is_error, response.text()
     job = native.services["jobs"].get(response.details["job_id"])
     try:
-        result = run_tool(native, "Send the line", "job_input", {"id": job.id, "line": "hello"})
+        assert response.details["boundary"]["provider"] == "sandbox"
+        assert response.details["output_start"] == 0
+        assert response.details["output_end"] == response.details["output_bytes"] > 0
+        assert not response.details["truncated"] and "waiting for characters" in response.text()
+        result = run_tool(native, "Send five characters", "job_input", {"id": job.id, "chars": "hello", "yield_time": 2})
         assert not result.is_error, result.text()
-        from tests.support.harness import wait_until
-
-        wait_until(lambda: (outside / "echo").exists() and (outside / "echo").read_text() == "hello")
+        assert result.details["output_id"] == response.details["output_id"]
+        assert result.details["output_start"] == response.details["output_end"]
+        assert result.details["output_start"] < result.details["output_end"] == result.details["output_bytes"]
+        assert not result.details["truncated"] and "received-hello" in result.text()
+        assert (outside / "echo").read_bytes() == b"hello"
         native.services["execution"].revoke()
-        rejected = run_tool(native, "Send after revoke", "job_input", {"id": job.id, "line": "again"})
+        rejected = run_tool(native, "Send after revoke", "job_input", {"id": job.id, "chars": "again"})
         assert rejected.is_error and "different permissions" in rejected.text()
     finally:
         if not job.done.is_set():

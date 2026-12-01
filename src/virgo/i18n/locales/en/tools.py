@@ -17,9 +17,10 @@ MESSAGES = {
     "tools.agent_send.label": "Message child",
     "tools.agent_send.description": "Queue an additional instruction for a running child agent from this task. A queued instruction expires when that run ends. Use agent with agent_id to continue a finished run.",
     "tools.job_input.label": "Send process input",
-    "tools.job_input.description": "Send one UTF-8 line plus newline and/or close stdin (EOF) for an interactive background shell job in this task. Inspect job_output for the response.",
-    "tools.job_input.parameters.properties.close_stdin.description": "Close the process's stdin pipe (send EOF) after writing line, if provided.",
-    "tools.job_input.parameters.properties.line.description": "UTF-8 line to send (newline is appended automatically). Optional when close_stdin=true.",
+    "tools.job_input.description": "Send exact UTF-8 characters and/or close stdin for an interactive shell job in this task. Returns new output and byte offsets after an optional wait.",
+    "tools.job_input.parameters.properties.close_stdin.description": "Close the process's stdin pipe (send EOF) after writing chars, if provided.",
+    "tools.job_input.parameters.properties.yield_time.description": "Seconds to wait for completion after writing (0–60, default 0). User input ends the wait early.",
+    "tools.job_input.parameters.properties.chars.description": "UTF-8 characters to send verbatim. Include a newline to submit a line. Optional when close_stdin=true.",
     "tools.job_list.label": "List background jobs",
     "tools.job_list.description": "List background jobs belonging to this task with their job_id, kind, status, label, elapsed time, exit code, and output_id when available.",
     "tools.agent.background": " background=true immediately returns job_id for this run and agent_id for follow-up. "
@@ -317,11 +318,11 @@ MESSAGES = {
     "tools.shell.none_available": "No supported shell is available; install PowerShell 7 or Bash and use "
     "/shell.",
     "tools.shell.param_background": "Run in the background; job_output/job_kill/job_list manage the job.",
-    "tools.shell.param_interactive": "Enable line input through job_input for a background process. Uses a pipe.",
+    "tools.shell.param_interactive": "Enable UTF-8 character input through job_input for a background process. Uses a pipe.",
     "tools.shell.param_preview_kib": "Foreground output preview size in KiB. Longer output is available through read_output.",
     "tools.shell.param_timeout": "Command time limit in seconds (foreground default {default}, maximum {maximum}).",
     "tools.shell.param_workdir": "Directory for this command only. Relative paths start at the task working directory.",
-    "tools.shell.param_yield_time": "Wait this many seconds after launch. Returns completion or a running job_id. "
+    "tools.shell.param_yield_time": "Wait this many seconds after launch. Returns incremental output, byte offsets, status and the job_id. "
     "timeout limits the process lifetime independently.",
     "tools.shell.powershell_version": "PowerShell requires Windows PowerShell 5.1 or PowerShell 7+.",
     "tools.shell.probe_failed_details": "Shell unavailable: {executable} ({reason}; exit_code={code}; "

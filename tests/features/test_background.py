@@ -15,6 +15,7 @@ from tests.support.harness import (
     RecordingUI,
     calls,
     last_message_text,
+    run_tool,
     run_turn,
     tool_reply,
     tool_results,
@@ -445,7 +446,7 @@ def test_job_tools_cannot_borrow_another_conversations_resources(make_session, p
         assert output.is_error and 'private work' not in output.as_text()
         group = session.tool('job_output').execute({'id': [job.id]}, context)
         assert group.is_error and 'private work' not in group.as_text()
-        forwarded = session.tool('job_input').execute({'id': job.id, 'line': 'hello'}, context)
+        forwarded = session.tool('job_input').execute({'id': job.id, 'chars': 'hello'}, context)
         assert forwarded.is_error and 'another task' in forwarded.as_text()
         stopped = session.tool('job_kill').execute({'id': job.id}, context)
         assert stopped.is_error and not job.signal.is_set()
@@ -640,16 +641,16 @@ def test_interactive_job_receives_two_lines_and_rejects_stale_input(make_session
                                                           "interactive": True}), "started")
     job = session.services["jobs"].get(tool_results(session)[-1].details["job_id"])
     wait_until(lambda: "Ready" in supervision.read_output(job.log, execution_context=job.execution_context).text)
-    run_turn(session, "send", tool_reply("job_input", {"id": job.id, "line": "git reset --hard"}), "denied")
+    run_turn(session, "send", tool_reply("job_input", {"id": job.id, "chars": "git reset --hard"}), "denied")
     denied = tool_results(session)[-1]
     assert denied.is_error and denied.details["status"] == "high_risk_denied"
     for line in ("first", "second"):
-        run_turn(session, "send", tool_reply("job_input", {"id": job.id, "line": line}), "sent")
+        run_turn(session, "send", tool_reply("job_input", {"id": job.id, "chars": line + "\n"}), "sent")
         result = tool_results(session)[-1]
         assert not result.is_error, result.text()
         wait_until(lambda expected=line: expected in supervision.read_output(job.log, execution_context=job.execution_context).text)
     assert job.done.wait(5)
-    run_turn(session, "stale", tool_reply("job_input", {"id": job.id, "line": "third"}), "done")
+    run_turn(session, "stale", tool_reply("job_input", {"id": job.id, "chars": "third"}), "done")
     assert tool_results(session)[-1].is_error
 
 
@@ -667,7 +668,7 @@ def test_db_input_requires_confirmation_only_for_the_owned_database_job(make_ses
         ("cat", "DROP TABLE example;", False),
     ]:
         job.label = command
-        run_turn(session, "check input", tool_reply("job_input", {"id": job.id, "line": line}), "done")
+        run_turn(session, "check input", tool_reply("job_input", {"id": job.id, "chars": line}), "done")
         result = tool_results(session)[-1]
         assert ((result.details or {}).get("category") == "database_destruction") == expected
 
@@ -755,8 +756,6 @@ def test_job_wait_only_observes_user_input_for_its_origin(make_session):
 
 
 def test_reopened_session_rejects_old_job_handles(make_session):
-    from tests.support.harness import run_tool
-
     first = make_session(persist=True)
     old = first.services["jobs"].start_callable("old", lambda _: "first result")
     assert old.done.wait(5)
@@ -768,7 +767,7 @@ def test_reopened_session_rejects_old_job_handles(make_session):
     release = threading.Event()
     new = resumed.services["jobs"].start_callable("new", lambda _: release.wait(10) and "second result")
     try:
-        for name, args in [("job_output", {"id": old.id}), ("job_input", {"id": old.id, "line": "hello"}),
+        for name, args in [("job_output", {"id": old.id}), ("job_input", {"id": old.id, "chars": "hello"}),
                            ("job_kill", {"id": old.id})]:
             result = run_tool(resumed, "inspect the old job", name, args)
             assert result.is_error and old.id in result.text()
@@ -804,8 +803,6 @@ def test_yield_time_delivers_once(make_session, python_command, seconds):
 
 
 def test_job_list_scopes_to_current_task_and_job_input_supports_close_stdin(make_session, python_command):
-    from tests.support.harness import run_tool
-
     session = make_session()
     shell = selected(session)
     cmd = python_command("import sys; data = sys.stdin.read(); print('EOF:' + data.strip())", shell=shell)
@@ -820,7 +817,7 @@ def test_job_list_scopes_to_current_task_and_job_input_supports_close_stdin(make
     listed = json.loads(run_tool(session, "list", "job_list", {}).text())
     assert any(item["job_id"] == job_id for item in listed)
 
-    sent = run_tool(session, "send eof", "job_input", {"id": job_id, "line": "hello", "close_stdin": True})
+    sent = run_tool(session, "send eof", "job_input", {"id": job_id, "chars": "hello", "close_stdin": True})
     assert not sent.is_error, sent.text()
     job = session.services["jobs"].get(job_id)
     assert job.done.wait(5)
@@ -832,3 +829,98 @@ def test_job_list_scopes_to_current_task_and_job_input_supports_close_stdin(make
     session.new_session()
     other_listed = json.loads(run_tool(session, "list other", "job_list", {}).text())
     assert other_listed == []
+
+
+def test_process_receipts_reassemble_partial_utf8_and_recover_truncated_output(make_session, python_command):
+    session = make_session()
+    shell = selected(session)
+    command = python_command(
+        "import os, sys\n"
+        "os.write(1, b'begin:' + bytes([0xe7]))\n"
+        "assert sys.stdin.buffer.read(1) == b'x'\n"
+        "os.write(1, bytes([0x95, 0x8c]) + b'end' * 8000)\n",
+        shell=shell,
+    )
+    start = run_tool(session, "launch", shell.tool_name, {"command": command, "yield_time": 1, "interactive": True})
+    job_id = start.details["job_id"]
+    assert start.details["output_start"] == 0 and start.details["output_end"] == 6
+    assert start.details["output_bytes"] == 7 and start.text().endswith("begin:")
+    assert "output_end=6" in start.text()
+    finish = run_tool(session, "send x", "job_input", {"id": job_id, "chars": "x", "yield_time": 5})
+    assert not finish.is_error and finish.details["status"] == "completed"
+    assert finish.details["output_id"] == start.details["output_id"]
+    assert finish.details["output_start"] == 6 and finish.details["truncated"]
+    end = finish.details["output_end"]
+    assert end < finish.details["output_bytes"] == 24009
+    raw = ("界" + "end" * 8000).encode()
+    assert finish.text().endswith(raw[:end - 6].decode())
+    assert "\ufffd" not in start.text() + finish.text()
+    saved = run_tool(session, "read the rest", "read_output", {"output_id": finish.details["output_id"], "offset": end})
+    assert saved.content[-1].text.encode() == raw[end - 6:]
+
+
+@pytest.mark.parametrize("failure", ["partial", "full", "broken"])
+def test_interactive_write_failure_never_waits_replays_or_closes(make_session, python_command, monkeypatch, failure):
+    import os
+
+    session = make_session()
+    shell = selected(session)
+    command = python_command("import sys; sys.stdin.buffer.read()", shell=shell)
+    launch = run_tool(session, "launch", shell.tool_name, {"command": command, "interactive": True, "background": True})
+    jobs = session.services["jobs"]
+    job = jobs.get(launch.details["job_id"])
+    fd = job.input_fd
+    original = os.write
+    attempts = []
+
+    def simulate(output, data):
+        if output != fd:
+            return original(output, data)
+        attempts.append(data)
+        if failure == "partial":
+            return original(output, data[:2])
+        if failure == "full":
+            raise BlockingIOError("pipe full")
+        raise BrokenPipeError("pipe closed")
+
+    monkeypatch.setattr(os, "write", simulate)
+    monkeypatch.setattr(jobs, "wait_any", lambda *_: pytest.fail("waited after unsuccessful write"))
+    result = run_tool(session, "send", "job_input", {"id": job.id, "chars": "example", "yield_time": 3, "close_stdin": True})
+    assert result.is_error and attempts == [b"example"] and job.input_fd == fd
+    if failure == "partial":
+        assert "2 of 7 bytes" in result.text()
+
+
+@pytest.mark.parametrize("interrupt", ["user_input", "cancelled"])
+def test_input_wait_returns_early_and_leaves_process_running(make_session, python_command, interrupt):
+    session = make_session()
+    shell = selected(session)
+    command = python_command(
+        "from pathlib import Path\nimport sys\nassert sys.stdin.buffer.read(1) == b'x'\n"
+        "Path('received').touch()\nprint(sys.stdin.buffer.read(1).decode(), flush=True)", shell=shell,
+    )
+    start = run_tool(session, "start", shell.tool_name, {"command": command, "background": True, "interactive": True})
+    job = session.services["jobs"].get(start.details["job_id"])
+    ctx = ToolContext("send", session.cwd, threading.Event(), origin=session.main.origin)
+    args = {"id": job.id, "chars": "x", "yield_time": 20}
+    results = []
+    if interrupt == "user_input":
+        runner = threading.Thread(target=lambda: results.append(run_tool(session, "send", "job_input", args)))
+    else:
+        runner = threading.Thread(target=lambda: results.append(session.tool("job_input").execute(args, ctx)))
+    runner.start()
+    try:
+        wait_until(lambda: (session.cwd / "received").exists())
+        if interrupt == "user_input":
+            assert session.steer("change focus")
+        else:
+            ctx.signal.set()
+        runner.join(2)
+        assert not runner.is_alive()
+        assert results[0].details["wait_ended"] == interrupt
+        assert not job.done.is_set() and not job.signal.is_set()
+        final = run_tool(session, "finish", "job_input", {"id": job.id, "chars": "y", "yield_time": 5})
+        assert final.details["exit_code"] == 0 and "y" in final.text()
+    finally:
+        session.services["jobs"].kill(job)
+        runner.join(5)

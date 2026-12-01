@@ -6,11 +6,13 @@ Execution is core infrastructure layered across `virgo._win32`, `virgo.execution
 
 The Windows backend uses pywin32 for operating-system resource queries and handle lifetime. Virgo owns the grant and cleanup rules and preserves raw ACL entries when installing an inherited DACL.
 
-Background Shell calls can set `interactive: true` to opt into UTF-8 line input through a pipe. `job_input(id, line)` checks the originating task and execution context, compares current effective grants with the launch permissions, applies Shell high-risk checks to the line including destructive statements sent to a database client, and appends a newline. Use `job_output` to inspect replies. Full-screen and controlling-terminal programs require a PTY and are unsupported.
+Set `interactive: true` on a background or yielded Shell call to open a UTF-8 input pipe. `job_input` writes `chars` verbatim. Include `\n` when the receiving program expects a line, or set `close_stdin: true` to send EOF after the write. The tool checks the originating task, current execution permissions, and the submitted characters, including destructive statements sent to a database client. A full pipe, failed write or partial write returns an error immediately. A partial write reports the number of bytes accepted and leaves the pipe open. The pipe supports programs that accept redirected stdin. Full-screen programs that require a controlling terminal need a PTY.
 
 Foreground and background Shell calls accept `workdir`. Relative directories resolve against the task directory for that call. Command review and launch use the resolved directory under the original workspace permissions. An unavailable directory prevents startup.
 
-When background jobs are available, Shell accepts `yield_time` in seconds (0–60). A command that finishes within that wait returns its completion and exit status directly. Otherwise it returns a job ID and delivers completion asynchronously. `timeout` sets the process lifetime independently. The same process runs throughout.
+Shell accepts `yield_time` in seconds (0–60) when background jobs are available. If the process finishes during the launch wait, the receipt delivers completion and exit status. Otherwise the same job continues and delivers one completion notification. `job_input` accepts the same wait after a successful write (default 0). Queued user input or cancellation ends the input wait early and leaves the process running. `timeout` controls the process lifetime independently.
+
+Both receipts return the next page of output from the same job. `output_id` identifies the full log, `output_bytes` counts all bytes captured at the snapshot, and the half-open byte range `[output_start, output_end)` identifies the bytes shown. Each page contains up to 8 KiB. When `truncated` is true, continue with `read_output(output_id, offset=output_end)` or the next interaction. A partial UTF-8 character at a live log's end stays pending until its remaining bytes arrive. `job_output` inspects the tail independently.
 
 ## Policy and process launch
 
