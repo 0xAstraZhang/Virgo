@@ -14,6 +14,10 @@ def lookup(session):
     session.commands.get("session").fn(session, "")
     assert info["session_id"] in session.ui.lines[-1]
     assert (info["transcript_path"] or session.t("harness.session.memory")) in session.ui.lines[-1]
+    window = info.pop("context_window")
+    remaining = info.pop("estimated_remaining_tokens")
+    assert window == session.main.model.context_window
+    assert 0 <= remaining < window
     return info
 
 
@@ -39,3 +43,14 @@ def test_unbound_query_cannot_borrow_the_selected_session(make_session):
     result = session.tool("session_info").execute({}, ctx)
     assert result.is_error
     assert session.store.id not in result.as_text()
+
+def test_context_budget_handles_unknown_and_exhausted_windows(make_session, monkeypatch):
+    session = make_session()
+    context = ToolContext("budget", session.cwd, threading.Event(), origin=session.main.origin)
+    tool = session.tool("session_info")
+    monkeypatch.setattr(session.main.model, "context_window", 0)
+    unknown = json.loads(tool.execute({}, context).as_text())
+    assert unknown["context_window"] is None and unknown["estimated_remaining_tokens"] is None
+    monkeypatch.setattr(session.main.model, "context_window", 1)
+    exhausted = json.loads(tool.execute({}, context).as_text())
+    assert exhausted["context_window"] == 1 and exhausted["estimated_remaining_tokens"] == 0

@@ -83,7 +83,7 @@ By default, Virgo stores user state under `~/.virgo` (overrideable via `VIRGO_HO
 
 The output and subagent stores share the session-directory layout in `paths.SessionArtifacts`. Each store owns its records and decides when to detach live handles. Session journals and Broker file tools acquire their in-process path lock from `paths`. The journal also uses an OS file lock across processes.
 
-The main agent can use `session_info` to obtain the same session ID and transcript path as `/session`. A memory-only conversation returns a null path.
+The main agent can use `session_info` to obtain the same session ID and transcript path as `/session`. A memory-only conversation returns a null path. It also reports the model context window and estimated remaining tokens, both null when the window is unknown.
 
 Main model requests append a `custom/request_header` before adapter dispatch on first use (including resume) and whenever the resolved configuration changes. It records provider, model, API, requested/wire/effective reasoning effort and output limits. Usage remains on the assistant message.
 

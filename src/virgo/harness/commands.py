@@ -271,8 +271,15 @@ def register_builtins(session: CommandHost) -> None:
         if runtime is None or runtime.role != "main" or runtime.store is None:
             return ToolResult.error(english("tools.session_info.unavailable"))
         store = runtime.store
-        location = {"session_id": store.id, "transcript_path": str(store.path) if store.path else None}
-        return ToolResult.text(json.dumps(location, ensure_ascii=False))
+        window = runtime.model.context_window
+        window = window if window and window > 0 else None
+        info = {
+            "session_id": store.id,
+            "transcript_path": str(store.path) if store.path else None,
+            "context_window": window,
+            "estimated_remaining_tokens": max(0, window - runtime.context_tokens()) if window else None,
+        }
+        return ToolResult.text(json.dumps(info, ensure_ascii=False))
 
     session.register_tool(AgentTool.builtin(
         "session_info", session_info,
