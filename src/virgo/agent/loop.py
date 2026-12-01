@@ -12,7 +12,6 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from itertools import pairwise
 
 from ..ai.types import AssistantMessage, ImageContent, TextContent, ToolCall, ToolResultMessage, UserMessage
 from ..ai.validate import INVALID_ARGUMENTS, validate
@@ -297,11 +296,15 @@ def _project_content(call: ToolCall, res: ToolResult, cfg: AgentConfig) -> list:
         return res.content
 
 
-def _file_successors(events, todo):
-    """Chain calls to each file touched by a batch write; leave independent reads ready."""
+def _paths_overlap(first, second) -> bool:
+    return first == second or first.is_relative_to(second) or second.is_relative_to(first)
+
+
+def _file_dependencies(events, todo) -> tuple[dict[int, list[int]], dict[int, int]]:
+    """Order file calls touching the same path or overlapping subtrees when a write is present."""
     if not any(events[i].tool.batch_path and not events[i].tool.read_only for i in todo):
-        return {}
-    groups = {}
+        return {}, {}
+    positioned: list[tuple[int, object, bool]] = []
     for i in todo:
         event = events[i]
         if event.tool.batch_path is not None:
@@ -310,12 +313,17 @@ def _file_successors(events, todo):
             except (ValueError, OSError, RuntimeError):
                 # Execution and admission report invalid paths through their normal tool results.
                 continue
-            groups.setdefault(path, []).append(i)
-    next_call = {}
-    for indices in groups.values():
-        if any(not events[i].tool.read_only for i in indices):
-            next_call.update(pairwise(indices))
-    return next_call
+            positioned.append((i, path, event.tool.read_only))
+    successors: dict[int, list[int]] = {}
+    in_degree: dict[int, int] = {}
+    for idx, (later, later_path, later_read) in enumerate(positioned):
+        for earlier, earlier_path, earlier_read in positioned[:idx]:
+            if earlier_read and later_read:
+                continue
+            if _paths_overlap(earlier_path, later_path):
+                successors.setdefault(earlier, []).append(later)
+                in_degree[later] = in_degree.get(later, 0) + 1
+    return successors, in_degree
 
 
 def _execute(
@@ -450,18 +458,18 @@ def _execute(
     else:
         pool = ThreadPoolExecutor(max_workers=min(cfg.max_parallel, len(todo)))
         try:
-            successors = _file_successors(events, todo)
-            waiting = set(successors.values())
-            futures = {pool.submit(run, i): i for i in todo if i not in waiting}
+            successors, in_degree = _file_dependencies(events, todo)
+            futures = {pool.submit(run, i): i for i in todo if not in_degree.get(i)}
             while futures:
                 done, _ = wait(futures, return_when=FIRST_COMPLETED)
                 for future in done:
                     future.result()
                     i = futures.pop(future)
                     _end(cfg, emit, calls[i], results[i])
-                    if i in successors:
-                        following = successors[i]
-                        futures[pool.submit(run, following)] = following
+                    for following in successors.get(i, ()):
+                        in_degree[following] -= 1
+                        if in_degree[following] == 0:
+                            futures[pool.submit(run, following)] = following
         except BaseException:
             signal.set()
             raise

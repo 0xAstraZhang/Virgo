@@ -77,3 +77,65 @@ def test_real_http_stream_boundaries(make_session, monkeypatch, case):
         finally:
             release.set()
             worker.join(3)
+
+
+def test_web_fetch_deflate_multi_address_fallback_and_html_tables(make_session, monkeypatch):
+    import json
+    import zlib
+
+    html = (
+        "<html><head><title>Spec</title></head><body>"
+        "<nav><a href='/x'>Menu</a>"  # intentionally unclosed <nav>
+        "<main><table><tr><th>Name</th><th>Value</th></tr>"
+        "<tr><td>alpha</td><td><code>42</code></td></tr></table>"
+        "<a href='https://example.org/empty'>   </a>"
+        "<a href='https://example.org/ok'>Docs</a></main></body></html>"
+    )
+    body = zlib.compress(html.encode("utf-8"))
+    attempts: list[str] = []
+
+    class Handler(FixtureHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Encoding", "deflate")
+            self.end_headers()
+            self.wfile.write(body)
+
+    original_connect = socket.create_connection
+
+    def connect(address, *args, **kwargs):
+        host, port = address
+        attempts.append(host)
+        if host == "2606:2800:220:1:248:1893:25c8:1946":
+            raise OSError("IPv6 unreachable")
+        assert host == "93.184.216.34"
+        return original_connect(("127.0.0.1", port), *args, **kwargs)
+
+    with serve(Handler) as base:
+        port = int(base.rsplit(":", 1)[1])
+        monkeypatch.setattr(socket, "create_connection", connect)
+        monkeypatch.setattr(
+            web_fetch,
+            "_addresses",
+            lambda *args: ["2606:2800:220:1:248:1893:25c8:1946", "93.184.216.34"],
+        )
+        s = make_session(settings={"compaction": {"enabled": False}, "fetch": {"timeout": 5}})
+        install_responses(
+            monkeypatch,
+            AssistantMessage(
+                content=[ToolCall("fetch", "web_fetch", {"url": f"http://public.example:{port}/spec"})],
+                stop_reason="tool_use",
+            ),
+            AssistantMessage(content=[TextContent("Done")]),
+        )
+        s.prompt("Read spec")
+        result = tool_results(s)[-1]
+        assert not result.is_error, result.text()
+        payload = json.loads(result.text())
+        content = payload["content"]
+        assert "alpha" in content and "`42`" in content
+        assert "alpha42" not in content
+        assert "[](https://example.org/empty)" not in content
+        assert "[Docs](https://example.org/ok)" in content
+        assert attempts == ["2606:2800:220:1:248:1893:25c8:1946", "93.184.216.34"]

@@ -237,7 +237,15 @@ class PermissionPolicy:
             raise ValueError("Unrestricted execution cannot claim a network restriction")
         if any(not isinstance(rule, PathRule) for rule in self.filesystem):
             raise ValueError("Filesystem permissions must contain PathRule values")
-        object.__setattr__(self, "filesystem", tuple(dict.fromkeys(self.filesystem)))
+        deduped = tuple(dict.fromkeys(self.filesystem))
+        object.__setattr__(self, "filesystem", deduped)
+        # Precompute normalized string prefixes for O(rules) zero-Path-allocation matching.
+        compiled = []
+        for rule in deduped:
+            r_str = os.path.normcase(str(rule.path))
+            r_prefix = r_str if r_str.endswith(os.sep) else r_str + os.sep
+            compiled.append((r_str, r_prefix, len(rule.path.parts), rule.access, rule.effect))
+        object.__setattr__(self, "_compiled_rules", tuple(compiled))
 
     def resolve(self, workspace: Path) -> PermissionPolicy:
         return replace(self, filesystem=tuple(
@@ -248,20 +256,22 @@ class PermissionPolicy:
         """Compare immutable lexical rules. Callers resolve live filesystem paths separately."""
         if self.unrestricted:
             return "allow"
-        ancestors = lexical_ancestors(_normalize_path(target))
+        text = os.path.normpath(target)
+        if os.name == "posix" and text.startswith("//"):
+            text = "/" + text.lstrip("/")
+        norm = os.path.normcase(text)
         decision, depth = None, -1
-        for rule in self.filesystem:
-            if rule.path not in ancestors:
+        for r_str, r_prefix, level, r_access, r_effect in self._compiled_rules:
+            if norm != r_str and not norm.startswith(r_prefix):
                 continue
-            if rule.access == "read" and rule.effect == "deny":
+            if r_access == "read" and r_effect == "deny":
                 return "deny"
             if access == "read":
-                if rule.effect == "allow":
+                if r_effect == "allow":
                     decision = "allow"
-            elif rule.access == "write":
-                level = len(rule.path.parts)
-                if level > depth or (level == depth and rule.effect == "deny"):
-                    decision, depth = rule.effect, level
+            elif r_access == "write":
+                if level > depth or (level == depth and r_effect == "deny"):
+                    decision, depth = r_effect, level
         return decision
 
     def hard_denied(self, target: Path) -> bool:

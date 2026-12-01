@@ -124,6 +124,88 @@ class OutputPipe:
         self.close()
 
 
+class DeferredOutputPipe:
+    """Buffer bounded foreground output in memory, spilling to OutputStore only on overflow.
+
+    Children still receive only a pipe descriptor; no host spool file or registry
+    rewrite occurs for normal short foreground commands.
+    """
+
+    def __init__(self, store: OutputStore, prefix: str, *, spill_after: int):
+        self._store = store
+        self._prefix = prefix
+        self._spill_after = max(0, spill_after)
+        self._input, self._output = os.pipe()
+        self._buffer = bytearray()
+        self.record: OutputRecord | None = None
+        self.total_bytes = 0
+        self._error: OSError | None = None
+        self.closed = False
+        self._reader = threading.Thread(target=self._drain, name="virgo-output", daemon=True)
+        self._reader.start()
+
+    @staticmethod
+    def _write_all(target, data) -> None:
+        pending = memoryview(data)
+        while pending:
+            written = target.write(pending)
+            if not written:
+                raise OSError("Output capture target stopped accepting bytes")
+            pending = pending[written:]
+
+    def _drain(self) -> None:
+        target = None
+        try:
+            with os.fdopen(self._input, "rb", buffering=0) as source:
+                while chunk := source.read(64 * 1024):
+                    self.total_bytes += len(chunk)
+                    if self._error is not None:
+                        continue
+                    try:
+                        if target is None:
+                            if len(self._buffer) + len(chunk) <= self._spill_after:
+                                self._buffer.extend(chunk)
+                                continue
+                            self.record, target = self._store._open_spool(self._prefix)
+                            if self._buffer:
+                                self._write_all(target, self._buffer)
+                                self._buffer.clear()
+                        self._write_all(target, chunk)
+                    except OSError as error:
+                        # Continue draining so the child cannot block forever after a disk error.
+                        self._error = error
+        finally:
+            if target is not None:
+                try:
+                    target.close()
+                except OSError as error:
+                    if self._error is None:
+                        self._error = error
+
+    @property
+    def data(self) -> bytes:
+        return bytes(self._buffer)
+
+    def fileno(self) -> int:
+        return self._output
+
+    def close(self) -> None:
+        if not self.closed:
+            os.close(self._output)
+            self.closed = True
+        self._reader.join(timeout=10)
+        if self._reader.is_alive():
+            raise RuntimeError("Output capture did not close after process cleanup")
+        if self._error is not None:
+            raise self._error
+
+    def __enter__(self) -> DeferredOutputPipe:
+        return self
+
+    def __exit__(self, *_) -> None:
+        self.close()
+
+
 class OutputStore(SessionArtifacts):
     """Session-scoped private output store with persistent registry."""
 
@@ -172,7 +254,7 @@ class OutputStore(SessionArtifacts):
                 except OSError:
                     pass
 
-    def create(self, prefix: str = "output") -> tuple[OutputRecord, OutputPipe]:
+    def _open_spool(self, prefix: str = "output"):
         # prefix is descriptive only and never participates in a filesystem path.
         if self._detached:
             raise ValueError("Output store belongs to a deleted session")
@@ -192,10 +274,29 @@ class OutputStore(SessionArtifacts):
             if self._persist:
                 self._save_registry()
         try:
-            return record, OutputPipe(os.fdopen(descriptor, "wb", buffering=0))
+            return record, os.fdopen(descriptor, "wb", buffering=0)
         except BaseException:
             record.unlink(missing_ok=True)
             raise
+
+    def create(self, prefix: str = "output") -> tuple[OutputRecord, OutputPipe]:
+        record, target = self._open_spool(prefix)
+        try:
+            return record, OutputPipe(target)
+        except BaseException:
+            target.close()
+            record.unlink(missing_ok=True)
+            raise
+
+    def create_deferred(self, prefix: str = "output", *, spill_after: int = 50 * 1024) -> DeferredOutputPipe:
+        if self._detached:
+            raise ValueError("Output store belongs to a deleted session")
+        # Fail closed before starting the command if the private output directory is invalid or unwritable.
+        _harden_dir(self.directory.parent)
+        _harden_dir(self.directory)
+        if not os.access(self.directory, os.W_OK | os.X_OK):
+            raise PermissionError(f"Output directory is not writable: {self.directory}")
+        return DeferredOutputPipe(self, prefix, spill_after=spill_after)
 
     def lookup(self, identifier: str) -> OutputRecord:
         with self._lock:

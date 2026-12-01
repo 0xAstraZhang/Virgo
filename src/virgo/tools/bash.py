@@ -12,7 +12,17 @@ from pathlib import Path
 from ..agent.types import ToolResult
 from ..execution_types import ProcessRequest, cleanup_process
 from ..i18n import english
-from .output import MAX_BYTES, CommandOutput, display_output, open_output, read_output
+from .output import (
+    MAX_BYTES,
+    MAX_LINES,
+    CommandOutput,
+    display_output,
+    open_deferred_output,
+    open_output,
+    read_output,
+    save_output_bytes,
+    truncate_tail,
+)
 from .shell_env import shell_environment
 
 DEFAULT_TIMEOUT = 300
@@ -24,18 +34,21 @@ BASH_PARAMS = {
     "type": "object",
     "properties": {
         "command": {"type": "string"},
-        "workdir": {"type": "string", "minLength": 1,
-                    "description": "Directory for this command only. Relative paths start at the task working directory."},
+        "workdir": {"type": "string", "minLength": 1, "description": english("tools.shell.param_workdir")},
         "preview_kib": {
-            "type": "integer", "minimum": 1, "maximum": MAX_BYTES // 1024, "default": DEFAULT_PREVIEW_KIB,
-            "description": "Foreground output preview size in KiB. Longer output is available through read_output.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": MAX_BYTES // 1024,
+            "default": DEFAULT_PREVIEW_KIB,
+            "description": english("tools.shell.param_preview_kib"),
         },
         "timeout": {
             "type": "number",
-            "description": f"Command time limit in seconds (foreground default {DEFAULT_TIMEOUT}, maximum {MAX_TIMEOUT}).",
+            "description": english("tools.shell.param_timeout", default=DEFAULT_TIMEOUT, maximum=MAX_TIMEOUT),
         },
     },
     "required": ["command"],
+    "additionalProperties": False,
 }
 
 
@@ -84,10 +97,56 @@ def run_command(
     command: str, cwd: Path, timeout: float, signal: threading.Event, *, interpreter, execution_context,
     preview_bytes: int = MAX_BYTES,
 ) -> tuple[CommandOutput, int | None, str]:
-    """Spool stdout/stderr directly to disk, returning only a bounded tail and metadata."""
+    """Capture stdout/stderr via a pipe; spill to disk only when output exceeds the inline budget."""
     if signal.is_set():
         return CommandOutput(""), None, "aborted"
     prefix = interpreter.tool_name
+    deferred = open_deferred_output(cwd, prefix, spill_after=preview_bytes, execution_context=execution_context)
+    if deferred is not None:
+        with deferred:
+            try:
+                proc = spawn(
+                    command, cwd, stdout=deferred, interpreter=interpreter,
+                    execution_context=execution_context, cancellation=signal,
+                )
+            except BaseException:
+                deferred.close()
+                if deferred.record is not None:
+                    deferred.record.unlink(missing_ok=True)
+                raise
+            try:
+                status = wait_for_command(proc, signal, timeout)
+            finally:
+                try:
+                    if proc.poll() is None:
+                        kill_tree(proc)
+                        proc.wait(timeout=5)
+                finally:
+                    cleanup_process(proc)
+        boundary = getattr(proc, "_virgo_boundary", None)
+        if boundary is None:
+            boundary = {
+                **execution_context.describe(),
+                "payload_started": True,
+                "side_effects": "possible",
+                "cleanup": "process_group_best_effort" if os.name != "nt" else "job_object",
+            }
+        if deferred.record is not None:
+            captured = read_output(deferred.record, max_bytes=preview_bytes, execution_context=execution_context)
+            return replace(captured, truncated=True, boundary=boundary), proc.returncode, status
+        raw = deferred.data
+        text = raw.decode("utf-8", errors="replace")
+        shown, cut = truncate_tail(text, max_bytes=preview_bytes, max_lines=MAX_LINES)
+        needs_record = (
+            cut
+            or len(raw) > preview_bytes
+            or len(shown.rstrip().encode("utf-8", errors="replace")) > preview_bytes - _STATUS_RESERVE
+        )
+        if needs_record:
+            record = save_output_bytes(raw, cwd, prefix, execution_context=execution_context)
+            return CommandOutput(shown, record, True, len(raw), boundary=boundary), proc.returncode, status
+        return CommandOutput(shown, None, False, len(raw), boundary=boundary), proc.returncode, status
+
     record, output_file = open_output(cwd, prefix, execution_context=execution_context)
     with output_file:
         try:
@@ -118,8 +177,11 @@ def run_command(
         }
     captured = read_output(record, execution_context=execution_context)
     # Normal un-truncated foreground commands must not leak spool files on disk.
-    needs_record = (captured.truncated or captured.total_bytes > preview_bytes or
-                    len(captured.text.rstrip().encode("utf-8", errors="replace")) > preview_bytes - _STATUS_RESERVE)
+    needs_record = (
+        captured.truncated
+        or captured.total_bytes > preview_bytes
+        or len(captured.text.rstrip().encode("utf-8", errors="replace")) > preview_bytes - _STATUS_RESERVE
+    )
     if not needs_record:
         record.unlink(missing_ok=True)
         captured = replace(captured, path=None)

@@ -144,8 +144,7 @@ class ResourceApprovals:
         mode_id = snapshot.mode.id
         saved: list[tuple[str, str]] = []
         rules = ResourceRules(self.session.paths.user)
-        if rules.path.exists():
-            saved.extend(rules.match(project, mode_id))
+        saved.extend(rules.match(project, mode_id))
         om_key = self._origin_mode_key(context, base)
         with self.session.state_lock:
             session_items = list(self._session_grants.get(om_key, ())) if om_key is not None else []
@@ -156,7 +155,18 @@ class ResourceApprovals:
         if getattr(base, "provider", None) == "host":
             return base
         grants = self._effective_grants(context, base)
-        return _extend(base, grants) if grants else base
+        if not grants:
+            return base
+        key = (id(base), grants)
+        with self.session.state_lock:
+            cached = self._context_cache.get(key)
+            if cached is not None and cached[0] is base:
+                return cached[1]
+            extended = _extend(base, grants)
+            if len(self._context_cache) >= 32:
+                self._context_cache.clear()
+            self._context_cache[key] = (base, extended)
+            return extended
 
     def _denial(self, policy, message, dimension=None, target=None, *, escalatable=False, reason=None):
         return ToolResult.error(str(message), details={"status": "resource_denied", "boundary": {
@@ -306,6 +316,7 @@ class ResourceApprovals:
             self.revision += 1
             self._session_grants.clear()
             self._run_denials.clear()
+            self._context_cache.clear()
 
     def request_permissions(self, args, context):
         runtime = self.session.runtime_for_context(context)
@@ -436,6 +447,7 @@ class SandboxExecutionProvider(ResourceApprovals, HostExecutionProvider):
         self.revision = 0
         self._session_grants: dict[tuple[str, str], list[tuple[str, str]]] = {}
         self._run_denials: dict[str, set[tuple[str, str]]] = {}
+        self._context_cache: dict[tuple[int, tuple[tuple[str, str], ...]], tuple[object, object]] = {}
 
     def context_for_mode(self, runtime, mode, revision):
         if execution_policy.is_native_windows():

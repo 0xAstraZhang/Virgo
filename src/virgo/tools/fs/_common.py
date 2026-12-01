@@ -1,0 +1,77 @@
+"""Shared constants, path formatting, and execution binding for Broker file tools."""
+
+from __future__ import annotations
+
+import sys
+from dataclasses import replace
+from pathlib import Path
+
+from ...agent.types import AgentTool, ToolResult
+from ...execution import FileAccessDenied
+from ...file_access import MAX_WALK_FILES, resolve_read_path, resolve_write_path
+from ...paths import file_lock as _default_file_lock
+
+BOM = "\ufeff"
+MAX_GREP_FILE_BYTES = 5 * 1024 * 1024
+MAX_EDIT_BYTES = 20 * 1024 * 1024
+IMAGE_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+}
+
+
+def display_path(p: Path, cwd: Path) -> str:
+    try:
+        return str(p.relative_to(cwd))
+    except ValueError:
+        return str(p)
+
+
+def get_file_lock():
+    """Allow tests to hook virgo.tools.fs.file_lock without introducing import cycles."""
+    pkg = sys.modules.get("virgo.tools.fs")
+    return getattr(pkg, "file_lock", _default_file_lock) if pkg is not None else _default_file_lock
+
+
+def get_max_walk_files() -> int:
+    """Allow tests to override virgo.tools.fs.MAX_WALK_FILES without import cycles."""
+    pkg = sys.modules.get("virgo.tools.fs")
+    return int(getattr(pkg, "MAX_WALK_FILES", MAX_WALK_FILES)) if pkg is not None else MAX_WALK_FILES
+
+
+def make_file_tool(tool: AgentTool, execution) -> AgentTool:
+    """Bind file operations to an immutable caller-owned execution context."""
+    mutating = not tool.read_only
+
+    def execute(args, ctx):
+        access = execution(ctx)
+        try:
+            result = tool.execute(args, ctx, access=access)
+        except FileAccessDenied as error:
+            facts = {
+                **access.describe(),
+                "kind": "resource_denied",
+                "dimension": error.dimension,
+                "target": error.target,
+                "payload_started": False,
+                "side_effects": "unknown" if mutating else "none",
+            }
+            return ToolResult.error(str(error), details={"status": "resource_denied", "boundary": facts})
+        result.details = {
+            **(result.details or {}),
+            "boundary": {
+                **access.describe(),
+                "payload_started": True,
+                "side_effects": "possible" if mutating else "none",
+            },
+        }
+        return result
+
+    def batch_path(args, cwd):
+        resolve = resolve_read_path if tool.read_only else resolve_write_path
+        return resolve(args.get("path") or ".", cwd)
+
+    return replace(tool, execute=execute, execution_scope="file", batch_path=batch_path)

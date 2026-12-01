@@ -136,24 +136,45 @@ def _addresses(host, port, ctx, deadline):
 
 
 def _body(response, maximum, ctx, deadline):
-    encoding = response.headers.get("content-encoding", "identity").lower()
-    decoder = zlib.decompressobj(16 + zlib.MAX_WBITS) if encoding == "gzip" else None
-    if encoding not in {"identity", "gzip", ""}:
+    encoding = response.headers.get("content-encoding", "identity").lower().strip()
+    if encoding not in {"identity", "gzip", "deflate", ""}:
         raise FetchError(english("tools.fetch.encoding"))
+    if encoding == "gzip":
+        decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    elif encoding == "deflate":
+        decoder = zlib.decompressobj(zlib.MAX_WBITS)
+    else:
+        decoder = None
     data = bytearray()
     raw_size = 0
+    raw_first = True
     for chunk in response.iter_raw():
         _check(ctx, deadline)
         raw_size += len(chunk)
         if raw_size > maximum:
             raise FetchError(english("tools.fetch.large"))
         if decoder:
-            chunk = decoder.decompress(chunk, maximum - len(data) + 1)
+            try:
+                decompressed = decoder.decompress(chunk, maximum - len(data) + 1)
+            except zlib.error:
+                # RFC 9110 servers occasionally send raw deflate without a zlib header.
+                if encoding == "deflate" and raw_first:
+                    decoder = zlib.decompressobj(-zlib.MAX_WBITS)
+                    decompressed = decoder.decompress(chunk, maximum - len(data) + 1)
+                else:
+                    raise
+            raw_first = False
+            chunk = decompressed
         data.extend(chunk)
         if len(data) > maximum:
             raise FetchError(english("tools.fetch.large_decoded"))
-    if decoder and (not decoder.eof or decoder.unused_data):
-        raise FetchError(english("tools.fetch.incomplete"))
+    if decoder:
+        tail = decoder.flush(maximum - len(data) + 1)
+        data.extend(tail)
+        if len(data) > maximum:
+            raise FetchError(english("tools.fetch.large_decoded"))
+        if not decoder.eof or decoder.unused_data:
+            raise FetchError(english("tools.fetch.incomplete"))
     _check(ctx, deadline)
     return bytes(data)
 
@@ -162,17 +183,24 @@ class _Page(HTMLParser):
     """Conservative text extraction; no script execution or external resource loading."""
 
     ignored = {"script", "style", "nav", "header", "footer", "noscript", "svg", "template"}
+    layout_ignored = {"nav", "header", "footer"}
     blocks = {"p", "div", "section", "article", "main", "ul", "ol", "li", "blockquote", "table", "tr"}
 
     def __init__(self, url):
         super().__init__(convert_charrefs=True)
         self.url, self.parts, self.title = url, [], []
-        self.skip = []
+        self.skip: list[str] = []
         self.in_title = False
-        self.links = []
+        self.in_pre = False
+        self.in_code = False
+        self.in_row_cell = False
+        self.links: list[tuple[str, int]] = []
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
+        # Defend against malformed HTML with unclosed <nav>/<header>/<footer> swallowing <main>/<article>.
+        if tag in {"main", "article"} and self.skip and all(t in self.layout_ignored for t in self.skip):
+            self.skip.clear()
         if tag in self.ignored:
             self.skip.append(tag)
         if self.skip:
@@ -181,17 +209,28 @@ class _Page(HTMLParser):
             self.in_title = True
         elif tag in {"h1", "h2", "h3", "h4", "h5", "h6"}:
             self.parts.append("\n\n" + "#" * int(tag[1]) + " ")
+        elif tag == "tr":
+            self.in_row_cell = False
+            self.parts.append("\n")
+        elif tag in {"td", "th"}:
+            if self.in_row_cell:
+                self.parts.append(" | ")
+            self.in_row_cell = True
         elif tag in self.blocks or tag == "br":
             self.parts.append("\n" + ("- " if tag == "li" else ""))
         elif tag == "pre":
+            self.in_pre = True
             self.parts.append("\n```\n")
+        elif tag == "code" and not self.in_pre:
+            self.in_code = True
+            self.parts.append("`")
         elif tag == "a":
             try:
                 target = urljoin(self.url, attrs.get("href", ""))
                 valid = urlsplit(target).scheme in {"http", "https"}
             except ValueError:
                 target, valid = "", False
-            self.links.append(target if valid else "")
+            self.links.append((target if valid else "", len(self.parts)))
             if valid:
                 self.parts.append("[")
 
@@ -202,14 +241,26 @@ class _Page(HTMLParser):
             return
         if tag == "title":
             self.in_title = False
+        elif tag == "tr":
+            self.in_row_cell = False
+            self.parts.append("\n")
         elif tag in self.blocks or tag in {"h1", "h2", "h3", "h4", "h5", "h6"}:
             self.parts.append("\n\n")
         elif tag == "pre":
+            self.in_pre = False
             self.parts.append("\n```\n")
+        elif tag == "code" and self.in_code:
+            self.in_code = False
+            self.parts.append("`")
         elif tag == "a" and self.links:
-            target = self.links.pop()
+            target, start_idx = self.links.pop()
             if target:
-                self.parts.append("](" + target.replace("(", "%28").replace(")", "%29") + ")")
+                label = "".join(self.parts[start_idx + 1 :]).strip()
+                if not label:
+                    # Drop empty links like [](https://...) instead of emitting noise.
+                    del self.parts[start_idx:]
+                else:
+                    self.parts.append("](" + target.replace("(", "%28").replace(")", "%29") + ")")
 
     def handle_data(self, data):
         if not self.skip:
@@ -219,62 +270,74 @@ class _Page(HTMLParser):
 def _http(url, maximum, timeout, ctx, deadline, review):
     import httpx
 
-    for redirect in range(6):
-        _check(ctx, deadline)
-        url = validate_url(url)
-        if redirect and review:
-            url = validate_url(review(url, ctx))
-        parsed = httpx.URL(url)
-        addresses = _addresses(
-            parsed.host, parsed.port or (443 if parsed.scheme == "https" else 80), ctx, deadline
-        )
-        if not addresses:
-            raise FetchError(english("tools.fetch.no_address"))
-        for address in addresses:
-            _public(address, error_key="tools.fetch.dns_nonpublic")
-        # Connect to exactly the validated address. HTTP Host and TLS SNI/certificate
-        # verification retain the original hostname; no second DNS resolution or proxy.
-        pinned = parsed.copy_with(host=addresses[0])
-        headers = {
-            "Host": parsed.netloc.decode(),
-            "User-Agent": "Virgo/0.2 (web fetch)",
-            "Accept-Encoding": "gzip",
-        }
-        with httpx.Client(
-            timeout=min(timeout, max(0.001, deadline - time.monotonic())),
-            follow_redirects=False,
-            trust_env=False,
-        ) as client:
-            with client.stream(
-                "GET", pinned, headers=headers, extensions={"sni_hostname": parsed.host}
-            ) as response:
+    with httpx.Client(timeout=timeout, follow_redirects=False, trust_env=False) as client:
+        for redirect in range(6):
+            _check(ctx, deadline)
+            url = validate_url(url)
+            if redirect and review:
+                url = validate_url(review(url, ctx))
+            parsed = httpx.URL(url)
+            addresses = _addresses(
+                parsed.host, parsed.port or (443 if parsed.scheme == "https" else 80), ctx, deadline
+            )
+            if not addresses:
+                raise FetchError(english("tools.fetch.no_address"))
+            for address in addresses:
+                _public(address, error_key="tools.fetch.dns_nonpublic")
+            headers = {
+                "Host": parsed.netloc.decode(),
+                "User-Agent": "Virgo/0.3 (web fetch)",
+                "Accept-Encoding": "gzip, deflate",
+            }
+            next_url = None
+            for idx, address in enumerate(addresses):
                 _check(ctx, deadline)
-                if response.status_code in {301, 302, 303, 307, 308}:
-                    location = response.headers.get("location")
-                    if not location:
-                        raise FetchError(english("tools.fetch.no_location"))
-                    url = urljoin(url, location)
-                    continue
-                if response.status_code == 429:
-                    raise FetchError(english("tools.fetch.rate_limited"))
-                if response.status_code != 200:
-                    raise FetchError(english("tools.fetch.http", status=response.status_code))
-                media = response.headers.get("content-type", "").split(";")[0].strip().lower()
-                if not _is_supported_media(media):
-                    raise FetchError(
-                        english("tools.fetch.content_type", type=media or english("tools.fetch.unknown"))
-                    )
-                body = _body(response, maximum, ctx, deadline).decode(
-                    response.encoding or "utf-8", errors="replace"
-                )
-        if media in _HTML_TYPES:
-            page = _Page(url)
-            page.feed(body)
-            page.close()
-            title = " ".join("".join(page.title).split())[:1000]
-            body = re.sub(r"\n[ \t]*\n(?:[ \t]*\n)+", "\n\n", "".join(page.parts)).strip()
-            return title, body, "markdown", url
-        return "", body, "markdown" if media == "text/markdown" else "text", url
+                # Connect to exactly the validated address. HTTP Host and TLS SNI/certificate
+                # verification retain the original hostname; no second DNS resolution or proxy.
+                pinned = parsed.copy_with(host=address)
+                req_timeout = min(timeout, max(0.001, deadline - time.monotonic()))
+                try:
+                    with client.stream(
+                        "GET",
+                        pinned,
+                        headers=headers,
+                        timeout=req_timeout,
+                        extensions={"sni_hostname": parsed.host},
+                    ) as response:
+                        _check(ctx, deadline)
+                        if response.status_code in {301, 302, 303, 307, 308}:
+                            location = response.headers.get("location")
+                            if not location:
+                                raise FetchError(english("tools.fetch.no_location"))
+                            next_url = urljoin(url, location)
+                            break
+                        if response.status_code == 429:
+                            raise FetchError(english("tools.fetch.rate_limited"))
+                        if response.status_code != 200:
+                            raise FetchError(english("tools.fetch.http", status=response.status_code))
+                        media = response.headers.get("content-type", "").split(";")[0].strip().lower()
+                        if not _is_supported_media(media):
+                            raise FetchError(
+                                english("tools.fetch.content_type", type=media or english("tools.fetch.unknown"))
+                            )
+                        body = _body(response, maximum, ctx, deadline).decode(
+                            response.encoding or "utf-8", errors="replace"
+                        )
+                except (httpx.ConnectError, httpx.ConnectTimeout, OSError):
+                    if idx + 1 < len(addresses):
+                        continue
+                    raise
+                if media in _HTML_TYPES:
+                    page = _Page(url)
+                    page.feed(body)
+                    page.close()
+                    title = " ".join("".join(page.title).split())[:1000]
+                    body = re.sub(r"\n[ \t]*\n(?:[ \t]*\n)+", "\n\n", "".join(page.parts)).strip()
+                    return title, body, "markdown", url
+                return "", body, "markdown" if media == "text/markdown" else "text", url
+            if next_url is not None:
+                url = next_url
+                continue
     raise FetchError(english("tools.fetch.redirects"))
 
 
@@ -401,6 +464,7 @@ def make_web_fetch(settings, *, resolve_backend, resolve_api_key, before_fetch=N
             "url": {"type": "string", "maxLength": 8192},
         },
         required=["url"],
+        additional_properties=False,
         side_effect="read",
         execution_scope="web",
     )

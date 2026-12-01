@@ -333,6 +333,43 @@ def test_grep_context_crosses_chunk_and_unicode_line_boundaries(project):
     assert result.as_text().splitlines() == ["mixed-4096-pre", "mixed:4097:needle", "mixed-4098-next�"]
 
 
+@pytest.mark.parametrize("raw,pattern,options,expected", [
+    ("K".encode(), "k", {"ignore_case": True}, 1),
+    ("中文".encode(), r"^\w+$", {"multiline": True}, 1),
+    (b"a\nb", r"a\nb", {}, 0),
+    ("a\u2028b".encode(), "a\u2028b", {"fixed_strings": True}, 0),
+    (b"\xff", "�", {"fixed_strings": True}, 1),
+    (b"", "", {"fixed_strings": True}, 0),
+])
+def test_grep_modes_agree_on_text_matches(project, raw, pattern, options, expected):
+    path = project / "sample.txt"
+    path.write_bytes(raw)
+    for mode in ("content", "count", "files"):
+        args = {"path": path.name, "pattern": pattern, "mode": mode, **options}
+        result = GREP.execute(args, ctx(project))
+        assert not result.is_error, result.as_text()
+        key = "files" if mode == "files" else "matches"
+        assert result.details[key] == expected, mode
+
+
+def test_multiline_grep_limit_bounds_match_memory(project):
+    import tracemalloc
+
+    from virgo.tools.fs import MAX_GREP_FILE_BYTES
+
+    path = project / "dense.txt"
+    path.write_bytes(b"x" * (128 * 1024))
+    tracemalloc.start()
+    try:
+        result = GREP.execute({"path": path.name, "pattern": ".", "multiline": True, "limit": 1}, ctx(project))
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert not result.is_error and result.details["matches"] == 1
+    # Include the Broker's bounded read buffer in the whole-call measurement.
+    assert peak < MAX_GREP_FILE_BYTES + 2 * 1024 * 1024
+
+
 def test_glob_patterns_respect_path_segments(project):
     for name in ("main.py", "src/top.py", "src/pkg/a.py", "src/pkg/sub/c.py", "src/pkg/notes.md", "docs/a.py"):
         (project / name).parent.mkdir(parents=True, exist_ok=True)
@@ -525,3 +562,138 @@ def test_file_changes_denied_destination_prevents_earlier_create(project):
                                     {"op": "move", "path": "local", "destination": "../outside"}]}, ctx(project))
     assert res.is_error and res.details["status"] == "resource_denied"
     assert not (project / "local").exists()
+
+
+def test_glob_brace_expansion_root_only_depth_limit_type_and_cancel(project):
+    for rel in ("root.py", "root.md", "src/a.ts", "src/b.tsx", "src/deep/c.py", "empty_dir/"):
+        p = project / rel
+        if rel.endswith("/"):
+            p.mkdir(parents=True, exist_ok=True)
+        else:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("x\n")
+
+    assert glob_match("src/a.ts", "**/*.{ts,tsx}")
+    assert glob_match("src/b.tsx", "**/*.{ts,tsx}")
+    assert glob_match("root.py", "./*.py")
+    assert not glob_match("src/deep/c.py", "./*.py")
+    assert glob_match("src/a.ts", "./src/*.ts")
+    assert glob_match("src/a.ts", "src\\*.ts")
+
+    def found(**kwargs):
+        res = GLOB.execute(kwargs, ctx(project))
+        assert not res.is_error, res.as_text()
+        return [Path(line).as_posix() for line in res.as_text().splitlines() if not line.startswith("...")]
+
+    assert set(found(pattern="**/*.{ts,tsx}")) == {"src/a.ts", "src/b.tsx"}
+    assert set(found(pattern="./*.py")) == {"root.py"}
+    assert set(found(pattern="*", max_depth=1)) == {"root.py", "root.md"}
+    limited = GLOB.execute({"pattern": "**/*", "limit": 2}, ctx(project))
+    assert not limited.is_error and len(limited.as_text().splitlines()) == 3 and "more" in limited.as_text()
+
+    dirs_res = GLOB.execute({"pattern": "**/*", "type": "directories"}, ctx(project))
+    assert not dirs_res.is_error
+    dirs = set(dirs_res.as_text().splitlines())
+    assert "empty_dir/" in dirs and "src/" in dirs and "root.py" not in dirs
+
+    cancelled_ctx = ctx(project)
+    cancelled_ctx.signal.set()
+    cancelled = GLOB.execute({"pattern": "**/*"}, cancelled_ctx)
+    assert cancelled.is_error and cancelled.details.get("cancelled") is True
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_grep_multiline_exclude_offset_separators_byte_budget_and_cancel(project, newline):
+    (project / "app.py").write_text("def foo(\n    x,\n    y,\n):\n    return x\n\nline7\nline8\nline9\ndef bar():\n    return 0\n", newline=newline)
+    (project / "app_test.py").write_text("def foo(\n    x,\n):\n    return x\n")
+    (project / "notes.md").write_text("def foo(\n    doc,\n):\n    pass\n")
+
+    ml = GREP.execute({"pattern": r"def foo\(\r?\n\s+x,", "multiline": True, "exclude_glob": "*_test.py"}, ctx(project))
+    assert not ml.is_error, ml.as_text()
+    assert "app.py:1:" in ml.as_text() and "app_test.py" not in ml.as_text()
+
+    # Brace glob + exclude_glob
+    scoped = GREP.execute({"pattern": "def foo", "glob": "*.{py,md}", "exclude_glob": "*_test.py", "mode": "files"}, ctx(project))
+    assert not scoped.is_error
+    assert set(scoped.as_text().splitlines()) == {"app.py", "notes.md"}
+
+    # Context separator between disjoint hunks in same file
+    sep = GREP.execute({"pattern": "return", "path": "app.py", "context": 1}, ctx(project))
+    assert not sep.is_error and "--" in sep.as_text().splitlines()
+
+    # Pagination offset
+    (project / "paged.txt").write_text("hit 1\nhit 2\nhit 3\nhit 4\n")
+    page2 = GREP.execute({"pattern": "hit", "path": "paged.txt", "offset": 2, "limit": 2}, ctx(project))
+    assert not page2.is_error
+    assert page2.as_text().splitlines() == ["paged.txt:3:hit 3", "paged.txt:4:hit 4"]
+
+    # Cancellation
+    cancelled_ctx = ctx(project)
+    cancelled_ctx.signal.set()
+    cancelled = GREP.execute({"pattern": "def"}, cancelled_ctx)
+    assert cancelled.is_error and cancelled.details.get("cancelled") is True
+
+
+def test_edit_replace_all_and_invalid_utf8(project):
+    p = project / "multi.py"
+    p.write_text("x = old_name\ny = old_name + old_name\n")
+    res = EDIT.execute(
+        {"path": p.name, "edits": [{"old_text": "old_name", "new_text": "new_name", "replace_all": True}]},
+        ctx(project),
+    )
+    assert not res.is_error, res.as_text()
+    assert p.read_text() == "x = new_name\ny = new_name + new_name\n"
+
+    bad = project / "latin1.txt"
+    bad.write_bytes(b"caf\xe9\n")
+    err = EDIT.execute(
+        {"path": bad.name, "edits": [{"old_text": "caf", "new_text": "tea"}]},
+        ctx(project),
+    )
+    assert err.is_error and "utf-8" in err.as_text().lower()
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_read_tail_and_byte_slice_for_long_lines(project, newline):
+    from virgo.tools import PRESENT_FILE
+    from virgo.tools.output import MAX_BYTES
+
+    assert PRESENT_FILE.name == "present_file"
+
+    f = project / "log.txt"
+    f.write_text("".join(f"line {i}\n" for i in range(1, 501)), encoding="utf-8", newline=newline)
+    tailed = READ.execute({"path": f.name, "tail": True, "limit": 3}, ctx(project))
+    assert not tailed.is_error, tailed.as_text()
+    assert tailed.as_text().startswith(f"498|line 498{newline}499|line 499{newline}500|line 500{newline}")
+    assert READ.execute({"path": f.name, "tail": True, "offset": 10}, ctx(project)).is_error
+
+    wide = project / "minified.json"
+    payload = "界" * 30_000
+    wide.write_text(payload, encoding="utf-8")
+    assert len(payload.encode("utf-8")) > MAX_BYTES
+    first = READ.execute({"path": wide.name, "byte_offset": 0, "byte_limit": 100}, ctx(project))
+    assert not first.is_error, first.as_text()
+    assert first.details["next_byte_offset"] is not None
+    second = READ.execute({"path": wide.name, "byte_offset": first.details["next_byte_offset"], "byte_limit": 100}, ctx(project))
+    assert not second.is_error
+    assert first.details["byte_range"][1] == second.details["byte_range"][0]
+    assert READ.execute({"path": wide.name, "byte_offset": 0, "offset": 1}, ctx(project)).is_error
+
+
+@pytest.mark.parametrize("byte_limit", [1, 2, 3])
+def test_small_byte_pages_preserve_complete_utf8(project, byte_limit):
+    path = project / "text.txt"
+    text = "é中😀a"
+    path.write_bytes(text.encode())
+    offset = 0
+    pages = []
+    while offset is not None:
+        result = READ.execute({"path": path.name, "byte_offset": offset, "byte_limit": byte_limit}, ctx(project))
+        assert not result.is_error
+        page = result.as_text().splitlines()[0]
+        end = offset + len(page.encode())
+        assert result.details["byte_range"] == [offset, end] and end > offset
+        offset = result.details["next_byte_offset"]
+        assert offset == (end if end < len(text.encode()) else None)
+        pages.append(page)
+    assert "".join(pages) == text
