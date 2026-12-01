@@ -138,11 +138,43 @@ class _CodexRoute:
             self.cookies.extract_cookies(response)
 
 
+def _open_private_body(path: Path):
+    if os.name != "nt":
+        return os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb")
+
+    import msvcrt
+
+    import pywintypes
+    import win32api
+    import win32con
+    import win32file
+    import win32security
+
+    from ..._win32 import win32_call
+
+    # Supply a protected DACL at creation, including on Python versions before 3.13.
+    token = win32security.OpenProcessToken(win32api.GetCurrentProcess(), win32con.TOKEN_QUERY)
+    try:
+        sid, _ = win32security.GetTokenInformation(token, win32security.TokenUser)
+    finally:
+        token.Close()
+    sid_text = win32security.ConvertSidToStringSid(sid)
+    security = pywintypes.SECURITY_ATTRIBUTES()
+    security.bInheritHandle = False
+    security.SECURITY_DESCRIPTOR = win32security.ConvertStringSecurityDescriptorToSecurityDescriptor(
+        f"D:P(A;;FA;;;{sid_text})", win32security.SDDL_REVISION_1,
+    )
+    handle = win32_call(
+        win32file.CreateFile, str(path), win32con.GENERIC_WRITE, win32con.FILE_SHARE_READ | win32con.FILE_SHARE_DELETE,
+        security, win32con.CREATE_NEW, win32con.FILE_ATTRIBUTE_NORMAL, None,
+    )
+    return os.fdopen(msvcrt.open_osfhandle(handle.Detach(), os.O_WRONLY | os.O_BINARY), "wb")
+
+
 class AsyncSDKBridge:
     """One lazy I/O thread and SDK client pool shared by a session's requests."""
 
-    def __init__(self, response_dir: Path | None = None):
-        self.response_dir = response_dir
+    def __init__(self):
         self._lock = threading.Lock()
         self._ready = Future()
         self._thread = None
@@ -153,27 +185,34 @@ class AsyncSDKBridge:
         self._requests = set()
 
     def _http_hooks(self):
-        hooks = {"request": [_trace_request]}
-        if self.response_dir is not None:
-            hooks["response"] = [self._capture_response]
-        return hooks
+        return {"request": [_trace_request], "response": [self._capture_response]}
 
     async def _capture_response(self, response):
-        # Both SDKs expose the decoded HTTP body here, before SSE framing and model parsing.
+        # Both SDKs expose decoded bytes here, before SSE framing and model parsing.
         request = _request.get()
+        if request.response_dir is None:
+            return
         request.response_count += 1
-        self.response_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        path = self.response_dir / f"{request.observation_id}.{request.response_count}.body"
+        path = request.response_dir / f"{request.observation_id}.{request.response_count}.body"
         read_bytes = response.aiter_bytes
 
         async def recorded_bytes(chunk_size=None):
             # A later read of a cached response must not duplicate the received bytes.
             response.aiter_bytes = read_bytes
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o600)
-            with os.fdopen(fd, "wb") as output:
+            try:
+                if request.response_dir.is_symlink():
+                    raise OSError("Response directory is a symbolic link")
+                request.response_dir.mkdir(mode=0o700, exist_ok=True)
+                output = _open_private_body(path)
+            except OSError as error:
+                raise request.capture_failure(path, error) from error
+            with output:
                 async for chunk in read_bytes(chunk_size):
-                    output.write(chunk)
-                    output.flush()
+                    try:
+                        output.write(chunk)
+                        output.flush()
+                    except OSError as error:
+                        raise request.capture_failure(path, error) from error
                     yield chunk
 
         response.aiter_bytes = recorded_bytes
@@ -297,7 +336,7 @@ class _SDKRequest:
     end = object()
     drain_timeout = 0.2
 
-    def __init__(self, bridge, signal, open_stream, on_dispatch=None, observation_id=None):
+    def __init__(self, bridge, signal, open_stream, on_dispatch=None, observation_id=None, response_dir=None):
         self.bridge = bridge
         self.signal = signal
         self.aborted = threading.Event()
@@ -306,6 +345,8 @@ class _SDKRequest:
         self._drain_timer = None
         self.open_stream = open_stream
         self.observation_id = observation_id or uuid.uuid4().hex
+        self.response_dir = response_dir
+        self.capture_error = None
         self.response_count = 0
         self.on_dispatch = on_dispatch
         self.items = queue.SimpleQueue()
@@ -332,6 +373,10 @@ class _SDKRequest:
         if len(self.generators) >= 32:
             self.generators[:] = [g for g in self.generators if g.ag_frame is not None]
         self.generators.append(gen)
+
+    def capture_failure(self, path, error):
+        self.capture_error = ProviderError(f"Could not save provider response at {path}: {error}", "fatal")
+        return self.capture_error
 
     async def close_generators(self):
         while self.generators:
@@ -418,7 +463,7 @@ def sdk_stream(out, opts, get_client, create, parse, on_error):
 
     def events():
         bridge = opts.io_bridge or AsyncSDKBridge()
-        request = _SDKRequest(bridge, opts.signal, open_stream, opts.on_dispatch, opts.observation_id)
+        request = _SDKRequest(bridge, opts.signal, open_stream, opts.on_dispatch, opts.observation_id, opts.response_dir)
         failure = terminal = None
         try:
             request.check_signal()
@@ -440,8 +485,8 @@ def sdk_stream(out, opts, get_client, create, parse, on_error):
 
         if isinstance(failure, _StreamAborted) or request.aborted.is_set() or cancelled(opts.signal):
             yield aborted_event(out)
-        elif failure is not None:
-            on_error(failure, request)
+        elif request.capture_error is not None or failure is not None:
+            on_error(request.capture_error or failure, request)
             yield StreamEvent("error", out)
         elif terminal is not None:
             yield terminal
@@ -514,7 +559,7 @@ def _parse_events(lines) -> Iterator[dict]:
 
 @contextmanager
 def json_events(url: str, headers: dict, body: dict, signal=None, *, io_bridge=None,
-                codex_session: str | None = None, on_dispatch=None, observation_id=None):
+                codex_session: str | None = None, on_dispatch=None, observation_id=None, response_dir=None):
     """Yield the SSE iterator and a callback permitting a brief drain after successful completion."""
     async def open_stream(request, resources):
         request.check_signal()
@@ -535,7 +580,7 @@ def json_events(url: str, headers: dict, body: dict, signal=None, *, io_bridge=N
         return response.aiter_lines()
 
     bridge = io_bridge or AsyncSDKBridge()
-    request = _SDKRequest(bridge, signal, open_stream, on_dispatch, observation_id)
+    request = _SDKRequest(bridge, signal, open_stream, on_dispatch, observation_id, response_dir)
 
     def iterate() -> Iterator[dict]:
         try:
@@ -559,6 +604,8 @@ def json_events(url: str, headers: dict, body: dict, signal=None, *, io_bridge=N
         finally:
             if io_bridge is None:
                 bridge.close()
+            if request.capture_error is not None:
+                raise request.capture_error
 
     with closing(iterate()) as events:
         yield events, request.allow_drain

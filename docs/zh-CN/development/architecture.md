@@ -103,4 +103,6 @@ SessionStore 统一分配会话目录，包含 session.jsonl、outputs/ 和 suba
 
 VIRGO_EVAL_ARTIFACTS 可指定产物根目录。设置、凭据和诊断数据库保存在 VIRGO_HOME。显式指定产物根目录时，--no-session 在 runs/<id>/ 下保留工具输出，不保存主对话日志。普通内存会话退出时清理临时输出。
 
-此模式下，每个模型 HTTP 响应写入 `responses/<尝试 ID>.<响应序号>.body`。尝试 ID 对应 JSONL 中 `model_call_start` 的 `id`。文件保存 HTTP 内容解码后、SDK 解析前的响应正文，包含提供方独有的字段和 SSE 分隔符。每个读到的数据块在解析前刷入文件。进程中断时，文件会保留已写入的前缀，最后一个事件可能不完整。请结合对应的调用事件判断结束状态。响应正文可能含有敏感的模型输出，请按评测产物管理访问权限和保留期限。
+持久会话的 HTTP 原始正文保存在 `responses/<尝试ID>.<响应序号>.body`。评测使用 `--no-session` 时在独立运行目录中保留正文。普通 `--no-session` 关闭采集。文件保存 HTTP 内容解码后的字节，包含 SSE 分隔符。每块数据先刷新到磁盘，再交由 SDK 解析。强制终止进程可能留下不完整事件。正文可能包含敏感模型输出，创建时使用私有权限。
+
+每次尝试在请求发出前向所属主会话写入 `custom/model_attempt_start`。其中 `attempt_id` 对应正文文件名和打印事件 ID。重试沿用逻辑调用的 `model_call_id`，每次使用新的尝试 ID；同次尝试的多个 HTTP 响应从 1 开始编号。`custom/model_attempt_end` 记录观测到的结束原因，缺少结束记录时结果未知。

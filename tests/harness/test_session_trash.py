@@ -96,8 +96,8 @@ def test_replacement_runtime_failure_keeps_current_session_out_of_trash(make_ses
 
 def test_absolute_delete_matches_session_reopened_with_relative_path(make_session, monkeypatch, trash):
     session, first, path = saved_conversation(make_session, "relative-path conversation")
-    monkeypatch.chdir(path.parent)
-    session.open_session(Path(path.name))
+    monkeypatch.chdir(path.parent.parent)
+    session.open_session(Path(path.parent.name) / path.name)
     second, runtime = session.store, session.main
     assert second.path == path
 

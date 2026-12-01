@@ -35,7 +35,7 @@ def stream(model: Model, context: Context, options: StreamOptions | None = None)
     options = options or StreamOptions()
     request_observer = options.request_observer
     attempt_observer = options.attempt_observer
-    request_id = uuid.uuid4().hex if request_observer or attempt_observer else None
+    request_id = uuid.uuid4().hex if request_observer or attempt_observer or options.response_dir else None
     started = None
 
     if attempt_observer is not None:
@@ -49,6 +49,8 @@ def stream(model: Model, context: Context, options: StreamOptions | None = None)
             attempt_observer(event)
 
     def finish_observation(terminal, last=None) -> None:
+        if terminal is not None:
+            terminal.attempt_id = request_id
         observed = terminal if terminal is not None else last
         event = {
             "id": request_id,
@@ -139,6 +141,7 @@ def stream(model: Model, context: Context, options: StreamOptions | None = None)
                 last = event.partial
                 if event.type in ("done", "error"):
                     terminal = event.partial
+                    terminal.attempt_id = request_id
                     count = len(event.partial.content)
                     add_source_links(event.partial)
                     for i in range(count, len(event.partial.content)):
@@ -198,6 +201,8 @@ def complete(
     signal=None,
     request_observer=None,
     attempt_observer=None,
+    io_bridge=None,
+    response_dir=None,
 ) -> AssistantMessage:
     """One-shot, tool-free completion (used for compaction summaries).
 
@@ -209,6 +214,7 @@ def complete(
     ctx = Context(system=system, messages=[UserMessage(prompt)], tools=[])
     message = stream(model, ctx, StreamOptions(signal=signal, max_tokens=limit, effort=effort,
                                                request_observer=request_observer,
+                                               io_bridge=io_bridge, response_dir=response_dir,
                                                attempt_observer=attempt_observer)).result()
     # Internal request metadata is deliberately not a dataclass field or model-visible content.
     message.request_metadata = completion_request_metadata(model, effort, limit)

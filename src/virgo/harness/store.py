@@ -257,11 +257,12 @@ def _journal_layout(path: Path) -> bool:
             and re.fullmatch(r"\d{8}-\d{6}_[a-zA-Z0-9-]+", path.parent.name) is not None)
 
 
-def session_journal(path: Path) -> Path:
+def session_journal(path: Path, sessions_root: Path | None = None) -> Path:
     path = path.absolute()
     if path.is_dir():
         path = path / "session.jsonl"
-    if not _journal_layout(path):
+    if not _journal_layout(path) or (sessions_root is not None and
+                                     path.parent.parent.resolve().parent != sessions_root.resolve()):
         raise ValueError(f"Expected a session directory or its session.jsonl: {path}")
     return path
 
@@ -333,6 +334,10 @@ class SessionStore:
         self.failure_signals: list[threading.Event] = []
         self.failure_listeners: list = []
         self._usage: tuple[str | None, dict[str, int]] = (None, dict.fromkeys(_USAGE_KEYS, 0))
+
+    def artifact_path(self, category: str) -> Path | None:
+        """Resolve a persistent artifact directory for this conversation or evaluation run."""
+        return self.artifact_root / category if self.artifact_root is not None else None
 
     # -- construction ---------------------------------------------------------
     @classmethod
@@ -520,7 +525,7 @@ class SessionStore:
             raise
 
     def trash(self) -> None:
-        """Move the saved file to the system trash and stop writing to its path."""
+        """Move the saved session directory to the system trash and stop writing to its path."""
         with self._lock:
             if self.path is None:
                 return

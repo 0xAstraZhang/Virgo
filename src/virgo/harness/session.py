@@ -130,6 +130,7 @@ class AgentSession:
         self._failed_stores: list = []
         self._retained_sessions: dict[Path, tuple[Runtime, deque]] = {}
         self._main_runtimes: dict[str, Runtime] = {}
+        self._writing_attempts: dict[str, str] = {}
         self._output_stores: dict[str, OutputStore] = {}
         self._subagent_stores: dict[str, SubagentStore] = {}
         self._pending_child_work: dict[str, tuple[Runtime, int]] = {}
@@ -435,6 +436,41 @@ class AgentSession:
     def small_model_effort_fallback_reason(self) -> str | None:
         return small_model_effort(self.small_model)[1]
 
+    def attempt_options(self, store, purpose, agent, *, model_call_id, attempt):
+        """Bind capture and observations to the originating conversation before dispatch."""
+        telemetry = (self.run_telemetry.observer(purpose, agent, model_call_id=model_call_id, attempt=attempt)
+                     if self.run_telemetry is not None else None)
+        response_dir = store.artifact_path("responses")
+        if response_dir is None:
+            return {"attempt_observer": telemetry}
+        context = {"purpose": purpose, "agent": agent, "model_call_id": model_call_id, "attempt": attempt}
+
+        def observe(event):
+            phase = event["phase"]
+            identifier = event["id"]
+            if phase in ("attempt_start", "attempt_end", "end"):
+                with self._lock:
+                    if phase == "attempt_start":
+                        if store.artifact_path("responses") != response_dir:
+                            raise ValueError("Cannot start a request for a deleted session")
+                        if store.path is not None:
+                            store.append("custom", kind="model_attempt_start", data={
+                                **context, "attempt_id": identifier, "model": event["model"],
+                                "provider": event["provider"], "api": event["api"],
+                            })
+                        self._writing_attempts[identifier] = store.id
+                    else:
+                        self._writing_attempts.pop(identifier, None)
+                        if store.path is not None:
+                            store.append("custom", kind="model_attempt_end", data={
+                                **context, "attempt_id": identifier, "stop_reason": event["stop_reason"],
+                                "error_kind": event["error_kind"],
+                            })
+            if telemetry is not None:
+                telemetry(event)
+
+        return {"attempt_observer": observe, "response_dir": response_dir}
+
     def complete(self, purpose: str, system: str, prompt: str, *, model=None,
                  effort=_DEFAULT_EFFORT, max_tokens=None, signal=None, agent="main", tool_call_id=None,
                  accounting_store=None):
@@ -460,12 +496,10 @@ class AgentSession:
             "model": model.spec, "api": model.api, "model_call_id": uuid.uuid4().hex, "attempt": 1,
         }
         try:
-            observation = ({"attempt_observer": self.run_telemetry.observer(
-                purpose, agent, model_call_id=diagnostic_context["model_call_id"], attempt=1,
-            )}
-                           if self.run_telemetry is not None else {})
+            observation = self.attempt_options(store, purpose, agent,
+                                               model_call_id=diagnostic_context["model_call_id"], attempt=1)
             message = ai.complete(model, system, prompt, max_tokens=max_tokens, effort=effort, signal=signal,
-                                  **observation)
+                                  io_bridge=self.io_bridge, **observation)
         except Exception as error:
             self.report_error(error, phase="model.auxiliary", store=store, context=diagnostic_context)
             raise
@@ -493,8 +527,7 @@ class AgentSession:
 
     def _artifact_store(self, cache, kind, store, *, retain_ephemeral=False):
         if store.id not in cache:
-            root = store.artifact_root
-            directory = (root or (self.paths.state / "temporary" / store.id)) / kind.category
+            directory = store.artifact_path(kind.category) or self.paths.state / "temporary" / store.id / kind.category
             cache[store.id] = kind(directory, persist=store.path is not None or retain_ephemeral)
         return cache[store.id]
 
@@ -542,7 +575,7 @@ class AgentSession:
             session = min(candidates, key=lambda path: (-candidates[path], str(path)), default="new")
         if session == "new":
             return SessionStore.new(self.paths.sessions, self.cwd)
-        store, tail = SessionStore.resume(session_journal(Path(session)))
+        store, tail = SessionStore.resume(session_journal(Path(session), self.paths.sessions.parent))
         if tail is not None:
             self.ui.warn(self.t(
                 "harness.session.repaired_tail", path=store.path, line=tail.line, size=tail.size,
@@ -613,7 +646,7 @@ class AgentSession:
 
     def live_store(self, path: str | Path) -> SessionStore | None:
         """Resolve an owned conversation before consulting its possibly damaged file."""
-        path = session_journal(Path(path))
+        path = session_journal(Path(path), self.paths.sessions.parent)
         with self._lock:
             if self.store.path == path:
                 return self.store
@@ -637,7 +670,7 @@ class AgentSession:
         return sorted(items.values(), key=lambda item: (-item["mtime"], str(item["path"])))
 
     def open_session(self, path: str | Path) -> None:
-        path = session_journal(Path(path))
+        path = session_journal(Path(path), self.paths.sessions.parent)
         with self._lock:
             self.assert_state_change_allowed()
             if self.store.path == path:
@@ -655,7 +688,7 @@ class AgentSession:
 
     def trash_session(self, path: str | Path) -> None:
         """Trash a conversation, replacing the active one with a new saved session."""
-        path = session_journal(Path(path))
+        path = session_journal(Path(path), self.paths.sessions.parent)
         with self._lock:
             self.assert_state_change_allowed()
             if self._shutdown_started:
@@ -667,6 +700,8 @@ class AgentSession:
             runtime = self._main_runtimes.get(owner)
             jobs = [job.id for job in self.services["jobs"].active()
                     if job.accounting_store is not None and job.accounting_store.id == owner]
+            if owner in self._writing_attempts.values():
+                raise ValueError(f"Session {owner} has an active model request")
             if jobs or (runtime is not None and self.runtime_is_busy(runtime)):
                 raise ValueError(f"Session {owner} has active work: {', '.join(jobs) or 'agent request'}")
             current = self.store in stores
@@ -1262,7 +1297,7 @@ class AgentSession:
             if self._io_bridge is None:
                 from ..ai.providers._http import AsyncSDKBridge
 
-                self._io_bridge = AsyncSDKBridge(self.paths.state / "responses" if self.retain_eval_outputs else None)
+                self._io_bridge = AsyncSDKBridge()
                 if self._shutdown_started:
                     self._io_bridge.close()
             return self._io_bridge

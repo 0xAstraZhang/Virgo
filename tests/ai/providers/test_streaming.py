@@ -117,8 +117,8 @@ def test_raw_http_error_body_is_retained_per_attempt(server, tmp_path, api):
     model = ai.Model(provider=api, id="fixture", api=api, base_url=server["url"],
                      options={"apiKey": "test-key", "authMetadata": {"accountId": "fixture"}})
     events = []
-    with closing(AsyncSDKBridge(tmp_path)) as bridge:
-        opts = StreamOptions(io_bridge=bridge, request_observer=events.append)
+    with closing(AsyncSDKBridge()) as bridge:
+        opts = StreamOptions(io_bridge=bridge, response_dir=tmp_path, request_observer=events.append)
         for _ in range(2):
             assert ai.stream(model, Context("", [UserMessage("fixture")]), opts).result().stop_reason == "error"
     paths = [tmp_path / f"{event['id']}.1.body" for event in events if event["phase"] == "start"]
@@ -268,3 +268,41 @@ def test_openai_compatible_cache_usage(server, sdk_stream, cache_fields, expecte
     assert msg.usage.input == 100 - expected_cached
     assert msg.usage.cache_read == expected_cached
     assert msg.usage.total == 104
+
+
+@pytest.mark.parametrize("finish", ["stop", None, "vendor_future_reason"])
+def test_capture_preserves_wire_finish_reason(server, sdk_stream, tmp_path, finish):
+    chunk = openai_chunk({}, finish=finish)
+    if finish is None:
+        del chunk["choices"][0]["finish_reason"]
+    server["body"] = sse([chunk])
+    msg = sdk_stream("openai", response_dir=tmp_path).result()
+    assert (tmp_path / f"{msg.attempt_id}.1.body").read_bytes() == server["body"]
+
+
+def test_body_write_failure_is_local_and_terminal(server, sdk_stream, tmp_path):
+    server["body"] = sse([openai_chunk({}, finish="stop")])
+    invalid = tmp_path / "responses"
+    invalid.touch()
+    msg = sdk_stream("openai", response_dir=invalid).result()
+    assert msg.error_kind == "fatal" and "Could not save provider response" in msg.error_message
+    assert len(server["requests"]) == 1
+
+
+def test_redirect_bodies_share_one_attempt(tmp_path, monkeypatch):
+    from tests.support.http import bypass_proxies, fake_api
+
+    bypass_proxies(monkeypatch)
+    complete = sse([openai_chunk({}, finish="stop")])
+
+    def redirect(request):
+        if request["path"] != "/final":
+            return {"status": 307, "response_headers": {"Location": "/final"}, "body": b"redirect"}
+        return {"body": complete}
+
+    with fake_api(replies=redirect) as server:
+        model = ai.Model("fixture", "test", "openai", base_url=server["url"], options={"apiKey": "fixture"})
+        msg = ai.stream(model, Context("", [UserMessage("hello")]), StreamOptions(response_dir=tmp_path)).result()
+    assert msg.stop_reason == "stop"
+    assert (tmp_path / f"{msg.attempt_id}.1.body").read_bytes() == b"redirect"
+    assert (tmp_path / f"{msg.attempt_id}.2.body").read_bytes() == complete
