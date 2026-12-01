@@ -205,30 +205,93 @@ def setup(api: ExtensionAPI) -> None:
             },
         )
 
+    def risk_input(args, event):
+        line = args.get("line", "") if isinstance(args.get("line"), str) else ""
+        job_id = args.get("id")
+        job = jobs.get(job_id) if isinstance(job_id, str) else None
+        if job is not None and event.origin is not None and job.accounting_store is event.origin.root:
+            return line, job.label, job.cwd or event.cwd
+        return line, "", event.cwd
+
     def write_input(args, ctx):
         job = find(args, ctx)
         if isinstance(job, ToolResult):
             return job
         if api.services["execution"].for_context(ctx) != job.execution_context:
             return ToolResult.error("The process was launched with different permissions.")
-        payload = (args["line"] + "\n").encode("utf-8")
+        line = args.get("line")
+        close_stdin = bool(args.get("close_stdin"))
+        if line is None and not close_stdin:
+            return ToolResult.error("Provide line and/or close_stdin=true.")
+        written = 0
+        payload = (line + "\n").encode("utf-8") if line is not None else b""
         with job.input_lock:
             if job.input_fd is None or job.signal.is_set() or ctx.signal.is_set():
                 return ToolResult.error("This job is not accepting input.")
-            try:
-                written = os.write(job.input_fd, payload)
-            except BlockingIOError:
-                return ToolResult.error("Process input is full; inspect the job output.")
-            except OSError as error:
-                return ToolResult.error(f"Process input failed: {error}")
-        if written != len(payload):
+            if line is not None:
+                try:
+                    written = os.write(job.input_fd, payload)
+                except BlockingIOError:
+                    return ToolResult.error("Process input is full; inspect the job output.")
+                except OSError as error:
+                    return ToolResult.error(f"Process input failed: {error}")
+            if close_stdin:
+                fd = job.input_fd
+                job.input_fd = None
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        if line is not None and written != len(payload):
             return ToolResult.error(f"Process received {written} of {len(payload)} bytes. Do not replay the line.")
+        if line is not None and close_stdin:
+            return ToolResult.text(f"Sent {written} bytes and closed stdin for {job.id}.")
+        if close_stdin:
+            return ToolResult.text(f"Closed stdin for {job.id}.")
         return ToolResult.text(f"Sent {written} bytes to {job.id}.")
 
     api.register_tool(AgentTool.builtin(
-        "job_input", write_input, {"id": {"type": "string"}, "line": {"type": "string", "maxLength": 4096}},
-        required=["id", "line"], additional_properties=False, execution_scope="process",
+        "job_input",
+        write_input,
+        {
+            "id": {"type": "string", "minLength": 1},
+            "line": {"type": "string", "maxLength": 4096},
+            "close_stdin": {"type": "boolean"},
+        },
+        required=["id"],
+        additional_properties=False,
+        execution_scope="process",
+        risk_input=risk_input,
     ))
+
+    def list_jobs(_args: dict, ctx: ToolContext) -> ToolResult:
+        runtime = api.runtime_for_context(ctx)
+        if runtime is None or runtime.role != "main":
+            return ToolResult.error("Background operations require their originating main conversation.")
+        root = ctx.origin.root if ctx.origin is not None else runtime.origin.root
+        rows = [
+            {
+                "job_id": j.id,
+                "kind": j.kind,
+                "status": j.status,
+                "label": j.label if len(j.label) <= 200 else j.label[:200] + "…",
+                "elapsed": j.elapsed(),
+                "exit_code": j.exit_code,
+                "output_id": str(j.log) if j.log is not None else None,
+            }
+            for j in jobs.jobs.values()
+            if j.accounting_store is root
+        ]
+        return ToolResult.text(json.dumps(rows, ensure_ascii=False))
+
+    api.register_tool(AgentTool.builtin(
+        "job_list",
+        list_jobs,
+        {},
+        additional_properties=False,
+        side_effect="read",
+        execution_scope="broker",
+    ), roles=("main",))
 
     def kill(args: dict, ctx: ToolContext) -> ToolResult:
         job = find(args, ctx)
@@ -242,15 +305,16 @@ def setup(api: ExtensionAPI) -> None:
 
     api.register_tool(AgentTool.builtin(
         "job_output", output, {
-            "id": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"},
-                                                  "minItems": 1, "maxItems": 64}]},
-            "wait": {"type": "number"},
+            "id": {"anyOf": [{"type": "string", "minLength": 1},
+                             {"type": "array", "items": {"type": "string", "minLength": 1},
+                              "minItems": 1, "maxItems": 64}]},
+            "wait": {"type": "number", "minimum": 0},
         },
-        required=["id"], label="", side_effect="read", execution_scope="broker",
+        required=["id"], additional_properties=False, label="", side_effect="read", execution_scope="broker",
     ), roles=("main",))
     api.register_tool(AgentTool.builtin(
-        "job_kill", kill, {"id": {"type": "string"}},
-        required=["id"], label="", side_effect="write", execution_scope="broker",
+        "job_kill", kill, {"id": {"type": "string", "minLength": 1}},
+        required=["id"], additional_properties=False, label="", side_effect="write", execution_scope="broker",
     ), roles=("main",))
 
     def cmd(session, args):

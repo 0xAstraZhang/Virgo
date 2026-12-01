@@ -1,0 +1,573 @@
+"""Broker file discovery (glob) and content search (grep) tools."""
+
+from __future__ import annotations
+
+import bisect
+import fnmatch
+import re
+from functools import cache
+from itertools import chain, islice
+from pathlib import Path
+
+from ...agent.types import AgentTool, ToolContext, ToolResult
+from ...execution import FileAccessDenied, HostContext
+from ...file_access import IGNORE_DIRS, resolve_read_path
+from ...i18n import english
+from ..output_text import SearchContext, compile_search, search_excerpt
+from ._common import MAX_GREP_FILE_BYTES, display_path, get_max_walk_files
+
+_MAX_BRACE_EXPANSIONS = 64
+_DEFAULT_GLOB_LIMIT = 200
+_MAX_GLOB_LIMIT = 2000
+# Safety ceiling well above the 50KB inline prompt preview budget so normal
+# multi-match results spill to OutputStore for paged read_output instead of
+# dropping matches early, while pathological limits cannot exhaust memory.
+_MAX_GREP_OUTPUT_BYTES = 2 * 1024 * 1024
+
+
+def _expand_braces(pattern: str, *, limit: int = _MAX_BRACE_EXPANSIONS) -> tuple[str, ...]:
+    """Expand balanced ``{a,b}`` brace groups safely with an expansion cap."""
+    results = [pattern]
+    while True:
+        expanded_any = False
+        next_results: list[str] = []
+        for item in results:
+            # Find the first balanced {...} containing a top-level comma.
+            start = -1
+            depth = 0
+            commas: list[int] = []
+            end = -1
+            for idx, ch in enumerate(item):
+                if ch == "{":
+                    if depth == 0:
+                        start = idx
+                        commas = []
+                    depth += 1
+                elif ch == "}" and depth > 0:
+                    depth -= 1
+                    if depth == 0:
+                        if commas:
+                            end = idx
+                            break
+                        start = -1
+                elif ch == "," and depth == 1:
+                    commas.append(idx)
+            if start < 0 or end < 0:
+                next_results.append(item)
+                continue
+            prefix, suffix = item[:start], item[end + 1 :]
+            bounds = [start, *commas, end]
+            parts = [item[bounds[i] + 1 : bounds[i + 1]] for i in range(len(bounds) - 1)]
+            if len(next_results) + len(parts) + (len(results) - 1) > limit:
+                return (pattern,)
+            expanded_any = True
+            for part in parts:
+                next_results.append(prefix + part + suffix)
+        results = next_results
+        if not expanded_any:
+            return tuple(dict.fromkeys(results))
+
+
+def _collapse_glob_single(pattern: str) -> tuple[str, ...]:
+    normalized = pattern.replace("\\", "/")
+    anchored_root = normalized.startswith("./")
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    normalized = normalized.lstrip("/")
+    if normalized.endswith("/") and len(normalized) > 1:
+        normalized = normalized.rstrip("/")
+    raw = normalized.split("/")
+    if len(raw) == 1 and not anchored_root:
+        raw = ["**", raw[0]]
+    collapsed: list[str] = []
+    for seg in raw:
+        if seg == "**" and collapsed and collapsed[-1] == "**":
+            continue
+        collapsed.append(seg)
+    return tuple(collapsed)
+
+
+def _compile_glob(pattern: str) -> tuple[tuple[str, ...], ...]:
+    return tuple(_collapse_glob_single(variant) for variant in _expand_braces(pattern))
+
+
+def _match_segments(path: str, segments: tuple[str, ...]) -> bool:
+    if len(segments) == 1:
+        return "/" not in path and fnmatch.fnmatchcase(path, segments[0])
+    if len(segments) == 2 and segments[0] == "**":
+        return fnmatch.fnmatchcase(path.rpartition("/")[2], segments[1])
+    parts = path.split("/")
+
+    @cache
+    def match(pi: int, si: int) -> bool:
+        if si == len(segments):
+            return pi == len(parts)
+        head = segments[si]
+        if head == "**":
+            if si + 1 == len(segments):
+                return pi < len(parts)
+            return match(pi, si + 1) or (pi < len(parts) and match(pi + 1, si))
+        return pi < len(parts) and fnmatch.fnmatchcase(parts[pi], head) and match(pi + 1, si + 1)
+
+    return match(0, 0)
+
+
+def _match_variants(path: str, variants: tuple[tuple[str, ...], ...]) -> bool:
+    return any(_match_segments(path, segs) for segs in variants)
+
+
+def glob_match(path: str, pattern: str) -> bool:
+    """Match a ``/``-separated path against a glob in O(N*M) time.
+
+    Supports ``**`` (collapsed), ``{a,b}`` brace expansion, ``\\`` normalization,
+    and leading ``./`` for root-only matching. A bare pattern without ``/``
+    matches the file name at any depth.
+    """
+    return _match_variants(path.replace("\\", "/"), _compile_glob(pattern))
+
+
+def _dir_pruner(variants: tuple[tuple[str, ...], ...], *, include_directories: bool = False):
+    """Return a directory predicate pruning subtrees that cannot match any variant."""
+    if not variants or any(segs and segs[0] == "**" for segs in variants):
+        return None
+
+    def can_contain(rel_dir: str) -> bool:
+        parts = rel_dir.split("/")
+        for segs in variants:
+            ok = True
+            for idx, part in enumerate(parts):
+                if idx >= len(segs):
+                    ok = False
+                    break
+                if segs[idx] == "**":
+                    return True
+                if not fnmatch.fnmatchcase(part, segs[idx]):
+                    ok = False
+                    break
+            if ok:
+                # A directory matches if more segments remain for children, or if
+                # directory entries themselves are requested at this exact depth.
+                if len(parts) < len(segs) or (include_directories and len(parts) == len(segs)):
+                    return True
+        return False
+
+    return can_contain
+
+
+def _walk(
+    access,
+    base: Path,
+    args: dict,
+    notices: list[str],
+    *,
+    max_depth: int | None = None,
+    include_directories: bool = False,
+    need_stat: bool = False,
+    dir_filter=None,
+    signal=None,
+):
+    include_ignored = bool(args.get("include_ignored"))
+    max_walk = get_max_walk_files()
+    entries = iter(
+        access.walk_files(
+            base,
+            {".git"} if include_ignored else IGNORE_DIRS,
+            max_depth=max_depth,
+            max_files=max_walk + 1,
+            respect_gitignore=not include_ignored,
+            include_directories=include_directories,
+            need_stat=need_stat,
+            dir_filter=dir_filter,
+            signal=signal,
+        )
+    )
+    yield from islice(entries, max_walk)
+    if (signal is None or not signal.is_set()) and next(entries, None) is not None:
+        notices.append(english("tools.fs.scan_incomplete", limit=max_walk))
+
+
+def _glob(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
+    if ctx.signal.is_set():
+        return ToolResult.error(english("tools.fs.cancelled"), details={"cancelled": True})
+    access = access or HostContext(ctx.cwd)
+    try:
+        base = resolve_read_path(args.get("path") or ".", ctx.cwd)
+    except ValueError as error:
+        return ToolResult.error(str(error))
+    access.check_read(base)
+    if not base.is_dir():
+        return ToolResult.error(english("tools.fs.not_directory", path=args.get("path")))
+
+    entry_type = args.get("type") or "files"
+    include_dirs = entry_type in {"directories", "all"}
+    only_dirs = entry_type == "directories"
+    max_depth = args.get("max_depth")
+    limit = max(1, min(int(args.get("limit") or _DEFAULT_GLOB_LIMIT), _MAX_GLOB_LIMIT))
+    variants = _compile_glob(args["pattern"])
+    pruner = _dir_pruner(variants, include_directories=include_dirs)
+
+    notices: list[str] = []
+    hits: list[tuple[Path, float, bool]] = []
+    unrestricted = access.policy.unrestricted
+    for path, _info in _walk(
+        access,
+        base,
+        args,
+        notices,
+        max_depth=max_depth,
+        include_directories=include_dirs,
+        need_stat=False,
+        dir_filter=pruner,
+        signal=ctx.signal,
+    ):
+        if ctx.signal.is_set():
+            return ToolResult.error(english("tools.fs.cancelled"), details={"cancelled": True})
+        rel = path.relative_to(base).as_posix()
+        if not _match_variants(rel, variants):
+            continue
+        try:
+            st = path.stat() if unrestricted else path.lstat()
+        except OSError:
+            st = None
+        is_dir = bool(st is not None and path.is_dir()) if include_dirs else False
+        if only_dirs and not is_dir:
+            continue
+        if not include_dirs and is_dir:
+            continue
+        hits.append((path, st.st_mtime if st is not None else 0.0, is_dir))
+
+    if ctx.signal.is_set():
+        return ToolResult.error(english("tools.fs.cancelled"), details={"cancelled": True})
+
+    hits.sort(key=lambda hit: hit[1], reverse=True)
+    cwd = Path(ctx.cwd).resolve()
+    lines = [
+        display_path(path, cwd) + ("/" if is_dir else "")
+        for path, _, is_dir in hits[:limit]
+    ]
+    if not lines:
+        lines.append(english("tools.fs.no_matches"))
+    if len(hits) > limit:
+        lines.append(english("tools.fs.more_matches", count=len(hits) - limit))
+    return ToolResult.text("\n".join(notices + lines), details={"count": len(hits)})
+
+
+GLOB = AgentTool.builtin(
+    "glob",
+    _glob,
+    {
+        "pattern": {"type": "string"},
+        "path": {"type": "string"},
+        "include_ignored": {"type": "boolean"},
+        "limit": {"type": "integer", "minimum": 1, "maximum": _MAX_GLOB_LIMIT},
+        "max_depth": {"type": "integer", "minimum": 1},
+        "type": {"type": "string", "enum": ["files", "directories", "all"]},
+    },
+    required=["pattern"],
+    additional_properties=False,
+    side_effect="read",
+    execution_scope="file",
+)
+
+
+def _grep_lines(raw: bytes):
+    """Split complete chunks lazily, preserving Unicode and CRLF line boundaries."""
+    start = 0
+    while start < len(raw):
+        # LF terminates a line even after CR and never splits a UTF-8 code point.
+        newline = raw.find(b"\n", start + 16 * 1024)
+        stop = len(raw) if newline < 0 else newline + 1
+        yield from raw[start:stop].decode("utf-8", errors="replace").splitlines()
+        start = stop
+
+
+def _literal_search_bytes(
+    pattern: str, *, fixed_strings: bool, ignore_case: bool, multiline: bool
+) -> bytes | None:
+    """Return a needle only when byte containment is equivalent to the text search."""
+    if ignore_case or not pattern or "\ufffd" in pattern:
+        # Decoding malformed input can introduce a replacement character.
+        return None
+    if not fixed_strings and any(c in r"\.^$*+?{}[]()|" for c in pattern):
+        return None
+    if not multiline and pattern.splitlines() != [pattern]:
+        return None
+    try:
+        return pattern.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+
+
+def _line_offsets(text: str) -> list[int]:
+    starts = [0]
+    pos = text.find("\n")
+    while pos >= 0:
+        starts.append(pos + 1)
+        pos = text.find("\n", pos + 1)
+    return starts
+
+
+def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
+    if ctx.signal.is_set():
+        return ToolResult.error(english("tools.fs.cancelled"), details={"cancelled": True})
+    access = access or HostContext(ctx.cwd)
+    fixed_strings = bool(args.get("fixed_strings"))
+    ignore_case = bool(args.get("ignore_case"))
+    multiline = bool(args.get("multiline"))
+    try:
+        if multiline:
+            flags = re.MULTILINE | re.DOTALL | (re.IGNORECASE if ignore_case else 0)
+            rx = re.compile(re.escape(args["pattern"]) if fixed_strings else args["pattern"], flags)
+        else:
+            rx = compile_search(args["pattern"], fixed_strings=fixed_strings, ignore_case=ignore_case)
+    except re.error as e:
+        return ToolResult.error(english("tools.fs.regex", error=e))
+
+    mode = args.get("mode") or "content"
+    if mode not in {"content", "files", "count"}:
+        return ToolResult.error(english("tools.fs.invalid_mode", mode=mode))
+    try:
+        base = resolve_read_path(args.get("path") or ".", ctx.cwd)
+    except ValueError as error:
+        return ToolResult.error(str(error))
+    access.check_read(base)
+    base_is_dir = base.is_dir()
+    if not base_is_dir and not base.exists():
+        return ToolResult.error(english("tools.fs.file_missing", path=args.get("path") or "."))
+
+    glob_variants = _compile_glob(args["glob"]) if args.get("glob") else ()
+    exclude_variants = _compile_glob(args["exclude_glob"]) if args.get("exclude_glob") else ()
+    pruner = _dir_pruner(glob_variants) if glob_variants else None
+    notices: list[str] = []
+    files = (
+        [base]
+        if base.is_file()
+        else (
+            path
+            for path, _ in _walk(
+                access,
+                base,
+                args,
+                notices,
+                need_stat=False,
+                dir_filter=pruner,
+                signal=ctx.signal,
+            )
+        )
+    )
+    cwd = Path(ctx.cwd).resolve()
+    ctxn = int(args.get("context") or 0)
+    offset = max(0, int(args.get("offset") or 0))
+    limit = int(args.get("limit") or 100)
+    needle = _literal_search_bytes(
+        args["pattern"], fixed_strings=fixed_strings, ignore_case=ignore_case, multiline=multiline
+    )
+
+    out: list[str] = []
+    out_bytes = 0
+    budget_hit = False
+    budget_limit = _MAX_GREP_OUTPUT_BYTES
+    matches = 0
+    emitted_matches = 0
+    file_hits = 0
+    emitted_files = 0
+    skipped_large = 0
+    unreadable = 0
+
+    def append_row(row: str) -> bool:
+        nonlocal out_bytes, budget_hit
+        row_bytes = len(row.encode("utf-8")) + bool(out)
+        if out and out_bytes + row_bytes > budget_limit:
+            budget_hit = True
+            return False
+        out.append(row)
+        out_bytes += row_bytes
+        return True
+
+    for f in files:
+        if ctx.signal.is_set():
+            return ToolResult.error(english("tools.fs.cancelled"), details={"cancelled": True})
+        if glob_variants or exclude_variants:
+            rel = f.relative_to(base).as_posix() if base_is_dir else f.name
+            if glob_variants and not _match_variants(rel, glob_variants):
+                continue
+            if exclude_variants and _match_variants(rel, exclude_variants):
+                continue
+        try:
+            if base_is_dir:
+                raw = access.read_bytes(f, max_bytes=MAX_GREP_FILE_BYTES, resolved_parent=True)
+            else:
+                raw = access.read_bytes(f, max_bytes=MAX_GREP_FILE_BYTES)
+            if raw is None or len(raw) > MAX_GREP_FILE_BYTES:
+                skipped_large += 1
+                continue
+        except FileAccessDenied:
+            raise
+        except OSError as error:
+            if not base_is_dir:
+                return ToolResult.error(str(error))
+            unreadable += 1
+            continue
+        if b"\x00" in raw[:8192]:
+            continue
+        if needle is not None and needle not in raw:
+            continue
+
+        path = display_path(f, cwd)
+        if mode == "files" and needle is not None:
+            file_hits += 1
+            if file_hits <= offset:
+                continue
+            emitted_files += 1
+            if emitted_files > limit:
+                break
+            out.append(path)
+            continue
+
+        if multiline:
+            text = raw.decode("utf-8", errors="replace")
+            found_iter = rx.finditer(text)
+            first_hit = next(found_iter, None)
+            if first_hit is None:
+                continue
+            if mode in {"files", "count"}:
+                file_hits += 1
+                if file_hits <= offset:
+                    continue
+                emitted_files += 1
+                if emitted_files > limit:
+                    break
+                if mode == "count":
+                    count = 1 + sum(1 for _ in found_iter)
+                    matches += count
+                    out.append(f"{path}:{count}")
+                else:
+                    out.append(path)
+                continue
+            starts = _line_offsets(text)
+            text_lines = text.splitlines()
+            last_emitted_line = 0
+            for m in chain((first_hit,), found_iter):
+                if ctx.signal.is_set():
+                    return ToolResult.error(english("tools.fs.cancelled"), details={"cancelled": True})
+                matches += 1
+                if matches <= offset:
+                    continue
+                emitted_matches += 1
+                if emitted_matches > limit:
+                    break
+                start_line = bisect.bisect_right(starts, m.start())
+                end_line = bisect.bisect_right(starts, max(m.start(), m.end() - 1))
+                lo = max(1, start_line - ctxn)
+                hi = min(len(text_lines), end_line + ctxn)
+                if last_emitted_line and ctxn and lo > last_emitted_line + 1:
+                    if not append_row("--"):
+                        break
+                for ln in range(max(lo, last_emitted_line + 1), hi + 1):
+                    sep = ":" if start_line <= ln <= end_line else "-"
+                    excerpt = search_excerpt(text_lines[ln - 1])
+                    if not append_row(f"{path}{sep}{ln}{sep}{excerpt}"):
+                        break
+                    last_emitted_line = ln
+                if budget_hit:
+                    break
+            if emitted_matches > limit or budget_hit:
+                break
+            continue
+
+        lines = _grep_lines(raw)
+        if mode in {"files", "count"}:
+            matching = (line for line in lines if rx.search(line))
+            if next(matching, None) is not None:
+                file_hits += 1
+                if file_hits <= offset:
+                    continue
+                emitted_files += 1
+                if emitted_files > limit:
+                    break
+                if mode == "count":
+                    count = 1 + sum(1 for _ in matching)
+                    matches += count
+                    out.append(f"{path}:{count}")
+                else:
+                    out.append(path)
+            continue
+
+        context = SearchContext(max(0, min(ctxn, len(raw))))
+        last_emitted = 0
+        for number, line in enumerate(lines, 1):
+            match = rx.search(line)
+            if match is not None:
+                matches += 1
+                if matches <= offset:
+                    # Still maintain before-context for subsequent non-skipped matches.
+                    if ctxn:
+                        context.before.append((number, "-", search_excerpt(line)))
+                    continue
+                emitted_matches += 1
+                if emitted_matches > limit:
+                    break
+            elif not ctxn:
+                continue
+            elif matches <= offset:
+                context.before.append((number, "-", search_excerpt(line)))
+                continue
+            for n, sep, text in context.rows(number, line, match):
+                if last_emitted and ctxn and n > last_emitted + 1:
+                    if not append_row("--"):
+                        break
+                if not append_row(f"{path}{sep}{n}{sep}{text}"):
+                    break
+                last_emitted = n
+            if budget_hit:
+                break
+        if emitted_matches > limit or budget_hit:
+            break
+
+    if ctx.signal.is_set():
+        return ToolResult.error(english("tools.fs.cancelled"), details={"cancelled": True})
+
+    if not out:
+        out.append(english("tools.fs.no_matches"))
+    if mode in {"files", "count"}:
+        if emitted_files > limit:
+            out.append(english("tools.fs.file_limit", limit=limit))
+        details = {"files": min(emitted_files, limit), "mode": mode}
+        if mode == "count":
+            details["matches"] = matches
+    else:
+        if budget_hit:
+            out.append(english("tools.fs.grep_budget", max_kb=_MAX_GREP_OUTPUT_BYTES // 1024))
+        elif emitted_matches > limit:
+            out.append(english("tools.fs.match_limit", limit=limit))
+        details = {"matches": min(emitted_matches, limit), "mode": "content"}
+    if skipped_large:
+        out.append(english("tools.fs.grep_skipped_large", count=skipped_large, mib=MAX_GREP_FILE_BYTES // (1024 * 1024)))
+    if unreadable:
+        out.append(english("tools.fs.grep_unreadable", count=unreadable))
+        details["unreadable_files"] = unreadable
+    return ToolResult.text("\n".join(notices + out), details=details)
+
+
+GREP = AgentTool.builtin(
+    "grep",
+    _grep,
+    {
+        "pattern": {"type": "string"},
+        "path": {"type": "string"},
+        "glob": {"type": "string"},
+        "exclude_glob": {"type": "string"},
+        "mode": {"type": "string", "enum": ["content", "files", "count"]},
+        "fixed_strings": {"type": "boolean"},
+        "ignore_case": {"type": "boolean"},
+        "multiline": {"type": "boolean"},
+        "context": {"type": "integer", "minimum": 0},
+        "offset": {"type": "integer", "minimum": 0},
+        "limit": {"type": "integer", "minimum": 1},
+        "include_ignored": {"type": "boolean"},
+    },
+    required=["pattern"],
+    additional_properties=False,
+    side_effect="read",
+    execution_scope="file",
+)

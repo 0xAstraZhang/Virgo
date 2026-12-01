@@ -77,40 +77,27 @@ def setup(api):
         return ToolResult.text("Todos updated.", details=value)
 
     api.register_tool(
-        AgentTool(
-            name="todo_write",
-            label="Todos",
-            description=(
-                "Replace the conversation's checklist with the complete todos list; an empty list clears it. "
-                "Optional step labels indicate execution order: StepA, StepB, ..., StepZ, StepAA, StepAB, ... . "
-                "Items with the same step may run in parallel; multiple items may be in_progress. "
-                "Follow any step order yourself; this tool records progress and does not schedule work. "
-                "The optional explanation describes the entire update and is cleared when omitted."
-            ),
-            parameters={
-                "type": "object",
-                "properties": {
-                    "explanation": {"type": "string", "description": "Reason or context for this entire update."},
-                    "todos": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "step": {
-                                    "type": "string",
-                                    "pattern": "^" + STEP + "$",
-                                    "description": "Optional execution phase label (StepA, StepB, ..., StepAA).",
-                                },
-                                "content": {"type": "string", "minLength": 1},
-                                "status": {"type": "string", "enum": list(STATUSES)},
-                            },
-                            "required": ["content", "status"],
+        AgentTool.builtin(
+            "todo_write",
+            execute,
+            {
+                "explanation": {"type": "string"},
+                "todos": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "step": {"type": "string", "pattern": "^" + STEP + "$"},
+                            "content": {"type": "string", "minLength": 1},
+                            "status": {"type": "string", "enum": list(STATUSES)},
                         },
+                        "required": ["content", "status"],
+                        "additionalProperties": False,
                     },
                 },
-                "required": ["todos"],
             },
-            execute=execute,
+            required=["todos"],
+            additional_properties=False,
             side_effect="read",
             execution_scope="broker",
         ),

@@ -34,11 +34,11 @@ from ..execution import is_windows_sandbox_supported
 from ..execution_policy import is_native_windows, normalize_approval_policy
 from ..i18n import Translator, english, normalize_language
 from ..output_store import OutputStore
-from ..tools.current_time import make_current_time_tool
-from ..tools.output import MAX_BYTES, budget
+from ..tools.output import budget, exceeds_budget
 from ..tools.shell import Shell
 from . import preferences
 from .commands import Commands, expand_template, load_templates, parse_frontmatter, register_builtins
+from .core_tools import install_core_tools
 from .diagnostics import DiagnosticLog
 from .execution import install_execution
 from .extensions import (
@@ -159,7 +159,7 @@ class AgentSession:
         self.model = self.resolve(model or self.settings.get("model"))
         self.small_model = self._small_model(self.model)
 
-        self.register_tool(make_current_time_tool(), roles=("main", "subagent"))
+        install_core_tools(self)
         install_execution(self)
         shell_service = ShellSelection(self, shell_catalog)
         self.services["shell"] = shell_service
@@ -987,7 +987,7 @@ class AgentSession:
         res = self.bus.chain("tool_result", res, ev, self)
         bounded = []
         for b in res.content:
-            if isinstance(b, TextContent) and len(b.text.encode("utf-8")) > MAX_BYTES:
+            if isinstance(b, TextContent) and exceeds_budget(b.text):
                 b = TextContent(budget(b.text, ev.cwd, ev.tool_name,
                                        execution_context=ev.origin.runtime.execution_context))
             bounded.append(b)

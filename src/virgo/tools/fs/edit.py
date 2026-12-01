@@ -1,0 +1,262 @@
+"""Broker atomic file editing with 3-tier tolerant matching and replace_all support."""
+
+from __future__ import annotations
+
+import difflib
+import json
+import re
+from contextlib import ExitStack
+from itertools import pairwise
+from pathlib import Path
+
+from ...agent.types import AgentTool, ToolContext, ToolResult
+from ...execution import HostContext
+from ...file_access import resolve_write_path
+from ...i18n import english
+from ._common import BOM, MAX_EDIT_BYTES, display_path, get_file_lock
+
+_CHAR_MAP = str.maketrans({
+    char: normal
+    for normal, variants in {
+        "'": "‘’‚‛",
+        '"': "“”„",
+        "-": "–—−",
+        " ": "\u00a0\u2009\u202f\u3000",
+    }.items()
+    for char in variants
+})
+
+
+def _matching_spans(text: str, needle: str, *, allow_overlap: bool = True) -> list[tuple[int, int]]:
+    spans = []
+    step = 1 if allow_overlap else max(1, len(needle))
+    start = text.find(needle)
+    while start >= 0:
+        spans.append((start, start + len(needle)))
+        start = text.find(needle, start + step)
+    return spans
+
+
+class _EditView:
+    """Cache normalized and line-trimmed views across multiple edits on the same file."""
+
+    def __init__(self, content: str):
+        self.content = content
+        self._normalized: str | None = None
+        self._ws_index: tuple[list[str], list[int], list[str]] | None = None
+
+    @property
+    def normalized(self) -> str:
+        if self._normalized is None:
+            self._normalized = self.content.translate(_CHAR_MAP)
+        return self._normalized
+
+    @property
+    def ws_index(self) -> tuple[list[str], list[int], list[str]]:
+        if self._ws_index is None:
+            c_lines = self.normalized.split("\n")
+            starts = [0]
+            for line in c_lines:
+                starts.append(starts[-1] + len(line) + 1)
+            norm = [line.rstrip() for line in c_lines]
+            self._ws_index = (c_lines, starts, norm)
+        return self._ws_index
+
+
+def _locate(view: _EditView, old: str, *, allow_overlap: bool = True) -> tuple[list[tuple[int, int]], str]:
+    """Find spans of ``old`` in ``view.content``. Exact first, then tolerant matching."""
+    spans = _matching_spans(view.content, old, allow_overlap=allow_overlap)
+    if spans:
+        return spans, "exact"
+    # 1:1 character normalization keeps offsets aligned.
+    no = old.translate(_CHAR_MAP)
+    spans = _matching_spans(view.normalized, no, allow_overlap=allow_overlap)
+    if spans:
+        return spans, "normalized"
+    # Line-based match ignoring trailing whitespace.
+    c_lines, starts, norm = view.ws_index
+    ends_with_newline = no.endswith("\n")
+    key = [line.rstrip() for line in no.removesuffix("\n").split("\n")]
+    i = 0
+    limit = len(c_lines) - len(key) + 1
+    while i < limit:
+        if norm[i] == key[0] and norm[i : i + len(key)] == key:
+            end = starts[i + len(key)] - 1  # the newline ending the last matched line, or end of file
+            if ends_with_newline and end < len(view.content):
+                end += 1  # old_text covered that newline too; new_text supplies its own
+            spans.append((starts[i], end))
+            i += 1 if allow_overlap else max(1, len(key))
+        else:
+            i += 1
+    return spans, "whitespace" if spans else ""
+
+
+def _prepare_edit(args: dict) -> dict:
+    a = dict(args)
+    if isinstance(a.get("edits"), str):
+        try:
+            a["edits"] = json.loads(a["edits"])
+        except json.JSONDecodeError:
+            pass
+    aliases = {"oldText": "old_text", "newText": "new_text", "replaceAll": "replace_all"}
+    top = {key: a.pop(key) for key in (*aliases, *aliases.values()) if key in a}
+    if top and "edits" not in a:
+        a["edits"] = [top]
+    if isinstance(a.get("edits"), list):
+
+        def canonical(edit):
+            if not isinstance(edit, dict):
+                return edit
+            fields = dict(edit)
+            for alias, key in aliases.items():
+                if alias in fields:
+                    fields.setdefault(key, fields.pop(alias))
+            return fields
+
+        a["edits"] = [canonical(edit) for edit in a["edits"]]
+    return a
+
+
+def _raw_offsets(raw: str, offsets):
+    """Map sorted LF-normalized boundaries back to offsets in the original file."""
+    crlfs = (m.start() for m in re.finditer("\r\n", raw))
+    cr = next(crlfs, None)
+    removed = 0
+    for offset in offsets:
+        while cr is not None and cr - removed < offset:
+            removed += 1
+            cr = next(crlfs, None)
+        yield offset + removed
+
+
+def _edit(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
+    access = access or HostContext(ctx.cwd)
+    try:
+        p = resolve_write_path(args["path"], ctx.cwd)
+    except ValueError as error:
+        return ToolResult.error(str(error))
+    access.check_write(p)
+    with get_file_lock()(p), ExitStack() as stack:
+        try:
+            stream, _, commit = stack.enter_context(
+                access.open_mutation(p, create=False, max_read_bytes=MAX_EDIT_BYTES)
+            )
+        except FileNotFoundError:
+            return ToolResult.error(english("tools.fs.file_missing", path=args["path"]))
+        except IsADirectoryError:
+            return ToolResult.error(english("tools.fs.is_directory", path=args["path"]))
+        except ValueError as error:
+            return ToolResult.error(str(error))
+        try:
+            raw = stream.read().decode("utf-8")
+        except UnicodeDecodeError:
+            return ToolResult.error(english("tools.fs.invalid_utf8", path=args["path"]))
+        bom = raw.startswith(BOM)
+        if bom:
+            raw = raw[1:]
+        content = raw.replace("\r\n", "\n")
+        view = _EditView(content)
+        spans: list[tuple[int, int, str]] = []
+        fallback_notes = []
+        for n, e in enumerate(args["edits"], 1):
+            old = (e.get("old_text") or "").replace("\r\n", "\n")
+            new = e["new_text"].replace("\r\n", "\n")
+            replace_all = bool(e.get("replace_all"))
+            if not old:
+                return ToolResult.error(english("tools.fs.edit_empty", index=n))
+            found, how = _locate(view, old, allow_overlap=not replace_all)
+            if not found:
+                return ToolResult.error(english("tools.fs.edit_missing", index=n, path=args["path"]))
+            if not replace_all and len(found) > 1:
+                lines = [str(content.count("\n", 0, start) + 1) for start, _ in found[:5]]
+                if len(found) > len(lines):
+                    lines.append("…")
+                return ToolResult.error(
+                    english(
+                        "tools.fs.edit_ambiguous",
+                        index=n,
+                        count=len(found),
+                        path=args["path"],
+                        lines=", ".join(lines),
+                    )
+                )
+            for start, end in found:
+                if how != "exact":
+                    first = content.count("\n", 0, start) + 1
+                    last = first + content.count("\n", start, end - 1)
+                    fallback_notes.append(english("tools.fs.edit_match_" + how, index=n, first=first, last=last))
+                spans.append((start, end, new))
+        spans.sort()
+        if any(left[1] > right[0] for left, right in pairwise(spans)):
+            return ToolResult.error(english("tools.fs.edit_overlap"))
+        offsets = _raw_offsets(raw, (pos for start, end, _ in spans for pos in (start, end)))
+        pieces = []
+        previous_end = 0
+        for start, end, replacement in spans:
+            raw_start, raw_end = next(offsets), next(offsets)
+            if replacement == content[start:end]:
+                replacement = raw[raw_start:raw_end]
+            elif "\n" in replacement:
+                # Use the first affected line's terminator, or the preceding one at EOF.
+                newline = raw.find("\n", raw_start)
+                if newline < 0:
+                    newline = raw.rfind("\n", 0, raw_start)
+                if newline > 0 and raw[newline - 1] == "\r":
+                    replacement = replacement.replace("\n", "\r\n")
+            pieces.extend((raw[previous_end:raw_start], replacement))
+            previous_end = raw_end
+        pieces.append(raw[previous_end:])
+        updated = "".join(pieces)
+        if updated == raw:
+            return ToolResult.error(english("tools.fs.edit_unchanged"))
+        final = (BOM if bom else "") + updated
+        stream.seek(0)
+        stream.write(final.encode("utf-8", errors="replace"))
+        stream.truncate()
+        commit()
+    diff = "".join(
+        difflib.unified_diff(
+            raw.splitlines(keepends=True),
+            updated.splitlines(keepends=True),
+            "a/" + p.name,
+            "b/" + p.name,
+            n=2,
+        )
+    )
+    return ToolResult.text(
+        english(
+            "tools.fs.edited",
+            path=display_path(p, Path(ctx.cwd).resolve()),
+            count=len(spans),
+            replacements=english("tools.fs.replacements" if len(spans) > 1 else "tools.fs.replacement"),
+        )
+        + "".join("\n" + note for note in fallback_notes),
+        details={"path": str(p), "diff": diff[:20000]},
+    )
+
+
+EDIT = AgentTool.builtin(
+    "edit",
+    _edit,
+    {
+        "path": {"type": "string"},
+        "edits": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "old_text": {"type": "string"},
+                    "new_text": {"type": "string"},
+                    "replace_all": {"type": "boolean"},
+                },
+                "required": ["old_text", "new_text"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    required=["path", "edits"],
+    additional_properties=False,
+    execution_scope="file",
+    prepare_arguments=_prepare_edit,
+)

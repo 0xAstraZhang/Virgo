@@ -142,6 +142,37 @@ def test_cancel_before_request(context, transport):
     assert not transport["requests"]
 
 
+def test_web_search_cancels_while_request_stalls(context, monkeypatch):
+    import time
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_fetch(*args, **kwargs):
+        started.set()
+        release.wait(5)
+        return HTML
+
+    from virgo.tools import web as web_mod
+
+    monkeypatch.setattr(web_mod, "_fetch", slow_fetch)
+    tool = make_web_search({"timeout": 5})
+    out = []
+    worker = threading.Thread(target=lambda: out.append(tool.execute({"query": "slow"}, context)))
+    worker.start()
+    try:
+        assert started.wait(2)
+        t0 = time.monotonic()
+        context.signal.set()
+        worker.join(1.0)
+        assert not worker.is_alive(), "web_search must abort without waiting for stalled HTTP"
+        assert time.monotonic() - t0 < 1.0
+    finally:
+        release.set()
+        worker.join(3)
+    assert out and out[0].is_error and out[0].details.get("cancelled") is True
+
+
 def test_cancel_during_stream_closes_response(context, transport):
     class Stream(httpx.SyncByteStream):
         closed = False

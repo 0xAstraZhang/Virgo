@@ -10,7 +10,7 @@ import os
 import subprocess
 import sys
 from dataclasses import dataclass, field
-from functools import cached_property
+from functools import cached_property, lru_cache
 from pathlib import Path
 
 from . import execution_policy
@@ -117,6 +117,11 @@ class SandboxExecutor:
         ))
 
 
+@lru_cache(maxsize=8)
+def _resolved_runtime_paths(prefix: str, base_prefix: str) -> tuple[Path, ...]:
+    return tuple(dict.fromkeys(Path(value).resolve() for value in (prefix, base_prefix)))
+
+
 class _BrokerFiles:
     workspace: Path
     resources: ExecutionMode
@@ -125,21 +130,26 @@ class _BrokerFiles:
     def policy(self) -> PermissionPolicy:
         return self.resources.policy
 
-    def read_bytes(self, path: Path, *, max_bytes: int | None = None) -> bytes | None:
-        return read_bytes(path, self.policy, max_bytes=max_bytes)
+    def read_bytes(self, path: Path, *, max_bytes: int | None = None,
+                   resolved_parent: bool = False) -> bytes | None:
+        return read_bytes(path, self.policy, max_bytes=max_bytes, resolved_parent=resolved_parent)
 
-    def open_read(self, path: Path):
-        return open_read(path, self.policy)
+    def open_read(self, path: Path, *, resolved_parent: bool = False):
+        return open_read(path, self.policy, resolved_parent=resolved_parent)
 
     def open_mutation(self, path: Path, *, create: bool, max_read_bytes: int | None = None):
         return open_mutation(path, self.policy, create=create, max_read_bytes=max_read_bytes)
 
     def walk_files(self, path: Path, ignore: set[str], *, max_depth: int | None = None,
-                   max_files: int | None = None, respect_gitignore: bool = False):
+                   max_files: int | None = None, respect_gitignore: bool = False,
+                   include_directories: bool = False, need_stat: bool = True,
+                   dir_filter=None, signal=None):
         return walk_files(
             path, self.policy, ignore, max_depth=max_depth,
             max_files=MAX_WALK_FILES if max_files is None else max_files,
             respect_gitignore=respect_gitignore, gitignore_root=self.workspace,
+            include_directories=include_directories, need_stat=need_stat,
+            dir_filter=dir_filter, signal=signal,
         )
 
 @dataclass(frozen=True)
@@ -167,6 +177,9 @@ class HostContext(_BrokerFiles):
 
     def open_output(self, cwd: Path, prefix: str):
         return self.outputs.create(prefix)
+
+    def open_deferred_output(self, cwd: Path, prefix: str, *, spill_after: int = 50 * 1024):
+        return self.outputs.create_deferred(prefix, spill_after=spill_after)
 
     def run_process(self, request: ProcessRequest, cancellation=None):
         return self.executor.run_process(request, cancellation=cancellation)
@@ -198,7 +211,7 @@ class SandboxContext(_BrokerFiles):
         return not lexical_ancestors(path).isdisjoint(self.private_paths)
 
     def runtime_paths(self) -> tuple[Path, ...]:
-        return tuple(dict.fromkeys(Path(value).resolve() for value in (sys.prefix, sys.base_prefix)))
+        return _resolved_runtime_paths(sys.prefix, sys.base_prefix)
 
     def check_read(self, path: Path) -> None:
         check_read(path, self.policy)
@@ -242,6 +255,10 @@ class SandboxContext(_BrokerFiles):
     def open_output(self, cwd: Path, prefix: str):
         self.validate(cwd)
         return self.outputs.create(prefix)
+
+    def open_deferred_output(self, cwd: Path, prefix: str, *, spill_after: int = 50 * 1024):
+        self.validate(cwd)
+        return self.outputs.create_deferred(prefix, spill_after=spill_after)
 
     def run_process(self, request: ProcessRequest, cancellation=None):
         self.validate(request.cwd)

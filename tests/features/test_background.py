@@ -689,3 +689,34 @@ def test_yield_time_delivers_once(make_session, python_command, seconds):
         assert "Started background job" in receipt.text()
         assert any("final-marker" in message.text() for message in session.wakeups)
     assert (session.cwd / "runs").read_text() == "x"
+
+
+def test_job_list_scopes_to_current_task_and_job_input_supports_close_stdin(make_session, python_command):
+    from tests.support.harness import run_tool
+
+    session = make_session()
+    shell = selected(session)
+    cmd = python_command("import sys; data = sys.stdin.read(); print('EOF:' + data.strip())", shell=shell)
+    run_turn(
+        session,
+        "start interactive",
+        tool_reply(shell.tool_name, {"command": cmd, "background": True, "interactive": True}),
+        "started",
+    )
+    job_id = tool_results(session)[-1].details["job_id"]
+
+    listed = json.loads(run_tool(session, "list", "job_list", {}).text())
+    assert any(item["job_id"] == job_id for item in listed)
+
+    sent = run_tool(session, "send eof", "job_input", {"id": job_id, "line": "hello", "close_stdin": True})
+    assert not sent.is_error, sent.text()
+    job = session.services["jobs"].get(job_id)
+    assert job.done.wait(5)
+    assert job.status == "completed"
+    out = run_tool(session, "inspect", "job_output", {"id": job_id})
+    assert "EOF:hello" in out.text()
+
+    # Foreign conversation must not see jobs from the first conversation.
+    session.new_session()
+    other_listed = json.loads(run_tool(session, "list other", "job_list", {}).text())
+    assert other_listed == []

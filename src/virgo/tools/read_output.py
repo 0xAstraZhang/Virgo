@@ -24,6 +24,7 @@ from .output_text import (
 
 _SCAN_CHUNK_BYTES = 64 * 1024
 _MAX_SCAN_LINE_BYTES = 1024 * 1024
+_TAIL_EXACT_COUNT_MAX_BYTES = 64 * 1024 * 1024
 
 
 class _ScanCancelled(InterruptedError):
@@ -241,11 +242,16 @@ class _SavedOutput:
     def tail_lines(self, line_limit: int):
         with self.store.open_read(self.record) as (raw_stream, total_bytes):
             tail_start = max(0, total_bytes - self.byte_limit)
-            lines_before = 0
+            exact_lines = total_bytes <= _TAIL_EXACT_COUNT_MAX_BYTES
+            lines_before: int | None = 0 if exact_lines else None
             prev_byte_is_nl = True
-            for block in _scan_chunks(raw_stream, self.ctx.signal, tail_start):
-                lines_before += block.count(b"\n")
-                prev_byte_is_nl = block.endswith(b"\n")
+            if exact_lines:
+                for block in _scan_chunks(raw_stream, self.ctx.signal, tail_start):
+                    lines_before += block.count(b"\n")
+                    prev_byte_is_nl = block.endswith(b"\n")
+            elif tail_start > 0:
+                raw_stream.seek(tail_start - 1)
+                prev_byte_is_nl = raw_stream.read(1) == b"\n"
             raw_window = raw_stream.read(total_bytes - tail_start)
 
         partial_first = tail_start > 0 and not prev_byte_is_nl
@@ -255,6 +261,43 @@ class _SavedOutput:
                 raw_window = raw_window[skip:]
 
         window_lines = raw_window.decode("utf-8", errors="replace").splitlines(keepends=True)
+        if not exact_lines:
+            if partial_first and len(window_lines) > 1:
+                window_lines = window_lines[1:]
+                partial_first = False
+            start_idx = max(0, len(window_lines) - line_limit)
+            selected: list[str] = []
+            size = 0
+            for idx in range(len(window_lines) - 1, start_idx - 1, -1):
+                raw_line = window_lines[idx]
+                footer = english("tools.read_output.tail_lines_partial", count=len(selected) + 1, total_bytes=total_bytes)
+                footer_bytes = len(_encode(footer))
+                line_bytes = len(_encode(raw_line))
+                if size + line_bytes + footer_bytes > self.byte_limit:
+                    if selected:
+                        break
+                    available = self.byte_limit - footer_bytes
+                    if available <= 0:
+                        return self.long_line_error(1)
+                    raw_line = "…" + _cut_bytes(raw_line, max(1, available - len("…".encode())), from_end=True)
+                    selected.append(raw_line)
+                    break
+                selected.append(raw_line)
+                size += line_bytes
+            text = "".join(reversed(selected)) or english("tools.output.empty")
+            if selected:
+                text += english("tools.read_output.tail_lines_partial", count=len(selected), total_bytes=total_bytes)
+            return ToolResult.text(
+                text,
+                details={
+                    "output_id": self.record.id,
+                    "mode": "tail_lines",
+                    "lines": None,
+                    "total_lines": None,
+                    "total_bytes": total_bytes,
+                },
+            )
+
         total_lines = lines_before + len(window_lines)
         start_idx = max(0, len(window_lines) - line_limit)
         selected: list[str] = []

@@ -40,7 +40,6 @@ class ToolContext:
     cwd: Path
     signal: threading.Event
     agent: str = "main"
-    on_update: Callable[[str], None] | None = None
     origin: Any = None  # Bound task/runtime source, never the currently selected chat.
     dispatch_event: ToolCallEvent | None = field(default=None, kw_only=True, repr=False, compare=False)
 
@@ -58,6 +57,7 @@ class AgentTool:
     side_effect: str = "write"  # "read" or "write"; separate from the run permission
     execution_scope: str = field(default="external", kw_only=True)  # trusted adapter contract, never inferred from command text
     batch_path: Callable[[dict, Path], Path] | None = field(default=None, kw_only=True)
+    risk_input: Callable[[dict, Any], tuple[str, str, Path | None]] | None = field(default=None, kw_only=True)
     sequential: bool = False  # force the whole batch to run sequentially
     prepare_arguments: Callable[[dict], dict] | None = None
     config_fingerprint: str | None = field(default=None, kw_only=True)
