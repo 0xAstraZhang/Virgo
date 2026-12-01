@@ -5,6 +5,7 @@
 Virgo organizes statically visible imports into package layers under `src/virgo/`. These boundaries support separate implementation and testing of model adapters, the agent loop, execution guardrails, and the session harness. Session tests cover runtime wiring, callbacks, and shared resources.
 
 The main agent can use `history_search` to find user and assistant text on its own branch, including messages before compaction. `history_read` pages through a match by persistent entry ID. Tool output remains available through `read_output`.
+The system prompt’s `Platform` line includes the OS name, release, and CPU architecture of the running Virgo process.
 
 ## Package layers
 
@@ -39,7 +40,7 @@ The session assembles core tools directly and loads optional extensions accordin
 
 | Tier | Wiring & inventory | Disabling & overriding | Failure isolation |
 | --- | --- | --- | --- |
-| **Core tools** | Registered directly in `AgentSession.__init__`: `read`, `write`, `edit`, `glob`, `grep`, `present_file` (displays the verified absolute path of a readable local file), `read_output`, `bash`/`powershell`, and `request_permissions` (hidden automatically when interactive escalation is unavailable) | Cannot be overridden by filename | Core initialization errors fail startup |
+| **Core tools** | Registered directly in `AgentSession.__init__`: `current_time` (host local date and time with UTC offset), `read`, `write`, `edit`, `glob`, `grep`, `present_file` (displays the verified absolute path of a readable local file), `read_output`, `bash`/`powershell`, and `request_permissions` (hidden automatically when interactive escalation is unavailable) | Cannot be overridden by filename | Core initialization errors fail startup |
 | **Optional extensions** | `load_extensions()` loads bundled, user, and trusted project extensions through `setup(api)` | `extensions.<id>.enabled` selects individual IDs and `--no-extensions` skips all. Custom files may override `mcp`, `todo`, and user-defined extensions | Failed setup rolls back its registrations. With `background` disabled, Shell and subagent tools omit background arguments |
 
 For each model request, Virgo checks the successful results still visible since the last user message. When a call repeats the same arguments and returns identical plain text of at least 512 characters, the model can receive a reference to the earlier full result. Each call still executes and the session journal retains its output. The request also includes the exit code of a successful foreground shell command and the reported duration of tools that took at least ten seconds.

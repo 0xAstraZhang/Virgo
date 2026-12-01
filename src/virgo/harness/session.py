@@ -34,6 +34,7 @@ from ..execution import is_windows_sandbox_supported
 from ..execution_policy import is_native_windows, normalize_approval_policy
 from ..i18n import Translator, english, normalize_language
 from ..output_store import OutputStore
+from ..tools.current_time import make_current_time_tool
 from ..tools.output import MAX_BYTES, budget
 from ..tools.shell import Shell
 from . import preferences
@@ -156,6 +157,7 @@ class AgentSession:
         self.model = self.resolve(model or self.settings.get("model"))
         self.small_model = self._small_model(self.model)
 
+        self.register_tool(make_current_time_tool(), roles=("main", "subagent"))
         install_execution(self)
         shell_service = ShellSelection(self, shell_catalog)
         self.services["shell"] = shell_service
