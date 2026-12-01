@@ -4,7 +4,7 @@
 
 Virgo loads optional Python extensions through `setup(api)` at session startup. The bundled extensions are `diagnostic_get`, `skills`, `ask_user`, `subagent`, `background`, `web`, `mcp`, and `todo`.
 
-Use `agent_send(agent_id, message)` to queue an instruction while a child is working. The run reports delivered and expired counts at completion. Use `agent` with the ID for a finished child. Use `agent_list` to recover child IDs, descriptions, status and available background job IDs, including after reopening the parent session.
+Use `agent_send(agent_id, message)` to queue an instruction while a child is working. The run reports delivered and expired counts at completion. Use `agent` with the ID for a finished child. Use `agent_list` to recover child IDs, descriptions, status and available background job IDs, including after reopening the parent session. Each sub-agent run also receives a bounded, read-only excerpt of the originating branch's user messages (including messages before compaction, preserving both the beginning and end of long prompts) as constraint context—without inheriting the parent's assistant turns or tool output—so user-stated prohibitions remain visible even when omitted from a delegated prompt.
 
 After reopening, a run with a recorded start but no terminal status appears as `incomplete`. Inspecting a trace leaves it untouched. Reusing the child repairs any incomplete trailing record before new entries are appended.
 

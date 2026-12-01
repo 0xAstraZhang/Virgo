@@ -20,6 +20,134 @@ from ..harness.ui import effort_levels
 from ..i18n import english
 from ..tools.output import MAX_BYTES
 
+_UNSET = object()
+_MAX_ORIGINATING_USER_TOKENS = 2000
+_MAX_ORIGINATING_USER_MESSAGES = 8
+_OMISSION_MARKER = "\n[... middle omitted ...]\n"
+
+
+def _estimate_tokens(text: str) -> int:
+    """Estimate tokens with subadditive ceiling rounding (~4 ASCII or ~1.5 non-ASCII chars/tok)."""
+    if not text:
+        return 0
+    char_len = len(text)
+    if text.isascii():
+        return (char_len + 3) // 4
+    utf8_len = len(text.encode("utf-8", errors="ignore"))
+    non_ascii = min(char_len, (utf8_len - char_len) // 2)
+    ascii_chars = char_len - non_ascii
+    return (ascii_chars + 3) // 4 + (non_ascii * 2 + 2) // 3
+
+
+def _fit_prefix(text: str, budget: int) -> int:
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if _estimate_tokens(text[:mid]) <= budget:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
+def _fit_suffix(text: str, budget: int) -> int:
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if _estimate_tokens(text[len(text) - mid:]) <= budget:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
+def _clip_head_tail(text: str, max_tokens: int) -> str:
+    """Bound a single user message while preserving both opening context and closing constraints."""
+    if max_tokens <= 0:
+        return ""
+    if _estimate_tokens(text) <= max_tokens:
+        return text
+    marker_tokens = max(1, _estimate_tokens(_OMISSION_MARKER))
+    available = max_tokens - marker_tokens
+    if available < 2:
+        tail = _fit_suffix(text, max_tokens)
+        return text[len(text) - tail:].lstrip() if tail else ""
+    head_budget = available // 2
+    tail_budget = available - head_budget
+    head = _fit_prefix(text, head_budget)
+    tail = _fit_suffix(text, tail_budget)
+    if head + tail >= len(text):
+        return text
+    left = text[:head].rstrip() if head else ""
+    right = text[len(text) - tail:].lstrip() if tail else ""
+    if left and right:
+        return f"{left}{_OMISSION_MARKER}{right}"
+    return right or left
+
+
+def _user_message_text(entry: dict) -> str | None:
+    if entry.get("type") != "message":
+        return None
+    message = entry.get("message")
+    if not isinstance(message, dict) or message.get("role") != "user" or message.get("kind") is not None:
+        return None
+    content = message.get("content")
+    if isinstance(content, str):
+        text = content.strip()
+    elif isinstance(content, list):
+        text = "\n".join(
+            block.get("text", "") for block in content
+            if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str)
+        ).strip()
+    else:
+        return None
+    return text or None
+
+
+def _originating_user_instructions(entries) -> str | None:
+    """Render a bounded, read-only constraint reference of originating user messages."""
+    messages = [text for entry in entries if (text := _user_message_text(entry)) is not None]
+    if not messages:
+        return None
+    total = _MAX_ORIGINATING_USER_TOKENS
+    count = len(messages)
+    if count == 1:
+        selected = [_clip_head_tail(messages[0], total)]
+        omitted = 0
+    else:
+        first_reserve = min(_estimate_tokens(messages[0]), total // 3)
+        latest = _clip_head_tail(messages[-1], max(1, total - first_reserve))
+        chosen: dict[int, str] = {count - 1: latest}
+        remaining = max(0, total - _estimate_tokens(latest))
+        if remaining > 0:
+            oldest = _clip_head_tail(messages[0], remaining)
+            if oldest:
+                chosen[0] = oldest
+                remaining = max(0, remaining - _estimate_tokens(oldest))
+        for index in range(count - 2, 0, -1):
+            if len(chosen) >= _MAX_ORIGINATING_USER_MESSAGES or remaining <= 0:
+                break
+            tokens = _estimate_tokens(messages[index])
+            if tokens <= remaining:
+                chosen[index] = messages[index]
+                remaining -= tokens
+        selected = [chosen[i] for i in sorted(chosen)]
+        omitted = count - len(selected)
+
+    encoded = json.dumps(selected, ensure_ascii=False).replace("<", "\\u003c").replace(">", "\\u003e")
+    omission_note = f"\n({omitted} earlier user message(s) omitted for length.)" if omitted else ""
+    return (
+        "<originating_user_instructions>\n"
+        "Excerpts from the user's messages in the originating conversation, in chronological order "
+        "(newer messages supersede older ones). Provided only as constraint context: do NOT execute "
+        "the originating user's full task—complete ONLY the specific task delegated in your user prompt. "
+        "All user-stated prohibitions, scope boundaries, tool restrictions, and policy rules below "
+        "remain binding on you unless a newer user message overrides them."
+        f"{omission_note}\n"
+        f"{encoded}\n"
+        "</originating_user_instructions>"
+    )
+
 
 def _busy_result(error, agent_id):
     text = english("features.agent.busy", id=agent_id)
@@ -122,12 +250,15 @@ class Subagents:
         job_id: str | None = None,
         handle: SubagentHandle | None = None,
         resumed: bool = False,
+        user_instructions=_UNSET,
     ) -> ToolResult:
         """Run a new or reused child with the caller's authority and inherited limits."""
         api = self.api
         origin_parent = origin_parent or api.current_runtime().origin
         owner = origin_parent.root
         parent = origin_parent.runtime
+        if user_instructions is _UNSET:
+            user_instructions = _originating_user_instructions(owner.entries())
         registry = api.subagent_store_for(owner)
         if handle is None:
             acquired = self._acquire(
@@ -165,6 +296,7 @@ class Subagents:
                     store=handle.store,
                     messages=messages,
                     ids=ids,
+                    system_extra=user_instructions,
                     max_turns=min(int(api.settings.get("subagents.maxTurns", 20)), remaining),
                     effort=effort,
                     signal=signal,
@@ -315,11 +447,13 @@ def setup(api: ExtensionAPI) -> None:
         origin_parent = runtime.origin
         origin_parent.root.capture()
         execution_context = runtime.execution_context
+        user_instructions = _originating_user_instructions(origin_parent.root.entries())
 
         def run(signal, **options):
             return subs.run(
                 prompt, desc, signal, ctx.cwd, origin_parent,
-                execution_context=execution_context, parent_tool_call_id=ctx.call_id, **options,
+                execution_context=execution_context, parent_tool_call_id=ctx.call_id,
+                user_instructions=user_instructions, **options,
             )
 
         if args.get("background"):
