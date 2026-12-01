@@ -313,6 +313,13 @@ def _files(messages: list, cwd: Path) -> tuple[set[str], set[str]]:
         if isinstance(m, AssistantMessage):
             requested = {(c.id, c.name): c.arguments.get("path") for c in m.tool_calls()
                          if isinstance(c.arguments, dict)}
+        if isinstance(m, ToolResultMessage) and m.tool_name == "file_changes":
+            applied = m.details.get("applied") if isinstance(m.details, dict) else None
+            if isinstance(applied, list):
+                for item in applied:
+                    if isinstance(item, dict):
+                        modified.update(item[key] for key in ("path", "destination") if isinstance(item.get(key), str))
+            continue
         if not isinstance(m, ToolResultMessage) or m.tool_name not in {"read", "write", "edit"}:
             continue
         details = m.details if isinstance(m.details, dict) else {}
