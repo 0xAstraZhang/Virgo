@@ -6,7 +6,7 @@ Execution is core infrastructure layered across `virgo._win32`, `virgo.execution
 
 The Windows backend uses pywin32 for operating-system resource queries and handle lifetime. Virgo owns the grant and cleanup rules and preserves raw ACL entries when installing an inherited DACL.
 
-Background Shell calls can set `interactive: true` to opt into UTF-8 line input through a pipe. `job_input(id, line)` checks the originating task and execution context, applies Shell high-risk checks to the submitted line, and appends a newline. Use `job_output` to inspect replies. Full-screen and controlling-terminal programs require a PTY and are unsupported.
+Background Shell calls can set `interactive: true` to opt into UTF-8 line input through a pipe. `job_input(id, line)` checks the originating task and execution context, compares current effective grants with the launch permissions, applies Shell high-risk checks to the line including destructive statements sent to a database client, and appends a newline. Use `job_output` to inspect replies. Full-screen and controlling-terminal programs require a PTY and are unsupported.
 
 ## Policy and process launch
 

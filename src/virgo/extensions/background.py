@@ -203,8 +203,7 @@ def setup(api: ExtensionAPI) -> None:
         job = find(args, ctx)
         if isinstance(job, ToolResult):
             return job
-        runtime = api.runtime_for_context(ctx)
-        if runtime.execution_context != job.execution_context:
+        if api.services["execution"].for_context(ctx) != job.execution_context:
             return ToolResult.error("The process was launched with different permissions.")
         payload = (args["line"] + "\n").encode("utf-8")
         with job.input_lock:

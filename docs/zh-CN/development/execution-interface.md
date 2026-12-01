@@ -6,7 +6,7 @@
 
 Windows 后端使用 pywin32 查询系统资源并管理句柄。Virgo 负责授权与清理规则，在写入可继承的 DACL 时保留原始 ACL 条目。
 
-后台 Shell 可设置 `interactive: true` 开启基于管道的 UTF-8 行输入。`job_input(id, line)` 检查来源任务和执行权限，对输入行执行高风险命令检查，并追加换行。通过 `job_output` 查看回复。需要 PTY 的全屏程序和控制终端程序暂不支持。
+后台 Shell 可设置 `interactive: true` 开启基于管道的 UTF-8 行输入。`job_input(id, line)` 检查来源任务和执行权限，将当前有效授权与启动权限比对，并对输入行执行高风险命令检查（包括发给数据库客户端的破坏性语句），并追加换行。通过 `job_output` 查看回复。需要 PTY 的全屏程序和控制终端程序暂不支持。
 
 ## 策略与进程启动
 

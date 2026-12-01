@@ -273,10 +273,26 @@ def _invokes_db_cli(tokens: list[str]) -> bool:
     return False
 
 
-def detect_high_risk_command(command: str, cwd: Path, workspace: Path) -> HighRiskMatch | None:
+def _database_risk(statement: str) -> HighRiskMatch | None:
+    if _SQL_DESTRUCTIVE.search(statement) or _SQL_DELETE_ALL.search(statement):
+        return HighRiskMatch(
+            "database_destruction",
+            "Database/cache CLI receives a destructive statement (DROP/TRUNCATE/FLUSH/unfiltered DELETE).",
+            statement.strip()[:200],
+        )
+    return None
+
+
+def detect_high_risk_command(command: str, cwd: Path, workspace: Path, *,
+                             receiving_command: str = "") -> HighRiskMatch | None:
     """Inspect a shell command and return a HighRiskMatch if it needs explicit confirmation."""
     if not isinstance(command, str) or not command.strip():
         return None
+    if receiving_command and any(
+        _invokes_db_cli(_tokenize(segment.removeprefix("& "))) for segment in _split_segments(receiving_command)
+    ):
+        if match := _database_risk(command):
+            return match
     if _PIPE_TO_SHELL.search(command):
         return HighRiskMatch(
             "remote_script_pipe",
@@ -288,14 +304,9 @@ def detect_high_risk_command(command: str, cwd: Path, workspace: Path) -> HighRi
     for pipeline in _split_segments(command, split_pipes=False):
         segments = _split_segments(pipeline, split_pipes=True)
         tokenized = [(seg, _tokenize(seg)) for seg in segments]
-        if any(_invokes_db_cli(toks) for _, toks in tokenized) and (
-            _SQL_DESTRUCTIVE.search(pipeline) or _SQL_DELETE_ALL.search(pipeline)
-        ):
-            return HighRiskMatch(
-                "database_destruction",
-                "Command invokes a database/cache CLI with a destructive statement (DROP/TRUNCATE/FLUSH/unfiltered DELETE).",
-                pipeline.strip()[:200],
-            )
+        if any(_invokes_db_cli(toks) for _, toks in tokenized):
+            if match := _database_risk(pipeline):
+                return match
         for segment, tokens in tokenized:
             if not tokens:
                 continue

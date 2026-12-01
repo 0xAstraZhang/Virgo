@@ -528,3 +528,22 @@ def test_interactive_job_receives_two_lines_and_rejects_stale_input(make_session
     assert job.done.wait(5)
     run_turn(session, "stale", tool_reply("job_input", {"id": job.id, "line": "third"}), "done")
     assert tool_results(session)[-1].is_error
+
+
+def test_db_input_requires_confirmation_only_for_the_owned_database_job(make_session, monkeypatch):
+    session = make_session(settings={"permissions": {"confirmHighRisk": True}})
+    owner = session.main.origin.root
+    # No database or process is launched. Only the guardrail's decision is under test.
+    job = supervision.Job("job1", "bash", "psql", accounting_store=owner,
+                          execution_context=session.main.execution_context)
+    monkeypatch.setattr(session.services["jobs"], "get", lambda _id: job)
+    for command, line, expected in [
+        ("psql", "DROP TABLE example;", True),
+        ("docker exec -i db psql", "TRUNCATE TABLE example;", True),
+        ("psql", "SELECT 1;", False),
+        ("cat", "DROP TABLE example;", False),
+    ]:
+        job.label = command
+        run_turn(session, "check input", tool_reply("job_input", {"id": job.id, "line": line}), "done")
+        result = tool_results(session)[-1]
+        assert ((result.details or {}).get("category") == "database_destruction") == expected
