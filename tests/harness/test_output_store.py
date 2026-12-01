@@ -251,6 +251,63 @@ def test_utf8_pagination_on_a_seekable_snapshot(tmp_path):
     assert store.read(record, offset=2, limit=3, align_utf8=True) == (b"BC", 6, 4)
 
 
+@pytest.mark.parametrize("tail", [True, False])
+def test_live_utf8_snapshot_defers_only_incomplete_final_bytes(tmp_path, tail):
+    store = OutputStore(tmp_path / "outputs")
+    record, spool = store._open_spool()
+    with spool:
+        spool.write(b"abc\xff\xe7")
+        assert store.read(record, align_utf8=True, tail=tail) == (b"abc\xff", 5, 0)
+    assert store.read(record, align_utf8=True, tail=tail) == (b"abc\xff\xe7", 5, 0)
+
+
+def test_live_utf8_cursor_waits_for_complete_characters(tmp_path):
+    store = OutputStore(tmp_path / "outputs")
+    record, spool = store._open_spool()
+    payload = "🚀a界β".encode()
+    cursor = 0
+    received = []
+    with spool:
+        for size, byte in enumerate(payload, 1):
+            spool.write(bytes([byte]))
+            data, total, start = store.read(record, offset=cursor, align_utf8=True)
+            assert start == cursor and total == size
+            received.append(data.decode())
+            cursor = start + len(data)
+            assert cursor == len(payload[:size].decode(errors="ignore").encode())
+    assert "".join(received).encode() == payload
+
+
+def test_read_output_exposes_cursor_before_partially_written_character(make_session):
+    session = make_session(extensions=False, refresh_models=False)
+    store = session.main.execution_context.outputs
+    record, spool = store._open_spool()
+    with spool:
+        char = "界".encode()
+        spool.write(b"start" + char[:2])
+        first, = read_outputs(session, {"output_id": record.id})
+        assert first.details["total_bytes"] == 7 and first.details["next_offset"] == 5
+        assert first.content[-1].text == "start"
+        spool.write(char[2:])
+    last, = read_outputs(session, {"output_id": record.id, "offset": first.details["next_offset"]})
+    assert last.details["next_offset"] is None and last.content[-1].text == "界"
+
+
+def test_live_read_stays_within_reported_size(tmp_path):
+    class GrowingStore(OutputStore):
+        @contextmanager
+        def open_read(self, record):
+            with super().open_read(record) as (source, total):
+                spool.write(b"later")
+                yield source, total
+
+    store = GrowingStore(tmp_path / "outputs")
+    record, spool = store._open_spool()
+    with spool:
+        spool.write(b"first")
+        assert store.read(record, align_utf8=True) == (b"first", 5, 0)
+
+
 def test_utf8_pagination_and_cross_session_isolation(tmp_path):
     """UTF-8 boundary alignment, TTL pruning, and cross-session output isolation."""
     outputs_root = tmp_path / "outputs"

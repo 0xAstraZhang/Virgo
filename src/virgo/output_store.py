@@ -5,6 +5,7 @@ Children write through an OS pipe; only the Broker holds the backing file.
 """
 from __future__ import annotations
 
+import codecs
 import json
 import os
 import re
@@ -14,7 +15,9 @@ import stat
 import threading
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
+from io import FileIO
 from pathlib import Path
+from weakref import ref
 
 from .execution_types import ExecutionUnavailable, FileAccessDenied
 from .paths import SessionArtifacts, atomic_text_writer
@@ -44,16 +47,11 @@ def leading_utf8_continuations(data: bytes, limit: int = 3) -> int:
     return _UTF8_CONTINUATIONS.match(data, 0, limit).end()
 
 
-# The last one to three bytes may be the start of an unfinished code point.
-_INCOMPLETE_UTF8 = re.compile(
-    rb"(?:[\xc0-\xdf]|[\xe0-\xef][\x80-\xbf]?|[\xf0-\xf7][\x80-\xbf]{0,2})\Z"
-)
-
-
 def _trim_incomplete_utf8_tail(data: bytes) -> bytes:
-    """Trim a cut sequence when at least one earlier byte fits in this page."""
-    suffix = _INCOMPLETE_UTF8.search(data, max(1, len(data) - 3))
-    return data[:suffix.start()] if suffix else data
+    """An incremental decoder needs at most the last three bytes to detect a cut."""
+    suffix = data[-3:]
+    _, consumed = codecs.utf_8_decode(suffix, "replace", False)
+    return data[:len(data) - len(suffix) + consumed]
 
 
 @dataclass(frozen=True)
@@ -61,6 +59,7 @@ class OutputRecord:
     id: str
     store: OutputStore = field(repr=False, compare=False)
     _path: Path = field(repr=False, compare=False)
+    _writer: ref[FileIO] | None = field(default=None, repr=False, compare=False)
 
     def __str__(self) -> str:
         return self.id
@@ -268,16 +267,22 @@ class OutputStore(SessionArtifacts):
             | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0),
             0o600,
         )
-        record = OutputRecord(identifier, self, path)
-        with self._lock:
-            self._records[identifier] = record
-            if self._persist:
-                self._save_registry()
         try:
-            return record, os.fdopen(descriptor, "wb", buffering=0)
+            target = os.fdopen(descriptor, "wb", buffering=0)
         except BaseException:
+            path.unlink(missing_ok=True)
+            raise
+        record = OutputRecord(identifier, self, path, ref(target))
+        try:
+            with self._lock:
+                self._records[identifier] = record
+                if self._persist:
+                    self._save_registry()
+        except BaseException:
+            target.close()
             record.unlink(missing_ok=True)
             raise
+        return record, target
 
     def create(self, prefix: str = "output") -> tuple[OutputRecord, OutputPipe]:
         record, target = self._open_spool(prefix)
@@ -330,33 +335,26 @@ class OutputStore(SessionArtifacts):
 
     def read(self, record: OutputRecord, *, offset: int = 0, limit: int = 50 * 1024,
              tail: bool = False, align_utf8: bool = False) -> tuple[bytes, int, int]:
+        # A writer can finish between observing the spool size and reading it.
+        # Sample its state first and keep every read within the captured extent.
+        writer = record._writer() if isinstance(record, OutputRecord) and record._writer else None
+        live = writer is not None and not writer.closed
         with self.open_read(record) as (stream, total):
             start = max(0, total - limit) if tail else min(max(0, offset), total)
             stream.seek(start)
-            if align_utf8 and not tail and 0 < start < total:
-                # Forward pages start at a character boundary and keep their limit.
-                start += leading_utf8_continuations(stream.read(3))
+            if align_utf8 and 0 < start < total:
+                start += leading_utf8_continuations(stream.read(min(3, total - start)))
                 stream.seek(start)
-            data = stream.read(limit)
-            if align_utf8 and tail and start > 0:
-                # Tail pages keep their fixed end.
-                skip = leading_utf8_continuations(data)
-                return data[skip:], total, start + skip
-            if align_utf8 and not tail and start + len(data) < total:
-                trimmed = _trim_incomplete_utf8_tail(data)
-                if trimmed:
-                    data = trimmed
-                elif limit < 4:
-                    # Ensure forward progress if caller asked for fewer than 4 bytes on a multibyte char.
-                    extra = stream.read(4 - len(data))
-                    for extra_len in range(1, len(extra) + 1):
-                        candidate = data + extra[:extra_len]
-                        try:
-                            candidate.decode("utf-8")
-                            data = candidate
-                            break
-                        except UnicodeDecodeError:
-                            continue
+            data = stream.read(min(limit, total - start))
+            if align_utf8 and data and not tail and limit < 4 and not _trim_incomplete_utf8_tail(data):
+                # Allow the first character to exceed a tiny forward page's budget.
+                extra = stream.read(min(4, total - start) - len(data))
+                for byte in extra:
+                    data += bytes([byte])
+                    if _trim_incomplete_utf8_tail(data):
+                        break
+            if align_utf8 and (live or start + len(data) < total):
+                data = _trim_incomplete_utf8_tail(data)
         return data, total, start
 
     def detach(self) -> None:

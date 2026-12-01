@@ -21,11 +21,9 @@ from ..harness.diagnostic_view import (
     should_project_boundary,
 )
 from ..harness.extensions import ExtensionAPI
-from ..harness.jobs import Job, JobManager
+from ..harness.jobs import JOB_OUTPUT_PREVIEW_BYTES, Job, JobManager
 from ..i18n import english
 from ..tools.output import bound, display_output, read_output
-
-JOB_OUTPUT_PREVIEW_BYTES = 8 * 1024
 
 
 def _failed_job_capsules(
@@ -206,12 +204,12 @@ def setup(api: ExtensionAPI) -> None:
         )
 
     def risk_input(args, event):
-        line = args.get("line", "") if isinstance(args.get("line"), str) else ""
+        chars = args.get("chars", "") if isinstance(args.get("chars"), str) else ""
         job_id = args.get("id")
         job = jobs.get(job_id) if isinstance(job_id, str) else None
         if job is not None and event.origin is not None and job.accounting_store is event.origin.root:
-            return line, job.label, job.cwd or event.cwd
-        return line, "", event.cwd
+            return chars, job.label, job.cwd or event.cwd
+        return chars, "", event.cwd
 
     def write_input(args, ctx):
         job = find(args, ctx)
@@ -219,43 +217,45 @@ def setup(api: ExtensionAPI) -> None:
             return job
         if api.services["execution"].for_context(ctx) != job.execution_context:
             return ToolResult.error("The process was launched with different permissions.")
-        line = args.get("line")
+        chars = args.get("chars")
         close_stdin = bool(args.get("close_stdin"))
-        if line is None and not close_stdin:
-            return ToolResult.error("Provide line and/or close_stdin=true.")
-        written = 0
-        payload = (line + "\n").encode("utf-8") if line is not None else b""
+        if chars is None and not close_stdin:
+            return ToolResult.error("Provide chars and/or close_stdin=true.")
+        payload = (chars or "").encode("utf-8")
         with job.input_lock:
             if job.input_fd is None or job.signal.is_set() or ctx.signal.is_set():
                 return ToolResult.error("This job is not accepting input.")
-            if line is not None:
+            if payload:
                 try:
                     written = os.write(job.input_fd, payload)
                 except BlockingIOError:
                     return ToolResult.error("Process input is full; inspect the job output.")
                 except OSError as error:
                     return ToolResult.error(f"Process input failed: {error}")
+                if written != len(payload):
+                    return ToolResult.error(f"Process received {written} of {len(payload)} bytes. Do not replay the input.")
             if close_stdin:
                 fd = job.input_fd
                 job.input_fd = None
                 try:
                     os.close(fd)
-                except OSError:
-                    pass
-        if line is not None and written != len(payload):
-            return ToolResult.error(f"Process received {written} of {len(payload)} bytes. Do not replay the line.")
-        if line is not None and close_stdin:
-            return ToolResult.text(f"Sent {written} bytes and closed stdin for {job.id}.")
-        if close_stdin:
-            return ToolResult.text(f"Closed stdin for {job.id}.")
-        return ToolResult.text(f"Sent {written} bytes to {job.id}.")
+                except OSError as error:
+                    return ToolResult.error(f"Sent {len(payload)} bytes, but closing stdin failed: {error}")
+        message = f"Sent {len(payload)} bytes" + (" and closed stdin." if close_stdin else ".")
+        runtime = api.runtime_for_context(ctx)
+        _, interrupted = jobs.wait_any([job], args.get("yield_time", 0), ctx.signal, runtime.agent.has_pending_user_input)
+        ended = "user_input" if interrupted else None
+        if ctx.signal.is_set():
+            ended = "cancelled"
+        return jobs.process_receipt(job, message, wait_ended=ended)
 
     api.register_tool(AgentTool.builtin(
         "job_input",
         write_input,
         {
             "id": {"type": "string", "minLength": 1},
-            "line": {"type": "string", "maxLength": 4096},
+            "chars": {"type": "string", "maxLength": 4096},
+            "yield_time": {"type": "number", "minimum": 0, "maximum": 60},
             "close_stdin": {"type": "boolean"},
         },
         required=["id"],

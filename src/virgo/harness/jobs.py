@@ -32,6 +32,7 @@ from ..tools.shell import Shell, sandbox_failure_details
 from .contracts import JobHost
 
 _NOTIFICATION_PREVIEW_CHARS = 1200
+JOB_OUTPUT_PREVIEW_BYTES = 8 * 1024
 
 
 @dataclass(frozen=True)
@@ -57,7 +58,7 @@ class Job:
     input_fd: int | None = None
     input_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     awaiting_receipt: bool = False
-    completion_text: str | None = None
+    receipt_ready: bool = False
     reported: bool = False  # its completion notification has been delivered
     done: threading.Event = field(default_factory=threading.Event)
     accounting_store: object = field(default=None, repr=False)
@@ -70,6 +71,7 @@ class Job:
     related_errors: list[dict] = field(default_factory=list)
     child_activity: ChildActivity = ChildActivity()
     last_output_bytes: int | None = None
+    receipt_offset: int = 0
     inspection_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def observe_child_tool(self, event: AgentEvent) -> None:
@@ -584,7 +586,7 @@ class JobManager:
             self.session.retain_diagnostics(job.accounting_store, evidence)
             with self._completed:
                 if job.awaiting_receipt:
-                    job.completion_text = text
+                    job.receipt_ready = True
                     self._completed.notify_all()
                     return
             self.session.notify(text, mode="steer", source="jobs", store=job.accounting_store)
@@ -610,17 +612,58 @@ class JobManager:
             job.done.set()
             self._completed.notify_all()
 
-    def await_receipt(self, job: Job, seconds: float, cancellation: threading.Event) -> str | None:
+    def await_receipt(self, job: Job, seconds: float, cancellation: threading.Event) -> bool:
         """Claim the completion synchronously or hand delivery to the watcher, once."""
         deadline = time.monotonic() + seconds
         with self._completed:
-            while job.completion_text is None and not job.done.is_set():
+            while not job.receipt_ready and not job.done.is_set():
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or cancellation.is_set():
                     break
                 self._completed.wait(min(remaining, 0.2))
             job.awaiting_receipt = False
-            return job.completion_text
+            return job.receipt_ready
+
+    @staticmethod
+    def process_receipt(job: Job, message: str, *, wait_ended: str | None = None) -> ToolResult:
+        """Consume one forward page. Independent tail inspections never move this cursor."""
+        record = job.log
+        with job.inspection_lock:
+            status = job.status
+            try:
+                data, total, start = job.execution_context.outputs.read(
+                    record, offset=job.receipt_offset, limit=JOB_OUTPUT_PREVIEW_BYTES, align_utf8=True,
+                )
+            except OSError as error:
+                return ToolResult.error(
+                    f"{message} Job {job.id} output could not be read: {error}".lstrip(),
+                    details={"job_id": job.id, "output_id": str(record), "boundary": dict(job.boundary or {})},
+                )
+            end = start + len(data)
+            job.receipt_offset = end
+        facts = {
+            "job_id": job.id, "status": status, "output_id": str(record),
+            "output_bytes": total, "output_start": start, "output_end": end, "truncated": end < total,
+        }
+        if job.exit_code is not None:
+            facts["exit_code"] = job.exit_code
+        if wait_ended:
+            facts["wait_ended"] = wait_ended
+        header = " ".join(
+            f"{key}={str(value).lower() if isinstance(value, bool) else value}" for key, value in facts.items()
+        )
+        details = {**facts, "exit_code": job.exit_code, "boundary": dict(job.boundary or {})}
+        lines = [message] if message else []
+        lines.append(f"[{header}]")
+        hint = details["boundary"].get("hint")
+        if isinstance(hint, dict) and hint.get("message"):
+            lines.append(hint["message"])
+        if job.error_details:
+            lines.append(error_summary(job.error_details))
+            details.update(error=job.error_details, related_errors=job.related_errors)
+        if data:
+            lines.append(data.decode("utf-8", errors="replace"))
+        return ToolResult.text("\n".join(lines), details, is_error=status in {"failed", "killed"})
 
     def _wake_waiters(self, _text, _session):
         with self._completed:

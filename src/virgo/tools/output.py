@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..i18n import english
-from ..output_store import OutputRecord, leading_utf8_continuations, private_output_store
+from ..output_store import OutputRecord, private_output_store
 from .output_text import DEFAULT_OUTPUT_MATCHES as DEFAULT_OUTPUT_MATCHES
 from .output_text import (
     MAX_BYTES,
@@ -104,10 +104,7 @@ def open_deferred_output(cwd: Path, prefix: str, *, spill_after: int = MAX_BYTES
 def read_output(record: OutputRecord, *, max_bytes: int = MAX_BYTES, max_lines: int = MAX_LINES,
                 execution_context=None) -> CommandOutput:
     store = execution_context.outputs if execution_context is not None else record.store
-    data, total, start = store.read(record, limit=max_bytes, tail=True)
-    # Don't render the continuation bytes of a UTF-8 character cut by the seek.
-    if start:
-        data = data[leading_utf8_continuations(data, len(data)):]
+    data, total, start = store.read(record, limit=max_bytes, tail=True, align_utf8=True)
     text, cut = truncate_tail(
         data.decode("utf-8", errors="replace"), max_bytes=max_bytes, max_lines=max_lines
     )
