@@ -512,3 +512,44 @@ def test_agent_send_reaches_next_child_request_once(make_session):
     assert len(requests) == 2 and requests[-1].count("Only inspect tests") == 1
     run_turn(session, "finished", tool_reply("agent_send", args), "done")
     assert tool_results(session)[-1].is_error
+
+
+@pytest.mark.parametrize("previous", [None, "error", "done"])
+def test_unfinished_child_run_after_reopen(tmp_path, previous):
+    from virgo.harness.subagents import SubagentStore
+
+    directory = tmp_path / "children"
+    registry = SubagentStore(directory)
+    handle, _ = registry.acquire(None, cwd=tmp_path, description="first")
+    registry.record_run(handle, description="first")
+    if previous:
+        registry.release(handle, status=previous)
+        handle, _ = registry.acquire(handle.id, cwd=tmp_path, description="latest")
+        registry.record_run(handle, description="latest")
+    item, = SubagentStore(directory).list()
+    assert item["status"] == "incomplete" and not item["active"]
+
+
+@pytest.mark.parametrize("inspect_first", [False, True])
+def test_reusing_child_repairs_torn_tail_after_readonly_inspection(tmp_path, inspect_first):
+    from virgo.harness.subagents import SubagentStore
+
+    directory = tmp_path / "children"
+    first = SubagentStore(directory)
+    child, _ = first.acquire(None, cwd=tmp_path, description="first")
+    first.record_run(child, description="first")
+    path = child.store.path
+    with path.open("ab") as stream:
+        stream.write(b'{"type":')
+    reopened = SubagentStore(directory)
+    before = path.read_bytes()
+    if inspect_first:
+        assert reopened.list()[0]["id"] == child.id
+        assert reopened.entries(child.id)
+        assert path.read_bytes() == before
+    handle, reused = reopened.acquire(child.id, cwd=tmp_path, description="next")
+    assert reused
+    reopened.record_run(handle, description="next")
+    reopened.release(handle, status="done")
+    item, = SubagentStore(directory).list()
+    assert (item["runs"], item["description"], item["status"]) == (2, "next", "done")

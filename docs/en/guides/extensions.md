@@ -6,6 +6,8 @@ Virgo loads optional Python extensions through `setup(api)` at session startup. 
 
 Use `agent_send(agent_id, message)` to queue an instruction while a child is working. The run reports delivered and expired counts at completion. Use `agent` with the ID for a finished child. Use `agent_list` to recover child IDs, descriptions, status and available background job IDs, including after reopening the parent session.
 
+After reopening, a run with a recorded start but no terminal status appears as `incomplete`. Inspecting a trace leaves it untouched. Reusing the child repairs any incomplete trailing record before new entries are appended.
+
 ## Choose which extensions load
 
 Set `extensions.<id>.enabled` in `~/.virgo/settings.json`. The same switch applies to bundled extensions and custom files. A custom file's ID is its filename without the final `.py`. Extensions default to enabled. For example, this configuration keeps skills available and disables web access tools and the checklist:

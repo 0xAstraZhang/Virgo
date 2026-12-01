@@ -216,6 +216,7 @@ MESSAGES = {
     "ui.subagent.state.aborted": "Cancelled",
     "ui.subagent.state.done": "Done",
     "ui.subagent.state.error": "Error",
+    "ui.subagent.state.incomplete": "Incomplete",
     "ui.subagent.state.running": "Running",
     "ui.subagent.trace_hints": "Esc Back · Ctrl+O Tools · Ctrl+T Thinking · PageUp/PageDown Scroll",
     "ui.subagent.view_trace": "View trace ({id})",

@@ -211,6 +211,7 @@ MESSAGES = {
     "ui.subagent.state.aborted": "已取消",
     "ui.subagent.state.done": "已完成",
     "ui.subagent.state.error": "出错",
+    "ui.subagent.state.incomplete": "未确认完成",
     "ui.subagent.state.running": "运行中",
     "ui.subagent.trace_hints": "Esc 返回 · Ctrl+O 工具详情 · Ctrl+T 思考过程 · PageUp/PageDown 翻页",
     "ui.subagent.view_trace": "查看完整轨迹（{id}）",

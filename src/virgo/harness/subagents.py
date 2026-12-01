@@ -44,7 +44,8 @@ class SubagentHandle:
     id: str
     store: SessionStore
     description: str = ""
-    status: str = "done"  # running | done | error | aborted
+    status: str = "done"  # running | done | error | aborted | incomplete
+    inspected_only: bool = False
     active: bool = False
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
@@ -87,6 +88,7 @@ def _extract_meta(store: SessionStore) -> tuple[str, str, int]:
             data = entry.get("data") or {}
             if kind == "subagent_run":
                 runs += 1
+                status = "incomplete"
                 if isinstance(data.get("description"), str) and data["description"]:
                     description = data["description"]
             elif kind == "subagent_status":
@@ -141,7 +143,7 @@ class SubagentStore(SessionArtifacts):
 
     def _load_handle_locked(self, agent_id: str, *, writable: bool) -> SubagentHandle | None:
         existing = self._handles.get(agent_id)
-        if existing is not None:
+        if existing is not None and not (writable and existing.inspected_only):
             return existing
         if not self._persist or not self.is_valid_id(agent_id):
             return None
@@ -161,6 +163,7 @@ class SubagentStore(SessionArtifacts):
             store=store,
             description=description,
             status=status,
+            inspected_only=not writable,
             active=False,
             created_at=store.created_at,
             updated_at=store.updated_at,
