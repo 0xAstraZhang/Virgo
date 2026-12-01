@@ -11,6 +11,8 @@ the question at all.
 
 from __future__ import annotations
 
+from uuid import uuid4
+
 from ..agent.types import AgentTool, ToolContext, ToolResult
 from ..harness.extensions import ExtensionAPI
 from ..harness.ui import TIMED_OUT
@@ -40,6 +42,26 @@ def _wait_text(seconds: float) -> str:
 def setup(api: ExtensionAPI) -> None:
     state = {"unattended": False}
 
+    pending = {}
+
+    def answer(session, args):
+        question_id, _, reply = args.strip().partition(" ")
+        with api.selected_runtime() as runtime:
+            origin = runtime.origin
+            entry = pending.get(origin)
+            if entry is None or entry[0] != question_id or not reply.strip():
+                session.ui.print(api.t("features.ask_user.reply_usage"), "error")
+                return
+            _, question, options = pending.pop(origin)
+            reply = reply.strip()
+            if reply.upper() in list(LETTERS[:len(options)]):
+                reply = options[LETTERS.index(reply.upper())]["label"]
+            api.notify(f"User answered question {question_id} ({question}): {reply}", store=origin.root)
+
+    def clear_for(runtime):
+        with api.selected_runtime():
+            pending.pop(runtime.origin, None)
+
     def run_started(rt, prompts) -> None:
         if rt.role == "main":
             state["unattended"] = bool(prompts) and all(
@@ -67,6 +89,25 @@ def setup(api: ExtensionAPI) -> None:
             return ToolResult.text(
                 english("features.ask_user.no_user"), details={"question": question, "answered": False}
             )
+        if args.get("async"):
+            with api.selected_runtime() as runtime:
+                if ctx.origin is None or ctx.origin is not runtime.origin or ctx.signal.is_set():
+                    return ToolResult.error("The question's originating conversation is no longer active.")
+                if ctx.origin in pending:
+                    return ToolResult.error(f"Question {pending[ctx.origin][0]} is still pending.")
+                question_id = uuid4().hex[:12]
+                choices = "\n".join(
+                    f"{LETTERS[i]}. {option['label']}" + (f" — {option['description']}" if option["description"] else "")
+                    for i, option in enumerate(options)
+                )
+                pending[ctx.origin] = (question_id, question, options)
+                try:
+                    ui.print("\n".join(filter(None, [question, choices, api.t("features.ask_user.reply_hint", id=question_id)])))
+                except BaseException:
+                    pending.pop(ctx.origin, None)
+                    raise
+            return ToolResult.text(f"Question {question_id} pending. Continue independent work; wait for the answer "
+                                   "before taking dependent actions.", details={"question_id": question_id, "answered": False})
         timeout = _timeout(api) if state["unattended"] else None
         details: dict = {"question": question, "options": [o["label"] for o in options]}
 
@@ -130,6 +171,8 @@ def setup(api: ExtensionAPI) -> None:
         AgentTool.builtin(
             "ask_user", execute,
             {
+                "async": {"type": "boolean", "description": "Post without blocking. An explicit reply arrives later. "
+                          "At most one pending question per conversation."},
                 "question": {"type": "string", "minLength": 1},
                 "options": {
                     "type": "array",
@@ -155,3 +198,7 @@ def setup(api: ExtensionAPI) -> None:
     )
     api.on("before_agent_start", run_started)
     api.on("user_steer", user_present)
+    api.register_command("answer", answer, concurrent=True, description_key="features.ask_user.reply_command",
+                         argument_hint="<id> <answer>")
+    api.on("runtime_abort", clear_for)
+    api.on("session_start", lambda _session: pending.clear())

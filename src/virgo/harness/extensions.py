@@ -32,6 +32,7 @@ import subprocess
 import sys
 from collections import defaultdict
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from operator import attrgetter
 from pathlib import Path
@@ -267,6 +268,12 @@ class ExtensionAPI:
     def current_runtime(self):
         with self._session.state_lock:
             return self._session.main
+
+    @contextmanager
+    def selected_runtime(self):
+        """Keep selection stable while a short interactive operation is associated with it."""
+        with self._session.state_lock:
+            yield self._session.main
 
     def current_store(self):
         with self._session.state_lock:

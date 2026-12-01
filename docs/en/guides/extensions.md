@@ -8,6 +8,8 @@ Use `agent_send(agent_id, message)` to queue an instruction while a child is wor
 
 After reopening, a run with a recorded start but no terminal status appears as `incomplete`. Inspecting a trace leaves it untouched. Reusing the child repairs any incomplete trailing record before new entries are appended.
 
+In interactive sessions, `ask_user` accepts `async: true` to display a question and continue independent work. Reply with `/answer <id> <text or option letter>`. Only one question may be pending. Interrupting or switching the conversation clears it. Print mode immediately returns unanswered.
+
 ## Choose which extensions load
 
 Set `extensions.<id>.enabled` in `~/.virgo/settings.json`. The same switch applies to bundled extensions and custom files. A custom file's ID is its filename without the final `.py`. Extensions default to enabled. For example, this configuration keeps skills available and disables web access tools and the checklist:
