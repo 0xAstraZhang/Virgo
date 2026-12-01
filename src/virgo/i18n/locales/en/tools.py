@@ -28,6 +28,8 @@ MESSAGES = {
     "tools.ask_user.parameters.properties.options.items.properties.label.description": "Short choice text",
     "tools.ask_user.parameters.properties.question.description": "The complete question, understandable on its "
     "own",
+    "tools.current_time.description": "Read the Virgo host's current local date and time with its UTC offset.",
+    "tools.current_time.label": "Current time",
     "tools.diagnostic_get.description": "Read retained diagnostic evidence by exact error_id already provided "
     "to this runtime. Sections: summary, causes, trace, stderr, attempts "
     "(retained failed attempts for the same model call), related "
