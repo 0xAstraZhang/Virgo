@@ -157,6 +157,36 @@ def _agent_tool(api, connection: _Connection, spec, name: str) -> AgentTool:
     )
 
 
+def _resource_tools(api, connections):
+    servers = {connection.name: connection for connection in connections if connection.supports_resources}
+    if not servers:
+        return []
+
+    def build(name, description, field):
+        def execute(args, ctx):
+            connection = servers.get(args["server"])
+            runtime = api.runtime_for_context(ctx)
+            if connection is None or runtime is None:
+                return ToolResult.error("MCP resource server or calling runtime unavailable.")
+            try:
+                result = connection.resource(name, args, ctx.signal)
+                payload = result.model_dump_json(by_alias=True, exclude_none=True)
+                return ToolResult.text(budget(payload, ctx.cwd, name, execution_context=runtime.execution_context))
+            except MCPCallCancelled as error:
+                return ToolResult.error(str(error), details={"status": "aborted", "cancelled": True})
+            except Exception as error:
+                return ToolResult.error(f"{connection.name}: {safe_text(error, secrets=connection._secrets)}")
+
+        schema = {"type": "object", "properties": {"server": {"type": "string", "enum": sorted(servers)},
+                  field: {"type": "string", "minLength": 1}}, "additionalProperties": False,
+                  "required": ["server", "uri"] if field == "uri" else ["server"]}
+        return AgentTool(name, description, schema, execute, side_effect="read", execution_scope="broker")
+
+    return [build("list_mcp_resources", "List one page of resources on a configured MCP server.", "cursor"),
+            build("list_mcp_resource_templates", "List one page of URI templates on a configured MCP server.", "cursor"),
+            build("read_mcp_resource", "Read the supplied resource URI through the named MCP server.", "uri")]
+
+
 class _Manager:
     def __init__(self, api):
         self.api = api
@@ -334,6 +364,9 @@ class _Manager:
                     return
                 self._published_counts = counts
             self.api.replace_tools("mcp", entries)
+            self.api.replace_tools("mcp_resources", [
+                (tool, ("main", "subagent")) for tool in _resource_tools(self.api, snapshot)
+            ])
             self._sync_status_tool_locked()
 
     def _sync_status_tool_locked(self) -> None:

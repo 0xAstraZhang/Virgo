@@ -1,0 +1,31 @@
+"""Resource-only MCP peer. Identical URIs on separate peers return different text."""
+
+import json
+import sys
+
+from mcp_echo_server import reply
+
+for line in sys.stdin:
+    request = json.loads(line)
+    if "id" not in request:
+        continue
+    rid = request["id"]
+    params = request.get("params", {})
+    match request["method"]:
+        case "initialize":
+            reply(rid, {"protocolVersion": params["protocolVersion"], "capabilities": {"resources": {}},
+                        "serverInfo": {"name": "schemas", "version": "1"}})
+        case "resources/list":
+            if "cursor" in params:
+                reply(rid, {"resources": []})
+            else:
+                reply(rid, {"resources": [{"uri": "schema://local/v1", "name": "schema"}], "nextCursor": "page2"})
+        case "resources/templates/list":
+            reply(rid, {"resourceTemplates": [{"name": "schema", "uriTemplate": "schema://local/{version}"}]})
+        case "resources/read":
+            if params["uri"].endswith("/disconnect"):
+                sys.exit()
+            text = sys.argv[1] * (40_000 if params["uri"].endswith("/large") else 1)
+            reply(rid, {"contents": [{"uri": params["uri"], "text": text}]})
+        case _:
+            reply(rid, error={"code": -32601, "message": "unknown method"})

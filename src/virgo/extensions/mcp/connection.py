@@ -43,6 +43,7 @@ class _Connection:
         self._secrets = _secrets(config)
         self._stdio = _StdioTransport(endpoint, context) if isinstance(endpoint, _StdioEndpoint) else None
         self.tools: list = []
+        self.supports_resources = False
         self.error: BaseException | None = None
         self.inflight = 0
         self.retired = False
@@ -94,8 +95,10 @@ class _Connection:
             async with transport as session_args:
                 session = ClientSession(**session_args, client_info=client_info)
                 async with session:
-                    await session.initialize()
-                    self.tools = await self._list_tools(session)
+                    handshake = await session.initialize()
+                    self.supports_resources = handshake.capabilities.resources is not None
+                    if handshake.capabilities.tools is not None:
+                        self.tools = await self._list_tools(session)
                     if self.error:
                         raise self.error
                     self._session = session
@@ -210,6 +213,23 @@ class _Connection:
         )
 
     def call(self, tool: str, arguments: dict, signal) -> types.CallToolResult:
+        return self._request(tool, signal, lambda session: session.call_tool(tool, arguments))
+
+    def resource(self, operation, arguments, signal):
+        from mcp.types import PaginatedRequestParams
+
+        def request(session):
+            if operation == "read_mcp_resource":
+                return session.read_resource(arguments["uri"])
+            cursor = arguments.get("cursor")
+            params = PaginatedRequestParams(cursor=cursor) if cursor else None
+            if operation == "list_mcp_resource_templates":
+                return session.list_resource_templates(params=params)
+            return session.list_resources(params=params)
+
+        return self._request(operation, signal, request)
+
+    def _request(self, tool, signal, request):
         import asyncio
 
         if signal is not None and signal.is_set():
@@ -235,7 +255,7 @@ class _Connection:
         transport_failed = False
         try:
             assert self._session is not None
-            coroutine = self._session.call_tool(tool, arguments)
+            coroutine = request(self._session)
             try:
                 future = asyncio.run_coroutine_threadsafe(coroutine, self._loop)
             except RuntimeError as error:

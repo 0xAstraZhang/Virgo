@@ -156,3 +156,5 @@ dynamically whenever at least one server is configured (hidden otherwise to
 save tool schema tokens) and reads local state without contacting servers.
 
 See also: [Permissions & approvals](permissions.md) · [Architecture](../development/architecture.md) · [ADR 004](../decisions/004-untrusted-project-config-isolation.md)
+
+Servers advertising MCP resources expose `list_mcp_resources`, `list_mcp_resource_templates` and `read_mcp_resource`. Specify the server on each call, pass its opaque nextCursor as cursor for the next page, and read a URI on the same server. Resource-only servers are supported. Large replies use the ordinary output budget and `read_output`.
