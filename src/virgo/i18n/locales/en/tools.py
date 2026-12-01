@@ -146,7 +146,7 @@ MESSAGES = {
     "The default returns immediately.",
     "tools.job_output.label": "Background output",
     "tools.job_output.parameters.properties.id.description": "One job_id for output, or a list of up to 64 job IDs to wait for any completion. A list returns completed IDs and states only; an empty result means none completed during the wait.",
-    "tools.job_output.parameters.properties.wait.description": "Seconds to wait for completion (default 0, capped at 600). The job can still be running when this call returns.",
+    "tools.job_output.parameters.properties.wait.description": "Seconds to wait for completion (default 0, capped at 600). Pending user input ends the wait early (wait_ended=user_input). Jobs keep running.",
     "tools.output.aborted": "{text}\n\n[Command aborted]",
     "tools.output.budget": "{shown}\n"
     "\n"

@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import json
 import os
-import time
 from dataclasses import replace
 
 from ..agent.types import AgentTool, ToolContext, ToolResult
@@ -89,28 +88,23 @@ def setup(api: ExtensionAPI) -> None:
         )
 
     def output(args: dict, ctx: ToolContext) -> ToolResult:
-        if isinstance(args["id"], list):
-            selected = []
-            for job_id in dict.fromkeys(args["id"]):
-                job = find({"id": job_id}, ctx)
-                if isinstance(job, ToolResult):
-                    return job
-                selected.append(job)
-            wait = min(float(args.get("wait") or 0), 600)
-            completed = jobs.wait_any(selected, wait, ctx.signal)
-            items = [{"job_id": job.id, "status": job.status} for job in completed]
-            return ToolResult.text(json.dumps({"completed": items}))
-        job = find(args, ctx)
-        if isinstance(job, ToolResult):
-            return job
+        grouped = isinstance(args["id"], list)
+        ids = args["id"] if grouped else [args["id"]]
+        selected = []
+        for job_id in dict.fromkeys(ids):
+            job = find({"id": job_id}, ctx)
+            if isinstance(job, ToolResult):
+                return job
+            selected.append(job)
         runtime = api.runtime_for_context(ctx)
         wait = min(float(args.get("wait") or 0), 600)
-        end = time.monotonic() + wait
-        while job.status == "running" and not ctx.signal.is_set():
-            remaining = end - time.monotonic()
-            if remaining <= 0:
-                break
-            job.done.wait(min(remaining, 0.2))
+        completed, interrupted = jobs.wait_any(selected, wait, ctx.signal, runtime.agent.has_pending_user_input)
+        if interrupted:
+            return ToolResult.text(json.dumps({"wait_ended": "user_input", "completed": []}))
+        if grouped:
+            items = [{"job_id": job.id, "status": job.status} for job in completed]
+            return ToolResult.text(json.dumps({"completed": items}))
+        job = selected[0]
         status = job.status
         label = job.label if len(job.label) <= 300 else job.label[:300] + "…"
         head = f"{job.id} [{english('features.jobs.state.' + status)}] {english('features.jobs.kind.' + job.kind)}: {label} ({job.elapsed()})"

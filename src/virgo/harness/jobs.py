@@ -109,6 +109,7 @@ class JobManager:
         # Core supervision outlives capability extensions: it is registered first,
         # so its cleanup runs after those extensions released their own resources.
         session.register_cleanup("core.jobs", self.shutdown)
+        session.bus.on("user_steer", self._wake_waiters, owner="core.jobs")
         session.bus.on("runtime_created", self._track_child, owner="core.jobs")
         session.bus.on("runtime_abort", self._abort_runtime, owner="core.jobs")
         session.bus.on("pending_work", lambda _session: bool(self.unreported()), owner="core.jobs")
@@ -601,14 +602,21 @@ class JobManager:
             job.done.set()
             self._completed.notify_all()
 
-    def wait_any(self, jobs: list[Job], timeout: float, signal: threading.Event) -> list[Job]:
+    def _wake_waiters(self, _text, _session):
+        with self._completed:
+            self._completed.notify_all()
+
+    def wait_any(self, jobs: list[Job], timeout: float, signal: threading.Event,
+                 pending_input: Callable[[], bool]) -> tuple[list[Job], bool]:
         deadline = time.monotonic() + timeout
         with self._completed:
             while True:
                 completed = [job for job in jobs if job.done.is_set()]
                 remaining = deadline - time.monotonic()
                 if completed or remaining <= 0 or signal.is_set():
-                    return completed
+                    return completed, False
+                if pending_input():
+                    return [], True
                 self._completed.wait(min(remaining, 0.2))
 
     def shutdown(self) -> None:
