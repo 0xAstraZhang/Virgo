@@ -158,3 +158,5 @@ save tool schema tokens) and reads local state without contacting servers.
 See also: [Permissions & approvals](permissions.md) · [Architecture](../development/architecture.md) · [ADR 004](../decisions/004-untrusted-project-config-isolation.md)
 
 Servers advertising MCP resources expose `list_mcp_resources`, `list_mcp_resource_templates` and `read_mcp_resource`. Specify the server on each call, pass its opaque nextCursor as cursor for the next page, and read a URI on the same server. Resource-only servers are supported. Large replies use the ordinary output budget and `read_output`.
+
+Set `extensions.mcp.deferTools` to `true` to expose `tool_search` in sessions with MCP tools. Search by server, name or description to expose up to five matching definitions on subsequent requests in the same runtime. A new search replaces that selection. The default exposes all configured tools directly.

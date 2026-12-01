@@ -139,3 +139,5 @@ JSON 也按块计量。超过任一上限时，该块会显示预览和一个 `o
 另见：[权限模式与审批](permissions.md) · [架构概览](../development/architecture.md) · [决策 004](../decisions/004-untrusted-project-config-isolation.md)
 
 声明 MCP resources 能力的服务器提供 `list_mcp_resources`、`list_mcp_resource_templates` 和 `read_mcp_resource`。每次调用都指定服务器，将返回的 nextCursor 作为 cursor 获取下一页，并在同一服务器读取 URI。支持仅提供资源的服务器。大响应沿用普通输出预算，可用 `read_output` 分页读取。
+
+设置 `extensions.mcp.deferTools` 为 `true` 可在有 MCP 工具时启用 `tool_search`。按服务器、名称或描述搜索后，同一运行时的后续请求会带上最多五个匹配的工具定义，再次搜索会替换选择。默认直接提供所有已配置工具。

@@ -1208,3 +1208,29 @@ def test_resource_only_servers_route_overlapping_uris_and_paginate(make_session,
     failed = tool_results(session)[-1]
     assert failed.is_error and "reconnect" in failed.text().lower()
     assert invoke("read_mcp_resource", server="second", uri=uri)["contents"][0]["text"] == "two"
+
+
+def test_opt_in_discovery_selects_mcp_tools_for_only_the_calling_runtime(make_session, project):
+    write_servers(project / ".virgo" / "mcp.json", calculator=stdio(str(SERVER)))
+    session = make_session(settings={"extensions": {"mcp": {"deferTools": True}}})
+    wait_until(lambda: session.tool("tool_search"))
+    run_turn(session, "add", tool_reply("tool_search", {"query": "add numbers"}),
+             tool_reply("mcp__calculator__add", {"a": 3, "b": 2}), "done", reset=True)
+    assert tool_results(session)[-1].text() == "5"
+    initial, discovered, _ = calls()
+    assert "mcp__calculator__add" not in initial["tools"]
+    assert "mcp__calculator__add" in discovered["tools"]
+    assert "mcp__calculator__echo" not in discovered["tools"]
+    child = session.create_runtime("worker", "subagent", parent=session.main)
+    try:
+        assert "mcp__calculator__add" not in {tool.name for tool in child.request_context([]).tools}
+    finally:
+        session.release_runtime(child)
+    # Replace the active configuration with an allowlisted catalog. The previous
+    # selection must neither expose nor dispatch the removed operation.
+    write_servers(project / ".virgo" / "mcp.json", calculator=stdio(str(SERVER), includeTools=["echo"]))
+    session.prompt("/mcp reconnect")
+    run_turn(session, "add", tool_reply("tool_search", {"query": "add"}), "done", reset=True)
+    assert tool_results(session)[-1].text() == "No matching MCP tools."
+    assert session.tool("mcp__calculator__add") is None
+    assert all("mcp__calculator__add" not in req["tools"] for req in calls())
