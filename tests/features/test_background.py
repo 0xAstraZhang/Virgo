@@ -573,3 +573,67 @@ def test_group_output_returns_finished_jobs_without_waiting_for_slow_first_job(m
     finally:
         release.set()
         slow.done.wait(5)
+
+
+@pytest.mark.parametrize("group", [False, True])
+@pytest.mark.parametrize("before_wait", [False, True])
+def test_wait_yields_to_user_input_without_stopping_the_job(make_session, monkeypatch, group, before_wait):
+    session = make_session()
+    release = threading.Event()
+    waiting = threading.Event()
+    condition = session.services["jobs"]._completed
+    original_wait = condition.wait
+
+    def observe_wait(timeout):
+        waiting.set()
+        return original_wait(timeout)
+
+    monkeypatch.setattr(condition, "wait", observe_wait)
+    job = session.services["jobs"].start_callable("held", lambda _: release.wait(8) and "finished")
+    key = [job.id] if group else job.id
+
+    def request(_ctx):
+        if before_wait:
+            assert session.steer("change focus")
+        return tool_reply("job_output", {"id": key, "wait": 6})
+
+    faux.handler("test", lambda ctx: faux.reply("received") if any(m.role == "toolResult" for m in ctx.messages) else request(ctx))
+    runner = threading.Thread(target=session.prompt, args=("wait for the job",))
+    runner.start()
+    try:
+        if not before_wait:
+            assert waiting.wait(3)
+            assert session.steer("change focus")
+        runner.join(2)
+        assert not runner.is_alive()
+        assert not job.done.is_set()
+        receipt = tool_results(session)[-1]
+        assert "user_input" in receipt.text()
+        assert not receipt.is_error
+        assert sum(m.text() == "change focus" for m in session.main.messages if m.role == "user") == 1
+    finally:
+        release.set()
+        runner.join(8)
+
+def test_job_wait_only_observes_user_input_for_its_origin(make_session):
+    from virgo.ai.types import UserMessage
+
+    session = make_session()
+    owner = session.main
+    release = threading.Event()
+    job = session.services["jobs"].start_callable("held", lambda _: release.wait(5) and "done")
+    session.new_session()
+    session.main.agent.steer(UserMessage("for the new conversation"))
+    owner.agent.steer(UserMessage("job progress", kind="notification"))
+    context = ToolContext("query", session.cwd, threading.Event(), origin=owner.origin)
+    query = session.tool("job_output")
+    try:
+        response = query.execute({"id": [job.id], "wait": 0.01}, context)
+        assert json.loads(response.as_text()) == {"completed": []}
+        release.set()
+        assert job.done.wait(3)
+        owner.agent.steer(UserMessage("also arrived"))
+        response = query.execute({"id": [job.id], "wait": 1}, context)
+        assert json.loads(response.as_text())["completed"][0]["job_id"] == job.id
+    finally:
+        release.set()

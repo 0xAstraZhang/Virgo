@@ -65,6 +65,10 @@ class Agent:
         with self._lock:
             self._steer.append(_as_message(msg))
 
+    def has_pending_user_input(self) -> bool:
+        with self._lock:
+            return any(isinstance(msg, UserMessage) and msg.kind is None for msg in self._steer)
+
     def follow_up(self, msg) -> None:
         """Deliver when the agent would otherwise stop."""
         with self._lock:
