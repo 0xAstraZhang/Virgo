@@ -41,7 +41,12 @@ def _relocate_or_delete(path, destination, access):
             access.check_read(path)
             if os.path.lexists(destination):
                 raise FileExistsError(f"Move destination already exists: {destination}")
-            path.rename(destination)
+            # Exclusive publication also protects against other processes creating the target.
+            os.link(path, destination)
+            try:
+                path.unlink()
+            except OSError as error:
+                raise OSError(f"Destination {destination} created; source {path} could not be removed: {error}") from error
 
 
 def _changes(args, ctx, *, access=None):

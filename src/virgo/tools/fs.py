@@ -167,7 +167,10 @@ def _write(args: dict, ctx: ToolContext, *, access=None, exclusive=False) -> Too
                     raise FileExistsError(f"Create target already exists: {p}")
                 stream.write(data)
                 stream.truncate()
-                commit()
+                if exclusive:
+                    commit(exclusive=True)
+                else:
+                    commit()
         except IsADirectoryError:
             return ToolResult.error(english("tools.fs.is_directory", path=args["path"]))
     n = len(data)

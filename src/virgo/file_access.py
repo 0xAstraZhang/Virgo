@@ -203,7 +203,7 @@ def open_mutation(path: Path, policy: PermissionPolicy, *, create: bool,
 
     buffer = io.BytesIO(initial)
 
-    def commit():
+    def commit(*, exclusive=False):
         data = buffer.getvalue()
         if create:
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -219,7 +219,7 @@ def open_mutation(path: Path, policy: PermissionPolicy, *, create: bool,
                 pass
         # For unrestricted Host mode editing an existing symlink, preserve legacy
         # host behavior by writing through to the symlink's resolved destination.
-        destination = target.resolve() if (policy.unrestricted and target.is_symlink()) else target
+        destination = target.resolve() if (not exclusive and policy.unrestricted and target.is_symlink()) else target
         fd_tmp, tmp_name = tempfile.mkstemp(prefix=".virgo-tmp-", dir=destination.parent)
         tmp_path = Path(tmp_name)
         try:
@@ -243,8 +243,12 @@ def open_mutation(path: Path, policy: PermissionPolicy, *, create: bool,
                 os.chmod(tmp_path, file_mode)
             except OSError:
                 pass
-            os.replace(tmp_path, destination)
-            tmp_path = None
+            if exclusive:
+                # Publishing a new name must not overwrite a concurrent creator.
+                os.link(tmp_path, destination)
+            else:
+                os.replace(tmp_path, destination)
+                tmp_path = None
         finally:
             if tmp_path is not None:
                 tmp_path.unlink(missing_ok=True)
