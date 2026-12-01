@@ -1,6 +1,7 @@
 """Simplified Chinese tools messages."""
 
 MESSAGES = {
+    "tools.agent_list.label": "列出子代理",
     "tools.history_search.label": "搜索对话",
     "tools.history_read.label": "读取对话消息",
     "tools.agent_send.label": "向子 Agent 追加指令",

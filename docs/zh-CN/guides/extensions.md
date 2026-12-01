@@ -4,7 +4,7 @@
 
 Virgo 在会话启动时通过 `setup(api)` 加载可选 Python 扩展。随包提供的扩展有 `diagnostic_get`、`skills`、`ask_user`、`subagent`、`background`、`web`、`mcp` 和 `todo`。
 
-子 Agent 工作期间可用 `agent_send(agent_id, message)` 排队追加指令。结束时回执报告进入子对话和到期的指令数。已结束的子 Agent 仍可通过 `agent` 携带原 ID 续派。
+子 Agent 工作期间可用 `agent_send(agent_id, message)` 排队追加指令。结束时回执报告进入子对话和到期的指令数。已结束的子 Agent 仍可通过 `agent` 携带原 ID 续派。 使用 `agent_list` 可找回当前会话的子代理 ID、描述、状态和可用的后台任务 ID，重新打开父会话后也可查询。
 
 ## 选择加载哪些扩展
 
