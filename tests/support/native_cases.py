@@ -54,6 +54,33 @@ else: raise AssertionError('outside write succeeded')
                 stream.close()
 
 
+def interactive_job_input(native, project):
+    outside = project.parent / "interactive-grant"
+    outside.mkdir()
+    native.ui.answers.append("y")
+    grant = run_tool(native, "Grant output access", "request_permissions", {
+        "reason": "Write the response outside the workspace", "permissions": {"write_paths": [str(outside)]},
+    })
+    assert not grant.is_error, grant.text()
+    source = f"from pathlib import Path; Path({str(outside / 'echo')!r}).write_text(input()); input()"
+    command = python_command(native, source)
+    response = run(native, command, background=True, interactive=True)
+    assert not response.is_error, response.text()
+    job = native.services["jobs"].get(response.details["job_id"])
+    try:
+        result = run_tool(native, "Send the line", "job_input", {"id": job.id, "line": "hello"})
+        assert not result.is_error, result.text()
+        from tests.support.harness import wait_until
+
+        wait_until(lambda: (outside / "echo").exists() and (outside / "echo").read_text() == "hello")
+        native.services["execution"].revoke()
+        rejected = run_tool(native, "Send after revoke", "job_input", {"id": job.id, "line": "again"})
+        assert rejected.is_error and "different permissions" in rejected.text()
+    finally:
+        if not job.done.is_set():
+            native.services["jobs"].kill(job)
+
+
 def workspace_write_and_indirect_escape(native, project):
     outside = project.parent / "outside.txt"
     outside.write_text("unchanged")
@@ -211,6 +238,6 @@ def failure_and_timeout_are_not_reclassified(native):
 
 # Every native backend runs these same workspace contracts with its real session fixture.
 WORKSPACE_CASES = (
-    generic_process_stdio, live_workspace_reader_observes_edit, readonly_including_child_shell,
+    generic_process_stdio, interactive_job_input, live_workspace_reader_observes_edit, readonly_including_child_shell,
     readonly_shell_grant_writes_one_existing_file, partial_execution_preserves_denied_file,
 )

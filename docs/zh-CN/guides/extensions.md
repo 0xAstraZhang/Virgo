@@ -4,6 +4,8 @@
 
 Virgo 在会话启动时通过 `setup(api)` 加载可选 Python 扩展。随包提供的扩展有 `diagnostic_get`、`skills`、`ask_user`、`subagent`、`background`、`web`、`mcp` 和 `todo`。
 
+子 Agent 工作期间可用 `agent_send(agent_id, message)` 排队追加指令。结束时回执报告进入子对话和到期的指令数。已结束的子 Agent 仍可通过 `agent` 携带原 ID 续派。
+
 ## 选择加载哪些扩展
 
 在 `~/.virgo/settings.json` 中设置 `extensions.<id>.enabled`。随包扩展与自定义文件使用同一个开关。自定义文件的 ID 是去掉最后一个 `.py` 的文件名。扩展默认启用。以下配置启用技能，关闭网页工具和任务清单。
@@ -135,5 +137,7 @@ JSON 也按块计量。超过任一上限时，该块会显示预览和一个 `o
 暴露（未配置时隐藏以节省工具上下文），读取本地状态而不联系服务器。
 
 另见：[权限模式与审批](permissions.md) · [架构概览](../development/architecture.md) · [决策 004](../decisions/004-untrusted-project-config-isolation.md)
+
+声明 MCP resources 能力的服务器提供 `list_mcp_resources`、`list_mcp_resource_templates` 和 `read_mcp_resource`。每次调用都指定服务器，将返回的 nextCursor 作为 cursor 获取下一页，并在同一服务器读取 URI。支持仅提供资源的服务器。大响应沿用普通输出预算，可用 `read_output` 分页读取。
 
 设置 `extensions.mcp.deferTools` 为 `true` 可在有 MCP 工具时启用 `tool_search`。按服务器、名称或描述搜索后，同一运行时的后续请求会带上最多五个匹配的工具定义，再次搜索会替换选择。默认直接提供所有已配置工具。

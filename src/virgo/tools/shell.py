@@ -523,6 +523,8 @@ def make_shell_tool(shell: Shell, jobs=None, *, execution=None, on_unavailable=N
 
     def execute_with_policy(args, ctx, policy):
         timeout = min(float(args.get("timeout") or _bash.DEFAULT_TIMEOUT), _bash.MAX_TIMEOUT)
+        if args.get("interactive") and not args.get("background"):
+            return ToolResult.error("interactive requires background=true.")
         if jobs is not None and args.get("background"):
             job = jobs.start_command(
                 args["command"],
@@ -533,6 +535,7 @@ def make_shell_tool(shell: Shell, jobs=None, *, execution=None, on_unavailable=N
                 agent=ctx.agent,
                 tool_call_id=ctx.call_id,
                 execution_context=policy, cancellation=ctx.signal,
+                **({"interactive": True} if args.get("interactive") else {}),
             )
             return ToolResult.text(
                 english("tools.shell.job_started", id=job.id, kind=shell.kind, version=shell.version, output_id=str(job.log)),
@@ -559,6 +562,10 @@ def make_shell_tool(shell: Shell, jobs=None, *, execution=None, on_unavailable=N
     params = {**_bash.BASH_PARAMS, "properties": {**_bash.BASH_PARAMS["properties"]}}
     params["properties"]["timeout"] = {**params["properties"]["timeout"], "exclusiveMinimum": 0}
     if jobs is not None:
+        params["properties"]["interactive"] = {
+            "type": "boolean",
+            "description": "Enable line input through job_input for a background process. Uses a pipe.",
+        }
         params["properties"]["background"] = {
             "type": "boolean",
             "description": "Run in the background; job_output/job_kill manage the job.",

@@ -7,6 +7,7 @@ cleanup; this extension only wraps that manager with tools and a command.
 
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import replace
 
@@ -197,6 +198,31 @@ def setup(api: ExtensionAPI) -> None:
                 "truncated": heading_cut or captured.truncated,
             },
         )
+
+    def write_input(args, ctx):
+        job = find(args, ctx)
+        if isinstance(job, ToolResult):
+            return job
+        if api.services["execution"].for_context(ctx) != job.execution_context:
+            return ToolResult.error("The process was launched with different permissions.")
+        payload = (args["line"] + "\n").encode("utf-8")
+        with job.input_lock:
+            if job.input_fd is None or job.signal.is_set() or ctx.signal.is_set():
+                return ToolResult.error("This job is not accepting input.")
+            try:
+                written = os.write(job.input_fd, payload)
+            except BlockingIOError:
+                return ToolResult.error("Process input is full; inspect the job output.")
+            except OSError as error:
+                return ToolResult.error(f"Process input failed: {error}")
+        if written != len(payload):
+            return ToolResult.error(f"Process received {written} of {len(payload)} bytes. Do not replay the line.")
+        return ToolResult.text(f"Sent {written} bytes to {job.id}.")
+
+    api.register_tool(AgentTool.builtin(
+        "job_input", write_input, {"id": {"type": "string"}, "line": {"type": "string", "maxLength": 4096}},
+        required=["id", "line"], additional_properties=False, execution_scope="process",
+    ))
 
     def kill(args: dict, ctx: ToolContext) -> ToolResult:
         job = find(args, ctx)

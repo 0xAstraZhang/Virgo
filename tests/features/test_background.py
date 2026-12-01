@@ -327,6 +327,8 @@ def test_job_tools_cannot_borrow_another_conversations_resources(make_session, p
         context = ToolContext('foreign-job', project, threading.Event(), origin=session.main.origin)
         output = session.tool('job_output').execute({'id': job.id}, context)
         assert output.is_error and 'private work' not in output.as_text()
+        forwarded = session.tool('job_input').execute({'id': job.id, 'line': 'hello'}, context)
+        assert forwarded.is_error and 'another task' in forwarded.as_text()
         stopped = session.tool('job_kill').execute({'id': job.id}, context)
         assert stopped.is_error and not job.signal.is_set()
         release.set()
@@ -482,26 +484,71 @@ def test_running_shell_reports_output_since_previous_inspection(make_session, py
         "while not Path('finish').exists(): time.sleep(0.02)", shell=shell,
     )
     run_turn(s, "start", tool_reply(shell.tool_name, {"command": command, "background": True}), "ok")
-    job = s.services["jobs"].get("job1")
+    jobs = s.services["jobs"]
+    job = jobs.get("job1")
+
+    def wait_for_line(line):
+        wait_until(lambda: jobs.output(job).endswith((line + "\n", line + "\r\n")))
 
     def inspect():
         run_turn(s, "inspect", tool_reply("job_output", {"id": job.id}), "ok")
         return tool_results(s)[-1]
 
     try:
-        wait_until(lambda: "ready" in s.services["jobs"].output(job))
+        wait_for_line("ready")
         first = inspect()
         assert "ready" in first.text()
         quiet = inspect()
         assert "0 new bytes" in quiet.text() and "notification" in quiet.text()
         assert str(job.log) in quiet.text()
         (s.cwd / "advance").touch()
-        wait_until(lambda: "second" in s.services["jobs"].output(job))
+        wait_for_line("second")
         changed = inspect()
-        delta = changed.details["output_bytes"] - first.details["output_bytes"]
+        delta = len(jobs.output(job).splitlines(keepends=True)[-1].encode())
+        assert changed.details["output_bytes"] - first.details["output_bytes"] == delta
         assert f"{delta} new bytes" in changed.text() and "second" in changed.text()
     finally:
         (s.cwd / "advance").touch()
         (s.cwd / "finish").touch()
         assert job.done.wait(5)
     assert "completed" in inspect().text()
+
+
+def test_interactive_job_receives_two_lines_and_rejects_stale_input(make_session, python_command):
+    session = make_session(settings={"permissions": {"confirmHighRisk": True}})
+    shell = selected(session)
+    command = python_command("print('Ready', flush=True); print(input(), flush=True); print(input())", shell=shell)
+    run_turn(session, "start", tool_reply(shell.tool_name, {"command": command, "background": True,
+                                                          "interactive": True}), "started")
+    job = session.services["jobs"].get("job1")
+    wait_until(lambda: "Ready" in supervision.read_output(job.log, execution_context=job.execution_context).text)
+    run_turn(session, "send", tool_reply("job_input", {"id": job.id, "line": "git reset --hard"}), "denied")
+    denied = tool_results(session)[-1]
+    assert denied.is_error and denied.details["status"] == "high_risk_denied"
+    for line in ("first", "second"):
+        run_turn(session, "send", tool_reply("job_input", {"id": job.id, "line": line}), "sent")
+        result = tool_results(session)[-1]
+        assert not result.is_error, result.text()
+        wait_until(lambda expected=line: expected in supervision.read_output(job.log, execution_context=job.execution_context).text)
+    assert job.done.wait(5)
+    run_turn(session, "stale", tool_reply("job_input", {"id": job.id, "line": "third"}), "done")
+    assert tool_results(session)[-1].is_error
+
+
+def test_db_input_requires_confirmation_only_for_the_owned_database_job(make_session, monkeypatch):
+    session = make_session(settings={"permissions": {"confirmHighRisk": True}})
+    owner = session.main.origin.root
+    # No database or process is launched. Only the guardrail's decision is under test.
+    job = supervision.Job("job1", "bash", "psql", accounting_store=owner,
+                          execution_context=session.main.execution_context)
+    monkeypatch.setattr(session.services["jobs"], "get", lambda _id: job)
+    for command, line, expected in [
+        ("psql", "DROP TABLE example;", True),
+        ("docker exec -i db psql", "TRUNCATE TABLE example;", True),
+        ("psql", "SELECT 1;", False),
+        ("cat", "DROP TABLE example;", False),
+    ]:
+        job.label = command
+        run_turn(session, "check input", tool_reply("job_input", {"id": job.id, "line": line}), "done")
+        result = tool_results(session)[-1]
+        assert ((result.details or {}).get("category") == "database_destruction") == expected

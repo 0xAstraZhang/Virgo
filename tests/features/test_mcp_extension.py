@@ -1178,6 +1178,38 @@ def test_mcp_delivers_structured_fields_alongside_summary_once(report_session):
     assert len(duplicate.content) == 2
 
 
+def test_resource_only_servers_route_overlapping_uris_and_paginate(make_session, project):
+    peer = str(SUPPORT / "mcp_resource_peer.py")
+    write_servers(project / ".virgo" / "mcp.json", first=stdio(peer, "one"), second=stdio(peer, "two"))
+    session = make_session()
+    def invoke(name, **args):
+        run_turn(session, "inspect schema", tool_reply(name, args), "done")
+        result = tool_results(session)[-1]
+        assert not result.is_error, result.text()
+        return json.loads(result.text())
+
+    wait_until(lambda: session.tool("read_mcp_resource") and
+               len(session.tool("read_mcp_resource").parameters["properties"]["server"]["enum"]) == 2)
+    page = invoke("list_mcp_resources", server="first")
+    uri = page["resources"][0]["uri"]
+    assert invoke("list_mcp_resources", server="first", cursor=page["nextCursor"])["resources"] == []
+    template, = invoke("list_mcp_resource_templates", server="second")["resourceTemplates"]
+    assert template["uriTemplate"].replace("{version}", "v1") == uri
+    for server, text in (("first", "one"), ("second", "two")):
+        assert invoke("read_mcp_resource", server=server, uri=uri)["contents"][0]["text"] == text
+    run_turn(session, "large resource", tool_reply("read_mcp_resource", {"server": "first", "uri": "schema://local/large"}), "done")
+    large = tool_results(session)[-1]
+    assert not large.is_error
+    record_id = output_id(large.text())
+    store = session.main.execution_context.outputs
+    payload, _, _ = store.read(store.lookup(record_id), limit=200_000)
+    assert json.loads(payload)["contents"][0]["text"] == "one" * 40_000
+    run_turn(session, "disconnect", tool_reply("read_mcp_resource", {"server": "first", "uri": "schema://local/disconnect"}), "done")
+    failed = tool_results(session)[-1]
+    assert failed.is_error and "reconnect" in failed.text().lower()
+    assert invoke("read_mcp_resource", server="second", uri=uri)["contents"][0]["text"] == "two"
+
+
 def test_opt_in_discovery_selects_mcp_tools_for_only_the_calling_runtime(make_session, project):
     write_servers(project / ".virgo" / "mcp.json", calculator=stdio(str(SERVER)))
     session = make_session(settings={"extensions": {"mcp": {"deferTools": True}}})
