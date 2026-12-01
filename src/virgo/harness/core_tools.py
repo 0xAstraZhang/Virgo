@@ -15,6 +15,18 @@ def install_core_tools(session) -> None:
     session.register_tool(make_current_time_tool(), roles=("main", "subagent"), owner="core")
     install_history_tools(session)
 
+    def compact_context(args, _ctx):
+        # The successful result registers the request in its own conversation journal.
+        return ToolResult.text("Context compaction request registered.", details={"compaction_request": args})
+
+    session.register_tool(
+        AgentTool.builtin(
+            "compact_context", compact_context, {"focus": {"type": "string"}},
+            additional_properties=False, side_effect="read", execution_scope="broker",
+        ),
+        roles=("main", "subagent"), owner="core",
+    )
+
     def session_info(_args, ctx):
         runtime = session.runtime_for_context(ctx)
         if runtime is None or runtime.role != "main" or runtime.store is None:

@@ -17,7 +17,7 @@ def test_all_builtin_tools_reject_unknown_arguments(make_session):
     tools = {t.name: t for t in session.tools_for("main")}
     expected = {
         "read", "write", "edit", "glob", "grep", "present_file", "read_output",
-        "current_time", "session_info", "history_search", "history_read",
+        "current_time", "compact_context", "session_info", "history_search", "history_read",
         "ask_user", "job_output", "job_kill", "job_input", "job_list", "agent", "agent_send",
         "agent_list", "todo_write", "diagnostic_get", "web_search", "web_fetch",
     }
@@ -161,7 +161,7 @@ def test_core_tools_have_core_owner_and_shell_diagnostics_module_exists(make_ses
         for (owner, _ns), entries in session._tools._groups.items()
         for tool, _roles in entries
     }
-    for name in ("current_time", "session_info", "history_search", "history_read"):
+    for name in ("current_time", "compact_context", "session_info", "history_search", "history_read"):
         assert owners.get(name) == "core", f"{name} should be owned by 'core', got {owners.get(name)!r}"
 
 
