@@ -47,11 +47,13 @@ def measure_batch(checkout: Path, executable: str, samples: int) -> list[dict]:
                     timing = measure(session, "powershell", {"command": command}, MARKER)
                     details = ui.result.details
                     boundary = details["boundary"]
-                    if (details["exit_code"] != 0 or ui.result.text().strip() != MARKER or ui.questions
+                    lines = ui.result.text().splitlines()
+                    if (details["exit_code"] != 0 or lines.count(MARKER) != 1 or ui.questions
                             or not os.path.samefile(details["executable"], executable)
                             or boundary["provider"] != "sandbox" or boundary["payload_started"] is not True):
-                        raise RuntimeError(f"Unexpected PowerShell result or execution boundary: {details}")
-                    row[name] = {**timing, "backend": boundary["backend"]}
+                        raise RuntimeError(f"Unexpected {name} output or boundary: {lines!r}, {details}")
+                    row[name] = {**timing, "backend": boundary["backend"],
+                                 "extra_output": [line for line in lines if line != MARKER]}
                 if index:
                     rows.append(row)
             finally:
@@ -60,6 +62,9 @@ def measure_batch(checkout: Path, executable: str, samples: int) -> list[dict]:
 
 
 def compare(checkouts, executable, samples):
+    # Identify and initialize the same installed engine before either arm starts.
+    version = subprocess.check_output([executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+                                       "$PSVersionTable.PSVersion.ToString()"], text=True).strip()
     order = ("baseline", "candidate", "candidate", "baseline", "candidate", "baseline", "baseline", "candidate")
     rows = {arm: [] for arm in checkouts}
     for arm in order:
@@ -73,8 +78,6 @@ def compare(checkouts, executable, samples):
         table[case] = {**medians, "speedup": medians["baseline"] / medians["candidate"]}
     revisions = {arm: subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=path, text=True).strip()
                  for arm, path in checkouts.items()}
-    version = subprocess.check_output([executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
-                                       "$PSVersionTable.PSVersion.ToString()"], text=True).strip()
     return {"revisions": revisions, "platform": platform.platform(), "python": platform.python_version(),
             "powershell": version, "executable": executable, "order": order, "median_ms": table, "samples": rows}
 

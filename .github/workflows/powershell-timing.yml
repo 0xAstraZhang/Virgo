@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - 'src/virgo/tools/shell_env.py'
+      - 'src/virgo/sandbox/platform.py'
       - 'ci/compare_powershell.py'
       - 'ci/measure_builtin_tools.py'
       - '.github/workflows/powershell-timing.yml'
@@ -46,6 +47,11 @@ jobs:
       - run: uv sync --locked --dev
       - if: runner.os == 'Windows'
         run: uv run --no-sync python ci/prepare_windows_null_device.py
+      - name: Verify PowerShell starts with a fresh read-only home
+        if: runner.os != 'Windows'
+        env:
+          VIRGO_REQUIRE_SANDBOX_TESTS: '1'
+        run: uv run --no-sync pytest -q tests/harness/test_shell_commands.py -k first_use_in_read_only_posix_home
       - name: Compare actual Workspace-Edit tool calls
         shell: bash
         run: |

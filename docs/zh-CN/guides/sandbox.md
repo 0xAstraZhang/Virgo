@@ -13,6 +13,8 @@ Linux、macOS、已更新的新版 Windows 11 与 Windows + WSL2 均为**一级�
 3. **高危命令逐次确认**：不可逆或高代价的 Shell 命令（`git push --force`、推送至受保护分支、`git reset --hard`、`git clean -f`、`curl | sh`、工作区外递归删除、部署/发布、云资源删除，以及通过数据库/缓存 CLI 执行的破坏性 SQL/Redis 语句）在 **Read-Only** 与 **Workspace-Edit** 模式下均要求显式一次性确认（在 **No-Limit** 模式下默认关闭，可通过 `permissions.confirmHighRisk: true` 开启）。
 4. **失败可见，不悄悄降级**：原生沙箱后端无法建立时，Virgo 明确报错，在交互式会话中提供显式的“本次使用 No-Limit”选项（不改变会话模式），绝不静默退回 Host，也绝不自动重放可能已经启动的命令。
 
+在 POSIX 沙箱中启动 PowerShell 时，如果未指定 `XDG_DATA_HOME`，Virgo 会按沙箱实际主目录传入标准 XDG 数据目录。这样新用户也可以在只读主目录中启动 PowerShell，无需创建用户模块目录。已配置的 `XDG_DATA_HOME` 优先。
+
 ## 不在范围内的目标
 
 - 抵御主动试图绕过护栏的模型。

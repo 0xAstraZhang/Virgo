@@ -396,6 +396,10 @@ class NativePolicy:
                 NPM_CONFIG_CACHE=str(cache_target / "npm"),
             )
             clean_env.update(explicit_env)
+            if Path(argv[0]).name.lower() == "pwsh" and not clean_env.get("XDG_DATA_HOME"):
+                # Without an explicit XDG data root, pwsh tries to create its default
+                # user module directory even for a read-only command in a fresh home.
+                clean_env["XDG_DATA_HOME"] = str(sandbox_home / ".local" / "share")
             clean_env.update(
                 HOME=str(sandbox_home),
                 TMPDIR=str(scratch_path),

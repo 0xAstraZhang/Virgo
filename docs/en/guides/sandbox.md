@@ -13,6 +13,8 @@ Linux, macOS, updated Windows 11, and Windows + WSL2 are all **Tier 1** platform
 3. **High-risk command confirmation**: Irreversible or high-cost Shell commands (`git push --force`, pushes to protected branches, `git reset --hard`, `git clean -f`, `curl | sh`, recursive deletion outside the workspace, deploy/publish, cloud resource deletion, and destructive SQL/Redis statements invoked through database/cache CLIs) require explicit one-shot user confirmation in **Read-Only** and **Workspace-Edit** (disabled by default in **No-Limit** unless `permissions.confirmHighRisk` is set to `true`).
 4. **Visible failure without silent downgrade**: If the native sandbox backend cannot be established, Virgo fails closed with an error, offers an explicit one-shot **No-Limit** option in interactive sessions (leaving the session mode unchanged), and never silently falls back to Host or automatically replays a command that may have started.
 
+For a sandboxed POSIX PowerShell process, Virgo supplies the usual XDG data root relative to its effective home when unset. This lets a new user run PowerShell against a read-only home without creating the user module directory. An explicitly selected `XDG_DATA_HOME` is preserved.
+
 ## What is out of scope
 
 - Resisting a model actively attempting to evade the guardrail.

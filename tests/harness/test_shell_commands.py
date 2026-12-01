@@ -253,6 +253,29 @@ def test_error_timeout_and_truncation_through_agent_loop(session):
     assert record._path.is_file()
 
 
+@pytest.mark.native
+@pytest.mark.parametrize("custom_data", [False, True])
+def test_powershell_first_use_in_read_only_posix_home(make_session, tmp_path, monkeypatch, custom_data):
+    executable = shutil.which("pwsh")
+    if os.name == "nt" or not executable:
+        pytest.skip("Requires POSIX and PowerShell")
+    home = tmp_path / "new user"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    data = home / ".local" / "share"
+    if custom_data:
+        data = home / "custom data"
+        monkeypatch.setenv("XDG_DATA_HOME", str(data))
+    else:
+        monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    session = make_session(settings={"execution": {"mode": "workspace-edit"}, "shell": {"executable": executable}})
+    output = invoke(session, "[Console]::WriteLine($env:XDG_DATA_HOME)")
+    assert not output.is_error, output.text()
+    assert output.details["boundary"]["provider"] == "sandbox"
+    assert output.text().strip() == str(data)
+    assert not data.exists()
+
+
 @pytest.mark.parametrize("name", [n for n in SHELLS if n in ("pwsh", "powershell")])
 def test_powershell_utf8_setup_preserves_initial_module_state(session):
     shell = selected(session)
