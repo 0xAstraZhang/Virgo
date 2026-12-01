@@ -418,3 +418,16 @@ def test_read_output_tail_lines_bounds_memory_on_wide_lines(make_session, projec
     assert len(res.text().encode("utf-8")) <= MAX_BYTES
     assert res.details["total_lines"] == 16
     assert peak < 4 * 1024 * 1024, f"Tail line scan retained too much memory: {peak} bytes"
+
+
+def test_read_output_tail_lines_seeks_directly_above_large_threshold(make_session, project, monkeypatch):
+    from virgo.tools import read_output as read_output_mod
+
+    monkeypatch.setattr(read_output_mod, "_TAIL_EXACT_COUNT_MAX_BYTES", 1024)
+    session = make_session(session="new", extensions=False, refresh_models=False)
+    payload = "".join(f"row-{i}\n" for i in range(1, 500))
+    record = save_output(payload, project, "big", execution_context=session.main.execution_context)
+    res, = read_outputs(session, {"output_id": str(record), "tail": True, "line_limit": 3, "limit": 200})
+    assert not res.is_error
+    assert "row-499" in res.text() and "row-498" in res.text()
+    assert res.details["total_lines"] is None

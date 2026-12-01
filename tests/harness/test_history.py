@@ -88,3 +88,33 @@ def test_search_actual_shell_receipt_and_follow_output_handle(make_session, pyth
     assert (hit["tool_call_id"], hit["output_id"]) == (original.tool_call_id, original.details["output_id"])
     log = run_tool(resumed, "read the full output", "read_output", {"output_id": hit["output_id"], "limit": 50})
     assert "original marker" in log.text()
+
+
+def test_history_search_supports_ignore_case_offset_and_limit(make_session):
+    session = make_session()
+    store = session.store
+    ids = [
+        store.append_message(UserMessage(f"Milestone Token #{i}"))
+        for i in range(1, 6)
+    ]
+
+    # Case-sensitive default misses lowercase query; ignore_case=True finds all.
+    miss = json.loads(run_tool(session, "miss", "history_search", {"query": "milestone token"}).text())
+    assert miss == []
+
+    all_hits = json.loads(
+        run_tool(session, "all", "history_search", {"query": "milestone token", "ignore_case": True, "limit": 10}).text()
+    )
+    # Reverse chronological order (most recent first), excluding the prompt messages themselves if not matched.
+    matched_ids = [h["id"] for h in all_hits if h["id"] in ids]
+    assert matched_ids == list(reversed(ids))
+
+    page = json.loads(
+        run_tool(
+            session,
+            "page",
+            "history_search",
+            {"query": "milestone token", "ignore_case": True, "offset": 1, "limit": 2},
+        ).text()
+    )
+    assert [h["id"] for h in page] == [ids[3], ids[2]]

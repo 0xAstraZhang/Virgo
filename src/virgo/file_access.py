@@ -101,21 +101,48 @@ def check_write(path: Path, policy: PermissionPolicy) -> None:
 
 
 @contextmanager
-def open_read(path: Path, policy: PermissionPolicy):
+def open_read(path: Path, policy: PermissionPolicy, *, resolved_parent: bool = False):
     """Open one policy-checked regular file and return its stream and initial size."""
-    resolved = path.resolve()
-    check_read(resolved, policy)
     flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
              | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
-    try:
-        fd = os.open(resolved, flags)
-    except OSError as error:
-        if error.errno in {errno.ELOOP, errno.ENOTDIR}:
-            raise FileAccessDenied(
-                f"Cannot open symbolic link or non-file target: {resolved}",
-                target=resolved,
-            ) from error
-        raise
+    if resolved_parent:
+        # Caller guarantees ancestor directories are symlink-free. Attempt O_NOFOLLOW open
+        # directly (avoiding ancestor lstat walks) and fall back to full resolve on ELOOP.
+        check_read(path, policy)
+        try:
+            fd = os.open(path, flags)
+            resolved = path
+        except OSError as error:
+            if error.errno != errno.ELOOP:
+                if error.errno == errno.ENOTDIR:
+                    raise FileAccessDenied(
+                        f"Cannot open symbolic link or non-file target: {path}",
+                        target=path,
+                    ) from error
+                raise
+            resolved = path.resolve()
+            check_read(resolved, policy)
+            try:
+                fd = os.open(resolved, flags)
+            except OSError as inner:
+                if inner.errno in {errno.ELOOP, errno.ENOTDIR}:
+                    raise FileAccessDenied(
+                        f"Cannot open symbolic link or non-file target: {resolved}",
+                        target=resolved,
+                    ) from inner
+                raise
+    else:
+        resolved = path.resolve()
+        check_read(resolved, policy)
+        try:
+            fd = os.open(resolved, flags)
+        except OSError as error:
+            if error.errno in {errno.ELOOP, errno.ENOTDIR}:
+                raise FileAccessDenied(
+                    f"Cannot open symbolic link or non-file target: {resolved}",
+                    target=resolved,
+                ) from error
+            raise
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(stream.fileno())
         if stat.S_ISDIR(info.st_mode):
@@ -126,8 +153,9 @@ def open_read(path: Path, policy: PermissionPolicy):
 
 
 def read_bytes(path: Path, policy: PermissionPolicy, *,
-               max_bytes: int | None = None, tail: bool = False) -> bytes | tuple[bytes, int] | None:
-    with open_read(path, policy) as (stream, size):
+               max_bytes: int | None = None, tail: bool = False,
+               resolved_parent: bool = False) -> bytes | tuple[bytes, int] | None:
+    with open_read(path, policy, resolved_parent=resolved_parent) as (stream, size):
         if not tail and max_bytes is not None and size > max_bytes:
             return None
         if tail:
@@ -262,93 +290,146 @@ def open_mutation(path: Path, policy: PermissionPolicy, *, create: bool,
 def walk_files(path: Path, policy: PermissionPolicy, ignore: set[str], *,
                max_depth: int | None = None, max_files: int = MAX_WALK_FILES,
                respect_gitignore: bool = False, gitignore_root: Path | None = None,
-               include_directories: bool = False):
+               include_directories: bool = False, need_stat: bool = True,
+               dir_filter=None, signal=None):
     """Yield (Path, stat_result | None) within read policy and entry budget.
 
-    Directory candidates are opt-in; existing Broker callers receive only files.
+    Uses ``os.scandir`` to avoid redundant ``lstat``/``realpath`` syscalls on
+    regular files. Directory candidates are opt-in; existing Broker callers
+    receive only files.
     """
     root_path = path.resolve()
     check_read(root_path, policy)
-    base_scopes = []
-    scope_map: dict[Path, list] = {}
+    if signal is not None and signal.is_set():
+        return
+
+    unrestricted = policy.unrestricted
+    deny_roots = () if unrestricted else policy.deny_roots("read")
+
+    def _has_descendant_deny(directory: Path) -> bool:
+        return bool(deny_roots) and any(
+            root != directory and root.is_relative_to(directory) for root in deny_roots
+        )
 
     def _read_ignore(file_path: Path) -> bytes | None:
-        return read_bytes(file_path, policy, max_bytes=MAX_GITIGNORE_BYTES)
+        return read_bytes(file_path, policy, max_bytes=MAX_GITIGNORE_BYTES, resolved_parent=True)
 
+    base_scopes = []
     if respect_gitignore:
         def _can_descend(directory: Path) -> bool:
-            if policy.unrestricted:
+            if unrestricted:
                 return True
             return not policy.denied(directory, "read") and policy.allows(directory, "read")
 
         base_scopes = load_ancestor_scopes(
             root_path, _read_ignore, can_descend=_can_descend, stop_root=gitignore_root
         )
-        scope_map[root_path] = base_scopes
 
     yielded = 0
-    for current_str, dirnames, filenames in os.walk(root_path, followlinks=False):
-        current = Path(current_str)
-        scopes = base_scopes
-        if respect_gitignore:
-            scopes = base_scopes if current == root_path else scope_map.get(current.parent, base_scopes)
-            if current != root_path and ".gitignore" in filenames:
-                local_rules = read_gitignore_rules(current / ".gitignore", _read_ignore)
-                if local_rules:
-                    scopes = [*scopes, (current, local_rules)]
-            scope_map[current] = scopes
-        kept = []
-        for name in sorted(dirnames):
+    # Stack entries: (directory_path, rel_posix_prefix, depth, inherited_scopes, check_dir_denies)
+    stack: list[tuple[Path, str, int, list, bool]] = [
+        (root_path, "", 0, base_scopes, _has_descendant_deny(root_path))
+    ]
+    while stack:
+        if signal is not None and signal.is_set():
+            return
+        current, rel_prefix, depth, scopes, check_denies = stack.pop()
+        try:
+            with os.scandir(current) as iterator:
+                entries = list(iterator)
+        except OSError:
+            continue
+
+        dir_entries = []
+        file_entries = []
+        has_local_gitignore = False
+        for entry in entries:
+            name = entry.name
+            try:
+                is_symlink = entry.is_symlink() or (hasattr(entry, "is_junction") and entry.is_junction())
+                if is_symlink:
+                    # Match os.walk(followlinks=False): skip symlinked directories, keep symlinked/broken files.
+                    if entry.is_dir(follow_symlinks=True):
+                        continue
+                    file_entries.append((name, entry, True))
+                elif entry.is_dir(follow_symlinks=False):
+                    dir_entries.append((name, entry))
+                else:
+                    if respect_gitignore and name == ".gitignore" and current != root_path:
+                        has_local_gitignore = True
+                    file_entries.append((name, entry, False))
+            except OSError:
+                continue
+
+        if has_local_gitignore:
+            local_rules = read_gitignore_rules(current / ".gitignore", _read_ignore)
+            if local_rules:
+                scopes = [*scopes, (current, local_rules)]
+
+        dir_entries.sort(key=lambda item: item[0])
+        file_entries.sort(key=lambda item: item[0])
+
+        kept_dirs: list[tuple[Path, str, os.DirEntry, bool]] = []
+        for name, entry in dir_entries:
             if name in ignore:
                 continue
-            child = current / name
-            if not policy.unrestricted:
+            child = Path(entry.path)
+            child_rel = f"{rel_prefix}/{name}" if rel_prefix else name
+            if not unrestricted:
                 try:
-                    if child.is_symlink():
-                        continue
                     # Directory discovery must not follow junctions or other
                     # aliases out of the explicit search root.
                     if include_directories and child.resolve() != child:
                         continue
-                    if policy.denied(child, "read") or not policy.allows(child, "read"):
+                    if check_denies and policy.denied(child, "read"):
                         continue
                 except (OSError, RuntimeError):
                     continue
             if respect_gitignore and scopes and matches_scopes(child, True, scopes):
                 continue
-            kept.append(name)
-        dirnames[:] = kept
+            if dir_filter is not None and not dir_filter(child_rel):
+                continue
+            kept_dirs.append((child, child_rel, entry, check_denies and _has_descendant_deny(child)))
+
         if include_directories:
-            for name in kept:
+            for directory, _rel, entry, _sub_denies in kept_dirs:
                 if yielded >= max_files:
                     return
-                directory = current / name
                 try:
-                    info = directory.lstat()
+                    info = entry.stat(follow_symlinks=False) if need_stat else None
                 except OSError:
                     continue
                 yielded += 1
                 yield directory, info
-        if max_depth is not None:
-            depth = len(current.relative_to(root_path).parts)
-            if depth >= max_depth - 1:
-                dirnames.clear()
-        for name in sorted(filenames):
+
+        if max_depth is None or depth < max_depth - 1:
+            for directory, child_rel, _entry, sub_denies in reversed(kept_dirs):
+                stack.append((directory, child_rel, depth + 1, scopes, sub_denies))
+
+        for idx, (_name, entry, is_symlink) in enumerate(file_entries):
             if yielded >= max_files:
                 return
-            file = current / name
+            if idx and idx % 256 == 0 and signal is not None and signal.is_set():
+                return
+            file = Path(entry.path)
             if respect_gitignore and scopes and matches_scopes(file, False, scopes):
                 continue
-            if not policy.unrestricted:
-                try:
-                    resolved = file.resolve()
-                except OSError:
-                    resolved = file
-                if policy.denied(resolved, "read"):
+            if not unrestricted:
+                if is_symlink:
+                    try:
+                        resolved = file.resolve()
+                    except OSError:
+                        resolved = file
+                    if policy.denied(resolved, "read"):
+                        continue
+                elif check_denies and policy.denied(file, "read"):
                     continue
-            try:
-                info = file.lstat() if not policy.unrestricted else file.stat()
-            except OSError:
+            if need_stat:
+                try:
+                    info = entry.stat(follow_symlinks=unrestricted)
+                except OSError:
+                    info = None
+            else:
                 info = None
             yielded += 1
             yield file, info

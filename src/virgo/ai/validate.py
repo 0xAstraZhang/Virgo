@@ -1,15 +1,18 @@
 """A deliberately small JSON-Schema validator with lenient coercion.
 
-Supports the subset tools actually use: type (incl. lists), properties, required, items,
-enum, additionalProperties=false, minItems/maxItems, minLength, minimum/maximum.
-Coercions: numeric/bool strings, JSON strings for
-objects/arrays, and a scalar where an array is expected.
+Supports the subset tools actually use: type (incl. lists), anyOf, properties,
+required, items, enum, additionalProperties=false, minItems/maxItems,
+minLength/maxLength, pattern, minimum/maximum, exclusiveMinimum/exclusiveMaximum.
+Coercions: numeric/bool strings, JSON strings for objects/arrays, and a scalar
+where an array is expected.
 """
 
 from __future__ import annotations
 
 import json
 import math
+import re
+from functools import lru_cache
 from itertools import chain, repeat
 from typing import Any
 
@@ -24,11 +27,41 @@ _PY = {
 }
 
 
+@lru_cache(maxsize=256)
+def _compile_pattern(pattern: str) -> re.Pattern[str]:
+    # JSON Schema (ECMA-262) `$` does not match before a trailing newline.
+    translated: list[str] = []
+    in_class = False
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\" and i + 1 < n:
+            translated.append(pattern[i : i + 2])
+            i += 2
+            continue
+        if ch == "[":
+            in_class = True
+            translated.append(ch)
+        elif ch == "]" and in_class:
+            in_class = False
+            translated.append(ch)
+        elif ch == "$" and not in_class:
+            translated.append(r"\Z")
+        else:
+            translated.append(ch)
+        i += 1
+    return re.compile("".join(translated))
+
+
 def _is(value: Any, t: str) -> bool:
-    if t in ("integer", "number") and isinstance(value, bool):
-        return False
-    if t == "integer" and isinstance(value, float):
-        return value.is_integer()
+    if t in ("integer", "number"):
+        if isinstance(value, bool):
+            return False
+        if isinstance(value, float) and not math.isfinite(value):
+            return False
+        if t == "integer" and isinstance(value, float):
+            return value.is_integer()
     return isinstance(value, _PY.get(t, object))
 
 
@@ -36,13 +69,14 @@ def _matches(value: Any, types: str | list[str]) -> bool:
     return any(_is(value, t) for t in types) if isinstance(types, list) else _is(value, types)
 
 
-def _coerce(value: Any, t: str) -> Any:
+def _coerce(value: Any, t: str, *, allow_ambiguous: bool = True) -> Any:
     if isinstance(value, str):
         s = value.strip()
         if t in ("integer", "number"):
             try:
                 if t == "number" and any(c in s for c in ".eE"):
-                    return float(s)
+                    parsed = float(s)
+                    return parsed if math.isfinite(parsed) else value
                 return int(s)
             except ValueError:
                 return value
@@ -55,28 +89,50 @@ def _coerce(value: Any, t: str) -> Any:
                 return value
         if t == "null" and s.lower() in ("null", "none", ""):
             return None
-    if t == "string" and isinstance(value, (int, float)) and not isinstance(value, bool):
-        return str(value)
-    if t == "integer" and isinstance(value, float) and value.is_integer():
+    if allow_ambiguous and t == "string" and isinstance(value, (int, float)) and not isinstance(value, bool):
+        return str(value) if not isinstance(value, float) or math.isfinite(value) else value
+    if t == "integer" and isinstance(value, float) and math.isfinite(value) and value.is_integer():
         return int(value)
-    if t == "array" and not isinstance(value, list) and value is not None:
+    if allow_ambiguous and t == "array" and not isinstance(value, list) and value is not None:
         return [value]
     return value
 
 
-def validate(value: Any, schema: dict, path: str = "$") -> tuple[Any, list[str]]:
-    """Return (coerced_value, errors)."""
+def _validate(value: Any, schema: dict, path: str, *, allow_coercion: bool, allow_ambiguous: bool) -> tuple[Any, list[str]]:
     if not schema:
         return value, []
     errors: list[str] = []
+
+    if "anyOf" in schema:
+        branches = schema["anyOf"]
+        # Exact match first, then unambiguous coercion (e.g. JSON string for an array).
+        for coerce_pass, ambig in ((False, False), (True, False)):
+            if coerce_pass and not allow_coercion:
+                break
+            for branch in branches:
+                coerced, branch_errors = _validate(
+                    value, branch, path, allow_coercion=coerce_pass, allow_ambiguous=ambig
+                )
+                if not branch_errors:
+                    value = coerced
+                    break
+            else:
+                continue
+            break
+        else:
+            return value, [f"{path}: value does not match any allowed schema"]
+
     types = schema.get("type")
     if types is not None and not _matches(value, types):
         names = types if isinstance(types, list) else [types]
-        for t in names:
-            coerced = _coerce(value, t)
-            if _is(coerced, t):
-                value = coerced
-                break
+        if allow_coercion:
+            for t in names:
+                coerced = _coerce(value, t, allow_ambiguous=allow_ambiguous)
+                if _is(coerced, t):
+                    value = coerced
+                    break
+            else:
+                return value, [f"{path}: expected {'/'.join(names)}, got {type(value).__name__}"]
         else:
             return value, [f"{path}: expected {'/'.join(names)}, got {type(value).__name__}"]
 
@@ -86,11 +142,22 @@ def validate(value: Any, schema: dict, path: str = "$") -> tuple[Any, list[str]]
     if isinstance(value, str):
         if len(value) < schema.get("minLength", 0):
             errors.append(f"{path}: must have at least {schema['minLength']} characters")
+        if "maxLength" in schema and len(value) > schema["maxLength"]:
+            errors.append(f"{path}: must have at most {schema['maxLength']} characters")
+        if "pattern" in schema and _compile_pattern(schema["pattern"]).search(value) is None:
+            errors.append(f"{path}: does not match pattern {schema['pattern']!r}")
     elif isinstance(value, (int, float)) and not isinstance(value, bool):
-        if "minimum" in schema and value < schema["minimum"]:
-            errors.append(f"{path}: must be >= {schema['minimum']}")
-        if "maximum" in schema and value > schema["maximum"]:
-            errors.append(f"{path}: must be <= {schema['maximum']}")
+        if not math.isfinite(value):
+            errors.append(f"{path}: must be a finite number")
+        else:
+            if "minimum" in schema and value < schema["minimum"]:
+                errors.append(f"{path}: must be >= {schema['minimum']}")
+            if "maximum" in schema and value > schema["maximum"]:
+                errors.append(f"{path}: must be <= {schema['maximum']}")
+            if "exclusiveMinimum" in schema and value <= schema["exclusiveMinimum"]:
+                errors.append(f"{path}: must be > {schema['exclusiveMinimum']}")
+            if "exclusiveMaximum" in schema and value >= schema["exclusiveMaximum"]:
+                errors.append(f"{path}: must be < {schema['exclusiveMaximum']}")
     elif isinstance(value, list):
         if len(value) < schema.get("minItems", 0):
             errors.append(f"{path}: must have at least {schema['minItems']} items")
@@ -102,7 +169,9 @@ def validate(value: Any, schema: dict, path: str = "$") -> tuple[Any, list[str]]
             out = list(value)
             if isinstance(item_schema, (dict, list)):
                 for i, (item, sub) in enumerate(zip(value, schemas, strict=False)):
-                    out[i], errs = validate(item, sub, f"{path}[{i}]")
+                    out[i], errs = _validate(
+                        item, sub, f"{path}[{i}]", allow_coercion=allow_coercion, allow_ambiguous=allow_ambiguous
+                    )
                     errors.extend(errs)
             value = out
     elif isinstance(value, dict):
@@ -119,7 +188,9 @@ def validate(value: Any, schema: dict, path: str = "$") -> tuple[Any, list[str]]
             if item is None and key not in required:
                 del out[key]  # Treat explicit null for optional fields as absent.
             else:
-                out[key], errs = validate(item, props[key], f"{path}.{key}")
+                out[key], errs = _validate(
+                    item, props[key], f"{path}.{key}", allow_coercion=allow_coercion, allow_ambiguous=allow_ambiguous
+                )
                 if errs:
                     invalid[key] = errs
         if invalid:
@@ -135,6 +206,11 @@ def validate(value: Any, schema: dict, path: str = "$") -> tuple[Any, list[str]]
     return value, errors
 
 
+def validate(value: Any, schema: dict, path: str = "$") -> tuple[Any, list[str]]:
+    """Return (coerced_value, errors)."""
+    return _validate(value, schema, path, allow_coercion=True, allow_ambiguous=True)
+
+
 def valid_schema(schema: Any, depth: int = 0) -> bool:
     """Return True when ``schema`` is structurally valid for ``validate()``."""
     if not isinstance(schema, dict) or depth > 32:
@@ -142,6 +218,10 @@ def valid_schema(schema: Any, depth: int = 0) -> bool:
     if "type" in schema:
         names = schema["type"] if isinstance(schema["type"], list) else [schema["type"]]
         if not names or any(not isinstance(name, str) or name not in _PY for name in names):
+            return False
+    if "anyOf" in schema:
+        branches = schema["anyOf"]
+        if not isinstance(branches, list) or not branches or not all(valid_schema(b, depth + 1) for b in branches):
             return False
     properties = schema.get("properties", {})
     if not isinstance(properties, dict):
@@ -151,10 +231,17 @@ def valid_schema(schema: Any, depth: int = 0) -> bool:
         return False
     if "enum" in schema and not isinstance(schema["enum"], list):
         return False
-    for key in ("minLength", "minItems", "maxItems"):
+    for key in ("minLength", "maxLength", "minItems", "maxItems"):
         if key in schema and (type(schema[key]) is not int or schema[key] < 0):
             return False
-    for key in ("minimum", "maximum"):
+    if "pattern" in schema:
+        if not isinstance(schema["pattern"], str):
+            return False
+        try:
+            _compile_pattern(schema["pattern"])
+        except re.error:
+            return False
+    for key in ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"):
         if key in schema and (type(schema[key]) not in (int, float) or not math.isfinite(schema[key])):
             return False
     items = schema.get("items", [])

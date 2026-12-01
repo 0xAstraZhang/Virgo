@@ -112,3 +112,37 @@ def test_read_only_broker_output_leaves_the_project_untouched(broker_session, pr
     assert record._path.is_relative_to(session.paths.user)
     data, total, _ = context.outputs.read(record, limit=3, tail=True)
     assert (data, total) == (b"ult", 6)
+
+
+def test_resource_rules_cache_reuses_unchanged_db_and_invalidates_on_write(tmp_path, monkeypatch):
+    import sqlite3
+
+    rules = ResourceRules(tmp_path)
+    allowed_dir = tmp_path / "allowed"
+    allowed_dir.mkdir()
+    rules.allow("/proj", "read-only", [("read_paths", str(allowed_dir.resolve()))])
+
+    connects = 0
+    real_connect = sqlite3.connect
+
+    def counted_connect(*args, **kwargs):
+        nonlocal connects
+        connects += 1
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", counted_connect)
+    first = rules.match("/proj", "read-only")
+    second = rules.match("/proj", "read-only")
+    third = rules.match("/proj", "read-only")
+    assert first == second == third == [("read_paths", str(allowed_dir.resolve()))]
+    assert connects == 1
+
+    # Mutations invalidate the cache immediately.
+    rules.allow("/proj", "read-only", [("network_allowed", "true")])
+    updated = rules.match("/proj", "read-only")
+    assert ("network_allowed", "true") in updated
+    rows = rules.list("/proj")
+    for row_id, _mode, kind, _target in rows:
+        if kind == "network_allowed":
+            assert rules.revoke("/proj", row_id)
+    assert ("network_allowed", "true") not in rules.match("/proj", "read-only")

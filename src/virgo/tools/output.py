@@ -76,10 +76,29 @@ def budget(text: str, cwd: Path, prefix: str, keep: str = "head", *, execution_c
     return render(shown, len(shown.splitlines()))
 
 
+def save_output_bytes(data: bytes, cwd: Path, prefix: str, *, execution_context=None) -> OutputRecord:
+    record, stream = open_output(cwd, prefix, execution_context=execution_context)
+    try:
+        with stream:
+            for start in range(0, len(data), 64 * 1024):
+                stream.write(data[start : start + 64 * 1024])
+    except BaseException:
+        record.unlink(missing_ok=True)
+        raise
+    return record
+
+
 def open_output(cwd: Path, prefix: str, *, execution_context=None):
     if execution_context is not None:
         return execution_context.open_output(cwd, prefix)
     return private_output_store().create(prefix)
+
+
+def open_deferred_output(cwd: Path, prefix: str, *, spill_after: int = MAX_BYTES, execution_context=None):
+    if execution_context is not None:
+        factory = getattr(execution_context, "open_deferred_output", None)
+        return factory(cwd, prefix, spill_after=spill_after) if factory is not None else None
+    return private_output_store().create_deferred(prefix, spill_after=spill_after)
 
 
 def read_output(record: OutputRecord, *, max_bytes: int = MAX_BYTES, max_lines: int = MAX_LINES,

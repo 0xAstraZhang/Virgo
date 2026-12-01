@@ -12,14 +12,28 @@ from typing import TextIO
 
 from .i18n import DEFAULT_LANGUAGE
 
-_locks: dict[str, threading.Lock] = {}
+_locks: dict[str, tuple[threading.Lock, int]] = {}
 _locks_guard = threading.Lock()
 
 
-def file_lock(path: Path) -> threading.Lock:
-    """Serialize in-process operations on the same file."""
+@contextmanager
+def file_lock(path: Path) -> Iterator[None]:
+    """Serialize in-process operations on the same file without leaking lock entries."""
+    key = str(path)
     with _locks_guard:
-        return _locks.setdefault(str(path), threading.Lock())
+        lock, refs = _locks.get(key, (threading.Lock(), 0))
+        _locks[key] = (lock, refs + 1)
+    lock.acquire()
+    try:
+        yield
+    finally:
+        lock.release()
+        with _locks_guard:
+            cur_lock, refs = _locks[key]
+            if refs <= 1:
+                _locks.pop(key, None)
+            else:
+                _locks[key] = (cur_lock, refs - 1)
 
 
 @contextmanager

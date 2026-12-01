@@ -14,10 +14,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from ..agent.types import AgentTool, ToolResult
-from ..i18n import Translator, available_languages, english
+from ..i18n import Translator, available_languages
 from .contracts import CommandHost
-from .history import install_history_tools
 from .preferences import configure_preference, effort_label
 from .ui import effort_levels
 
@@ -257,37 +255,12 @@ def register_builtins(session: CommandHost) -> None:
         s.new_session()
         s.ui.print(s.t("harness.session.new"))
 
-    install_history_tools(session)
-
     def session_(s, args):
         st = s.store
         s.ui.print(
             s.t("harness.session.info", id=st.id, path=st.path or s.t("harness.session.memory"),
                 messages=len(s.main.messages), tokens=s.context_tokens())
         )
-
-    def session_info(_args, ctx):
-        runtime = session.runtime_for_context(ctx)
-        if runtime is None or runtime.role != "main" or runtime.store is None:
-            return ToolResult.error(english("tools.session_info.unavailable"))
-        store = runtime.store
-        window = runtime.model.context_window
-        window = window if window and window > 0 else None
-        info = {
-            "session_id": store.id,
-            "transcript_path": str(store.path) if store.path else None,
-            "context_window": window,
-            "estimated_remaining_tokens": max(0, window - runtime.context_tokens()) if window else None,
-        }
-        return ToolResult.text(json.dumps(info, ensure_ascii=False))
-
-    session.register_tool(AgentTool.builtin(
-        "session_info", session_info,
-        {},
-        additional_properties=False,
-        side_effect="read",
-        execution_scope="broker",
-    ), owner="core")
 
     def diagnostics(s, args):
         try:

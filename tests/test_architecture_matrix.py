@@ -198,13 +198,15 @@ def _peer_group(mod: str):
         return ("integration", tuple(parts[:3])) if len(parts) >= 3 else None
     if package in {"virgo.file_access", "virgo.output_store", "virgo.sandbox"}:
         return "execution", package
-    tools = {"fs": "fs", "web": "web", "web_fetch": "web_fetch",
-             "shell": "shell", "shell_env": "shell", "bash": "shell"}
+    tools = {"fs": "fs", "file_changes": "fs", "web": "web", "web_fetch": "web_fetch",
+             "shell": "shell", "shell_env": "shell", "shell_diagnostics": "shell", "bash": "shell"}
     providers = {"anthropic": "anthropic", "faux": "faux",
                  "codex": "openai", "openai": "openai", "responses": "openai"}
+    if package == "virgo.tools":
+        parts = mod.split(".")
+        if len(parts) >= 3 and parts[2] in tools:
+            return "tools", tools[parts[2]]
     parent, _, name = mod.rpartition(".")
-    if parent == "virgo.tools" and name in tools:
-        return "tools", tools[name]
     if parent == "virgo.ai.providers" and name in providers:
         return "providers", providers[name]
     return None
@@ -228,6 +230,8 @@ def _forbidden_literals(rel):
         if rel == "harness/shell_commands.py":
             services.append("jobs")
             yield from ('"background_capability_changed"', "'background_capability_changed'")
+        if rel == "harness/execution.py":
+            yield from ('"job_input"', "'job_input'")
         if rel == "harness/jobs.py":
             services.append("shell")
         for service in services:

@@ -5,8 +5,11 @@ from __future__ import annotations
 import json
 import math
 import os
+import queue
+import threading
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime
 from html.parser import HTMLParser
 from urllib.parse import parse_qs, urlsplit
@@ -139,6 +142,38 @@ def _check_cancelled(ctx: ToolContext) -> None:
         raise SearchError(english("tools.search.cancelled"), cancelled=True)
 
 
+def _wait(call, ctx: ToolContext, deadline: float):
+    """Bound cancellation and deadline even while DNS or HTTP headers stall."""
+    _check_cancelled(ctx)
+    if time.monotonic() >= deadline:
+        raise SearchError(english("tools.search.timeout"))
+    stopped = threading.Event()
+    results: queue.Queue = queue.Queue(maxsize=1)
+
+    def run():
+        try:
+            results.put((True, call(replace(ctx, signal=stopped))))
+        except Exception as error:
+            results.put((False, error))
+
+    threading.Thread(target=run, name="virgo-web-search", daemon=True).start()
+    try:
+        while True:
+            _check_cancelled(ctx)
+            if time.monotonic() >= deadline:
+                raise SearchError(english("tools.search.timeout"))
+            try:
+                ok, value = results.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            _check_cancelled(ctx)
+            if not ok:
+                raise value
+            return value
+    finally:
+        stopped.set()
+
+
 def _fetch(
     url: str, params: dict, headers: dict, timeout: float, ctx: ToolContext, *, json_body: dict | None = None
 ) -> str:
@@ -199,7 +234,7 @@ def make_web_search(
                 raise SearchError(english("tools.search.timeout_config"))
             timeout = min(timeout, 30)
             backend = resolve_backend(ctx) if resolve_backend else settings.get("backend", "duckduckgo")
-            headers = {"User-Agent": "Virgo/0.1 (web search)", "Accept": "text/html"}
+            headers = {"User-Agent": "Virgo/0.3 (web search)", "Accept": "text/html"}
             json_body = None
             if backend == "duckduckgo":
                 url, params, parse = DUCKDUCKGO_URL, {"q": query.strip()}, _duckduckgo
@@ -221,7 +256,13 @@ def make_web_search(
                 raise SearchError(english("tools.search.backend"))
             if before_search is not None:
                 before_search(ctx)
-            rows = parse(_fetch(url, params, headers, timeout, ctx, json_body=json_body), limit)
+            deadline = time.monotonic() + timeout
+            body = _wait(
+                lambda call_ctx: _fetch(url, params, headers, timeout, call_ctx, json_body=json_body),
+                ctx,
+                deadline,
+            )
+            rows = parse(body, limit)
             result = {
                 "query": query.strip(),
                 "backend": backend,
@@ -249,6 +290,7 @@ def make_web_search(
             "limit": {"type": "integer"},
         },
         required=["query"],
+        additional_properties=False,
         side_effect="read",
         execution_scope="web",
     )

@@ -58,7 +58,7 @@ def _observed_result(
     details = message.details
     if isinstance(details, dict) and isinstance(details.get("execution"), dict) and details["execution"].get("started"):
         facts = []
-        if (call.name in {"bash", "powershell"} and not message.is_error
+        if (details.get("shell") is not None and not message.is_error
                 and details.get("status") == "ok" and details.get("exit_code") == 0):
             facts.append("Shell exit code: 0")
         duration = details.get("duration")

@@ -26,8 +26,8 @@
 
 | Expected behavior | Implementation | Acceptance criteria |
 | --- | --- | --- |
-| Read and locate intended file content | Broker read/search, path scope and matching rules (`tools/fs.py`, `file_access.py`) | The intended content or matches are returned; denied reads and searches do not expose out-of-scope content |
-| Modify intended files without unintended changes | Broker write/edit, path admission, unique matching and atomic replacement (`tools/fs.py`, `file_access.py`) | The intended content changes; denied or ambiguous edits leave files intact |
+| Read and locate intended file content | Broker read/search, path scope and matching rules (`tools/fs/`, `file_access.py`) | The intended content or matches are returned; denied reads and searches do not expose out-of-scope content |
+| Modify intended files without unintended changes | Broker write/edit, path admission, unique matching and atomic replacement (`tools/fs/`, `file_access.py`) | The intended content changes; denied or ambiguous edits leave files intact |
 | Run a command and observe its completion, failure, or cancellation | Shell selection, execution context, process supervision | The result describes actual execution; cancellation and cleanup follow the selected process contract |
 | Retrieve large outputs without unbounded model/UI payloads | Output byte limits, reference storage, paging/search and retention (`OutputStore`) | Bounded references are readable by the originating session; pages preserve valid UTF-8 and access scope |
 | Invoke configured external services and report connection/dispatch outcomes | MCP transport, configuration binding, tool schemas and result projection | Configured services expose valid tools; unavailable services do not stop unrelated startup; results preserve origin and output bounds |
