@@ -505,3 +505,21 @@ def test_running_shell_reports_output_since_previous_inspection(make_session, py
         (s.cwd / "finish").touch()
         assert job.done.wait(5)
     assert "completed" in inspect().text()
+
+
+def test_interactive_job_receives_two_lines_and_rejects_stale_input(make_session, python_command):
+    session = make_session()
+    shell = selected(session)
+    command = python_command("print('Ready', flush=True); print(input(), flush=True); print(input())", shell=shell)
+    run_turn(session, "start", tool_reply(shell.tool_name, {"command": command, "background": True,
+                                                          "interactive": True}), "started")
+    job = session.services["jobs"].get("job1")
+    wait_until(lambda: "Ready" in supervision.read_output(job.log, execution_context=job.execution_context).text)
+    for line in ("first", "second"):
+        run_turn(session, "send", tool_reply("job_input", {"id": job.id, "line": line}), "sent")
+        result = tool_results(session)[-1]
+        assert not result.is_error, result.text()
+        wait_until(lambda expected=line: expected in supervision.read_output(job.log, execution_context=job.execution_context).text)
+    assert job.done.wait(5)
+    run_turn(session, "stale", tool_reply("job_input", {"id": job.id, "line": "third"}), "done")
+    assert tool_results(session)[-1].is_error

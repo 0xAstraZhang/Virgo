@@ -54,6 +54,22 @@ else: raise AssertionError('outside write succeeded')
                 stream.close()
 
 
+def interactive_job_input(native, project):
+    source = "from pathlib import Path; Path('echo').write_text(input())"
+    command = python_command(native, source)
+    response = run(native, command, background=True, interactive=True)
+    assert not response.is_error, response.text()
+    job = native.services["jobs"].get(response.details["job_id"])
+    try:
+        result = run_tool(native, "Send the line", "job_input", {"id": job.id, "line": "hello"})
+        assert not result.is_error, result.text()
+        assert job.done.wait(15)
+        assert (project / "echo").read_text() == "hello"
+    finally:
+        if not job.done.is_set():
+            native.services["jobs"].kill(job)
+
+
 def workspace_write_and_indirect_escape(native, project):
     outside = project.parent / "outside.txt"
     outside.write_text("unchanged")
@@ -211,6 +227,6 @@ def failure_and_timeout_are_not_reclassified(native):
 
 # Every native backend runs these same workspace contracts with its real session fixture.
 WORKSPACE_CASES = (
-    generic_process_stdio, live_workspace_reader_observes_edit, readonly_including_child_shell,
+    generic_process_stdio, interactive_job_input, live_workspace_reader_observes_edit, readonly_including_child_shell,
     readonly_shell_grant_writes_one_existing_file, partial_execution_preserves_denied_file,
 )

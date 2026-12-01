@@ -37,12 +37,13 @@ BASH_PARAMS = {
 }
 
 
-def spawn(command: str, cwd: Path, stdout=subprocess.PIPE, *, interpreter, execution_context, cancellation=None):
+def spawn(command: str, cwd: Path, stdout=subprocess.PIPE, *, interpreter, execution_context, cancellation=None,
+          stdin=subprocess.DEVNULL):
     if interpreter is None or execution_context is None:
         raise ValueError("Managed execution requires both an explicit interpreter and execution_context")
     env = shell_environment()
     argv = interpreter.argv(command)
-    request = ProcessRequest(tuple(argv), cwd, env, stdout=stdout)
+    request = ProcessRequest(tuple(argv), cwd, env, stdout=stdout, stdin=stdin)
     return execution_context.run_process(request, cancellation)
 
 

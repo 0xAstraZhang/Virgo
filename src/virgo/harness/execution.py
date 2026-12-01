@@ -123,6 +123,8 @@ class ModeExecutionProvider(HostExecutionProvider):
         if base.provider == "host" and self.session.settings.get("permissions.confirmHighRisk", False) is False:
             return None
         command = event.args.get("command", "") if isinstance(event.args, dict) else ""
+        if event.tool_name == "job_input":
+            command = event.args.get("line", "")
         match = detect_high_risk_command(command, event.cwd, base.workspace)
         if match is None:
             return None
