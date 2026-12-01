@@ -4,7 +4,7 @@
 
 Virgo 在会话启动时通过 `setup(api)` 加载可选 Python 扩展。随包提供的扩展有 `diagnostic_get`、`skills`、`ask_user`、`subagent`、`background`、`web`、`mcp` 和 `todo`。
 
-子 Agent 工作期间可用 `agent_send(agent_id, message)` 排队追加指令。结束时回执报告进入子对话和到期的指令数。已结束的子 Agent 仍可通过 `agent` 携带原 ID 续派。使用 `agent_list` 可找回当前会话的子代理 ID、描述、状态、`read_only` 模式和可用的后台任务 ID，重新打开父会话后也可查询。调用 `agent` 时可传入 `read_only: true`，在所有权限模式下都将子代理限制为纯只读工具集（移除文件写入、编辑、`file_changes`、Shell 命令、变更类外部/MCP 工具及 `request_permissions`，保留只读文件、Broker、只读 MCP 以及与 Virgo Read-Only 模式一致的网页读取工具）。`read_only` 模式在创建时锁定，跨复用和会话恢复持续生效。
+子 Agent 工作期间可用 `agent_send(agent_id, message)` 排队追加指令。结束时回执报告进入子对话和到期的指令数。已结束的子 Agent 仍可通过 `agent` 携带原 ID 续派。使用 `agent_list` 可找回当前会话的子代理 ID、描述、状态、`read_only` 模式和可用的后台任务 ID，重新打开父会话后也可查询。调用 `agent` 时可传入 `read_only: true`，在所有权限模式下都将子代理限制为纯只读工具集（移除文件写入、编辑、`file_changes`、Shell 命令、变更类外部/MCP 工具及 `request_permissions`，保留只读文件、Broker、只读 MCP 以及与 Virgo Read-Only 模式一致的网页读取工具）。在沙箱中，父代理已有读取或写入授权的路径，子代理可以直接读取，无需再次确认。`read_only` 模式在创建时锁定，跨复用和会话恢复持续生效。
 
 重新打开会话时，已记录开始但缺少结束状态的运行显示为 `incomplete`（未确认完成）。查看轨迹不会改写文件。续派该子代理时，会在追加新记录前修复末尾未写完的记录。
 

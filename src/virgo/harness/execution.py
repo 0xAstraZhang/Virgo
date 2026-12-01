@@ -125,7 +125,7 @@ class ModeExecutionProvider(HostExecutionProvider):
         )
         snapshot = getattr(context, "permission_snapshot", None)
         if snapshot is not None:
-            snapshot = replace(snapshot, mode=READ_ONLY_MODE)
+            snapshot = replace(snapshot, mode=READ_ONLY_MODE, read_only_grants_from=snapshot.grant_mode_id)
         return replace(context, resources=resources, permission_snapshot=snapshot)
 
     def _approval_allowed(self, base, signal) -> bool:

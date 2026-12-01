@@ -367,6 +367,11 @@ class PermissionSnapshot:
     mode: ExecutionMode
     approval: str
     revision: int
+    read_only_grants_from: str | None = None
+
+    @property
+    def grant_mode_id(self) -> str:
+        return self.read_only_grants_from or self.mode.id
 
 
 def default_deny_rules(workspace: Path, private_paths: tuple[Path, ...]) -> tuple[PathRule, ...]:

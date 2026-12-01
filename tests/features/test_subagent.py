@@ -632,6 +632,43 @@ def test_read_only_subagent_narrows_sandbox_boundary_and_hides_request_permissio
     assert "Use request_permissions" not in seen["system"]
 
 
+@pytest.mark.parametrize("preset", ["workspace-edit", "read-only"])
+@pytest.mark.parametrize("answer", ["y", "a"], ids=["session", "persistent"])
+def test_read_only_subagent_inherits_only_reads_from_parent_grants(broker_session, tmp_path, preset, answer):
+    from virgo.harness.resource_rules import ResourceRules
+
+    from tests.support.execution import request_permission
+    from tests.support.harness import RecordingUI
+
+    readable, writable, other = (tmp_path / name for name in ("read.txt", "write.txt", "other.txt"))
+    for path in (readable, writable, other):
+        path.write_text(path.name)
+    session = broker_session(preset=preset, ui=RecordingUI([answer]))
+    grant = request_permission(session, "read", {"path": str(readable)}, permissions={
+        "read_paths": [str(readable)], "write_paths": [str(writable)], "network_allowed": True,
+    })
+    assert not grant.is_error
+    if answer == "a":
+        session = broker_session(preset=preset)  # Load the saved grant without the original session grant.
+    other_mode = "read-only" if preset == "workspace-edit" else "workspace-edit"
+    ResourceRules(session.paths.user).allow(str(session.cwd), other_mode, [("read_paths", str(other.resolve()))])
+    session.ui.supports_confirm = False
+    run_turn(session, "Delegate inspection",
+             ("agent", {"description": "Inspect", "prompt": "Read the three files.", "read_only": True}),
+             faux.reply(tools=[("read", {"path": str(path)}) for path in (readable, writable, other)]),
+             "inspection complete", "done")
+
+    child = session.subagent_store_for().get(tool_results(session)[-1].details["agent_id"])
+    messages, _ = child.store.build_context()
+    reads = [message for message in messages if isinstance(message, ToolResultMessage)]
+    assert [result.is_error for result in reads] == [False, False, True]
+    for result, path in zip(reads[:2], (readable, writable), strict=True):
+        assert path.name in result.text()
+    effective = reads[2].details["boundary"]["effective"]["file_tools"]
+    assert effective["write_paths"] == []
+    assert effective["network_allowed"] is False
+
+
 def test_read_only_subagent_blocks_late_registered_write_tools_on_refresh(make_session):
     from virgo.agent.types import AgentTool, ToolResult
 

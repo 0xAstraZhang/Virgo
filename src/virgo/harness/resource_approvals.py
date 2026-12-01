@@ -133,7 +133,7 @@ class ResourceApprovals:
         source = source_for(self.session, context)
         if source is None:
             return None
-        return (source.identity, snapshot.mode.id)
+        return (source.identity, snapshot.grant_mode_id)
 
     def _effective_grants(self, context, base) -> tuple[tuple[str, str], ...]:
         snapshot = getattr(base, "permission_snapshot", None)
@@ -141,15 +141,18 @@ class ResourceApprovals:
                 or self.session.approval_policy == "never"):
             return ()
         project = str(base.workspace)
-        mode_id = snapshot.mode.id
         saved: list[tuple[str, str]] = []
         rules = ResourceRules(self.session.paths.user)
         if rules.path.exists():
-            saved.extend(rules.match(project, mode_id))
+            saved.extend(rules.match(project, snapshot.grant_mode_id))
         om_key = self._origin_mode_key(context, base)
         with self.session.state_lock:
             session_items = list(self._session_grants.get(om_key, ())) if om_key is not None else []
-        return tuple(dict.fromkeys([*saved, *session_items]))
+        grants = [*saved, *session_items]
+        if snapshot.read_only_grants_from is not None:
+            # Writable paths imply read access. A delegated reader inherits only that part.
+            grants = [("read_paths", target) for kind, target in grants if kind in {"read_paths", "write_paths"}]
+        return tuple(dict.fromkeys(grants))
 
     def for_context(self, context):
         base = super().for_context(context)
@@ -419,7 +422,7 @@ class ResourceApprovals:
                 return self._approval_error(base, "confirmation_unavailable", missing)
             if answer == "a" and persistent:
                 ResourceRules(self.session.paths.user).allow(
-                    str(base.workspace), base.permission_snapshot.mode.id, missing,
+                    str(base.workspace), base.permission_snapshot.grant_mode_id, missing,
                 )
             self._record_session_grants(context, base, missing)
         if answer == "a" and persistent:

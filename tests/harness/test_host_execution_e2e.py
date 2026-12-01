@@ -85,13 +85,14 @@ def test_explicit_legacy_authority_never_silently_becomes_host(project, config):
         AgentSession(project, model="faux/test", session=None, refresh_models=False)
 
 
-def test_removed_child_read_only_is_rejected_before_dispatch(project):
+def test_invalid_child_read_only_is_rejected_before_dispatch(project):
     faux.script("test", faux.reply(tools=[("agent", {"description": "Inspect", "prompt": "inspect",
-                                                     "read_only": True})]), faux.reply("done"))
+                                                     "read_only": "sometimes"})]), faux.reply("done"))
     session = AgentSession(project, model="faux/test", ui=RecordingUI(), session=None, refresh_models=False)
     try:
         session.prompt("Inspect")
-        assert tool_results(session)[0].is_error
-        assert not session._child_runtimes
+        result, = tool_results(session)
+        assert result.is_error and "read_only" in result.text()
+        assert not session.subagent_store_for().list()
     finally:
         session.shutdown()
