@@ -319,8 +319,9 @@ def test_l1_micro_compaction_prunes_old_tool_results_and_skips_l2(make_session, 
         "all read",
         persist=True,
         settings={
-            "providers": {"faux": {"models": {"test": {"contextWindow": 10_000}}}},
-            "compaction": {"pruneRatio": 0.6, "triggerRatio": 0.8, "keepRecentTokens": 1500},
+            "providers": {"faux": {"models": {"test": {"contextWindow": 16_000}}}},
+            # Trigger pruning at 6k on every platform, with room for the platform-specific tool schemas.
+            "compaction": {"pruneRatio": 0.375, "triggerRatio": 0.8, "keepRecentTokens": 1500},
         },
     )
     session.prompt("Read four files.")
