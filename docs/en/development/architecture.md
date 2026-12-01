@@ -4,6 +4,8 @@
 
 Virgo organizes statically visible imports into package layers under `src/virgo/`. These boundaries support separate implementation and testing of model adapters, the agent loop, execution guardrails, and the session harness. Session tests cover runtime wiring, callbacks, and shared resources.
 
+The system prompt’s `Platform` line includes the OS name, release, and CPU architecture of the running Virgo process.
+
 ## Package layers
 
 | Layer | Packages / modules | Primary responsibility |
