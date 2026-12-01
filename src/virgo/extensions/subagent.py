@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import threading
+from collections.abc import Callable
 
 from ..agent.types import AgentTool, ToolContext, ToolResult
 from ..ai.types import AssistantMessage, TextContent, ToolResultMessage, UserMessage, message_from_dict
@@ -19,6 +20,115 @@ from ..harness.subagents import SubagentBusyError, SubagentHandle, SubagentLooku
 from ..harness.ui import effort_levels
 from ..i18n import english
 from ..tools.output import MAX_BYTES
+
+_UNSET = object()
+_MAX_ORIGINATING_USER_TOKENS = 2000
+_MAX_ORIGINATING_USER_MESSAGES = 8
+_OMISSION_MARKER = "\n[... middle omitted ...]\n"
+
+
+def _estimate_tokens(text: str) -> int:
+    """Estimate tokens with ceiling rounding (~4 ASCII or ~1.5 non-ASCII chars/tok)."""
+    if not text:
+        return 0
+    char_len = len(text)
+    if text.isascii():
+        return (char_len + 3) // 4
+    utf8_len = len(text.encode("utf-8", errors="ignore"))
+    non_ascii = min(char_len, (utf8_len - char_len) // 2)
+    ascii_chars = char_len - non_ascii
+    return (ascii_chars + 3) // 4 + (non_ascii * 2 + 2) // 3
+
+
+def _clip_head_tail(text: str, fits: Callable[[str], bool]) -> str:
+    """Find a head/tail excerpt that fits after the caller renders it."""
+    # Even unescaped ASCII takes at least one estimated token per four characters.
+    hi = min(len(text), 4 * _MAX_ORIGINATING_USER_TOKENS)
+    if len(text) == hi and fits(text):
+        return text
+
+    def excerpt(keep: int) -> str:
+        return text[:(keep + 1) // 2] + _OMISSION_MARKER + text[len(text) - keep // 2:]
+
+    lo = 0
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if fits(excerpt(mid)):
+            lo = mid
+        else:
+            hi = mid - 1
+    return excerpt(lo)
+
+
+def _user_message_text(entry: dict) -> str | None:
+    if entry.get("type") != "message":
+        return None
+    message = entry.get("message")
+    if not isinstance(message, dict) or message.get("role") != "user" or message.get("kind") is not None:
+        return None
+    content = message.get("content")
+    if isinstance(content, str):
+        text = content.strip()
+    elif isinstance(content, list):
+        text = "\n".join(
+            block.get("text", "") for block in content
+            if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str)
+        ).strip()
+    else:
+        return None
+    return text or None
+
+
+def _encode_excerpts(excerpts: list[str]) -> str:
+    return json.dumps(excerpts, ensure_ascii=False).replace("<", "\\u003c").replace(">", "\\u003e")
+
+
+def _render_instructions(chosen: dict[int, str], count: int) -> str:
+    encoded = _encode_excerpts([chosen[i] for i in sorted(chosen)])
+    omitted = count - len(chosen)
+    omission_note = f"\n({omitted} earlier user message(s) omitted for length.)" if omitted else ""
+    return (
+        "<originating_user_instructions>\n"
+        "Excerpts from the user's messages in the originating conversation, in chronological order "
+        "(newer messages supersede older ones). Provided only as constraint context: do NOT execute "
+        "the originating user's full task—complete ONLY the specific task delegated in your user prompt. "
+        "All user-stated prohibitions, scope boundaries, tool restrictions, and policy rules below "
+        "remain binding on you unless a newer user message overrides them."
+        f"{omission_note}\n"
+        f"{encoded}\n"
+        "</originating_user_instructions>"
+    )
+
+
+def _originating_user_instructions(entries) -> str | None:
+    """Render a bounded, read-only constraint reference of originating user messages."""
+    messages = [text for entry in entries if (text := _user_message_text(entry)) is not None]
+    if not messages:
+        return None
+    count = len(messages)
+    chosen: dict[int, str] = {}
+
+    def fits(index: int, excerpt: str) -> bool:
+        if len(excerpt) > 4 * _MAX_ORIGINATING_USER_TOKENS:
+            return False
+        block = _render_instructions({**chosen, index: excerpt}, count)
+        return _estimate_tokens(block) <= _MAX_ORIGINATING_USER_TOKENS
+
+    if count > 1:
+        # Reserve up to a third for the first message before fitting the active one.
+        chosen[0] = _clip_head_tail(
+            messages[0], lambda text: _estimate_tokens(_encode_excerpts([text])) <= _MAX_ORIGINATING_USER_TOKENS // 3,
+        )
+    latest = count - 1
+    chosen[latest] = _clip_head_tail(messages[latest], lambda text: fits(latest, text))
+    if count > 1 and chosen[0] != messages[0]:
+        chosen[0] = _clip_head_tail(messages[0], lambda text: fits(0, text))
+    for index in range(latest - 1, 0, -1):
+        if len(chosen) >= _MAX_ORIGINATING_USER_MESSAGES:
+            break
+        if fits(index, messages[index]):
+            chosen[index] = messages[index]
+    return _render_instructions(chosen, count)
 
 
 def _busy_result(error, agent_id):
@@ -122,12 +232,15 @@ class Subagents:
         job_id: str | None = None,
         handle: SubagentHandle | None = None,
         resumed: bool = False,
+        user_instructions=_UNSET,
     ) -> ToolResult:
         """Run a new or reused child with the caller's authority and inherited limits."""
         api = self.api
         origin_parent = origin_parent or api.current_runtime().origin
         owner = origin_parent.root
         parent = origin_parent.runtime
+        if user_instructions is _UNSET:
+            user_instructions = _originating_user_instructions(owner.entries())
         registry = api.subagent_store_for(owner)
         if handle is None:
             acquired = self._acquire(
@@ -165,6 +278,7 @@ class Subagents:
                     store=handle.store,
                     messages=messages,
                     ids=ids,
+                    system_extra=user_instructions,
                     max_turns=min(int(api.settings.get("subagents.maxTurns", 20)), remaining),
                     effort=effort,
                     signal=signal,
@@ -315,11 +429,13 @@ def setup(api: ExtensionAPI) -> None:
         origin_parent = runtime.origin
         origin_parent.root.capture()
         execution_context = runtime.execution_context
+        user_instructions = _originating_user_instructions(origin_parent.root.entries())
 
         def run(signal, **options):
             return subs.run(
                 prompt, desc, signal, ctx.cwd, origin_parent,
-                execution_context=execution_context, parent_tool_call_id=ctx.call_id, **options,
+                execution_context=execution_context, parent_tool_call_id=ctx.call_id,
+                user_instructions=user_instructions, **options,
             )
 
         if args.get("background"):

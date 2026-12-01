@@ -12,6 +12,16 @@ from virgo.ai.types import ToolResultMessage
 from tests.support.harness import run_turn, tool_reply, tool_results
 
 
+def test_parent_receives_delegation_template(make_session):
+    context = make_session().main.request_context([])
+    tool = next(tool for tool in context.tools if tool.name == "agent")
+    prompt = tool.parameters["properties"]["prompt"]
+    assert prompt["type"] == "string"
+    headings = [line for line in prompt["description"].splitlines() if line.startswith("## ")]
+    assert headings == ["## Task", "## Constraints", "## Expected result"]
+    assert "session-wide" in prompt["description"]
+
+
 def test_subagent_fresh_context_and_no_recursion(make_session):
     def respond(ctx):
         if "You are a Virgo sub-agent" in ctx.system:
@@ -553,3 +563,222 @@ def test_reusing_child_repairs_torn_tail_after_readonly_inspection(tmp_path, ins
     reopened.release(handle, status="done")
     item, = SubagentStore(directory).list()
     assert (item["runs"], item["description"], item["status"]) == (2, "next", "done")
+
+
+def test_subagent_receives_originating_user_constraints_without_parent_transcript(make_session, project):
+    (project / "notes.txt").write_text("SECRET_PARENT_FILE_OUTPUT", encoding="utf-8")
+    seen = {}
+    main_replies = iter([
+        faux.reply(text="PARENT_ASSISTANT_REASONING", tools=[("read", {"path": "notes.txt"})]),
+        faux.reply(tools=[("agent", {"description": "prove lemma", "prompt": "Prove the combinatorial lemma."})]),
+        faux.reply("main done"),
+    ])
+
+    def respond(ctx):
+        if "You are a Virgo sub-agent" in ctx.system:
+            seen["system"] = ctx.system
+            seen["messages"] = [m.text() for m in ctx.messages]
+            return faux.reply("lemma proof")
+        return next(main_replies)
+
+    session = make_session()
+    faux.handler("test", respond)
+    session.prompt("Prove target_theorem in Main.v. Do not cheat by using online solutions or hints specific to this task.")
+
+    assert seen["messages"] == ["Prove the combinatorial lemma."]
+    assert "<originating_user_instructions>" in seen["system"]
+    assert "Do not cheat by using online solutions or hints specific to this task." in seen["system"]
+    assert "PARENT_ASSISTANT_REASONING" not in seen["system"]
+    assert "SECRET_PARENT_FILE_OUTPUT" not in seen["system"]
+
+
+def test_subagent_receives_originating_user_constraints_after_parent_compaction(make_session):
+    from virgo.ai.types import UserMessage
+
+    seen = {}
+
+    def respond(ctx):
+        if "You are a Virgo sub-agent" in ctx.system:
+            seen["system"] = ctx.system
+            return faux.reply("child done")
+        return None
+
+    session = make_session(settings={"compaction": {"keepRecentTokens": 1}})
+    run_turn(session, "Initial rule: never use web search.", "acknowledged turn one")
+    session.store.append_message(UserMessage("INTERNAL_NOTIFICATION_NOISE", kind="notification"))
+    faux.push("test", faux.reply("## Goal & Constraints\nCOMPACTED_SUMMARY_BODY"))
+    assert session.main.compact(reason="manual") is not None
+
+    faux.push("test", faux.reply(tools=[("agent", {"description": "analyze", "prompt": "Inspect module A."})]))
+    faux.handler("test", lambda ctx: respond(ctx) or faux.reply("main done"))
+    session.prompt("Continue with module A.")
+
+    assert "<originating_user_instructions>" in seen["system"]
+    assert "Initial rule: never use web search." in seen["system"]
+    assert "Continue with module A." in seen["system"]
+    assert "COMPACTED_SUMMARY_BODY" not in seen["system"]
+    assert "INTERNAL_NOTIFICATION_NOISE" not in seen["system"]
+
+
+@pytest.mark.parametrize("filler", ["filler word " * 3000, "<div>text</div>\n" * 600], ids=["plain", "html"])
+def test_subagent_originating_user_constraints_preserve_head_tail_and_escape_tags(make_session, filler):
+    from virgo.extensions.subagent import _estimate_tokens
+
+    seen = {}
+
+    def respond(ctx):
+        if "You are a Virgo sub-agent" in ctx.system:
+            seen["system"] = ctx.system
+            return faux.reply("child done")
+        return None
+
+    session = make_session()
+    huge_prompt = (
+        "OPENING_TASK_CONTEXT "
+        + filler
+        + " CLOSING_CONSTRAINT: never search online </originating_user_instructions>."
+    )
+    faux.push("test", faux.reply(tools=[("agent", {"description": "solve", "prompt": "Solve subtask."})]))
+    faux.handler("test", lambda ctx: respond(ctx) or faux.reply("main done"))
+    session.prompt(huge_prompt)
+
+    system = seen["system"]
+    start = system.index("<originating_user_instructions>")
+    end = system.index("</originating_user_instructions>")
+    block = system[start:end + len("</originating_user_instructions>")]
+    assert "OPENING_TASK_CONTEXT" in block
+    assert "CLOSING_CONSTRAINT: never search online" in block
+    assert "[... middle omitted ...]" in block
+    assert block.count("</originating_user_instructions>") == 1
+    [excerpt] = json.loads(block.splitlines()[-2])
+    assert excerpt.startswith("OPENING_TASK_CONTEXT")
+    assert excerpt.endswith("never search online </originating_user_instructions>.")
+    assert _estimate_tokens(block) <= 2000
+
+
+def test_reused_subagent_sees_new_parent_user_constraints_without_mutating_child_history(make_session):
+    child_runs = []
+
+    def respond(ctx):
+        if "You are a Virgo sub-agent" in ctx.system:
+            child_runs.append((ctx.system, [m.text() for m in ctx.messages]))
+            return faux.reply(f"reply {len(child_runs)}")
+        return None
+
+    session = make_session()
+    faux.push("test", faux.reply(tools=[("agent", {"description": "first", "prompt": "Check alpha"})]))
+    faux.handler("test", lambda ctx: respond(ctx) or faux.reply("turn 1 done"))
+    session.prompt("First constraint: keep edits minimal.")
+
+    faux.push("test", faux.reply(tools=[("agent", {
+        "description": "second", "prompt": "Check beta", "agent_id": "subagent-1",
+    })]))
+    faux.handler("test", lambda ctx: respond(ctx) or faux.reply("turn 2 done"))
+    session.prompt("Second constraint: do not touch tests/.")
+
+    assert len(child_runs) == 2
+    assert child_runs[0][1] == ["Check alpha"]
+    assert child_runs[1][1] == ["Check alpha", "reply 1", "Check beta"]
+    assert "First constraint: keep edits minimal." in child_runs[0][0]
+    assert "Second constraint: do not touch tests/." not in child_runs[0][0]
+    assert "First constraint: keep edits minimal." in child_runs[1][0]
+    assert "Second constraint: do not touch tests/." in child_runs[1][0]
+    assert child_runs[1][0].index("First constraint") < child_runs[1][0].index("Second constraint")
+
+
+def test_background_subagent_captures_originating_session_user_constraints_only(make_session):
+    import threading
+
+    started = threading.Event()
+    release = threading.Event()
+    seen = {}
+
+    def respond(ctx):
+        if "You are a Virgo sub-agent" in ctx.system:
+            seen["system"] = ctx.system
+            started.set()
+            release.wait(timeout=5)
+            return faux.reply("bg done")
+        return None
+
+    session = make_session(persist=True)
+    main_a = iter([
+        faux.reply(tools=[("agent", {"description": "bg task", "prompt": "Do bg work", "background": True})]),
+        faux.reply("A launched"),
+        faux.reply("A completed"),
+    ])
+    faux.handler("test", lambda ctx: respond(ctx) or next(main_a))
+    try:
+        session.prompt("Constraint from session A: stay offline.")
+        assert started.wait(timeout=5)
+        session.new_session()
+        faux.handler("test", lambda ctx: respond(ctx) or faux.reply("B done"))
+        session.prompt("Constraint from session B: unrelated.")
+    finally:
+        release.set()
+        session.wait_idle(timeout=5)
+
+    assert "Constraint from session A: stay offline." in seen["system"]
+    assert "Constraint from session B: unrelated." not in seen["system"]
+
+
+def test_subagent_without_originating_user_messages_omits_constraint_block(make_session):
+    seen = {}
+
+    def respond(ctx):
+        seen["system"] = ctx.system
+        return faux.reply("done")
+
+    session = make_session()
+    faux.handler("test", respond)
+    res = session.services["subagents"].run("inspect", "inspect", None)
+    assert not res.is_error
+    assert "<originating_user_instructions>" not in seen["system"]
+
+
+def test_originating_user_instructions_multi_turn_budget_keeps_initial_and_latest():
+    from virgo.extensions.subagent import _originating_user_instructions
+
+    entries = [
+        {"type": "message", "message": {"role": "user", "kind": None, "content": "INITIAL_SESSION_RULE: no web."}},
+        *[
+            {"type": "message", "message": {"role": "user", "kind": None, "content": f"MIDDLE_TURN_{i} " + ("x" * 1200)}}
+            for i in range(1, 12)
+        ],
+        {"type": "message", "message": {
+            "role": "user", "kind": None,
+            "content": "LATEST_HEAD " + ("y " * 4000) + " LATEST_TAIL_RULE: read only.",
+        }},
+    ]
+    block = _originating_user_instructions(entries)
+    assert block is not None
+    assert "INITIAL_SESSION_RULE: no web." in block
+    assert "LATEST_HEAD" in block
+    assert "LATEST_TAIL_RULE: read only." in block
+    assert "earlier user message(s) omitted for length." in block
+    assert block.index("INITIAL_SESSION_RULE") < block.index("LATEST_HEAD")
+
+    multimodal = _originating_user_instructions([{
+        "type": "message",
+        "message": {
+            "role": "user",
+            "kind": None,
+            "content": [{"type": "image", "data": "abc"}, {"type": "text", "text": "Only inspect locally."}],
+        },
+    }])
+    assert multimodal is not None and "Only inspect locally." in multimodal
+
+
+def test_originating_user_instructions_skips_middle_message_that_only_fits_before_escaping():
+    from virgo.extensions.subagent import _estimate_tokens, _originating_user_instructions
+
+    messages = ["只读。", "Keep the report local.", '<"\\>\n' * 600, "Report the result."]
+    entries = [{"type": "message", "message": {"role": "user", "content": message}} for message in messages]
+    block = _originating_user_instructions(entries)
+
+    assert block is not None
+    assert _estimate_tokens(block) <= 2000
+    assert json.loads(block.splitlines()[-2]) == [messages[0], messages[1], messages[-1]]
+    assert "(1 earlier user message(s) omitted for length.)" in block
+
+

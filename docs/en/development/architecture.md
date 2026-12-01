@@ -63,7 +63,7 @@ A background Shell command returns a `job_id` and an `output_id` for its live st
 
 A job ID identifies one launch and expires with its supervising process. After reopening Virgo, use the saved `output_id` to read a retained log.
 
-Each subagent can use up to `subagents.maxTurns` assistant turns per run (default 20) and `subagents.maxTotalTurns` across all runs of the same `agent_id` in a session (default 40). Compaction and session resume preserve the count. Set `subagents.effort` to a supported reasoning level to override the parent's effort for child requests. The default is `null`, which inherits the parent's setting.
+Each subagent can use up to `subagents.maxTurns` assistant turns per run (default 20) and `subagents.maxTotalTurns` across all runs of the same `agent_id` in a session (default 40). Compaction and session resume preserve the count. Set `subagents.effort` to a supported reasoning level to override the parent's effort for child requests. The default is `null`, which inherits the parent's setting. Each run captures a bounded, read-only `<originating_user_instructions>` block from the originating branch's user messages (preserving pre-compaction messages and head/tail excerpts of oversized messages) into the child's system prompt so user-level prohibitions bind the child without copying parent assistant turns or tool outputs. The block holds up to eight excerpts. The 2,000 estimated tokens available for the block cover the escaped JSON, framing text, and any omission note.
 
 Foreground delegation returns the child's answer and reusable `agent_id`. A long answer keeps its ID in the first view and can be read in full through `read_output`. A background launch labels both the reusable agent and the job for this run. Long completion notifications preview the beginning and include both the current `job_id` and an `output_id` that remains readable when a persisted session is reopened. The child’s run journal supplies the turn count on success and recent tool results on failure or cancellation, including paths reported by successful edits and writes before context compaction. A stop request on a terminal job returns its final state.
 
@@ -78,7 +78,7 @@ By default, Virgo stores user state under `~/.virgo` (overrideable via `VIRGO_HO
 | Path | Purpose |
 | --- | --- |
 | `settings.json`, `auth.json`, `mcp.json` | User settings, OAuth/API credentials, and user MCP server definitions |
-| `AGENTS.md`, `SYSTEM.md`, `APPEND_SYSTEM.md` | User-level prompt context and system prompt overrides |
+| `AGENTS.md`, `SYSTEM.md`, `APPEND_SYSTEM.md` | User-level prompt context and system prompt overrides (`SYSTEM.md` replaces only the `main` identity; `AGENTS.md` and `APPEND_SYSTEM.md` apply to both `main` and subagents) |
 | `extensions/`, `skills/`, `prompts/` | User Python extensions, `SKILL.md` skills, and Markdown slash-command templates |
 | `sessions/<workspace-slug>/` | Append-only JSONL session trees (`session`, `message`, `compaction`, `model_change`, `leaf`, `custom` records) with cross-platform file locking and incomplete-tail recovery on resume. The picker and workspace switch reuse validated catalog metadata after hashing the locked file. Resuming from disk reads the current journal and builds the runtime's branch |
 | `<session-dir>/outputs/` | Broker-private `OutputStore` spools (`out_<12-hex>`, searchable / tail / line- or UTF-8-aligned byte-paged inspection via `read_output`, cleaned on session trash) |

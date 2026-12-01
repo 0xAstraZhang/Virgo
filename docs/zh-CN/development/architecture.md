@@ -63,7 +63,7 @@ Virgo 构造模型请求时，会检查最近一条用户消息之后仍在上�
 
 每个任务 ID 只标识一次启动，在管理它的进程退出后失效。重新打开 Virgo 后，可用已保存的 `output_id` 读取保留的日志。
 
-每个子代理单次运行最多使用 `subagents.maxTurns` 个 assistant 轮次（默认 20）。同一会话中，同一 `agent_id` 的所有运行合计最多使用 `subagents.maxTotalTurns` 轮（默认 40）。上下文压缩和会话恢复都会保留累计轮数。`subagents.effort` 默认为 `null`，即继承父级推理强度，也可以指定模型支持的档位。
+每个子代理单次运行最多使用 `subagents.maxTurns` 个 assistant 轮次（默认 20）。同一会话中，同一 `agent_id` 的所有运行合计最多使用 `subagents.maxTotalTurns` 轮（默认 40）。上下文压缩和会话恢复都会保留累计轮数。`subagents.effort` 默认为 `null`，即继承父级推理强度，也可以指定模型支持的档位。每次运行都会从来源分支的用户消息中提取有界的只读 `<originating_user_instructions>` 区块注入子代理系统提示词（保留压缩前消息及超长消息的首尾内容），在不复制父代理助手回复和工具输出的前提下让用户级禁令持续生效。区块最多收录八条消息摘录。转义后的 JSON、区块标签、说明文字和省略提示均计入 2,000 个估算 token 的上限。
 
 前台委派会返回子代理的回答以及可复用的 `agent_id`。长回答在首屏保留该 ID，全文可用 `read_output` 读取。后台启动回执分别标明可复用的子代理和本次运行的任务 ID。长完成通知预览开头，同时给出本次运行的 `job_id` 和完整结果的 `output_id`。重新打开持久化会话时仍可用该 `output_id` 读取全文。子代理根据本次运行的日志统计成功回执中的轮数。失败或取消时，回执列出最近的工具结果，包括上下文压缩前成功编辑或写入的路径。已结束的后台任务收到停止请求时返回其终态。
 
@@ -78,7 +78,7 @@ Codex 账号适配器的请求共享会话 HTTP 连接池。只有在账号、�
 | 路径 | 用途 |
 | --- | --- |
 | `settings.json`、`auth.json`、`mcp.json` | 用户设置、OAuth/API 凭据及用户级 MCP 服务器配置 |
-| `AGENTS.md`、`SYSTEM.md`、`APPEND_SYSTEM.md` | 用户级提示词上下文与系统提示词覆盖 |
+| `AGENTS.md`、`SYSTEM.md`、`APPEND_SYSTEM.md` | 用户级提示词上下文与系统提示词覆盖（`SYSTEM.md` 仅替换 `main` 身份；`AGENTS.md` 与 `APPEND_SYSTEM.md` 同时作用于 `main` 和子代理） |
 | `extensions/`、`skills/`、`prompts/` | 用户 Python 扩展、`SKILL.md` 技能及 Markdown 斜杠命令模板 |
 | `sessions/<workspace-slug>/` | 追加写入的 JSONL 会话树（`session`、`message`、`compaction`、`model_change`、`leaf`、`custom` 记录），带跨平台文件锁与恢复时截断尾部自动修复。会话列表和工作区切换在读锁内计算文件内容哈希，复用已验证的会话元数据。从磁盘恢复时重新读取当前日志，为运行时重建对应分支 |
 | `<session-dir>/outputs/` | Broker 私有的 `OutputStore` 输出存储（`out_<12-hex>`、通过 `read_output` 支持模式搜索、尾部读取、按行分页及按 UTF-8 字符边界字节分页、随会话回收清理） |

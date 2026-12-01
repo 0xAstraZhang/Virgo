@@ -26,17 +26,23 @@ MESSAGES = {
     "job_output shows tool activity while the child works. Completion sends its result.",
     "tools.agent.description": "Delegate a self-contained task to a sub-agent. Omit agent_id to start a fresh "
     "context, or pass a previously returned agent_id from this session to reuse that sub-agent with its prior "
-    "context. The child sees its delegated prompt and its own history. Its final answer returns to the caller. "
-    "It shares the caller's working directory and execution "
-    "permissions, including allowed file changes. Independent foreground calls can run together; the next "
-    "model turn receives their results after the batch ends.{background}",
+    "context. The child sees its delegated prompt, its own history, and a bounded read-only copy of the "
+    "originating user instructions for constraint compliance. Its final answer returns to the caller. "
+    "It shares the caller's working directory, execution permissions, and available sub-agent tools "
+    "(including file changes, shell, web, and MCP tools). Independent foreground calls can run together; "
+    "the next model turn receives their results after the batch ends.{background}",
     "tools.agent.label": "Agent",
     "tools.agent.parameters.properties.agent_id.description": "Optional existing sub-agent ID from this session to "
     "reuse with its prior context.",
     "tools.agent.parameters.properties.background.description": "Run in the background; job_output/job_kill "
     "manage the job.",
     "tools.agent.parameters.properties.description.description": "Short task label",
-    "tools.agent.parameters.properties.prompt.description": "Complete instructions for the sub-agent",
+    "tools.agent.parameters.properties.prompt.description": "Write a self-contained delegation using this template. "
+    "Omit Constraints if none apply.\n\n"
+    "## Task\n[State the specific task, its scope, and the context the child needs.]\n\n"
+    "## Constraints\n[Restate every user constraint that applies, including session-wide restrictions. "
+    "Add any limits specific to this subtask. Automatic excerpts may omit relevant instructions.]\n\n"
+    "## Expected result\n[Specify what the child should return and any verification the task requires.]",
     "tools.ask_user.description": "Ask one question and wait for the user. Offer up to 3 options (the first is "
     "shown as recommended), or omit options for free text. A custom-answer choice "
     "is always available. Answers are saved in the conversation; do not request "
