@@ -175,7 +175,7 @@ MESSAGES = {
     "tools.grep.parameters.properties.multiline.description": "Match pattern across multiple lines (enables MULTILINE and DOTALL)",
     "tools.grep.parameters.properties.offset.description": "Skip the first N matching lines (content mode) or matching files (files/count mode)",
     "tools.grep.parameters.properties.path.description": "File or directory (default: working directory)",
-    "tools.job_kill.description": "Request that a background job stop. The receipt reports a stop request or an observed terminal state.",
+    "tools.job_kill.description": "Request that a background job stop. For a sub-agent, the receipt identifies its retained history and reports when it can resume.",
     "tools.job_kill.label": "Stop job",
     "tools.job_output.description": "Inspect a background job. Running Shell jobs report captured bytes, changes since the last inspection, and an output_id for read_output. "
     "Running sub-agents report tool activity. Their answer or failure becomes available at completion. "

@@ -68,6 +68,7 @@ class Job:
     boundary: dict | None = None
     execution_context: object = field(default=None, repr=False)
     related_errors: list[dict] = field(default_factory=list)
+    child_agent_id: str | None = None
     child_activity: ChildActivity = ChildActivity()
     last_output_bytes: int | None = None
     inspection_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
@@ -453,6 +454,8 @@ class JobManager:
                 details = res.details if isinstance(res, ToolResult) and isinstance(res.details, dict) else {}
                 if details.get("status") == "aborted":
                     status = "killed"
+                elif details.get("status") == "cleanup_failed":
+                    status = "failed"
                 if status == "failed":
                     original_error = details.get("error")
                     # An extension may return an error result without structured
