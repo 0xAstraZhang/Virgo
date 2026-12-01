@@ -5,6 +5,8 @@
 Virgo organizes statically visible imports into package layers under `src/virgo/`. These boundaries support separate implementation and testing of model adapters, the agent loop, execution guardrails, and the session harness. Session tests cover runtime wiring, callbacks, and shared resources.
 
 The main agent can use `history_search` to find user and assistant text on its own branch, including messages before compaction. `history_read` pages through a match by persistent entry ID. Tool output remains available through `read_output`.
+
+Set `scope="tool_results"` to search stored tool receipt text. An exact `tool_name` filter implies that scope. Matches include the tool call ID and any recorded `output_id`; use `history_read` for the receipt and `read_output` for the retained log.
 The system prompt’s `Platform` line includes the OS name, release, and CPU architecture of the running Virgo process.
 
 ## Package layers

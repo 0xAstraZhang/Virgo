@@ -5,6 +5,8 @@
 Virgo 在 `src/virgo/` 下按包层级组织静态可见的导入关系。这些边界支持模型适配、Agent 循环、执行护栏和会话运行时分别实现与测试。运行时装配、回调和共享资源仍需行为契约；这些行为由会话测试覆盖。
 
 主 Agent 可用 `history_search` 查找自己所在分支的用户和助手文本，包括压缩前的消息，再用 `history_read` 按持久条目 ID 分页读取。工具输出仍可通过 `read_output` 读取。
+
+设置 `scope="tool_results"` 可检索已保存的工具回执文本。提供精确的 `tool_name` 时默认检索回执。匹配项包含工具调用 ID 以及已记录的 `output_id`；用 `history_read` 分页读回执，用 `read_output` 读保留的日志。
 系统提示词的 `Platform` 行包含操作系统名称、版本标识和 Virgo 进程的运行架构。
 
 ## 包依赖分层
