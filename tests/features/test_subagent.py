@@ -466,15 +466,23 @@ def test_agent_send_reaches_next_child_request_once(make_session):
 
     session = make_session()
     started, release = threading.Event(), threading.Event()
+    from virgo.agent.types import AgentTool, ToolResult
+
     requests = []
+
+    def hold(args, ctx):
+        started.set()
+        assert release.wait(5)
+        return ToolResult.text("ready")
+
+    session.register_tool(AgentTool("hold", "Wait at the tool boundary", {"type": "object"}, hold,
+                                    side_effect="read", execution_scope="broker"), roles=("subagent",))
 
     def respond(ctx):
         if "You are a Virgo sub-agent" in ctx.system:
             requests.append([m.text() for m in ctx.messages])
             if len(requests) == 1:
-                started.set()
-                assert release.wait(5)
-                return faux.reply(tools=[("glob", {"pattern": "*"})])
+                return faux.reply(tools=[("hold", {})])
             return faux.reply("child done")
         return faux.reply("done")
 
