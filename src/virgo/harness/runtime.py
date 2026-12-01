@@ -29,6 +29,7 @@ from . import compaction as compaction_mod
 from .compaction_records import compacted_message, summary_message, summary_user_notes
 from .contracts import RuntimeHost
 from .diagnostic_view import project_tool_result
+from .model_registry import subagent_effort
 from .origin_context import ExecutionOrigin
 from .prompt import RuntimeContext, build_system
 from .recovery import RuntimeDiagnostics, message_diagnostics
@@ -105,8 +106,15 @@ class Runtime:
             self.accounting_store = origin_parent.root
         self.construction_context = RuntimeContext(role, self.cwd, store, self.accounting_store, origin_parent)
         self.ids: list = list(ids or [])
-        self._model = model or session.model
+        self._model = model or (self.parent or session).model
         self._effort = effort
+        if role == "subagent":
+            # A locked child cannot opt into a provider-selected refusal fallback.
+            if self._model.api == "anthropic":
+                self._model = replace(self._model, options={**self._model.options, "fallbacks": False})
+            parent_model = self.parent.model
+            inherited = ai.resolved_effort(parent_model, self.parent.effort_for(parent_model)).effective
+            self._effort = subagent_effort(self._model, effort, inherited)
         self.compactor = compaction_mod.CompactionController(self)
         self.system_extra = system_extra
         self.tools = tools if tools is not None else session.tools_for(role)
@@ -294,7 +302,7 @@ class Runtime:
                                    tools=self.tools, context=self.construction_context, runtime=self)
 
     def effort_for(self, model: ai.Model) -> str | None:
-        if self._effort is not None:
+        if self.role == "subagent" or self._effort is not None:
             return self._effort
         return (self.parent or self.session).effort_for(model)
 
@@ -639,7 +647,7 @@ class Runtime:
                 if "overload" in text or "529" in text:
                     overloaded += 1
                     fb = s.settings.get("retry.fallbackModel")
-                    if overloaded >= 2 and fb and model.spec != fb:
+                    if self.role != "subagent" and overloaded >= 2 and fb and model.spec != fb:
                         model = s.resolve(fb)
                         s.ui.print(s.t("harness.retry.fallback", model=model.spec), "warn")
                 delay = min(32.0, 0.5 * 2**retries) * (1 + random.random() * 0.25)

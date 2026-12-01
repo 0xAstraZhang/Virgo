@@ -47,6 +47,7 @@ class CompactionHost(Protocol):
     """Narrow runtime contract consumed by CompactionController without importing Runtime."""
 
     name: str
+    role: str
     cwd: Path
     messages: list
     ids: list
@@ -600,6 +601,16 @@ def _in_context_summarize(
             return msg, False
 
 
+def _complete_summary(rt: CompactionHost, prompt: str, max_tokens: int) -> AssistantMessage:
+    # Tool-free child checkpoints share the same locked route as in-context checkpoints.
+    model = rt.model if rt.role == "subagent" else None
+    return rt.session.complete(
+        "compaction", SUMMARY_SYSTEM, prompt, max_tokens=max_tokens, model=model,
+        effort=rt.effort_for(model) if model is not None else rt.session.small_model_effort,
+        signal=rt.agent.signal, agent=rt.name, accounting_store=rt.accounting_store,
+    )
+
+
 def _serialized_summarize(
     rt: CompactionHost,
     *,
@@ -608,16 +619,11 @@ def _serialized_summarize(
     instruction: str,
     max_tokens: int,
 ) -> AssistantMessage:
-    session = rt.session
     prompt = f"<conversation>\n{serialize(to_summarize)}\n</conversation>\n\n"
     if prev_text:
         prompt = f"<previous-summary>\n{prev_text}\n</previous-summary>\n\n{prompt}"
     prompt += instruction
-    return session.complete(
-        "compaction", SUMMARY_SYSTEM, prompt, max_tokens=max_tokens,
-        effort=session.small_model_effort, signal=rt.agent.signal, agent=rt.name,
-        accounting_store=rt.accounting_store,
-    )
+    return _complete_summary(rt, prompt, max_tokens)
 
 
 def summarize_context(
@@ -717,14 +723,13 @@ def summarize_context(
 
     if envelope is not None and _message_tokens(summary_message(summary + files, user_notes=user_notes)) > envelope:
         # Condense a completed checkpoint once. Never commit a truncated summary or silently shave its tail.
-        msg = session.complete(
-            "compaction", SUMMARY_SYSTEM,
+        msg = _complete_summary(
+            rt,
             f"<draft_checkpoint>\n{summary}\n</draft_checkpoint>\n\n"
             f"Condense the draft to at most {target} visible tokens. Keep binding requirements (including exact values), "
             "newest corrections, verifier results, unsolved issues, and the next action. "
             "Drop duplicated evidence and inventories; output only the revised summary.",
-            max_tokens=max_tokens, effort=session.small_model_effort, signal=rt.agent.signal, agent=rt.name,
-            accounting_store=rt.accounting_store,
+            max_tokens,
         )
         summary = _FILE_BLOCK.sub("", msg.text()).strip()
         if failure := _report_failure(rt, msg, complete=msg.stop_reason == "stop" and bool(summary), limit=max_tokens):

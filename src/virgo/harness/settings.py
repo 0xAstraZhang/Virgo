@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -37,7 +38,7 @@ DEFAULTS: dict[str, Any] = {
     "anthropic": {"fallbacks": True, "thinkingDisplay": "summarized", "thinkingBinding": True},
     "fetch": {"mode": "auto", "backend": "http", "timeout": 20, "maxBytes": 2097152, "maxUses": None, "maxContentTokens": 8000},
     "search": {"mode": "auto", "backend": "duckduckgo", "timeout": 15, "maxUses": None},
-    "subagents": {"maxTurns": 20, "maxTotalTurns": 40, "effort": None},
+    "subagents": {"maxTurns": 20, "maxTotalTurns": 40, "model": None, "effort": None},
     "tui": {"sessionGrouping": "workspace"},
 }
 
@@ -172,6 +173,9 @@ def _validate(data: dict) -> None:
     total_turns = subagents.get("maxTotalTurns")
     if type(total_turns) is not int or total_turns < 0:
         raise ValueError("subagents.maxTotalTurns must be a nonnegative integer")
+    model = subagents.get("model")
+    if model is not None and (not isinstance(model, str) or not re.fullmatch(r"[^/\s]+(?:/[^/\s]+)*", model)):
+        raise ValueError("subagents.model must be null or a model ID, optionally prefixed by a provider")
     effort = subagents.get("effort")
     if effort is not None and (not isinstance(effort, str) or not effort.strip()):
         raise ValueError("subagents.effort must be null or a reasoning level")
@@ -236,14 +240,20 @@ class Settings:
                     f"Ignored untrusted project settings ({', '.join(stripped)}); "
                     "add this directory to extensions.trustedProjects or pass --trust-project-extensions to enable them."
                 )
-        for layer in (project, overrides or {}):
+        user = _normalize_layer(user, notices)
+        project = _normalize_layer(project, notices)
+        normalized_overrides = _normalize_layer(overrides or {}, notices)
+        for layer in (project, normalized_overrides):
+            subagents = layer.get("subagents", {})
+            if not isinstance(subagents, dict):
+                raise ValueError("subagents must be an object")
+            if "model" in subagents:
+                subagents.pop("model")
+                notices.append("Ignored project/runtime subagents.model. Set subagents.model in user settings.")
             extension_config = layer.get("extensions", {})
             if isinstance(extension_config, dict) and "trustedProjects" in extension_config:
                 extension_config.pop("trustedProjects", None)
                 notices.append("Project/runtime extensions.trustedProjects is ignored. Trust must come from user settings or --trust-project-extensions.")
-        user = _normalize_layer(user, notices)
-        project = _normalize_layer(project, notices)
-        normalized_overrides = _normalize_layer(overrides or {}, notices)
         explicit_mode = any(isinstance(layer.get("execution"), dict) and "mode" in layer["execution"]
                             for layer in (user, normalized_overrides))
         platform_defaults = {} if explicit_mode else {"execution": {"mode": default_execution_mode()}}

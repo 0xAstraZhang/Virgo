@@ -38,6 +38,41 @@ def test_home_and_model_overrides(project, tmp_path, monkeypatch):
     assert Settings.load(paths, {"model": "faux/explicit"}).get("model") == "faux/explicit"
 
 
+@pytest.mark.parametrize("trusted", [False, True])
+@pytest.mark.parametrize("local_model", [None, "faux/project"])
+def test_subagent_model_belongs_to_user_settings(project, trusted, local_model):
+    paths = Paths(project)
+    paths.project.mkdir()
+    (paths.project / "settings.json").write_text(json.dumps({
+        "subagents": {"model": local_model, "maxTurns": 7},
+    }))
+    settings = Settings.load(paths, trust_project_extensions=trusted)
+    assert settings.get("subagents.model") is None
+    assert settings.sources["subagents.model"] == "default"
+    settings.save_user({"subagents": {"model": "faux/owner/child"}})
+    overrides = {"subagents": {"model": "faux/startup", "effort": "high"}}
+    settings = Settings.load(paths, overrides, trust_project_extensions=trusted)
+    assert settings.get("subagents") == {
+        "maxTurns": 7, "maxTotalTurns": 40, "model": "faux/owner/child", "effort": "high",
+    }
+    assert settings.sources["subagents.model"] == "user"
+    assert "subagents.model" in " ".join(settings.migration_warnings)
+    assert overrides["subagents"]["model"] == "faux/startup"
+    settings.save_user({"subagents": {"model": "deepseek-chat"}})
+    assert Settings.load(paths).get("subagents.model") == "deepseek-chat"
+    settings.save_user({"subagents": {"model": None}})
+    assert Settings.load(paths).get("subagents.model") is None
+
+
+@pytest.mark.parametrize("model", [False, 4, {}, "", "   ", "/child", "faux/", " faux/child", "faux/ch ild"])
+def test_subagent_model_rejects_invalid_setting_without_saving(project, model):
+    paths = Paths(project)
+    settings = Settings.load(paths)
+    with pytest.raises(ValueError, match=r"subagents\.model"):
+        settings.save_user({"subagents": {"model": model}})
+    assert not (paths.user / "settings.json").exists()
+
+
 def test_save_user_removes_provider_keys_and_prunes_only_newly_empty_parents(project):
     paths = Paths(project)
     path = paths.user / "settings.json"
