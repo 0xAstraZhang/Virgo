@@ -27,7 +27,7 @@ def _leading_utf8_cont(data: bytes, limit: int = 3) -> int:
 
 
 def _trim_utf8_tail(data: bytes) -> bytes:
-    suffix = _INCOMPLETE_UTF8_RE.search(data, max(1, len(data) - 3))
+    suffix = _INCOMPLETE_UTF8_RE.search(data, max(0, len(data) - 3))
     return data[: suffix.start()] if suffix else data
 
 

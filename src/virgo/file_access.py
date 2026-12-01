@@ -3,7 +3,7 @@
 Guardrail model (no retained directory-handle TOCTOU chains, no hardlink scans):
 - Broker resolves paths so approval dialogs show real paths and symlinks cannot
   escape read/write rules.
-- Reads open the resolved final component with O_NOFOLLOW and verify S_ISREG.
+- Reads resolve and check the target, use O_NOFOLLOW when available, and verify S_ISREG.
 - Writes/edits do not follow a target symlink, open existing files with
   O_NOFOLLOW, and commit via atomic temp-file replacement in the target's parent.
 - Single-file grants work directly without requiring a parent-directory grant.
@@ -103,9 +103,10 @@ def check_write(path: Path, policy: PermissionPolicy) -> None:
 @contextmanager
 def open_read(path: Path, policy: PermissionPolicy, *, resolved_parent: bool = False):
     """Open one policy-checked regular file and return its stream and initial size."""
-    flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    flags = (os.O_RDONLY | nofollow
              | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
-    if resolved_parent:
+    if resolved_parent and nofollow:
         # Caller guarantees ancestor directories are symlink-free. Attempt O_NOFOLLOW open
         # directly (avoiding ancestor lstat walks) and fall back to full resolve on ELOOP.
         check_read(path, policy)

@@ -333,6 +333,43 @@ def test_grep_context_crosses_chunk_and_unicode_line_boundaries(project):
     assert result.as_text().splitlines() == ["mixed-4096-pre", "mixed:4097:needle", "mixed-4098-next�"]
 
 
+@pytest.mark.parametrize("raw,pattern,options,expected", [
+    ("K".encode(), "k", {"ignore_case": True}, 1),
+    ("中文".encode(), r"^\w+$", {"multiline": True}, 1),
+    (b"a\nb", r"a\nb", {}, 0),
+    ("a\u2028b".encode(), "a\u2028b", {"fixed_strings": True}, 0),
+    (b"\xff", "�", {"fixed_strings": True}, 1),
+    (b"", "", {"fixed_strings": True}, 0),
+])
+def test_grep_modes_agree_on_text_matches(project, raw, pattern, options, expected):
+    path = project / "sample.txt"
+    path.write_bytes(raw)
+    for mode in ("content", "count", "files"):
+        args = {"path": path.name, "pattern": pattern, "mode": mode, **options}
+        result = GREP.execute(args, ctx(project))
+        assert not result.is_error, result.as_text()
+        key = "files" if mode == "files" else "matches"
+        assert result.details[key] == expected, mode
+
+
+def test_multiline_grep_limit_bounds_match_memory(project):
+    import tracemalloc
+
+    from virgo.tools.fs import MAX_GREP_FILE_BYTES
+
+    path = project / "dense.txt"
+    path.write_bytes(b"x" * (128 * 1024))
+    tracemalloc.start()
+    try:
+        result = GREP.execute({"path": path.name, "pattern": ".", "multiline": True, "limit": 1}, ctx(project))
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert not result.is_error and result.details["matches"] == 1
+    # Include the Broker's bounded read buffer in the whole-call measurement.
+    assert peak < MAX_GREP_FILE_BYTES + 2 * 1024 * 1024
+
+
 def test_glob_patterns_respect_path_segments(project):
     for name in ("main.py", "src/top.py", "src/pkg/a.py", "src/pkg/sub/c.py", "src/pkg/notes.md", "docs/a.py"):
         (project / name).parent.mkdir(parents=True, exist_ok=True)
@@ -565,12 +602,13 @@ def test_glob_brace_expansion_root_only_depth_limit_type_and_cancel(project):
     assert cancelled.is_error and cancelled.details.get("cancelled") is True
 
 
-def test_grep_multiline_exclude_offset_separators_byte_budget_and_cancel(project):
-    (project / "app.py").write_text("def foo(\n    x,\n    y,\n):\n    return x\n\nline7\nline8\nline9\ndef bar():\n    return 0\n")
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_grep_multiline_exclude_offset_separators_byte_budget_and_cancel(project, newline):
+    (project / "app.py").write_text("def foo(\n    x,\n    y,\n):\n    return x\n\nline7\nline8\nline9\ndef bar():\n    return 0\n", newline=newline)
     (project / "app_test.py").write_text("def foo(\n    x,\n):\n    return x\n")
     (project / "notes.md").write_text("def foo(\n    doc,\n):\n    pass\n")
 
-    ml = GREP.execute({"pattern": r"def foo\(\n\s+x,", "multiline": True, "exclude_glob": "*_test.py"}, ctx(project))
+    ml = GREP.execute({"pattern": r"def foo\(\r?\n\s+x,", "multiline": True, "exclude_glob": "*_test.py"}, ctx(project))
     assert not ml.is_error, ml.as_text()
     assert "app.py:1:" in ml.as_text() and "app_test.py" not in ml.as_text()
 
@@ -615,17 +653,18 @@ def test_edit_replace_all_and_invalid_utf8(project):
     assert err.is_error and "utf-8" in err.as_text().lower()
 
 
-def test_read_tail_and_byte_slice_for_long_lines(project):
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_read_tail_and_byte_slice_for_long_lines(project, newline):
     from virgo.tools import PRESENT_FILE
     from virgo.tools.output import MAX_BYTES
 
     assert PRESENT_FILE.name == "present_file"
 
     f = project / "log.txt"
-    f.write_text("".join(f"line {i}\n" for i in range(1, 501)), encoding="utf-8")
+    f.write_text("".join(f"line {i}\n" for i in range(1, 501)), encoding="utf-8", newline=newline)
     tailed = READ.execute({"path": f.name, "tail": True, "limit": 3}, ctx(project))
     assert not tailed.is_error, tailed.as_text()
-    assert "498|line 498\n499|line 499\n500|line 500\n" in tailed.as_text()
+    assert tailed.as_text().startswith(f"498|line 498{newline}499|line 499{newline}500|line 500{newline}")
     assert READ.execute({"path": f.name, "tail": True, "offset": 10}, ctx(project)).is_error
 
     wide = project / "minified.json"
@@ -639,3 +678,22 @@ def test_read_tail_and_byte_slice_for_long_lines(project):
     assert not second.is_error
     assert first.details["byte_range"][1] == second.details["byte_range"][0]
     assert READ.execute({"path": wide.name, "byte_offset": 0, "offset": 1}, ctx(project)).is_error
+
+
+@pytest.mark.parametrize("byte_limit", [1, 2, 3])
+def test_small_byte_pages_preserve_complete_utf8(project, byte_limit):
+    path = project / "text.txt"
+    text = "é中😀a"
+    path.write_bytes(text.encode())
+    offset = 0
+    pages = []
+    while offset is not None:
+        result = READ.execute({"path": path.name, "byte_offset": offset, "byte_limit": byte_limit}, ctx(project))
+        assert not result.is_error
+        page = result.as_text().splitlines()[0]
+        end = offset + len(page.encode())
+        assert result.details["byte_range"] == [offset, end] and end > offset
+        offset = result.details["next_byte_offset"]
+        assert offset == (end if end < len(text.encode()) else None)
+        pages.append(page)
+    assert "".join(pages) == text

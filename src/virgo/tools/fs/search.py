@@ -6,7 +6,7 @@ import bisect
 import fnmatch
 import re
 from functools import cache
-from itertools import islice
+from itertools import chain, islice
 from pathlib import Path
 
 from ...agent.types import AgentTool, ToolContext, ToolResult
@@ -281,36 +281,21 @@ def _grep_lines(raw: bytes):
         start = stop
 
 
-def _build_bytes_prefilter(
+def _literal_search_bytes(
     pattern: str, *, fixed_strings: bool, ignore_case: bool, multiline: bool
-):
-    """Return ``(predicate, exact_for_files_mode)`` operating on raw bytes before decoding."""
-    if fixed_strings and not ignore_case:
-        needle = pattern.encode("utf-8")
-        # Exact when needle has no newline (line-mode) or in multiline mode.
-        exact = multiline or (b"\n" not in needle and b"\r" not in needle)
-        return (lambda raw: needle in raw), exact
-    if pattern.isascii():
-        flags = re.IGNORECASE if ignore_case else 0
-        if multiline:
-            flags |= re.MULTILINE | re.DOTALL
-        try:
-            brx = re.compile(
-                re.escape(pattern.encode("ascii")) if fixed_strings else pattern.encode("ascii"),
-                flags,
-            )
-        except re.error:
-            return None, False
-        # Safe prefilter: if a line-mode regex has ^/$ or \s it may behave slightly
-        # differently on raw CRLF/Unicode, so use as prefilter only unless multiline
-        # or fixed_strings (ASCII).
-        if not multiline and any(tok in pattern for tok in ("^", "$", "\\s", "\\S", "\\w", "\\W", "\\b", "\\B", "\\d", "\\D")):
-            if fixed_strings:
-                return (lambda raw: brx.search(raw) is not None), True
-            return None, False
-        exact = multiline or fixed_strings or not any(tok in pattern for tok in (".",))
-        return (lambda raw: brx.search(raw) is not None), exact
-    return None, False
+) -> bytes | None:
+    """Return a needle only when byte containment is equivalent to the text search."""
+    if ignore_case or not pattern or "\ufffd" in pattern:
+        # Decoding malformed input can introduce a replacement character.
+        return None
+    if not fixed_strings and any(c in r"\.^$*+?{}[]()|" for c in pattern):
+        return None
+    if not multiline and pattern.splitlines() != [pattern]:
+        return None
+    try:
+        return pattern.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
 
 
 def _line_offsets(text: str) -> list[int]:
@@ -374,7 +359,7 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
     ctxn = int(args.get("context") or 0)
     offset = max(0, int(args.get("offset") or 0))
     limit = int(args.get("limit") or 100)
-    prefilter, prefilter_exact = _build_bytes_prefilter(
+    needle = _literal_search_bytes(
         args["pattern"], fixed_strings=fixed_strings, ignore_case=ignore_case, multiline=multiline
     )
 
@@ -425,11 +410,11 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
             continue
         if b"\x00" in raw[:8192]:
             continue
-        if prefilter is not None and not prefilter(raw):
+        if needle is not None and needle not in raw:
             continue
 
         path = display_path(f, cwd)
-        if mode == "files" and prefilter is not None and prefilter_exact:
+        if mode == "files" and needle is not None:
             file_hits += 1
             if file_hits <= offset:
                 continue
@@ -462,8 +447,9 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
             starts = _line_offsets(text)
             text_lines = text.splitlines()
             last_emitted_line = 0
-            all_hits = [first_hit, *found_iter]
-            for m in all_hits:
+            for m in chain((first_hit,), found_iter):
+                if ctx.signal.is_set():
+                    return ToolResult.error(english("tools.fs.cancelled"), details={"cancelled": True})
                 matches += 1
                 if matches <= offset:
                     continue

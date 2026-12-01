@@ -205,7 +205,7 @@ MESSAGES = {
     "offset (1-based line number) and limit to page through larger files, tail=true to read the end, "
     "or byte_offset/byte_limit to inspect slices of very long lines.",
     "tools.read.label": "Read",
-    "tools.read.parameters.properties.byte_limit.description": "Maximum UTF-8 bytes to read when using byte_offset (default 50KB)",
+    "tools.read.parameters.properties.byte_limit.description": "UTF-8 bytes per page (default 50KB). A smaller limit still returns the first complete character.",
     "tools.read.parameters.properties.byte_offset.description": "0-based byte offset for reading a slice of a file with very long lines",
     "tools.read.parameters.properties.limit.description": "Maximum number of lines",
     "tools.read.parameters.properties.offset.description": "1-based line to start from",
