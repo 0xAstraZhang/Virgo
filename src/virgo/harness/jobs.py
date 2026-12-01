@@ -12,6 +12,7 @@ model-facing tools and commands; they never own the supervision itself.
 
 from __future__ import annotations
 
+import contextlib
 import itertools
 import os
 import subprocess
@@ -53,6 +54,8 @@ class Job:
     result: str = ""
     signal: threading.Event = field(default_factory=threading.Event)
     proc: object = None
+    input_fd: int | None = None
+    input_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     reported: bool = False  # its completion notification has been delivered
     done: threading.Event = field(default_factory=threading.Event)
     accounting_store: object = field(default=None, repr=False)
@@ -291,6 +294,7 @@ class JobManager:
         tool_call_id=None,
         execution_context=None,
         cancellation=None,
+        interactive=False,
     ) -> Job:
         shell = shell or (self._default_shell() if self._default_shell is not None else None)
         if shell is None:
@@ -311,10 +315,31 @@ class JobManager:
         try:
             job.boundary = execution_context.describe() if execution_context is not None else None
             job.log, fh = open_output(cwd, job.id, **({"execution_context": execution_context} if execution_context else {}))
-            proc = spawn(command, cwd, stdout=fh, interpreter=shell,
-                         **({"execution_context": execution_context, "cancellation": cancellation} if execution_context else {}))
+            with contextlib.ExitStack() as pipes:
+                options = {}
+                if interactive:
+                    reader, writer = os.pipe()
+                    pipes.callback(os.close, reader)
+                    job.input_fd = writer
+                    if os.name == "nt":
+                        # os.set_blocking supports Windows pipes starting in Python 3.12.
+                        import ctypes
+                        import msvcrt
+                        from ctypes import wintypes
+
+                        mode = wintypes.DWORD(1)  # PIPE_NOWAIT
+                        if not ctypes.windll.kernel32.SetNamedPipeHandleState(
+                            wintypes.HANDLE(msvcrt.get_osfhandle(writer)), ctypes.byref(mode), None, None
+                        ):
+                            raise OSError("Could not enable nonblocking process input")
+                    else:
+                        os.set_blocking(writer, False)
+                    options["stdin"] = reader
+                proc = spawn(command, cwd, stdout=fh, interpreter=shell, execution_context=execution_context,
+                             cancellation=cancellation, **options)
         except BaseException as error:
             # A job that never started must not count as pending work forever.
+            self._close_input(job)
             self._start_failed(job, error, fh)
             raise
         job.proc = proc
@@ -344,6 +369,7 @@ class JobManager:
             finally:
                 # A cancellation request is not proof of process termination.
                 # Failed native teardown must remain a failed job.
+                self._close_input(job)
                 if not self._stop_process(job):
                     status = "failed"
                 close_error = None
@@ -381,9 +407,17 @@ class JobManager:
         try:
             threading.Thread(target=watch, daemon=True, name=f"virgo-{job.id}").start()
         except BaseException as error:
+            self._close_input(job)
             self._start_failed(job, error, fh)
             raise
         return job
+
+    @staticmethod
+    def _close_input(job):
+        with job.input_lock:
+            if job.input_fd is not None:
+                os.close(job.input_fd)
+                job.input_fd = None
 
     def start_callable(
         self,
