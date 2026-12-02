@@ -22,9 +22,9 @@ class BranchSource:
         with self.lock:
             self.anchor = self.store.resolve_anchor(self.anchor)
 
-    def entries(self) -> list[dict]:
+    def entries(self, *, matching=None) -> list[dict]:
         with self.lock:
-            self.anchor, items = self.store.branch_entries(self.anchor)
+            self.anchor, items = self.store.branch_entries(self.anchor, matching=matching)
             return items
 
     def __getattr__(self, name):

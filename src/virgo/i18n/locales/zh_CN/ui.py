@@ -76,6 +76,7 @@ MESSAGES = {
     "ui.cli.permission_mode": "当前对话的初始权限模式（可用 /permissions list 查看）",
     "ui.cli.print": "以非交互方式执行提示词并打印回答",
     "ui.cli.print_length_error": "virgo：模型已达到输出 token 上限，回复未完成。",
+    "ui.cli.print_child_reply_missing": "virgo：主代理结束时仍有未回答的子代理问题（{ids}），任务未完成。",
     "ui.cli.print_pending_error": "virgo：等待剩余任务完成时超时。",
     "ui.cli.print_prompt_error": "virgo：-p 需要提示词（通过参数或标准输入提供）",
     "ui.cli.prompt": "初始提示词",

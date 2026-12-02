@@ -42,6 +42,8 @@ class ToolContext:
     agent: str = "main"
     origin: Any = None  # Bound task/runtime source, never the currently selected chat.
     dispatch_event: ToolCallEvent | None = field(default=None, kw_only=True, repr=False, compare=False)
+    # Scratch state for tools cooperating within this model response's single dispatch batch.
+    batch: dict | None = field(default=None, kw_only=True, repr=False, compare=False)
 
 
 EXECUTION_SCOPES = frozenset({"file", "process", "web", "broker", "delegate", "external"})
@@ -108,7 +110,10 @@ class AgentTool:
 
     def spec(self) -> ToolSpec:
         """Give request preparers their own copy of the declared schema."""
-        return ToolSpec(self.name, self.description, copy.deepcopy(self.parameters))
+        description = self.description if self.description.strip() else (
+            f"Call {self.name} using its declared parameters. The extension supplied no usage description."
+        )
+        return ToolSpec(self.name, description, copy.deepcopy(self.parameters))
 
 
 @dataclass

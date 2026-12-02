@@ -403,8 +403,10 @@ def test_disabled_background_capability_runs_an_agent_synchronously(make_session
     result = session.tool("agent").execute(
         {"description": "private label", "prompt": "private prompt"}, ctx
     )
-    assert not result.is_error and result.as_text() == "foreground result\n\n[agent_id: subagent-1]"
-    assert not session.services["jobs"].jobs
+    assert not result.is_error
+    job = session.services["jobs"].get(result.details["job_id"])
+    assert result.as_text() == f"foreground result\n\n[agent_id: subagent-1]\n[job_id: {job.id}]"
+    assert job.status == "completed" and not session.services["jobs"].active()
 
 
 def test_failed_background_setup_keeps_the_shell_foreground_only(make_session, monkeypatch):
@@ -884,7 +886,7 @@ def test_interactive_write_failure_never_waits_replays_or_closes(make_session, p
         raise BrokenPipeError("pipe closed")
 
     monkeypatch.setattr(os, "write", simulate)
-    monkeypatch.setattr(jobs, "wait_any", lambda *_: pytest.fail("waited after unsuccessful write"))
+    monkeypatch.setattr(jobs, "wait_for_jobs", lambda *_, **__: pytest.fail("waited after unsuccessful write"))
     result = run_tool(session, "send", "job_input", {"id": job.id, "chars": "example", "yield_time": 3, "close_stdin": True})
     assert result.is_error and attempts == [b"example"] and job.input_fd == fd
     if failure == "partial":

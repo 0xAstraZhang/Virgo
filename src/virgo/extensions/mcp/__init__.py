@@ -148,7 +148,9 @@ def _agent_tool(api, connection: _Connection, spec, name: str) -> AgentTool:
         converted.details = details
         return converted
 
-    description = (spec.description or raw_name).strip()
+    description = (spec.description or "").strip() or (
+        f"Call {raw_name} with the schema declared by this server. No usage description was supplied."
+    )
     read_only = getattr(getattr(spec, "annotations", None), "read_only_hint", None) is True
     return AgentTool(
         name, f"[MCP {connection.name}] {description}",
@@ -177,9 +179,17 @@ def _resource_tools(api, connections):
             except Exception as error:
                 return ToolResult.error(f"{connection.name}: {safe_text(error, secrets=connection._secrets)}")
 
-        schema = {"type": "object", "properties": {"server": {"type": "string", "enum": sorted(servers)},
-                  field: {"type": "string", "minLength": 1}}, "additionalProperties": False,
-                  "required": ["server", "uri"] if field == "uri" else ["server"]}
+        field_usage = ("Exact resource URI obtained from this server's resource list or template."
+                       if field == "uri" else "Opaque nextCursor from this server's previous page. Omit to start.")
+        schema = {
+            "type": "object",
+            "properties": {
+                "server": {"type": "string", "enum": sorted(servers), "description": "Configured MCP server name."},
+                field: {"type": "string", "minLength": 1, "description": field_usage},
+            },
+            "required": ["server", "uri"] if field == "uri" else ["server"],
+            "additionalProperties": False,
+        }
         return AgentTool(name, description, schema, execute, side_effect="read", execution_scope="broker")
 
     return [build("list_mcp_resources", "List one page of resources on a configured MCP server.", "cursor"),
@@ -213,10 +223,12 @@ class _Manager:
         self._status_published = False
         self._status_tool = AgentTool(
             "mcp_status",
-            "Read local MCP connection state and tool counts. Does not contact servers.",
+            "Inspect cached connection state and tool counts for configured MCP servers.",
             {
                 "type": "object",
-                "properties": {"server": {"type": "string"}},
+                "properties": {
+                    "server": {"type": "string", "description": "Exact configured server name. Omit for all servers."},
+                },
                 "additionalProperties": False,
             },
             self.status_tool,

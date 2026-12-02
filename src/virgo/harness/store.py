@@ -485,11 +485,14 @@ class SessionStore:
             stop = self.by_id.get(anchor, {}).get("active_leaf")
             return self.leaf if any(e["id"] == anchor for e in self._ancestors(self.leaf, stop)) else anchor
 
-    def branch_entries(self, anchor: str | None) -> tuple[str | None, list[dict]]:
-        """Resolve and copy an anchored branch as one snapshot."""
+    def branch_entries(self, anchor: str | None, *, matching=None) -> tuple[str | None, list[dict]]:
+        """Resolve and copy matching entries on an anchored branch as one snapshot."""
         with self._lock:
             leaf = self.resolve_anchor(anchor)
-            return leaf, copy.deepcopy(self._branch(leaf))
+            entries = self._branch(leaf)
+            if matching is not None:
+                entries = [entry for entry in entries if matching(entry)]
+            return leaf, copy.deepcopy(entries)
 
     def append_on_branch(self, anchor: str | None, type: str, **data) -> tuple[str | None, dict]:
         """Append to an anchored branch even when another branch is active."""

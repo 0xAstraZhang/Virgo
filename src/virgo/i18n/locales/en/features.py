@@ -8,10 +8,6 @@ MESSAGES = {
     "features.agent.busy": "Sub-agent {id} is already running.",
     "features.agent.failed": "Sub-agent failed: {error}",
     "features.agent.list_empty": "No sub-agents in this session.",
-    "features.agent.total_turn_limit": "This sub-agent has used all {turns} assistant turns allowed by "
-    "subagents.maxTotalTurns in this session.",
-    "features.agent.turn_limit": "Sub-agent stopped at its {turns}-turn limit without finishing. "
-    "Remaining assistant turns for this agent_id: {remaining}.",
     "features.agent.incomplete": "Sub-agent stopped without a completed answer: {reason}. "
     "Check the failure and completed work before deciding how to continue.",
     "features.agent.no_answer": "The sub-agent produced no answer.",

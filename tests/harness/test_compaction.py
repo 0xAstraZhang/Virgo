@@ -320,10 +320,12 @@ def test_l1_micro_compaction_prunes_old_tool_results_and_skips_l2(make_session, 
         persist=True,
         settings={
             "providers": {"faux": {"models": {"test": {"contextWindow": 16_000}}}},
-            # Trigger pruning at 6k on every platform, with room for the platform-specific tool schemas.
-            "compaction": {"pruneRatio": 0.375, "triggerRatio": 0.8, "keepRecentTokens": 1500},
+            "compaction": {"keepRecentTokens": 1500},
         },
     )
+    # Leave room for three read results. The fourth crosses the summary threshold
+    # unless L1 reclaims the old results. The system prompt and tools vary by host.
+    session.settings.set("compaction.triggerTokens", session.context_tokens() + 6_000)
     session.prompt("Read four files.")
     assert session.main.agent.last_text == "all read"
     # L1 pruned older tool results (a.txt / b.txt) without triggering an L2 LLM summary call.

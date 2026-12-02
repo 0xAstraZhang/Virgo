@@ -38,7 +38,7 @@ DEFAULTS: dict[str, Any] = {
     "anthropic": {"fallbacks": True, "thinkingDisplay": "summarized", "thinkingBinding": True},
     "fetch": {"mode": "auto", "backend": "http", "timeout": 20, "maxBytes": 2097152, "maxUses": None, "maxContentTokens": 8000},
     "search": {"mode": "auto", "backend": "duckduckgo", "timeout": 15, "maxUses": None},
-    "subagents": {"maxTurns": 20, "maxTotalTurns": 40, "model": None, "effort": None},
+    "subagents": {"model": None, "effort": None},
     "tui": {"sessionGrouping": "workspace"},
 }
 
@@ -98,12 +98,26 @@ def _reject_retired_execution(layer: dict) -> None:
         _validate_permissions(permissions)
 
 
+def _retired_subagent_limits(subagents: object, notices: list[str] | None = None) -> None:
+    """Ignore old settings during load; reject new writes through the settings API."""
+    if not isinstance(subagents, dict):
+        return
+    for key in ("maxTurns", "maxTotalTurns"):
+        if key in subagents:
+            message = f"subagents.{key} is retired. Subagents run without a turn limit."
+            if notices is None:
+                raise ValueError(message)
+            notices.append(message)
+            del subagents[key]
+
+
 def _normalize_layer(layer: dict, notices: list[str]) -> dict:
     """Validate and normalize non-execution settings for one configuration source."""
     if not isinstance(layer, dict):
         raise ValueError("settings must be a JSON object")
     out = copy.deepcopy(layer)
     _reject_retired_execution(out)
+    _retired_subagent_limits(out.get("subagents"), notices)
     if "plugins" in out or "features" in out:
         key = "plugins" if "plugins" in out else "features"
         raise ValueError(f"Legacy '{key}' settings are retired. Configure extensions.<id>.enabled instead.")
@@ -170,9 +184,7 @@ def _validate(data: dict) -> None:
     subagents = data["subagents"]
     if not isinstance(subagents, dict):
         raise ValueError("subagents must be an object")
-    total_turns = subagents.get("maxTotalTurns")
-    if type(total_turns) is not int or total_turns < 0:
-        raise ValueError("subagents.maxTotalTurns must be a nonnegative integer")
+    _retired_subagent_limits(subagents)
     model = subagents.get("model")
     if model is not None and (not isinstance(model, str) or not re.fullmatch(r"[^/\s]+(?:/[^/\s]+)*", model)):
         raise ValueError("subagents.model must be null or a model ID, optionally prefixed by a provider")
@@ -355,6 +367,7 @@ class Settings:
         if not isinstance(patch, UserSettingsPatch):
             patch = UserSettingsPatch(patch)
         notices: list[str] = []
+        _retired_subagent_limits(patch.values.get("subagents"))
         normalized = _normalize_layer(patch.values, notices)
         _validate(deep_merge(self.data, normalized))
         saved = read_settings(path)

@@ -55,7 +55,7 @@ def test_subagent_model_belongs_to_user_settings(project, trusted, local_model):
     overrides = {"subagents": {"model": "faux/startup", "effort": "high"}}
     settings = Settings.load(paths, overrides, trust_project_extensions=trusted)
     assert settings.get("subagents") == {
-        "maxTurns": 7, "maxTotalTurns": 40, "model": "faux/owner/child", "effort": "high",
+        "model": "faux/owner/child", "effort": "high",
     }
     assert settings.sources["subagents.model"] == "user"
     assert "subagents.model" in " ".join(settings.migration_warnings)
@@ -64,6 +64,21 @@ def test_subagent_model_belongs_to_user_settings(project, trusted, local_model):
     assert Settings.load(paths).get("subagents.model") == "deepseek-chat"
     settings.save_user({"subagents": {"model": None}})
     assert Settings.load(paths).get("subagents.model") is None
+
+
+@pytest.mark.parametrize("key", ["maxTurns", "maxTotalTurns"])
+def test_retired_subagent_turn_settings_are_ignored_on_load_and_rejected_on_write(project, key):
+    paths = Paths(project)
+    user_settings = paths.user / "settings.json"
+    user_settings.write_text(json.dumps({"subagents": {key: 1}}))
+    settings = Settings.load(paths)
+    assert key not in settings.get("subagents")
+    assert any(f"subagents.{key}" in notice for notice in settings.migration_warnings)
+    with pytest.raises(ValueError, match=key):
+        settings.set(f"subagents.{key}", 3)
+    with pytest.raises(ValueError, match=key):
+        settings.save_user({"subagents": {key: 3}})
+    assert json.loads(user_settings.read_text()) == {"subagents": {key: 1}}
 
 
 @pytest.mark.parametrize("model", [False, 4, {}, "", "   ", "/child", "faux/", " faux/child", "faux/ch ild"])

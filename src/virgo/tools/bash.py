@@ -34,7 +34,7 @@ _STATUS_RESERVE = 256
 BASH_PARAMS = {
     "type": "object",
     "properties": {
-        "command": {"type": "string"},
+        "command": {"type": "string", "description": english("tools.shell.param_command")},
         "workdir": {"type": "string", "minLength": 1, "description": english("tools.shell.param_workdir")},
         "preview_kib": {
             "type": "integer",

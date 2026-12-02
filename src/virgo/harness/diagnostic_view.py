@@ -250,6 +250,12 @@ def boundary_summary(sandbox: dict, *, max_bytes: int = MAX_DIAGNOSTIC_BYTES) ->
 def project_tool_result(call: ToolCall, result: ToolResult, *, query_tool: str | None = None) -> list:
     """Preserve content and images, appending evidence only for a final failure."""
     content = list(result.content)
+    if not any(not isinstance(block, TextContent) or block.text for block in content):
+        # Some provider protocols have no separate tool-error flag. Preserve the
+        # observed outcome without exposing extension metadata or promising effects.
+        receipt = ("Tool failed with no content. Verify the affected state before retrying."
+                   if result.is_error else "Tool returned with no content.")
+        content = [TextContent(receipt)]
     details = result.details if isinstance(result.details, dict) else {}
     sandbox = details.get("boundary")
     if result.is_error and should_project_boundary(sandbox):

@@ -12,6 +12,7 @@ import os
 from dataclasses import replace
 
 from ..agent.types import AgentTool, ToolContext, ToolResult
+from ..ai.types import TextContent
 from ..diagnostics import error_summary
 from ..execution import FileAccessDenied
 from ..harness.diagnostic_view import (
@@ -85,6 +86,15 @@ def setup(api: ExtensionAPI) -> None:
             )
         )
 
+    def observe(selected, seconds, ctx):
+        runtime = api.runtime_for_context(ctx)
+        messages = api.services.get("agent_messages")
+        return jobs.wait_for_jobs(
+            selected, all_jobs=False, signal=ctx.signal, pending_input=runtime.agent.has_pending_user_input,
+            questions=lambda ids: messages.questions(runtime.origin.root, ids, announced_only=True) if messages else [],
+            batch=ctx.batch, timeout=seconds,
+        )
+
     def output(args: dict, ctx: ToolContext) -> ToolResult:
         grouped = isinstance(args["id"], list)
         ids = args["id"] if grouped else [args["id"]]
@@ -96,12 +106,15 @@ def setup(api: ExtensionAPI) -> None:
             selected.append(job)
         runtime = api.runtime_for_context(ctx)
         wait = min(float(args.get("wait") or 0), 600)
-        completed, interrupted = jobs.wait_any(selected, wait, ctx.signal, runtime.agent.has_pending_user_input)
-        if interrupted:
-            return ToolResult.text(json.dumps({"wait_ended": "user_input", "completed": []}))
+        ended, questions = observe(selected, wait, ctx)
+        completed = [{"job_id": job.id, "status": job.status} for job in selected if job.done.is_set()]
+        if ended in ("user_input", "needs_reply", "cancelled"):
+            notice = {"wait_ended": ended, "completed": completed}
+            if questions:
+                notice["questions"] = questions
+            return ToolResult.text(json.dumps(notice, ensure_ascii=False), notice)
         if grouped:
-            items = [{"job_id": job.id, "status": job.status} for job in completed]
-            return ToolResult.text(json.dumps({"completed": items}))
+            return ToolResult.text(json.dumps({"completed": completed}))
         job = selected[0]
         status = job.status
         label = job.label if len(job.label) <= 300 else job.label[:300] + "…"
@@ -242,12 +255,13 @@ def setup(api: ExtensionAPI) -> None:
                 except OSError as error:
                     return ToolResult.error(f"Sent {len(payload)} bytes, but closing stdin failed: {error}")
         message = f"Sent {len(payload)} bytes" + (" and closed stdin." if close_stdin else ".")
-        runtime = api.runtime_for_context(ctx)
-        _, interrupted = jobs.wait_any([job], args.get("yield_time", 0), ctx.signal, runtime.agent.has_pending_user_input)
-        ended = "user_input" if interrupted else None
-        if ctx.signal.is_set():
-            ended = "cancelled"
-        return jobs.process_receipt(job, message, wait_ended=ended)
+        ended, questions = observe([job], args.get("yield_time", 0), ctx)
+        interrupt = ended if ended in ("user_input", "needs_reply", "cancelled") else None
+        receipt = jobs.process_receipt(job, message, wait_ended=interrupt)
+        if questions:
+            receipt.content.append(TextContent(json.dumps({"questions": questions}, ensure_ascii=False)))
+            receipt.details["questions"] = questions
+        return receipt
 
     api.register_tool(AgentTool.builtin(
         "job_input",
