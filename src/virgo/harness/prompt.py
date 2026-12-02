@@ -58,20 +58,25 @@ _COMMIT_SHA = re.compile(r"[0-9a-fA-F]{40,64}")
 _UNSAFE_SNAPSHOT_TEXT = re.compile(r"[\x00-\x1f\x7f-\x9f<>]")
 
 
-def _project_text(path: Path, workspace: Path, *, errors: str = "strict", access=None,
+def _project_text(path: Path, root: Path, *, errors: str = "strict", access=None, host: bool = False,
                   on_warning=None, max_bytes: int | None = None) -> str | None:
     """Read automatic project context without following project-controlled links."""
     try:
-        parts = path.relative_to(workspace).parts
+        parts = path.relative_to(root).parts
     except ValueError:
         return None
-    if not parts or ".." in parts or access is None:
+    if not parts or ".." in parts or (not host and access is None):
         return None
+    try:
+        if any(root.joinpath(*parts[:i]).is_symlink() for i in range(1, len(parts) + 1)):
+            return None
+    except (OSError, RuntimeError):
+        return None
+    if host:
+        return _host_text(path, errors=errors, on_warning=on_warning)
     from ..execution import ExecutionUnavailable
 
     try:
-        if any(workspace.joinpath(*parts[:i]).is_symlink() for i in range(1, len(parts) + 1)):
-            return None
         data = access.read_bytes(path, max_bytes=max_bytes)
         return data.decode("utf-8", errors=errors) if data is not None else None
     except ExecutionUnavailable:
@@ -230,26 +235,12 @@ def context_files(cwd: Path, user_dir: Path, *, workspace: Path | None = None, a
     for d in reversed(_ancestor_directories(start, workspace)):
         for name in CONTEXT_FILES:
             f = d / name
-            text = (_project_text(f, workspace, errors="replace", access=access, on_warning=on_warning)
-                    if workspace is not None
-                    else _host_text(f, errors="replace"))
+            text = _project_text(f, workspace or d, errors="replace", access=access,
+                                 host=workspace is None, on_warning=on_warning)
             if text is not None:
                 found.append((f, text))
                 break
     return found
-
-
-def _first_file(paths: list[Path], *, workspace: Path | None = None, access=None,
-                on_warning=None) -> str | None:
-    for index in reversed(range(len(paths))):  # project overrides explicitly trusted user configuration
-        p = paths[index]
-        if workspace is not None and index > 0:
-            text = _project_text(p, workspace, access=access, on_warning=on_warning)
-        else:
-            text = _host_text(p, on_warning=on_warning)
-        if text is not None:
-            return text.strip()
-    return None
 
 
 def _process_architecture() -> str:
@@ -291,16 +282,18 @@ def build_system(
 
     access = getattr(runtime, "execution_context", None) if workspace is not None else None
 
-    def instruction_paths(name: str) -> list[Path]:
-        if workspace is None:
-            return session.paths.both(name)
-        return [session.paths.user / name, workspace / ".virgo" / name]
-
     def warn(message: str) -> None:
         session.ui.print(message, "warn")
 
+    def instruction_text(name: str) -> str | None:
+        root = workspace or session.paths.cwd
+        text = _project_text(root / ".virgo" / name, root, access=access, host=workspace is None, on_warning=warn)
+        if text is None:
+            text = _host_text(session.paths.user / name, on_warning=warn)
+        return text.strip() if text is not None else None
+
     parts: list[str] = []
-    custom = _first_file(instruction_paths("SYSTEM.md"), workspace=workspace, access=access, on_warning=warn) if role == "main" else None
+    custom = instruction_text("SYSTEM.md") if role == "main" else None
     parts.append(custom or IDENTITY.get(role, IDENTITY["main"]))
     if tools is None:
         tools = session.tools_for(role)
@@ -329,7 +322,7 @@ def build_system(
             f'<project_instructions path="{p}">\n{t.strip()}\n</project_instructions>' for p, t in files
         )
         parts.append(f"<project_context>\n{body}\n</project_context>")
-    append = _first_file(instruction_paths("APPEND_SYSTEM.md"), workspace=workspace, access=access, on_warning=warn)
+    append = instruction_text("APPEND_SYSTEM.md")
     if append:
         parts.append(append)
     shell = next((getattr(tool, "shell", None) for tool in tools if getattr(tool, "shell", None)), None)
