@@ -25,6 +25,10 @@ for line in sys.stdin:
         case "resources/read":
             if params["uri"].endswith("/disconnect"):
                 sys.exit()
+            if params["uri"].endswith("/binary"):
+                reply(rid, {"contents": [{"uri": params["uri"], "mimeType": "application/octet-stream",
+                                          "blob": "AAEC" * 20_000}]})
+                continue
             text = sys.argv[1] * (40_000 if params["uri"].endswith("/large") else 1)
             reply(rid, {"contents": [{"uri": params["uri"], "text": text}]})
         case _:

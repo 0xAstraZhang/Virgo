@@ -21,6 +21,7 @@ from .output_text import (
     exceeds_budget,
     truncate_head,
     truncate_tail,
+    visible_byte_window,
 )
 from .output_text import MAX_OUTPUT_CONTEXT as MAX_OUTPUT_CONTEXT
 from .output_text import MAX_OUTPUT_MATCHES as MAX_OUTPUT_MATCHES
@@ -35,6 +36,8 @@ class CommandOutput:
     truncated: bool = False
     total_bytes: int = 0
     boundary: dict | None = None
+    source_tail: bytes | None = None
+    tail_end: int | None = None
 
 
 def save_output(text: str, cwd: Path, prefix: str, *, execution_context=None) -> OutputRecord:
@@ -106,8 +109,18 @@ def _text_preview_plan(content):
                 images.append(block)
                 parts.append(f"[Image {len(images)}]")
         return [TextContent("\n".join(parts)), *images], MAX_BYTES, MAX_LINES
-    # Keep independently large blocks and interleaved images in their original positions.
-    return content, (MAX_BYTES - count + 1) // count, (MAX_LINES - count + 1) // count
+    # Keep small blocks intact and split the remaining budget among oversized blocks.
+    remaining_bytes, remaining_lines = MAX_BYTES - count + 1, MAX_LINES - count + 1
+    pending = texts.copy()
+    while pending:
+        byte_share, line_share = remaining_bytes // len(pending), remaining_lines // len(pending)
+        small = [t for t in pending if not exceeds_budget(t, byte_share, line_share)]
+        if not small:
+            return content, byte_share, line_share
+        remaining_bytes -= sum(len(_encode(t)) for t in small)
+        remaining_lines -= sum(len(t.splitlines()) for t in small)
+        pending = [t for t in pending if exceeds_budget(t, byte_share, line_share)]
+    return content, MAX_BYTES, MAX_LINES
 
 
 def budget_result_text(result, cwd, name, execution_context, *, page_with_cursor=False):
@@ -190,7 +203,7 @@ def read_output(record: OutputRecord, *, max_bytes: int = MAX_BYTES, max_lines: 
     text, cut = truncate_tail(
         data.decode("utf-8", errors="replace"), max_bytes=max_bytes, max_lines=max_lines
     )
-    return CommandOutput(text, record, start > 0 or cut, total)
+    return CommandOutput(text, record, start > 0 or cut, total, source_tail=data, tail_end=start + len(data))
 
 
 def display_output(output: CommandOutput, *, max_bytes: int = MAX_BYTES, reserved_bytes: int = 0) -> str:
@@ -199,19 +212,23 @@ def display_output(output: CommandOutput, *, max_bytes: int = MAX_BYTES, reserve
     text = output.text.rstrip() or english("tools.output.empty")
     if not output.truncated and len(_encode(text)) <= available:
         return text
-    header = english(
-        "tools.output.truncated",
-        max_lines=MAX_LINES,
-        max_kb=str(max_bytes / 1024).removesuffix(".0"),
-        total=output.total_bytes,
-        path=output.path,
-    )
+
+    def header_for(start, end, lines):
+        return english(
+            "tools.output.truncated", start=start, end=end, lines=lines, max_lines=MAX_LINES,
+            max_kb=str(max_bytes / 1024).removesuffix(".0"), total=output.total_bytes, path=output.path,
+        )
+
+    raw = output.source_tail if output.source_tail is not None else _encode(output.text)
+    end = output.tail_end if output.tail_end is not None else output.total_bytes
+    header = header_for(end, end, MAX_LINES)
     # Include the pointer in the budget so the harness won't truncate the tail again.
     body_bytes = available - len(_encode(header))
     if body_bytes <= 0:
         return _encode(header)[:available].decode("utf-8", errors="ignore")
-    text, _ = truncate_tail(text, max_bytes=body_bytes)
-    return header + text
+    window = visible_byte_window(raw, tail=True, max_bytes=body_bytes, max_lines=MAX_LINES - 4)
+    text = window.decode("utf-8", errors="replace")
+    return header_for(end - len(window), end, len(text.splitlines())) + text
 
 
 def make_read_output_tool(resolve_context):

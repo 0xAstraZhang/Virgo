@@ -290,7 +290,7 @@ def test_large_text_is_saved_with_explicit_truncation(make_session, monkeypatch,
     assert record._path.read_text() == http["body"]
     offset = data["next_offset"]
     assert offset == len(data["content"].encode())
-    run_turn(s, "continue reading", tool_reply("read_output", {"output_id": data["output_id"], "offset": offset}), "done")
+    run_turn(s, "continue reading", tool_reply("read_output", {"output_id": data["output_id"], "byte_offset": offset}), "done")
     remaining = tool_results(s)[-1].content[-1].text
     assert remaining and http["body"].startswith(data["content"] + remaining)
 
@@ -448,7 +448,7 @@ def _assert_resumable_fetch(session, monkeypatch, data, details, expected):
     while offset is not None:
         with monkeypatch.context() as next_turn:
             seen = install_responses(next_turn, AssistantMessage(
-                content=[ToolCall(f"read-{offset}", "read_output", {"output_id": output_id, "offset": offset})],
+                content=[ToolCall(f"read-{offset}", "read_output", {"output_id": output_id, "byte_offset": offset})],
                 stop_reason="tool_use",
             ), "Done")
             session.prompt("Continue reading")

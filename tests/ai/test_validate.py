@@ -120,3 +120,17 @@ def test_explicit_nullable_optional_property_is_retained():
         assert validate({}, schema) == ({}, [])
     nonnullable = {"anyOf": [{"anyOf": [{"type": "string"}]}, {"type": "integer"}]}
     assert validate({"optional": None}, {"properties": {"optional": nonnullable}}) == ({}, [])
+
+
+def test_standard_schema_references_composition_and_boolean_items():
+    schema = {"type": "object", "$defs": {"name": {"type": "string", "minLength": 1}}, "properties": {
+        "tag": {"allOf": [{"$ref": "#/$defs/name"}, {"oneOf": [{"const": "a"}, {"const": "b"}]}]},
+        "empty": {"type": "array", "items": False},
+    }, "minProperties": 1}
+    assert valid_schema(schema)
+    assert validate({"tag": "a", "empty": []}, schema)[1] == []
+    for invalid in ({}, {"tag": "outside"}, {"empty": [1]}):
+        assert validate(invalid, schema)[1]
+    assert validate([1], {"items": True}) == ([1], [])
+    assert validate([1], {"items": False})[1]
+    assert validate("x", {"$ref": "https://example.invalid/unavailable"})[1]

@@ -100,7 +100,7 @@ def test_chat_request_follows_parallel_reads_with_one_attachment(make_session, m
     assert [m["role"] for m in tail] == ["assistant", "tool", "tool", "user"]
     call, picture, notes, attachment = tail
     assert [c["id"] for c in call["tool_calls"]] == ["pic", "notes"]
-    assert picture == {"role": "tool", "tool_call_id": "pic", "content": "Image: pixel.png"}
+    assert picture == {"role": "tool", "tool_call_id": "pic", "content": "Image: pixel.png (image/png, 67 bytes, 1x1)"}
     assert notes["role"] == "tool" and notes["tool_call_id"] == "notes" and "some notes" in notes["content"]
     assert attachment == {"role": "user", "content": [
         {"type": "text", "text": "Image from tool call pic."},

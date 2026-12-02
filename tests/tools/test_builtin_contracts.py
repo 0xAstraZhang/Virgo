@@ -223,3 +223,100 @@ def test_byte_read_distinguishes_empty_eof_and_out_of_range(make_session, projec
         assert result.is_error is failed
         assert "6" in result.text() and "empty file" not in result.text()
         assert str(offset) in result.text()
+
+
+def test_process_order_and_failed_permission_prerequisite(broker_session, monkeypatch):
+    from tests.support.harness import RecordingUI
+    from tests.support.shell import selected
+
+    session = broker_session(ui=RecordingUI(["n"]))
+    shell = session.tool(selected(session).tool_name)
+    target = session.cwd.parent / "external-data"
+    target.mkdir()
+    started = []
+    monkeypatch.setattr(shell, "execute", lambda *_: started.append(True) or "ran")
+    faux.script("test", faux.reply(tools=[
+        ("request_permissions", {"permissions": {"write_paths": [str(target)]}, "reason": "Write outside workspace"}),
+        (shell.name, {"command": "echo marker"}),
+    ]), faux.reply("done"))
+    session.prompt("run approved command")
+    request, command = tool_results(session)
+    assert session.ui.questions and request.is_error
+    assert command.is_error and not started
+    assert shell.sequential and session.tool("job_input").sequential
+
+
+def test_explicit_saved_byte_units_and_preview_budget(make_session, project):
+    from virgo.ai.types import TextContent
+    from virgo.ai.validate import validate
+    from virgo.tools.output import MAX_BYTES, budget_result_text, save_output_bytes
+
+    from tests.support.harness import run_tool
+
+    session = make_session()
+    access = session.main.execution_context
+    record = save_output_bytes(b"\xff" * 12, project, "test", execution_context=access)
+    args = {"output_id": record.id, "byte_offset": 0, "byte_limit": 6}
+    page = run_tool(session, "bytes", "read_output", args)
+    assert not page.is_error and page.content[-1].text == "\ufffd" * 2
+    assert "end_offset=2" in page.text()
+    assert validate({"output_id": record.id, "offset": 1}, session.tool("read_output").parameters)[1]
+
+    result = ToolResult([TextContent("tag"), TextContent("x" * (2 * MAX_BYTES)), TextContent("end")])
+    budget_result_text(result, project, "long", access)
+    assert result.as_text().count("x") > MAX_BYTES - 1024
+    assert len(result.as_text().encode()) <= MAX_BYTES
+
+
+def test_file_changes_failure_and_exact_edit_receipts(make_session, project):
+    from tests.support.harness import run_tool
+
+    session = make_session()
+    (project / "sample").write_text("a\nb\n")
+    result = run_tool(session, "edit", "file_changes", {"changes": [
+        {"op": "edit", "path": "sample", "edits": [
+            {"old_text": "a", "new_text": "a"}, {"oldText": "b", "newText": "c"},
+        ]},
+        {"op": "delete", "path": "missing"},
+    ]})
+    assert result.is_error and (project / "sample").read_text() == "a\nc\n"
+    assert "1 replacement" in result.text() and "failed_index" in result.text()
+
+
+def test_reject_conflicting_or_empty_tool_arguments(make_session):
+    from tests.support.harness import run_tool
+
+    session = make_session()
+    for name, args in (
+        ("grep", {"pattern": ""}), ("grep", {"pattern": "x", "mode": "count", "context": 1}),
+        ("glob", {"pattern": "{" + ",".join(map(str, range(65))) + "}"}),
+    ):
+        assert run_tool(session, "check arguments", name, args).is_error
+
+
+def test_host_revalidates_arguments_changed_by_a_hook(make_session, project):
+    from tests.support.harness import run_tool
+
+    session = make_session()
+    def mutate(event, _session):
+        event.args["unexpected"] = True
+    session.bus.on("tool_call", mutate)
+    result = run_tool(session, "write", "write", {"path": "example", "content": "test"})
+    assert result.is_error and "unexpected" in result.text()
+    assert not (project / "example").exists()
+
+
+def test_large_tail_and_image_metadata_are_visible(make_session, project):
+    import struct
+
+    from tests.support.harness import run_tool
+
+    session = make_session()
+    with (project / "log").open("wb") as stream:
+        stream.write(b"a" * (11 * 1024 * 1024) + b"\nfinal\xff\n")
+    result = run_tool(session, "tail", "read", {"path": "log", "tail": True, "limit": 1})
+    assert f"byte_offset={11 * 1024 * 1024 + 1}" in result.text()
+    png = b"\x89PNG\r\n\x1a\n" + struct.pack(">I4sII", 13, b"IHDR", 201, 102)
+    (project / "fixture.png").write_bytes(png)
+    image = run_tool(session, "read", "read", {"path": "fixture.png"})
+    assert "201x102" in image.text() and "image/png" in image.text() and "24 bytes" in image.text()

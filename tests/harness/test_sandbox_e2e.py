@@ -1611,3 +1611,19 @@ def test_bubblewrap_startup_cancellation(project, monkeypatch, before_launch):
     assert all(not path.exists() for path in scratch_paths)
     if not before_launch:
         assert "Do not replay" in str(error.value)
+
+
+@pytest.mark.native
+def test_declined_shell_grant_leaves_workspace_untouched(native, project, tmp_path):
+    outside = tmp_path / "external"
+    outside.mkdir()
+    marker = project / "started"
+    command = python_command(native, "from pathlib import Path; Path('started').touch()")
+    run_turn(native, "Require approval before starting", faux.reply(tools=[
+        ("request_permissions", {"permissions": {"write_paths": [str(outside)]}, "reason": "Write external results"}),
+        (selected(native).tool_name, {"command": command}),
+    ]), "done")
+    request, shell = tool_results(native)[-2:]
+    assert native.ui.questions and request.is_error
+    assert shell.is_error and not shell.details["execution"]["started"]
+    assert not marker.exists()

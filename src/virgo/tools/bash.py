@@ -145,7 +145,7 @@ def run_command(
         )
         if needs_record:
             record = save_output_bytes(raw, cwd, prefix, execution_context=execution_context)
-            return CommandOutput(shown, record, True, len(raw), boundary=boundary), proc.returncode, status
+            return CommandOutput(shown, record, True, len(raw), boundary=boundary, source_tail=raw), proc.returncode, status
         return CommandOutput(shown, None, False, len(raw), boundary=boundary), proc.returncode, status
 
     record, output_file = open_output(cwd, prefix, execution_context=execution_context)

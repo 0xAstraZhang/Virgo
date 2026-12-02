@@ -5,8 +5,10 @@ from __future__ import annotations
 import bisect
 import fnmatch
 import hashlib
+import heapq
 import json
 import re
+import stat
 from collections import deque
 from dataclasses import dataclass
 from functools import cache
@@ -35,7 +37,7 @@ def _expand_braces(pattern: str, *, limit: int = _MAX_BRACE_EXPANSIONS) -> tuple
     while True:
         expanded_any = False
         next_results: list[str] = []
-        for item in results:
+        for index, item in enumerate(results):
             # Find the first balanced {...} containing a top-level comma.
             start = -1
             depth = 0
@@ -62,8 +64,8 @@ def _expand_braces(pattern: str, *, limit: int = _MAX_BRACE_EXPANSIONS) -> tuple
             prefix, suffix = item[:start], item[end + 1 :]
             bounds = [start, *commas, end]
             parts = [item[bounds[i] + 1 : bounds[i + 1]] for i in range(len(bounds) - 1)]
-            if len(next_results) + len(parts) + (len(results) - 1) > limit:
-                return (pattern,)
+            if len(next_results) + len(parts) + (len(results) - index - 1) > limit:
+                raise ValueError(f"Glob exceeds the limit of {limit} brace expansions.")
             expanded_any = True
             for part in parts:
                 next_results.append(prefix + part + suffix)
@@ -219,6 +221,8 @@ def _glob(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
     except ValueError as error:
         return ToolResult.error(str(error))
     access.check_read(base)
+    if not base.exists():
+        return ToolResult.error(english("tools.fs.file_missing", path=args.get("path")))
     if not base.is_dir():
         return ToolResult.error(english("tools.fs.not_directory", path=args.get("path")))
 
@@ -227,11 +231,15 @@ def _glob(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
     only_dirs = entry_type == "directories"
     max_depth = args.get("max_depth")
     limit = max(1, min(int(args.get("limit") or _DEFAULT_GLOB_LIMIT), _MAX_GLOB_LIMIT))
-    variants = _compile_glob(args["pattern"])
+    try:
+        variants = _compile_glob(args["pattern"])
+    except ValueError as error:
+        return ToolResult.error(str(error))
     pruner = _dir_pruner(variants, include_directories=include_dirs)
 
     scan = _Scan()
-    hits: list[tuple[Path, float, bool]] = []
+    hits = []
+    count = 0
     unrestricted = access.policy.unrestricted
     for path, _info in _walk(
         access,
@@ -253,34 +261,38 @@ def _glob(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
             st = path.stat() if unrestricted else path.lstat()
         except OSError:
             st = None
-        is_dir = bool(st is not None and path.is_dir()) if include_dirs else False
+        is_dir = bool(st is not None and stat.S_ISDIR(st.st_mode)) if include_dirs else False
         if only_dirs and not is_dir:
             continue
         if not include_dirs and is_dir:
             continue
-        hits.append((path, st.st_mtime if st is not None else 0.0, is_dir))
+        hit = (st.st_mtime if st is not None else 0.0, -count, path, is_dir)
+        count += 1
+        if len(hits) < limit:
+            heapq.heappush(hits, hit)
+        elif hit > hits[0]:
+            heapq.heapreplace(hits, hit)
 
     if ctx.signal.is_set():
         return ToolResult.error(english("tools.fs.cancelled"), details={"cancelled": True})
 
-    hits.sort(key=lambda hit: hit[1], reverse=True)
     cwd = Path(ctx.cwd).resolve()
     lines = [
         display_path(path, cwd) + ("/" if is_dir else "")
-        for path, _, is_dir in hits[:limit]
+        for _, _, path, is_dir in sorted(hits, reverse=True)
     ]
     if not lines:
         lines.append(english("tools.fs.no_matches"))
-    if len(hits) > limit:
-        lines.append(english("tools.fs.more_matches", count=len(hits) - limit))
-    return ToolResult.text("\n".join(scan.notices() + lines), details={"count": len(hits)})
+    if count > limit:
+        lines.append(english("tools.fs.more_matches", count=count - limit))
+    return ToolResult.text("\n".join(scan.notices() + lines), details={"count": count})
 
 
 GLOB = AgentTool.builtin(
     "glob",
     _glob,
     {
-        "pattern": {"type": "string"},
+        "pattern": {"type": "string", "minLength": 1},
         "path": {"type": "string"},
         "include_ignored": {"type": "boolean"},
         "limit": {"type": "integer", "minimum": 1, "maximum": _MAX_GLOB_LIMIT},
@@ -309,7 +321,7 @@ def _literal_search_bytes(
     pattern: str, *, fixed_strings: bool, ignore_case: bool, multiline: bool
 ) -> bytes | None:
     """Return a needle only when byte containment is equivalent to the text search."""
-    if ignore_case or not pattern or "\ufffd" in pattern:
+    if (ignore_case and not pattern.isascii()) or not pattern or "\ufffd" in pattern:
         # Decoding malformed input can introduce a replacement character.
         return None
     if not fixed_strings and any(c in r"\.^$*+?{}[]()|" for c in pattern):
@@ -469,8 +481,15 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
     if not base_is_dir and not base.exists():
         return ToolResult.error(english("tools.fs.file_missing", path=args.get("path") or "."))
 
-    glob_variants = _compile_glob(args["glob"]) if args.get("glob") else ()
-    exclude_variants = _compile_glob(args["exclude_glob"]) if args.get("exclude_glob") else ()
+    if args.get("context") and mode != "content":
+        return ToolResult.error("context requires mode=content.")
+    if not base_is_dir and (args.get("glob") or args.get("exclude_glob")):
+        return ToolResult.error("glob and exclude_glob require a directory path. Omit the filter for a single file.")
+    try:
+        glob_variants = _compile_glob(args["glob"]) if args.get("glob") else ()
+        exclude_variants = _compile_glob(args["exclude_glob"]) if args.get("exclude_glob") else ()
+    except ValueError as error:
+        return ToolResult.error(str(error))
     pruner = _dir_pruner(glob_variants) if glob_variants else None
     scan = _Scan()
     files = (
@@ -571,10 +590,13 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
             if exclude_variants and _match_variants(rel, exclude_variants):
                 continue
         try:
-            if base_is_dir:
-                raw = access.read_bytes(f, max_bytes=MAX_GREP_FILE_BYTES, resolved_parent=True)
-            else:
-                raw = access.read_bytes(f, max_bytes=MAX_GREP_FILE_BYTES)
+            with access.open_read(f, resolved_parent=base_is_dir) as (stream, size):
+                raw = None
+                if size <= MAX_GREP_FILE_BYTES:
+                    header = stream.read(8192)
+                    raw = header
+                    if len(header) == 8192 and b"\x00" not in header:
+                        raw += stream.read(MAX_GREP_FILE_BYTES + 1 - len(header))
             if raw is None or len(raw) > MAX_GREP_FILE_BYTES:
                 if not base_is_dir:
                     return ToolResult.error(english("tools.fs.grep_file_large", path=args["path"],
@@ -595,11 +617,14 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
             continue
         if not raw:
             continue
-        if needle is not None and needle not in raw:
-            continue
+        fast_literal = needle is not None and (not ignore_case or raw.isascii())
+        if fast_literal:
+            found = needle.lower() in raw.lower() if ignore_case else needle in raw
+            if not found:
+                continue
 
         path = display_path(f, cwd)
-        if mode == "files" and needle is not None:
+        if mode == "files" and fast_literal:
             if not append_file(path):
                 more_matches = True
                 break
@@ -679,7 +704,7 @@ GREP = AgentTool.builtin(
     "grep",
     _grep,
     {
-        "pattern": {"type": "string"},
+        "pattern": {"type": "string", "minLength": 1},
         "path": {"type": "string"},
         "glob": {"type": "string"},
         "exclude_glob": {"type": "string"},

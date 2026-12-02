@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from ..agent.types import AgentTool, ToolContext, ToolResult
 from ..i18n import english
+from ._http_status import http_failure_status
 
 MAX_BYTES = 1_048_576
 MAX_RESULTS = 10
@@ -190,13 +191,13 @@ def _fetch(
             if status == 202:
                 raise SearchError(english("tools.search.challenge"))
             if status == 429:
-                raise SearchError(english("tools.search.rate_limit"))
+                raise SearchError(english("tools.search.rate_limit") + " " + http_failure_status(status, response.headers))
             if status in (401, 403):
                 raise SearchError(english("tools.search.denied"))
             if status == 402:
                 raise SearchError(english("tools.search.balance"))
             if status != 200:
-                raise SearchError(english("tools.search.http", status=status))
+                raise SearchError(english("tools.search.http", status=status) + " " + http_failure_status(status, response.headers))
             content = bytearray()
             for chunk in response.iter_bytes(chunk_size=65536):
                 _check_cancelled(ctx)

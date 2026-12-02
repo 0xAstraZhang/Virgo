@@ -88,3 +88,51 @@ def test_file_changes_reports_matching_evidence_for_committed_edits(project, fai
     assert path.name in result.as_text()
     assert "normalized" in result.as_text()
     assert "2-2" in result.as_text()
+
+
+def test_cross_device_move_publishes_exclusively_and_preserves_mode(project, monkeypatch):
+    import errno
+    import os
+    import stat
+
+    source = project / "source"
+    destination = project / "destination"
+    source.write_bytes(b"test-data")
+    source.chmod(0o750)
+    mode = stat.S_IMODE(source.stat().st_mode)
+    link = os.link
+
+    def simulate_devices(src, dst):
+        if src == source:
+            raise OSError(errno.EXDEV, "cross-device link")
+        return link(src, dst)
+
+    monkeypatch.setattr(os, "link", simulate_devices)
+    result = FILE_CHANGES.execute({"changes": [{"op": "move", "path": source.name, "destination": destination.name}]},
+                                  ToolContext("move", project, threading.Event()))
+    assert not result.is_error and "Moved source to destination" in result.as_text()
+    assert destination.read_bytes() == b"test-data" and not source.exists()
+    assert stat.S_IMODE(destination.stat().st_mode) == mode
+
+
+def test_cross_device_move_preserves_a_source_changed_during_copy(project, monkeypatch):
+    import errno
+    import os
+    import shutil
+
+    source = project / "source"
+    source.write_bytes(b"old")
+    destination = project / "destination"
+    real_link, copy = os.link, shutil.copyfileobj
+    def link(src, dst):
+        if src == source:
+            raise OSError(errno.EXDEV, "cross-device link")
+        return real_link(src, dst)
+    def change_after_copy(reader, writer):
+        copy(reader, writer)
+        source.write_bytes(b"new content")
+    monkeypatch.setattr(os, "link", link)
+    monkeypatch.setattr(shutil, "copyfileobj", change_after_copy)
+    result = FILE_CHANGES.execute({"changes": [{"op": "move", "path": "source", "destination": "destination"}]},
+                                  ToolContext("move", project, threading.Event()))
+    assert result.is_error and source.read_bytes() == b"new content" and not destination.exists()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 from ..agent.types import AgentTool, ToolResult
 from ..tools.output import MAX_BYTES, output_ids
@@ -28,13 +29,17 @@ def _history_json(value) -> str:
     return text.replace("\x85", r"\u0085").replace("\u2028", r"\u2028").replace("\u2029", r"\u2029")
 
 
-def _original_offset(text, folded_position):
-    """Map an index in an expanded casefold (e.g. ß → ss) to its source character."""
-    for index, char in enumerate(text):
-        folded_position -= len(char.casefold())
-        if folded_position < 0:
-            return index
-    return len(text)
+def _match_positions(text, needle, ignore_case):
+    folded = text.casefold() if ignore_case else text
+    source = folded_start = 0
+    for match in re.finditer(re.escape(needle), folded):
+        pos = match.start()
+        if len(folded) != len(text):
+            while source < len(text) and folded_start + len(text[source].casefold()) <= pos:
+                folded_start += len(text[source].casefold())
+                source += 1
+            pos = source
+        yield pos
 
 
 def install_history_tools(session):
@@ -108,45 +113,43 @@ def install_history_tools(session):
         offset = max(0, int(args.get("offset") or 0))
         limit = max(1, min(int(args.get("limit") or _DEFAULT_LIMIT), _MAX_LIMIT))
         matches = []
-        page_bytes = 2  # JSON array brackets
+        page_bytes = len('{"matches": []}')
         skipped = 0
         tool_name = args.get("tool_name")
         scope = args.get("scope", "tool_results" if tool_name else "conversation")
         if tool_name and scope == "conversation":
             return ToolResult.error("tool_name applies to tool_calls or tool_results.")
+        match_index = args.get("match_index")
+        if match_index is not None and not args.get("before_id"):
+            return ToolResult.error("match_index requires the corresponding before_id.")
         if before := args.get("before_id"):
             if offset:
                 return ToolResult.error("Use before_id without offset to continue a history search.")
             index = next((i for i, entry in enumerate(entries) if entry["id"] == before), None)
             if index is None:
                 return ToolResult.error("before_id is unavailable on this branch. Start a new history_search.")
-            entries = entries[:index]
+            entries = entries[:index + int(match_index is not None)]
         for fields, text in messages(entries, scope, tool_name=tool_name, omit_lookups=tool_name is None):
-            haystack = text.casefold() if ignore_case else text
-            pos = haystack.find(needle)
-            if pos >= 0:
+            for number, pos in enumerate(_match_positions(text, needle, ignore_case)):
+                if fields["id"] == before and match_index is not None and number < match_index:
+                    continue
                 if skipped < offset:
                     skipped += 1
                     continue
-                if len(matches) == limit:
-                    break
-                if len(haystack) != len(text):
-                    pos = _original_offset(text, pos)
                 start = max(0, pos - 80)
-                hit = {**fields, "excerpt": text[start : start + 320]}
+                hit = {**fields, "match_offset": pos, "excerpt": text[start : start + 320]}
                 # A filtered tool-call view can have different offsets from the complete JSONL message.
                 if scope != "tool_calls" and start + len(hit["excerpt"]) > _READ_CHARS:
                     hit["read_offset"] = start
                 width = len(_history_json(hit).encode()) + (2 if matches else 0)
-                cursor_bytes = len(_history_json({"next_before_id": fields["id"]}).encode())
-                if matches and page_bytes + width + cursor_bytes > MAX_BYTES:
-                    break
+                cursor = {"next_before_id": fields["id"], "next_match_index": number}
+                if matches and (len(matches) == limit or page_bytes + width + len(_history_json(cursor).encode()) + 4 > MAX_BYTES):
+                    if number == 0:
+                        cursor = {"next_before_id": matches[-1]["id"]}
+                    return ToolResult.text(_history_json({"matches": matches, **cursor}))
                 matches.append(hit)
                 page_bytes += width
-        else:
-            return ToolResult.text(_history_json(matches))
-        matches[-1]["next_before_id"] = matches[-1]["id"]
-        return ToolResult.text(_history_json(matches))
+        return ToolResult.text(_history_json({"matches": matches}))
 
     def read(args, ctx):
         entries = conversation(ctx, args.get("agent_id"))
@@ -154,12 +157,14 @@ def install_history_tools(session):
             return entries
         offset = args.get("offset", 0)
         for fields, text in messages(entries, args.get("scope"), entry_id=args["id"]):
+            if offset > len(text):
+                return ToolResult.error(f"Character offset {offset} exceeds total_chars={len(text)}.")
             end = offset + _READ_CHARS
             return ToolResult.text(
                 _history_json(
                     {
                         **fields,
-                        "text": text[offset:end],
+                        "text": text[offset:end], "total_chars": len(text),
                         "next_offset": end if end < len(text) else None,
                     },
                 )
@@ -172,6 +177,7 @@ def install_history_tools(session):
             search,
             {
                 "query": {"type": "string", "minLength": 1},
+                "match_index": {"type": "integer", "minimum": 0},
                 "before_id": {"type": "string", "minLength": 1},
                 "scope": {"type": "string", "enum": _SCOPES},
                 "tool_name": {"type": "string", "minLength": 1},
@@ -184,7 +190,7 @@ def install_history_tools(session):
         (
             "history_read",
             read,
-            {"id": {"type": "string"}, "offset": {"type": "integer", "minimum": 0},
+            {"id": {"type": "string", "minLength": 1}, "offset": {"type": "integer", "minimum": 0},
              "scope": {"type": "string", "enum": _SCOPES}},
             "id",
         ),

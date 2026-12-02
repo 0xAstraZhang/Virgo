@@ -16,10 +16,10 @@ def test_history_search_pages_contain_complete_json_and_all_ids(make_session, fi
     while len(seen) < len(ids):
         page = json.loads(run_tool(session, "retrieve entries", "history_search", args).text())
         assert page
-        seen.extend(hit["id"] for hit in page)
-        if "next_before_id" not in page[-1]:
+        seen.extend(hit["id"] for hit in page["matches"])
+        if "next_before_id" not in page:
             break
-        args["before_id"] = page[-1]["next_before_id"]
+        args["before_id"] = page["next_before_id"]
     assert seen == ids[::-1]
 
 
@@ -28,7 +28,7 @@ def test_history_casefold_excerpt_and_read_offset_locate_the_original_text(make_
     raw = "ß" * 9000 + "Straße" + "." * 800
     entry = session.store.append_message(UserMessage(raw))
     hit, = json.loads(run_tool(session, "find marker", "history_search",
-                               {"query": "STRASSE", "ignore_case": True}).text())
+                               {"query": "STRASSE", "ignore_case": True}).text())["matches"]
     assert hit["id"] == entry and "Straße" in hit["excerpt"]
     page = json.loads(run_tool(session, "inspect", "history_read", {"id": entry, "offset": hit["read_offset"]}).text())
     assert page["text"].startswith(hit["excerpt"])
@@ -43,7 +43,7 @@ def test_history_pages_transmit_escaped_unicode_from_recorded_json(make_session)
         result = run_tool(session, "inspect", name, args)
         assert not result.is_error
         page = json.loads(result.text().encode("utf-8"))
-        assert (page[0] if isinstance(page, list) else page)[field] == raw
+        assert (page["matches"][0] if "matches" in page else page)[field] == raw
 
 
 def test_history_after_compaction_and_reopen(make_session):
@@ -59,7 +59,7 @@ def test_history_after_compaction_and_reopen(make_session):
     session.new_session()
     session.open_session(path)
     result = run_tool(session, "Find earlier constraints", "history_search", {"query": "wire format"})
-    assert json.loads(result.text()) == [{"id": entry_id, "role": "user", "excerpt": constraint}]
+    assert json.loads(result.text())["matches"] == [{"id": entry_id, "role": "user", "match_offset": constraint.index("wire format"), "excerpt": constraint}]
     assert run_tool(session, "Read other branch", "history_read", {"id": sibling}).is_error
     result = run_tool(session, "Read it", "history_read", {"id": entry_id})
     assert json.loads(result.text())["text"] == constraint
@@ -72,7 +72,7 @@ def test_multipart_message_text_and_continuation(make_session):
     prefix = "a" * 8190
     entry_id = session.store.append_message(AssistantMessage([TextContent(prefix + "nee"), TextContent("dle")]))
     result = run_tool(session, "find the old message", "history_search", {"query": "needle"})
-    assert json.loads(result.text())[0]["id"] == entry_id
+    assert json.loads(result.text())["matches"][0]["id"] == entry_id
     first = json.loads(run_tool(session, "read", "history_read", {"id": entry_id}).text())
     rest = json.loads(run_tool(session, "continue", "history_read", {"id": entry_id, "offset": first["next_offset"]}).text())
     assert first["text"] + rest["text"] == prefix + "needle"
@@ -98,13 +98,13 @@ def test_tool_receipt_search_after_compaction_and_reopen(make_session):
     def search(**args):
         result = run_tool(session, "look up a receipt", "history_search", args)
         assert not result.is_error, result.text()
-        return json.loads(result.text())
+        return json.loads(result.text())["matches"]
 
     assert search(query="check failed") == []
     assert search(query="check failed", scope="tool_results", tool_name="edit") == []
     hits = search(query="check failed", scope="tool_results", tool_name="bash")
     assert hits == [{"id": entry, "role": "toolResult", "tool_name": "bash", "tool_call_id": "call-a",
-                     "is_error": False, "output_id": str(record), "excerpt": "check failed at step 7"}]
+                     "is_error": False, "output_id": str(record), "match_offset": 0, "excerpt": "check failed at step 7"}]
     assert search(query="raw field", scope="tool_results") == []
     assert run_tool(session, "other branch", "history_read", {"id": sibling}).is_error
     receipt = run_tool(session, "read receipt", "history_read", {"id": entry, "offset": 6})
@@ -125,9 +125,9 @@ def test_search_actual_shell_receipt_and_follow_output_handle(make_session, pyth
     resumed = make_session(session=path)
     result = run_tool(resumed, "find previous output", "history_search",
                       {"tool_name": shell.tool_name, "query": "receipt marker"})
-    hit, = json.loads(result.text())
+    hit, = json.loads(result.text())["matches"]
     assert (hit["tool_call_id"], hit["output_id"]) == (original.tool_call_id, original.details["output_id"])
-    log = run_tool(resumed, "read the full output", "read_output", {"output_id": hit["output_id"], "limit": 50})
+    log = run_tool(resumed, "read the full output", "read_output", {"output_id": hit["output_id"], "byte_limit": 50})
     assert "original marker" in log.text()
 
 
@@ -141,13 +141,13 @@ def test_history_search_supports_ignore_case_offset_and_limit(make_session):
 
     # Case-sensitive default misses lowercase query; ignore_case=True finds all.
     miss = json.loads(run_tool(session, "miss", "history_search", {"query": "milestone token"}).text())
-    assert miss == []
+    assert miss["matches"] == []
 
     all_hits = json.loads(
         run_tool(session, "all", "history_search", {"query": "milestone token", "ignore_case": True, "limit": 10}).text()
     )
     # Reverse chronological order (most recent first), excluding the prompt messages themselves if not matched.
-    matched_ids = [h["id"] for h in all_hits if h["id"] in ids]
+    matched_ids = [h["id"] for h in all_hits["matches"] if h["id"] in ids]
     assert matched_ids == list(reversed(ids))
 
     page = json.loads(
@@ -158,7 +158,7 @@ def test_history_search_supports_ignore_case_offset_and_limit(make_session):
             {"query": "milestone token", "ignore_case": True, "offset": 1, "limit": 2},
         ).text()
     )
-    assert [h["id"] for h in page] == [ids[3], ids[2]]
+    assert [h["id"] for h in page["matches"]] == [ids[3], ids[2]]
 
 
 def test_historical_receipts_preserve_outcome_on_search_and_read(make_session):
@@ -171,8 +171,8 @@ def test_historical_receipts_preserve_outcome_on_search_and_read(make_session):
     for _ in range(2):
         run_tool(session, "execute", "probe", {})
     hits = json.loads(run_tool(session, "search", "history_search", {"tool_name": "probe", "query": "identical"}).text())
-    assert [hit["is_error"] for hit in hits] == [True, False]
-    for hit in hits:
+    assert [hit["is_error"] for hit in hits["matches"]] == [True, False]
+    for hit in hits["matches"]:
         item = json.loads(run_tool(session, "read", "history_read", {"id": hit["id"]}).text())
         assert item["is_error"] is hit["is_error"] and item["text"] == "identical"
 
@@ -184,12 +184,12 @@ def test_history_pages_are_stable_as_new_matching_receipts_arrive(make_session):
     args = {"query": "historic-", "scope": "tool_results", "limit": 1}
     for n in (2, 1, 0):
         hits = json.loads(run_tool(session, "search", "history_search", args).text())
-        assert len(hits) == 1 and f"historic-{n}" in hits[0]["excerpt"]
+        assert len(hits["matches"]) == 1 and f"historic-{n}" in hits["matches"][0]["excerpt"]
         if n:
             run_tool(session, "write", "write", {"path": "historic-new", "content": "a"})
-            args["before_id"] = hits[0]["next_before_id"]
+            args["before_id"] = hits["next_before_id"]
         else:
-            assert "next_before_id" not in hits[0]
+            assert "next_before_id" not in hits
     bad = run_tool(session, "search", "history_search", {**args, "before_id": "unknown"})
     assert bad.is_error
 
@@ -199,10 +199,10 @@ def test_receipt_history_offsets_do_not_count_lookup_echoes(make_session):
         run_tool(session, "write", "write", {"path": f"needle-{n}", "content": "a"})
     for offset in range(3):
         args = {"query": "needle-", "scope": "tool_results", "limit": 1, "offset": offset}
-        hit, = json.loads(run_tool(session, "search", "history_search", args).text())
+        hit, = json.loads(run_tool(session, "search", "history_search", args).text())["matches"]
         assert f"needle-{2 - offset}" in hit["excerpt"]
     lookups = run_tool(session, "search", "history_search", {"query": "needle-", "tool_name": "history_search"})
-    assert json.loads(lookups.text())[0]["tool_name"] == "history_search"
+    assert json.loads(lookups.text())["matches"][0]["tool_name"] == "history_search"
 
 
 def test_historical_receipt_with_unrecorded_outcome(make_session):
@@ -213,3 +213,19 @@ def test_historical_receipt_with_unrecorded_outcome(make_session):
     })
     result = run_tool(session, "read", "history_read", {"id": entry["id"]})
     assert json.loads(result.text())["is_error"] is None
+
+
+def test_history_search_continues_inside_same_message(make_session):
+    session = make_session()
+    raw = ("marker" + "x" * 400) * 5
+    entry = session.store.append_message(UserMessage(raw))
+    args = {"query": "marker", "limit": 2}
+    offsets = []
+    while True:
+        page = json.loads(run_tool(session, "inspect", "history_search", args).text())
+        offsets.extend(hit["match_offset"] for hit in page["matches"] if hit["id"] == entry)
+        if "next_before_id" not in page:
+            break
+        args.update(before_id=page["next_before_id"], match_index=page["next_match_index"])
+    assert offsets == [i * 406 for i in range(5)]
+    assert run_tool(session, "outside", "history_read", {"id": entry, "offset": len(raw) + 1}).is_error

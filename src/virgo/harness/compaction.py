@@ -404,7 +404,7 @@ def _clip(value: str, limit: int = 80) -> str:
     return single if len(single) <= limit else single[: limit - 1] + "…"
 
 
-def _prune_stub(msg: ToolResultMessage, call: ToolCall | None, raw: str) -> str:
+def _prune_stub(msg: ToolResultMessage, call: ToolCall | None, raw: str, entry_id: str | None = None) -> str:
     raw_bytes = len(raw.encode("utf-8", errors="ignore"))
     size_kb = max(1, round(raw_bytes / 1024))
     lines = raw.count("\n") + (1 if raw else 0)
@@ -433,10 +433,10 @@ def _prune_stub(msg: ToolResultMessage, call: ToolCall | None, raw: str) -> str:
         if len(identifiers) > 1:
             extra = len(identifiers) - 1
             hint += f" See history_search for {extra} additional output {'record' if extra == 1 else 'records'}."
-    elif msg.tool_name == "read" and isinstance(args.get("path"), str):
-        hint = "Re-read with read() if needed."
+    elif entry_id:
+        hint = f"Recover the original receipt with history_read(id={entry_id!r})."
     else:
-        hint = "Re-run the tool if full output is needed."
+        hint = "Find the original receipt with history_search(scope='tool_results')."
     return f"{PRUNE_PREFIX} {msg.tool_name}{target}, {lines} lines (~{size_kb}KB){status}. {hint}]"
 
 
@@ -489,7 +489,7 @@ def _plan_prune_tool_results(rt: CompactionHost, *, model, aggressive: bool = Fa
         raw = m.text()
         if len(raw) < min_chars or raw.startswith(PRUNE_PREFIX):
             continue
-        stub = _prune_stub(m, calls_by_id.get(m.tool_call_id), raw)
+        stub = _prune_stub(m, calls_by_id.get(m.tool_call_id), raw, rt.ids[i] if i < len(rt.ids) else None)
         saved = _message_tokens(m) - _text_tokens(stub)
         if saved <= 0:
             continue

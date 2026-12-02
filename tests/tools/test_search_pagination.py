@@ -255,7 +255,7 @@ def test_grep_provider_sees_match_cursor_even_when_page_is_saved(make_session, p
 
     byte_offset, saved_chunks = 0, []
     for _ in range(3):
-        heading, body = visible("read_output", {"output_id": output_id[1], "offset": byte_offset})
+        heading, body = visible("read_output", {"output_id": output_id[1], "byte_offset": byte_offset})
         byte_cursor = re.search(r"\bnext_offset=(\d+|null)\b", heading)
         assert byte_cursor
         saved_chunks.append(body)
@@ -302,7 +302,7 @@ def test_grep_continuation_avoids_rereading_completed_files(make_session, projec
     for n in range(100):
         (project / f"{n:03}.txt").write_text("hit\n")
     context_type = type(session.main.execution_context)
-    original = context_type.read_bytes
+    original = context_type.open_read
     reads = []
 
     def counted(self, path, **kw):
@@ -310,7 +310,7 @@ def test_grep_continuation_avoids_rereading_completed_files(make_session, projec
             reads.append(path.name)
         return original(self, path, **kw)
 
-    monkeypatch.setattr(context_type, "read_bytes", counted)
+    monkeypatch.setattr(context_type, "open_read", counted)
 
     def collect(limit):
         args = {"pattern": "hit", "mode": mode, "limit": limit}

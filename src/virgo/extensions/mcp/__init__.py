@@ -39,7 +39,7 @@ from virgo.ai.types import ImageContent, TextContent
 from virgo.diagnostics import capture_error, safe_text
 from virgo.file_access import same_directory
 from virgo.i18n import english
-from virgo.tools.output import add_output_records, budget_result_text, budget_with_record
+from virgo.tools.output import add_output_records, budget_result_text, budget_with_record, save_output
 
 from .config import CALL_TIMEOUT as CALL_TIMEOUT
 from .config import MCPCallCancelled, MCPConnectionError, _json_object, _norm, _secrets, tool_name
@@ -77,9 +77,12 @@ def _content(result: types.CallToolResult, cwd: Path, name: str, *, execution_co
             add_text(f"[audio {item.mime_type}]")
         elif item.type == "resource":
             resource = item.resource
-            add_text(getattr(resource, "text", f"[resource {resource.uri}]"))
+            metadata = {"uri": str(resource.uri), "mime_type": resource.mime_type}
+            if getattr(resource, "blob", None) is not None:
+                metadata["base64_chars"] = len(resource.blob)
+            add_text(json.dumps(metadata, ensure_ascii=False) + "\n" + (getattr(resource, "text", "") or ""))
         elif item.type == "resource_link":
-            add_text(f"[resource {item.uri}]")
+            add_text(json.dumps(item.model_dump(mode="json", by_alias=True, exclude_none=True), ensure_ascii=False))
         else:
             payload = item.model_dump(mode="json", by_alias=True, exclude_none=True)
             add_text(json.dumps(payload, ensure_ascii=False))
@@ -101,7 +104,8 @@ def _content(result: types.CallToolResult, cwd: Path, name: str, *, execution_co
             add_text(structured)
     if not converted.content:
         add_text("(no content)")
-    budget_result_text(converted, cwd, name, execution_context)
+    if failure := budget_result_text(converted, cwd, name, execution_context):
+        converted.details["error"] = capture_error(failure, phase="tool.execute", secrets=secrets)
     return converted
 
 
@@ -142,7 +146,14 @@ def _agent_tool(api, connection: _Connection, spec, name: str) -> AgentTool:
     description = (spec.description or "").strip() or (
         f"Call {raw_name} with the schema declared by this server. No usage description was supplied."
     )
-    read_only = getattr(getattr(spec, "annotations", None), "read_only_hint", None) is True
+    annotations = getattr(spec, "annotations", None)
+    read_only = getattr(annotations, "read_only_hint", None) is True
+    if annotations is not None:
+        hints = annotations.model_dump(by_alias=True, exclude_none=True, include={
+            "destructive_hint", "idempotent_hint", "open_world_hint",
+        })
+        if hints:
+            description += " Server-declared hints: " + json.dumps(hints)
     return AgentTool(
         name, f"[MCP {connection.name}] {description}",
         deepcopy(spec.input_schema or {"type": "object", "properties": {}}), execute,
@@ -162,8 +173,25 @@ def _resource_tools(api, connections):
             if connection is None or runtime is None:
                 return ToolResult.error("MCP resource server or calling runtime unavailable.")
             try:
+                images = []
+                records = []
                 result = connection.resource(name, args, ctx.signal)
-                payload = result.model_dump_json(by_alias=True, exclude_none=True)
+                if name == "read_mcp_resource":
+                    data = result.model_dump(mode="json", by_alias=True, exclude_none=True)
+                    for item in data["contents"]:
+                        if "blob" in item:
+                            blob = item.pop("blob")
+                            item["base64_chars"] = len(blob)
+                            if item.get("mimeType", "").startswith("image/"):
+                                item["image_index"] = len(images)
+                                images.append(ImageContent(blob, item["mimeType"]))
+                            else:
+                                record = save_output(blob, ctx.cwd, name, execution_context=runtime.execution_context)
+                                records.append(record)
+                                item.update(encoding="base64", output_id=record.id)
+                    payload = json.dumps(data, ensure_ascii=False)
+                else:
+                    payload = result.model_dump_json(by_alias=True, exclude_none=True)
             except MCPCallCancelled as error:
                 return ToolResult.error(str(error), details={"status": "aborted", "cancelled": True})
             except Exception as error:
@@ -174,7 +202,9 @@ def _resource_tools(api, connections):
                 return ToolResult.error(english("tools.output.store_failed"), details={
                     "error": capture_error(error, phase="tool.execute", secrets=connection._secrets),
                 })
-            return ToolResult.text(preview, add_output_records(None, [record]) if record is not None else None)
+            if record is not None:
+                records.insert(0, record)
+            return ToolResult([TextContent(preview), *images], add_output_records(None, records))
 
         field_usage = ("Exact resource URI obtained from this server's resource list or template."
                        if field == "uri" else "Opaque nextCursor from this server's previous page. Omit to start.")
@@ -352,7 +382,7 @@ class _Manager:
 
             base_counts = Counter(base for _, _, base in candidates)
             entries = []
-            seen: set[str] = set()
+            published_servers: dict[str, str] = {}
             counts = dict.fromkeys((conn.name for conn in snapshot), 0)
             for connection, spec, base in candidates:
                 server = connection.name
@@ -364,13 +394,13 @@ class _Manager:
                             (server, spec.name, name),
                             f"[mcp: renamed colliding tool {server}/{spec.name} from {base!r} to {name!r}]",
                         )
-                if name in seen:
+                if name in published_servers:
                     self._warn_collision(
                         (server, spec.name, f"skip:{name}"),
                         f"[mcp: skipped duplicate tool {server}/{spec.name} ({name!r})]",
                     )
                     continue
-                seen.add(name)
+                published_servers[name] = server
                 counts[server] += 1
                 entries.append((_agent_tool(self.api, connection, spec, name), ("main", "subagent")))
             with self._lock:
@@ -378,7 +408,7 @@ class _Manager:
                     return
                 self._published_counts = counts
             if self.discovery is not None:
-                self.discovery.publish(entries)
+                self.discovery.publish(entries, published_servers)
             self.api.replace_tools("mcp", entries)
             self.api.replace_tools("mcp_resources", [
                 (tool, ("main", "subagent")) for tool in _resource_tools(self.api, snapshot)
@@ -524,6 +554,8 @@ class _Manager:
                     state="ready", tools=published_counts.get(name, len(connection.tools)),
                     boundary=connection.boundary,
                 )
+                if skipped := [spec.name for spec, base in connection.tool_catalog if base is None]:
+                    row["skipped_tools"] = skipped
             elif name not in connecting:
                 error = failures.get(name)
                 if error is None and connection is not None and connection.error is not None:
@@ -541,9 +573,10 @@ class _Manager:
         rows = self.status()
         server = args.get("server")
         if server:
+            known = ", ".join(row["server"] for row in rows)
             rows = [row for row in rows if row["server"] == server]
             if not rows:
-                return ToolResult.error(f"No configured MCP server named {server!r}.")
+                return ToolResult.error(f"No configured MCP server named {server!r}. Configured servers: {known}.")
         return ToolResult.text(
             json.dumps({"servers": rows}, ensure_ascii=False), details={"mcp_status": rows}
         )

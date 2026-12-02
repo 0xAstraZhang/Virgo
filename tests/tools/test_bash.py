@@ -32,7 +32,9 @@ def test_shell_description_exposes_capabilities_and_result_boundary(kind):
     tool = make_shell_tool(Shell(kind, kind, ""))
     description = tool.spec().description
     assert tool.description == description
-    guidance = ("pipelines", "scripts", "fresh non-interactive process", "output_id", "read_output")
+    assert "fresh non-interactive process" in tool.shell.environment()
+    assert tool.shell.environment() not in description
+    guidance = ("pipelines", "scripts", "output_id", "read_output")
     for phrase in guidance:
         assert phrase in description
 
@@ -579,3 +581,19 @@ def test_shell_records_structured_write_hint_in_boundary_details(project, monkey
 def test_unrestricted_sandbox_omits_write_hint(workspace_boundary):
     workspace_boundary["effective"]["native_process"]["unrestricted"] = True
     assert sandbox_failure_hint("touch /tmp/out", "touch: /tmp/out: Permission denied", workspace_boundary) is None
+
+
+def test_network_and_service_hints_require_matching_boundary_and_failure(workspace_boundary):
+    native = workspace_boundary["effective"]["native_process"]
+    native["network_allowed"] = False
+    assert "network_allowed" in sandbox_failure_hint("curl https://example.org", "curl: (6) Could not resolve host", workspace_boundary)
+    native["network_allowed"] = True
+    assert sandbox_failure_hint("curl https://example.org", "curl: (6) Could not resolve host", workspace_boundary) is None
+    assert "service" in sandbox_failure_hint("mdls example", "mdls: couldn't communicate with server", workspace_boundary)
+    assert sandbox_failure_hint("mdls example", "mdls: could not find example", workspace_boundary) is None
+    native.update(ambient_read_access="POSIX read-only host paths excluding private credential roots",
+                  read_deny_paths=["/private-input"])
+    assert sandbox_failure_hint("cat /other", "cat: /other: permission denied", workspace_boundary) is None
+    assert "protects" in sandbox_failure_hint("cat /private-input/key", "cat: /private-input/key: permission denied", workspace_boundary)
+    workspace_boundary["backend"] = "windows-appcontainer"
+    assert "read_paths" in sandbox_failure_hint(r"Get-Content C:\outside", r"Access to the path 'C:\outside' is denied.", workspace_boundary)

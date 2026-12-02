@@ -36,7 +36,7 @@ def setup(api: ExtensionAPI) -> None:
             {
                 "error_id": {"type": "string", "minLength": 1, "maxLength": 128},
                 "section": {"type": "string", "enum": list(SECTIONS)},
-                "cursor": {"type": "string", "maxLength": 64},
+                "cursor": {"type": "string", "minLength": 1, "maxLength": 64},
             },
             required=["error_id"],
             additional_properties=False,

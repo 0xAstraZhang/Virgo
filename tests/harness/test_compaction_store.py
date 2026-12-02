@@ -105,7 +105,7 @@ def test_redirected_image_read_reaches_model_and_checkpoint(make_session, pixel_
     session.prompt("Inspect the requested images.")
     results = {m["tool_call_id"]: m for m in calls()[-1]["messages"] if m["role"] == "toolResult"}
     note, image = results["image"]["content"]
-    assert note["text"] == "Image: pixel.png"
+    assert note["text"] == "Image: pixel.png (image/png, 67 bytes, 1x1)"
     assert image == {"type": "image", "data": pixel_png, "mime_type": "image/png"}
     assert results["missing"]["is_error"]
     assert session.compact()["summary"] == "Inspected the pixel.\n\n<read-files>\npixel.png\n</read-files>"

@@ -411,6 +411,11 @@ class Subagents:
                 inbox.signal = rt.agent.signal
                 prompts = [prompt, *inbox.initial]
                 inbox.initial.clear()
+            def count_turn(event):
+                if event.type == "message_end" and getattr(event.message, "role", None) == "assistant":
+                    handle.turns += 1
+
+            rt.agent.subscribe(count_turn)
             rt.agent.prompt(prompts)
         except Exception as error:
             failure = api.report_error(
@@ -628,18 +633,19 @@ def setup(api: ExtensionAPI) -> None:
             receipt["questions"] = questions
             receipt["next"] = "Reply with agent_send using the question's agent_id and reply_to=message_id."
         elif ended == "cancelled":
+            receipt["cancelled"] = True
             receipt["next"] = "Cancellation requested; check agent_list before resuming this conversation."
         else:
             receipt["next"] = "User input interrupted the wait. Use agent_wait on this job_id when ready."
-        return ToolResult.text(json.dumps(receipt, ensure_ascii=False), receipt)
+        return ToolResult.text(json.dumps(receipt, ensure_ascii=False), receipt, is_error=ended == "cancelled")
 
     def install_tools() -> None:
         jobs = api.services.get("jobs")
         background_enabled = bool(jobs is not None and jobs.background_enabled)
         properties = {
-            "description": {"type": "string"},
+            "description": {"type": "string", "minLength": 1},
             "prompt": {"type": "string", "minLength": 1},
-            "agent_id": {"type": "string"},
+            "agent_id": {"type": "string", "minLength": 1},
             "read_only": {"type": "boolean"},
         }
         if background_enabled:
@@ -660,9 +666,11 @@ def setup(api: ExtensionAPI) -> None:
         if runtime is None or runtime.role != "main":
             return ToolResult.error("Listing sub-agents requires the originating main conversation.")
         items = api.subagent_store_for(runtime.origin.root).list()
+        pending = api.services["agent_messages"].questions(runtime.origin.root)
         agents = [
             {"agent_id": item["id"], "description": item["description"],
-             "status": item["status"], "job_id": item["job_id"], "read_only": item["read_only"]}
+             "status": item["status"], "job_id": item["job_id"], "read_only": item["read_only"], "runs": item["runs"], "turns": item["turns"],
+             "questions": [q for q in pending if q["agent_id"] == item["id"]]}
             for item in items
         ]
         return ToolResult.text(json.dumps(agents, ensure_ascii=False))

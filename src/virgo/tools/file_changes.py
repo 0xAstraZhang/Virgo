@@ -1,9 +1,12 @@
 """Ordered multi-file changes through the calling task's file boundary."""
 from __future__ import annotations
 
+import errno
 import json
 import os
+import shutil
 import stat
+import tempfile
 from contextlib import ExitStack
 
 from ..agent.types import AgentTool, ToolResult
@@ -34,6 +37,10 @@ def change_paths(args, cwd):
         yield "write", path
 
 
+def _file_version(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 def _relocate_or_delete(path, destination, access):
     paths = {path} if destination is None else {path, destination}
     with ExitStack() as locks:
@@ -49,8 +56,26 @@ def _relocate_or_delete(path, destination, access):
             if os.path.lexists(destination):
                 raise FileExistsError(f"Move destination already exists: {destination}")
             # Exclusive publication also protects against other processes creating the target.
-            os.link(path, destination)
+            copied_version = None
             try:
+                os.link(path, destination)
+            except OSError as error:
+                if error.errno != errno.EXDEV:
+                    raise
+                fd, temporary = tempfile.mkstemp(dir=destination.parent)
+                try:
+                    with os.fdopen(fd, "wb") as out, access.open_read(path) as (source, _):
+                        copied_version = _file_version(os.fstat(source.fileno()))
+                        shutil.copyfileobj(source, out)
+                    shutil.copystat(path, temporary)
+                    if _file_version(path.lstat()) != copied_version:
+                        raise ValueError(f"Source changed during move: {path}")
+                    os.link(temporary, destination)
+                finally:
+                    os.unlink(temporary)
+            try:
+                if copied_version is not None and _file_version(path.lstat()) != copied_version:
+                    raise ValueError(f"Destination {destination} created. Changed source {path} was retained.")
                 path.unlink()
             except OSError as error:
                 raise OSError(f"Destination {destination} created; source {path} could not be removed: {error}") from error
@@ -61,11 +86,12 @@ def _changes(args, ctx, *, access=None):
     completed = []
     try:
         # Check every declared target before the first write, including move sources and destinations.
-        for mode, target in change_paths(args, ctx.cwd):
-            (access.check_read if mode == "read" else access.check_write)(target)
-            if target.is_symlink():
-                raise ValueError(f"Expected a regular file path: {target}")
-        for change in args["changes"]:
+        for _index, change in enumerate(args["changes"]):
+            for mode, target in change_paths({"changes": [change]}, ctx.cwd):
+                (access.check_read if mode == "read" else access.check_write)(target)
+                if target.is_symlink():
+                    raise ValueError(f"Expected a regular file path: {target}")
+        for _index, change in enumerate(args["changes"]):
             if ctx.signal.is_set():
                 raise ValueError("Cancelled")
             op, raw = change["op"], change["path"]
@@ -81,19 +107,33 @@ def _changes(args, ctx, *, access=None):
             if result is not None and result.is_error:
                 raise ValueError(result.as_text())
             applied = {key: change[key] for key in ("op", "path", "destination") if key in change}
-            if op == "edit":
+            if result is not None:
                 applied["receipt"] = result.as_text()
+            elif op == "move":
+                applied["receipt"] = f"Moved {raw} to {change['destination']}."
+            else:
+                applied["receipt"] = f"Deleted {raw}."
             completed.append(applied)
     except (OSError, ValueError) as error:
         if isinstance(error, FileAccessDenied) and not completed:
             raise
+        failure = {"failed_index": _index, "failed_op": change["op"], "failed_path": change["path"],
+                   "unexecuted": len(args["changes"]) - len(completed) - 1}
         return ToolResult.error(
-            f"Applied: {json.dumps(completed, ensure_ascii=False)}. Stopped: {error}",
-            details={"applied": completed, "stopped_reason": safe_text(error)},
+            f"Applied: {json.dumps(completed, ensure_ascii=False)}. Stopped: {error}. {json.dumps(failure, ensure_ascii=False)}",
+            details={**failure, "applied": completed, "stopped_reason": safe_text(error)},
         )
     summary = [f"Applied all {len(completed)} changes."]
     summary.extend(change["receipt"] for change in completed if "receipt" in change)
     return ToolResult.text("\n".join(summary), details={"applied": completed})
+
+
+def _prepare_changes(args):
+    changes = args.get("changes")
+    if not isinstance(changes, list):
+        return args
+    return {**args, "changes": [EDIT.prepare_arguments(c) if isinstance(c, dict) and c.get("op") == "edit" else c
+                                for c in changes]}
 
 
 FILE_CHANGES = AgentTool.builtin(
@@ -106,5 +146,5 @@ FILE_CHANGES = AgentTool.builtin(
             "additionalProperties": False,
         }
         for op, fields in _FIELDS.items()
-    ]}}}, required=["changes"], additional_properties=False, execution_scope="file", sequential=True,
+    ]}}}, required=["changes"], additional_properties=False, execution_scope="file", sequential=True, prepare_arguments=_prepare_changes,
 )

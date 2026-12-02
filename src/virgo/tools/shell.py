@@ -163,6 +163,8 @@ def make_shell_tool(shell: Shell, jobs=None, *, execution=None, on_unavailable=N
     def execute_with_policy(args, ctx, policy):
         timeout = min(float(args.get("timeout") or _bash.DEFAULT_TIMEOUT), _bash.MAX_TIMEOUT)
         yield_time = args.get("yield_time")
+        if "preview_kib" in args and (args.get("background") or yield_time is not None):
+            return ToolResult.error("preview_kib applies to foreground commands only. Omit it with background or yield_time.")
         if yield_time is not None and jobs is None:
             return ToolResult.error("yield_time requires background job support.")
         if yield_time is not None and args.get("background"):
@@ -222,7 +224,7 @@ def make_shell_tool(shell: Shell, jobs=None, *, execution=None, on_unavailable=N
         return result
 
     params = {**_bash.BASH_PARAMS, "properties": {**_bash.BASH_PARAMS["properties"]}}
-    params["properties"]["timeout"] = {**params["properties"]["timeout"], "exclusiveMinimum": 0}
+    params["properties"]["timeout"] = {**params["properties"]["timeout"], "exclusiveMinimum": 0, "maximum": _bash.MAX_TIMEOUT}
     if jobs is not None:
         params["properties"]["yield_time"] = {
             "type": "number",
@@ -247,13 +249,13 @@ def make_shell_tool(shell: Shell, jobs=None, *, execution=None, on_unavailable=N
     elif shell.kind in {"sh", "dash"}:
         error_key = "tools.shell.errors.sh"
     return ShellTool(
+        sequential=True,
         execution_scope="process",
         name=shell.tool_name,
         label=shell.syntax,
         description=english(
             "tools.shell.description",
             syntax=shell.syntax,
-            environment=shell.environment(),
             errors=english(error_key),
             max_lines=MAX_LINES,
             max_kb=_bash.DEFAULT_PREVIEW_KIB,

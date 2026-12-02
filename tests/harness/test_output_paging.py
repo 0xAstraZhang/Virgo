@@ -44,7 +44,7 @@ def test_forward_byte_cursor_covers_only_model_visible_source_bytes(saved_output
     read = saved_output_reader(data)
     pos = 0
     while pos < len(data):
-        start, end, total, cursor, body = byte_page(read(offset=pos, limit=30_000))
+        start, end, total, cursor, body = byte_page(read(byte_offset=pos, byte_limit=30_000))
         assert start == pos < end <= total == len(data)
         assert body == data[start:end].decode("utf-8", errors="replace")
         assert cursor == (end if end < total else None)
@@ -53,7 +53,7 @@ def test_forward_byte_cursor_covers_only_model_visible_source_bytes(saved_output
 
 def test_tail_byte_range_ends_with_actual_model_visible_tail(saved_output_reader):
     data = "".join(f"{i:04}界\n" for i in range(8_000)).encode()
-    start, end, total, cursor, body = byte_page(saved_output_reader(data)(tail=True, limit=30_000))
+    start, end, total, cursor, body = byte_page(saved_output_reader(data)(tail=True, byte_limit=30_000))
     assert end == total == len(data) and cursor is None
     assert body == data[start:end].decode("utf-8")
     assert body.endswith("7999界\n")
@@ -61,7 +61,7 @@ def test_tail_byte_range_ends_with_actual_model_visible_tail(saved_output_reader
 
 def test_tiny_tail_includes_the_last_complete_character(saved_output_reader):
     read = saved_output_reader("log🚀".encode())
-    assert byte_page(read(tail=True, limit=1)) == (3, 7, 7, None, "🚀")
+    assert byte_page(read(tail=True, byte_limit=1)) == (3, 7, 7, None, "🚀")
 
 
 def test_line_pages_fit_the_cursor_and_preserve_all_rows(saved_output_reader):
@@ -81,9 +81,9 @@ def test_line_pages_fit_the_cursor_and_preserve_all_rows(saved_output_reader):
 def test_long_line_message_points_to_a_working_byte_page(saved_output_reader):
     read = saved_output_reader("界\n".encode() + b"needle" + b"x" * (1024 * 1024) + b"\n")
     error = read(line_offset=2, line_limit=1)
-    recovery = re.search(r"\boffset=(\d+)\b", error)
+    recovery = re.search(r"\bbyte_offset=(\d+)\b", error)
     assert recovery and "pattern search" not in error
-    _, _, _, _, body = byte_page(read(offset=int(recovery[1]), limit=6))
+    _, _, _, _, body = byte_page(read(byte_offset=int(recovery[1]), byte_limit=6))
     assert body == "needle"
 
 
@@ -121,8 +121,11 @@ def test_finished_incomplete_utf8_bytes_stay_addressable(make_session, project, 
             start, end = result.details["byte_range"]
             body = result.content[0].text
         else:
-            args = {"output_id": record.id, "offset": offset, "limit": 1}
+            args = {"output_id": record.id, "byte_offset": offset, "byte_limit": 1}
             result = run_tool(session, "inspect final bytes", tool, args)
+            assert result.is_error and "at least 3" in result.text()
+            args["byte_limit"] = 3
+            result = run_tool(session, "inspect malformed bytes", tool, args)
             start, end, _, _, body = byte_page(convert_messages("", [result])[0]["content"])
         assert start == offset < end <= len(payload)
         assert body == payload[start:end].decode("utf-8", errors="replace")

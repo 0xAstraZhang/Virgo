@@ -61,6 +61,7 @@ class AgentTool:
     batch_path: Callable[[dict, Path], Path] | None = field(default=None, kw_only=True)
     batch_write_target: Callable[[ToolCallEvent, Path], Path | None] | None = field(default=None, kw_only=True)
     risk_input: Callable[[dict, Any], tuple[str, str, Path | None]] | None = field(default=None, kw_only=True)
+    prerequisite_for: str | None = field(default=None, kw_only=True)
     sequential: bool = False  # force the whole batch to run sequentially
     prepare_arguments: Callable[[dict], dict] | None = None
     config_fingerprint: str | None = field(default=None, kw_only=True)
@@ -84,15 +85,15 @@ class AgentTool:
         """Attach canonical English text to a built-in tool's fresh parameter declarations."""
         prefix = f"tools.{name}"
 
-        def describe(schema: dict, path: str) -> None:
+        def describe(schema: dict, path: str, *, annotate=True) -> None:
             key = f"{path}.description"
-            if key in ENGLISH_TOOL_TEXT:
+            if annotate and key in ENGLISH_TOOL_TEXT:
                 # An explicit placeholder keeps descriptions in their original wire order.
                 schema["description"] = ENGLISH_TOOL_TEXT[key]
             for field_name, child in schema.get("properties", {}).items():
                 describe(child, f"{path}.properties.{field_name}")
             for branch in schema.get("anyOf", []):
-                describe(branch, path)
+                describe(branch, path, annotate=False)
             if "items" in schema:
                 describe(schema["items"], f"{path}.items")
 

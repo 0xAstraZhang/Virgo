@@ -177,7 +177,7 @@ The settings files use the same `mcpServers` key. Project entries require explic
 `extensions.trustedProjects` or `--trust-project-extensions`.
 Disabled entries are skipped. Each server has a bounded startup wait and one connection shared by
 main and subagent runtimes. Use `callTimeout` to change the default 300-second tool-call timeout
-and `includeTools` / `excludeTools` to filter tools by glob.
+and `includeTools` / `excludeTools` to filter tools by glob. A call timeout cancels that request and reports an unknown remote outcome. Other calls can continue on a healthy connection.
 
 Tools appear as `mcp__<server>__<tool>`. Long or colliding names receive a deterministic hash suffix.
 Read-only tools run directly. Mutating tools require approval in **Read-Only** and **Workspace-Edit** and run
@@ -194,10 +194,10 @@ after context compaction or session resume. MCP error text is redacted before it
 `/mcp reconnect` reloads `mcp.json` and `settings.json` (a failed reload keeps
 the previous connections and tools). `mcp_status` is exposed to the model
 dynamically whenever at least one server is configured (hidden otherwise to
-save tool schema tokens) and reads local state without contacting servers.
+save tool schema tokens) and lists tools skipped for invalid input schemas. Resource receipts retain URI and MIME metadata. Binary resource reads return images or a saved base64 output ID.
 
 See also: [Permissions & approvals](permissions.md) · [Architecture](../development/architecture.md) · [ADR 004](../decisions/004-untrusted-project-config-isolation.md)
 
 Servers advertising MCP resources expose `list_mcp_resources`, `list_mcp_resource_templates` and `read_mcp_resource`. Specify the server on each call, pass its opaque nextCursor as cursor for the next page, and read a URI on the same server. Resource-only servers are supported. Large replies use the ordinary output budget and `read_output`.
 
-Set `extensions.mcp.deferTools` to `true` to expose `tool_search` in sessions with MCP tools. Each search by server, name or description adds up to five matches to subsequent model requests. A search with no matches keeps earlier selections. When a server reconnects or finishes starting, selected tools still in the catalog use their latest schemas, and removed tools drop out. The main agent and each subagent track their own selections for the lifetime of their runtime. Discovery controls which definitions the model sees. MCP calls still follow the usual permission and config-fingerprint approval rules. The default exposes all configured tools directly.
+Set `extensions.mcp.deferTools` to `true` to expose `tool_search` in sessions with MCP tools. Each search by server, name or description adds up to five matches to subsequent model requests. Prefixes match longer terms, and a page gives the total and a continuation offset when more matches exist. A search with no matches keeps earlier selections. When a server reconnects or finishes starting, selected tools still in the catalog use their latest schemas, and removed tools drop out. The main agent and each subagent track their own selections for the lifetime of their runtime. Discovery controls which definitions the model sees. MCP calls still follow the usual permission and config-fingerprint approval rules. The default exposes all configured tools directly.

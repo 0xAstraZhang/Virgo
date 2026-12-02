@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import codecs
 import re
+import struct
 from functools import partial
 from itertools import chain
 from pathlib import Path
@@ -109,7 +110,7 @@ def _read_tail(stream, file_size: int, p: Path, raw_path: str, limit: int) -> To
         if skip and skip < len(raw_window):
             raw_window = raw_window[skip:]
 
-    window_lines = raw_window.decode("utf-8", errors="replace").splitlines(keepends=True)
+    window_lines = raw_window.decode("utf-8", errors="surrogateescape").splitlines(keepends=True)
     if partial_first and len(window_lines) > 1:
         window_lines = window_lines[1:]
         partial_first = False
@@ -120,8 +121,10 @@ def _read_tail(stream, file_size: int, p: Path, raw_path: str, limit: int) -> To
     start_idx = max(0, len(window_lines) - limit)
     selected: list[str] = []
     size = 0
+    source_start = file_size
     for idx in range(len(window_lines) - 1, start_idx - 1, -1):
-        line = window_lines[idx]
+        source = window_lines[idx].encode("utf-8", errors="surrogateescape")
+        line = source.decode("utf-8", errors="replace")
         if lines_before is not None:
             lineno = lines_before + idx + 1
             formatted = f"{lineno}|{line}"
@@ -133,7 +136,7 @@ def _read_tail(stream, file_size: int, p: Path, raw_path: str, limit: int) -> To
             )
         else:
             formatted = line
-            footer = english("tools.fs.page_tail_partial", count=len(selected) + 1, total_bytes=file_size)
+            footer = english("tools.fs.page_tail_partial", count=len(selected) + 1, total_bytes=file_size, start=source_start - len(source))
         footer_bytes = len(footer.encode("utf-8"))
         line_bytes = len(formatted.encode("utf-8"))
         if size + line_bytes + footer_bytes > MAX_BYTES:
@@ -149,6 +152,7 @@ def _read_tail(stream, file_size: int, p: Path, raw_path: str, limit: int) -> To
                 )
             )
         selected.append(formatted)
+        source_start -= len(source)
         size += line_bytes
 
     text = "".join(reversed(selected))
@@ -159,8 +163,39 @@ def _read_tail(stream, file_size: int, p: Path, raw_path: str, limit: int) -> To
         if start_no > 1 or partial_first:
             return _page_footer(result, english("tools.fs.page_tail", start=start_no, end=end_no, total=total_lines))
         return result
-    result = ToolResult.text(text, details={"path": str(p), "lines": None, "total": None, "total_bytes": file_size})
-    return _page_footer(result, english("tools.fs.page_tail_partial", count=len(selected), total_bytes=file_size))
+    result = ToolResult.text(text, details={"path": str(p), "lines": None, "total": None, "total_bytes": file_size, "byte_offset": source_start})
+    return _page_footer(result, english("tools.fs.page_tail_partial", count=len(selected), total_bytes=file_size, start=source_start))
+
+
+def _image_dimensions(raw):
+    """Read declared dimensions from supported image headers without decoding pixels."""
+    if raw.startswith(b"\x89PNG\r\n\x1a\n") and raw[12:16] == b"IHDR" and len(raw) >= 24:
+        return struct.unpack_from(">II", raw, 16)
+    if raw[:6] in (b"GIF87a", b"GIF89a") and len(raw) >= 10:
+        return struct.unpack_from("<HH", raw, 6)
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP" and len(raw) >= 30:
+        if raw[12:16] == b"VP8X":
+            return (1 + int.from_bytes(raw[24:27], "little"), 1 + int.from_bytes(raw[27:30], "little"))
+        if raw[12:16] == b"VP8 " and raw[23:26] == b"\x9d\x01\x2a":
+            return tuple(n & 0x3fff for n in struct.unpack_from("<HH", raw, 26))
+        if raw[12:16] == b"VP8L" and raw[20] == 0x2f:
+            bits = int.from_bytes(raw[21:25], "little")
+            return (1 + (bits & 0x3fff), 1 + ((bits >> 14) & 0x3fff))
+    if raw.startswith(b"\xff\xd8"):
+        pos = 2
+        while pos + 4 <= len(raw) and raw[pos] == 0xff:
+            marker = raw[pos + 1]
+            if marker == 0xff:
+                pos += 1
+                continue
+            length = int.from_bytes(raw[pos + 2:pos + 4], "big")
+            if length < 2 or marker in (0xd9, 0xda) or pos + 2 + length > len(raw):
+                break
+            if 0xc0 <= marker <= 0xcf and marker not in (0xc4, 0xc8, 0xcc) and length >= 7:
+                height, width = struct.unpack_from(">HH", raw, pos + 5)
+                return width, height
+            pos += 2 + length
+    return None
 
 
 def _read(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
@@ -187,8 +222,12 @@ def _read(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
             raw = access.read_bytes(p, max_bytes=limit)
             if raw is None or len(raw) > limit:
                 return ToolResult.error(english("tools.fs.large_image"))
-            result = image_result(base64.b64encode(raw).decode(), mime, english("tools.fs.image", name=p.name))
-            result.details = {"path": str(p)}
+            dimensions = _image_dimensions(raw)
+            size = f", {dimensions[0]}x{dimensions[1]}" if dimensions else ""
+            note = english("tools.fs.image", name=p.name) + f" ({mime}, {len(raw)} bytes{size})"
+            result = image_result(base64.b64encode(raw).decode(), mime, note)
+            result.details = {"path": str(p), "mime_type": mime, "bytes": len(raw),
+                              "dimensions": list(dimensions) if dimensions else None}
             return result
 
         if byte_offset is not None or byte_limit is not None:
@@ -253,9 +292,9 @@ READ = AgentTool.builtin(
     "read",
     _read,
     {
-        "path": {"type": "string"},
+        "path": {"type": "string", "minLength": 1},
         "offset": {"type": "integer", "minimum": 1},
-        "limit": {"type": "integer", "minimum": 1},
+        "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LINES},
         "tail": {"type": "boolean"},
         "byte_offset": {"type": "integer", "minimum": 0},
         "byte_limit": {"type": "integer", "minimum": 1, "maximum": MAX_BYTES},
@@ -276,8 +315,13 @@ def _present_file(args: dict, ctx: ToolContext, *, access) -> ToolResult:
         access.read_bytes(path, max_bytes=0)
     except FileAccessDenied:
         raise
+    except FileNotFoundError:
+        return ToolResult.error(english("tools.fs.file_missing", path=args["path"]))
+    except IsADirectoryError:
+        return ToolResult.error(english("tools.fs.is_directory", path=args["path"]))
     except (OSError, ValueError) as error:
-        return ToolResult.error(english("tools.present_file.failed", error=error))
+        reason = error.strerror if isinstance(error, OSError) else str(error)
+        return ToolResult.error(english("tools.present_file.failed", error=f"{args['path']}: {reason}"))
     return ToolResult.text(str(path), details={"presented_file": str(path)})
 
 
@@ -326,7 +370,7 @@ WRITE = AgentTool.builtin(
     "write",
     _write,
     {
-        "path": {"type": "string"},
+        "path": {"type": "string", "minLength": 1},
         "content": {"type": "string"},
     },
     required=["path", "content"],

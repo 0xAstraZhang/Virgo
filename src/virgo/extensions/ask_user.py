@@ -171,8 +171,7 @@ def setup(api: ExtensionAPI) -> None:
         AgentTool.builtin(
             "ask_user", execute,
             {
-                "async": {"type": "boolean", "description": "Post without blocking. An explicit reply arrives later. "
-                          "At most one pending question per conversation."},
+                "async": {"type": "boolean"},
                 "question": {"type": "string", "minLength": 1},
                 "options": {
                     "type": "array",

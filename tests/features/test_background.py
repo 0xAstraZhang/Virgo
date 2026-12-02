@@ -160,7 +160,7 @@ def test_long_child_notification_allows_query_and_followup(make_session):
     session.shutdown()
     resumed = make_session(session=path)
     assert resumed.services["jobs"].get(job_id) is None
-    run_turn(resumed, "read the start", tool_reply("read_output", {"output_id": oid, "limit": 100}), "done")
+    run_turn(resumed, "read the start", tool_reply("read_output", {"output_id": oid, "byte_limit": 100}), "done")
     assert "FIRST" in tool_results(resumed)[-1].text()
 
 
@@ -682,11 +682,13 @@ def test_group_output_returns_finished_jobs_without_waiting_for_slow_first_job(m
     ctx = ToolContext("wait", session.cwd, threading.Event(), origin=session.main.origin)
     query = session.tool("job_output")
     try:
-        assert json.loads(query.execute({"id": [slow.id], "wait": 0.01}, ctx).as_text()) == {"completed": []}
+        assert json.loads(query.execute({"id": [slow.id], "wait": 0.01}, ctx).as_text()) == {
+            "completed": [], "wait_ended": "timeout", "pending": [{"job_id": slow.id, "status": "running"}]}
         fast = jobs.start_callable("fast", lambda _: "fast output")
         run_turn(session, "wait for either", tool_reply("job_output", {"id": [slow.id, fast.id], "wait": 3}), "done")
         result = next(result for result in tool_results(session) if result.tool_name == "job_output")
-        assert json.loads(result.text()) == {"completed": [{"job_id": fast.id, "status": fast.status}]}
+        assert json.loads(result.text()) == {"completed": [{"job_id": fast.id, "status": fast.status}],
+                                             "wait_ended": "completed", "pending": [{"job_id": slow.id, "status": "running"}]}
         assert not slow.done.is_set()
     finally:
         release.set()
@@ -747,7 +749,8 @@ def test_job_wait_only_observes_user_input_for_its_origin(make_session):
     query = session.tool("job_output")
     try:
         response = query.execute({"id": [job.id], "wait": 0.01}, context)
-        assert json.loads(response.as_text()) == {"completed": []}
+        assert json.loads(response.as_text()) == {
+            "completed": [], "wait_ended": "timeout", "pending": [{"job_id": job.id, "status": "running"}]}
         release.set()
         assert job.done.wait(3)
         owner.agent.steer(UserMessage("also arrived"))
@@ -857,7 +860,7 @@ def test_process_receipts_reassemble_partial_utf8_and_recover_truncated_output(m
     raw = ("界" + "end" * 8000).encode()
     assert finish.text().endswith(raw[:end - 6].decode())
     assert "\ufffd" not in start.text() + finish.text()
-    saved = run_tool(session, "read the rest", "read_output", {"output_id": finish.details["output_id"], "offset": end})
+    saved = run_tool(session, "read the rest", "read_output", {"output_id": finish.details["output_id"], "byte_offset": end})
     assert saved.content[-1].text.encode() == raw[end - 6:]
 
 

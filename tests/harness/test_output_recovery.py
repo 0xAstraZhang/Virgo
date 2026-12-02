@@ -22,7 +22,7 @@ def _read_all(session, identifier):
     offset = 0
     while offset is not None:
         page = run_tool(session, "Read saved bytes", "read_output",
-                        {"output_id": identifier, "offset": offset, "limit": 16_384})
+                        {"output_id": identifier, "byte_offset": offset, "byte_limit": 16_384})
         assert not page.is_error, page.text()
         metadata, chunk = page.content
         cursor = re.search(r"\bnext_offset=(\d+|null)\b", metadata.text)
@@ -37,7 +37,7 @@ def _read_all(session, identifier):
 def _lookup(session, name, query):
     result = run_tool(session, "Find the saved receipt", "history_search", {"query": query, "tool_name": name})
     assert not result.is_error, result.text()
-    [hit] = json.loads(result.text())
+    [hit] = json.loads(result.text())["matches"]
     return hit
 
 
@@ -184,7 +184,7 @@ def test_oversized_history_index_stays_recoverable_through_read_output(make_sess
         pointer = re.search(f"Full output ID: ({_OUTPUT_ID})", result.text())
         assert pointer, "The original history JSON needs a readable pointer."
         original = json.loads(_read_all(session, pointer[1]))
-        assert (original[0] if is_search else original)["output_ids"] == identifiers
+        assert (original["matches"][0] if is_search else original)["output_ids"] == identifiers
 
 
 @pytest.mark.parametrize("keep_first", [False, True])

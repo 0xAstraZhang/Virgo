@@ -15,52 +15,11 @@ from ..agent.types import AgentTool, ToolContext, ToolResult
 from ..ai.types import TextContent
 from ..diagnostics import error_summary
 from ..execution import FileAccessDenied
-from ..harness.diagnostic_view import (
-    MAX_DIAGNOSTIC_BYTES,
-    boundary_summary,
-    diagnostic_summary,
-    should_project_boundary,
-)
+from ..harness.diagnostic_view import MAX_DIAGNOSTIC_BYTES, failed_job_capsules
 from ..harness.extensions import ExtensionAPI
 from ..harness.jobs import JOB_OUTPUT_PREVIEW_BYTES, Job, JobManager
 from ..i18n import english
 from ..tools.output import bound, display_output, read_output
-
-
-def _failed_job_capsules(
-    job: Job,
-    details: dict,
-    *,
-    query_tool: str | None,
-    budget: int,
-) -> list[str]:
-    if job.status != "failed" or budget <= 0:
-        return []
-    want_boundary = should_project_boundary(job.boundary)
-    want_error = isinstance(job.error_details, dict)
-    count = int(want_boundary) + int(want_error)
-    if not count:
-        return []
-    available = budget - (count - 1)
-    if available <= 0:
-        return []
-    per_capsule = min(MAX_DIAGNOSTIC_BYTES, available // count)
-    capsules: list[str] = []
-    if want_boundary:
-        if summary := boundary_summary(job.boundary, max_bytes=per_capsule):
-            capsules.append(summary)
-    if want_error:
-        used = sum(len(item.encode("utf-8")) for item in capsules) + len(capsules)
-        error_budget = min(MAX_DIAGNOSTIC_BYTES, budget - used)
-        if summary := diagnostic_summary(
-            job.error_details,
-            max_bytes=error_budget,
-            facts=details,
-            related_errors=job.related_errors,
-            query_tool=query_tool,
-        ):
-            capsules.append(summary)
-    return capsules
 
 
 def setup(api: ExtensionAPI) -> None:
@@ -112,9 +71,13 @@ def setup(api: ExtensionAPI) -> None:
             notice = {"wait_ended": ended, "completed": completed}
             if questions:
                 notice["questions"] = questions
-            return ToolResult.text(json.dumps(notice, ensure_ascii=False), notice)
+            if ended == "cancelled":
+                notice["cancelled"] = True
+            return ToolResult.text(json.dumps(notice, ensure_ascii=False), notice, is_error=ended == "cancelled")
         if grouped:
-            return ToolResult.text(json.dumps({"completed": completed}))
+            notice = {"completed": completed, "wait_ended": ended,
+                      "pending": [{"job_id": j.id, "status": j.status} for j in selected if not j.done.is_set()]}
+            return ToolResult.text(json.dumps(notice), notice)
         job = selected[0]
         status = job.status
         label = job.label if len(job.label) <= 300 else job.label[:300] + "…"
@@ -137,7 +100,7 @@ def setup(api: ExtensionAPI) -> None:
             details.update(error=job.error_details, related_errors=job.related_errors)
             head += "\n" + error_summary(job.error_details)
         query_tool = runtime.diagnostic_query_tool_name() if runtime is not None else None
-        capsules = _failed_job_capsules(
+        capsules = failed_job_capsules(
             job, details, query_tool=query_tool, budget=MAX_DIAGNOSTIC_BYTES * 2,
         )
         capsule_text = "\n".join(capsules)
@@ -191,7 +154,7 @@ def setup(api: ExtensionAPI) -> None:
             head = full_head
         else:
             if capsule_text and len(capsule_text.encode("utf-8")) > heading_limit // 2:
-                capsules = _failed_job_capsules(
+                capsules = failed_job_capsules(
                     job, details, query_tool=query_tool, budget=heading_limit // 2,
                 )
                 capsule_text = "\n".join(capsules)
@@ -246,7 +209,13 @@ def setup(api: ExtensionAPI) -> None:
                 except OSError as error:
                     return ToolResult.error(f"Process input failed: {error}")
                 if written != len(payload):
-                    return ToolResult.error(f"Process received {written} of {len(payload)} bytes. Do not replay the input.")
+                    prefix = payload[:written].decode("utf-8", errors="ignore")
+                    partial = written - len(prefix.encode("utf-8"))
+                    details = {"written_bytes": written, "total_bytes": len(payload), "complete_chars": len(prefix),
+                               "partial_character_bytes": partial}
+                    return ToolResult.error(f"Process received {written} of {len(payload)} bytes "
+                                            f"({len(prefix)} complete characters plus {partial} bytes of the next). "
+                                            "Do not replay the input.", details)
             if close_stdin:
                 fd = job.input_fd
                 job.input_fd = None
@@ -275,7 +244,7 @@ def setup(api: ExtensionAPI) -> None:
         required=["id"],
         additional_properties=False,
         execution_scope="process",
-        risk_input=risk_input,
+        sequential=True, risk_input=risk_input,
     ))
 
     def list_jobs(_args: dict, ctx: ToolContext) -> ToolResult:
@@ -359,13 +328,13 @@ def setup(api: ExtensionAPI) -> None:
             "id": {"anyOf": [{"type": "string", "minLength": 1},
                              {"type": "array", "items": {"type": "string", "minLength": 1},
                               "minItems": 1, "maxItems": 64}]},
-            "wait": {"type": "number", "minimum": 0},
+            "wait": {"type": "number", "minimum": 0, "maximum": 600},
         },
-        required=["id"], additional_properties=False, label="", side_effect="read", execution_scope="broker",
+        required=["id"], additional_properties=False, side_effect="read", execution_scope="broker",
     ), roles=("main",))
     api.register_tool(AgentTool.builtin(
         "job_kill", kill, {"id": {"type": "string", "minLength": 1}},
-        required=["id"], additional_properties=False, label="", side_effect="write", execution_scope="broker",
+        required=["id"], additional_properties=False, side_effect="write", execution_scope="broker",
     ), roles=("main",))
 
     def cmd(session, args):

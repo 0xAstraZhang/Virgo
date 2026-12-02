@@ -1,10 +1,7 @@
-"""A deliberately small JSON-Schema validator with lenient coercion.
+"""Validate tool inputs and coerce common scalar and container placeholders.
 
-Supports the subset tools actually use: type (incl. lists), anyOf, properties,
-required, items, enum, additionalProperties=false, minItems/maxItems,
-minLength/maxLength, pattern, minimum/maximum, exclusiveMinimum/exclusiveMaximum.
-Coercions: numeric/bool strings, JSON strings for objects/arrays, and a scalar
-where an array is expected.
+Simple tool schemas use the coercing path. Extended schemas use JSON Schema
+2020-12 validation with a local reference registry.
 """
 
 from __future__ import annotations
@@ -104,7 +101,9 @@ def _coerce(value: Any, t: str, *, allow_ambiguous: bool = True) -> Any:
 
 
 def _validate(value: Any, schema: dict, path: str, *, allow_coercion: bool, allow_ambiguous: bool) -> tuple[Any, list[str]]:
-    if not schema:
+    if schema is False:
+        return value, [f"{path}: value is forbidden by the schema"]
+    if schema is True or not schema:
         return value, []
     errors: list[str] = []
 
@@ -126,11 +125,16 @@ def _validate(value: Any, schema: dict, path: str, *, allow_coercion: bool, allo
             # Tagged object variants can report the selected operation's own field errors.
             if isinstance(value, dict):
                 tagged = [branch for branch in branches if any(
-                    key in value and len(prop.get("enum", [])) == 1 and _json_equal(value[key], prop["enum"][0])
-                    for key, prop in branch.get("properties", {}).items()
+                    isinstance(prop, dict) and key in value and len(prop.get("enum", [])) == 1 and _json_equal(value[key], prop["enum"][0])
+                    for key, prop in (branch.get("properties", {}) if isinstance(branch, dict) else {}).items()
                 )]
                 if len(tagged) == 1:
                     return _validate(value, tagged[0], path, allow_coercion=allow_coercion, allow_ambiguous=False)
+                for key in value:
+                    tags = [branch.get("properties", {}).get(key, {}) if isinstance(branch, dict) else {}
+                            for branch in branches]
+                    if all(isinstance(tag, dict) and len(tag.get("enum", [])) == 1 for tag in tags):
+                        return value, [f"{path}.{key}: must be one of {[tag['enum'][0] for tag in tags]}"]
             return value, [f"{path}: value does not match any allowed schema"]
 
     types = schema.get("type")
@@ -151,6 +155,8 @@ def _validate(value: Any, schema: dict, path: str, *, allow_coercion: bool, allo
         else:
             return value, [f"{path}: expected {'/'.join(names)}, got {type(value).__name__}"]
 
+    if "const" in schema and not _json_equal(value, schema["const"]):
+        errors.append(f"{path}: must equal {schema['const']!r}")
     if "enum" in schema and not any(_json_equal(value, option) for option in schema["enum"]):
         errors.append(f"{path}: must be one of {schema['enum']}")
 
@@ -180,14 +186,13 @@ def _validate(value: Any, schema: dict, path: str, *, allow_coercion: bool, allo
             errors.append(f"{path}: must have at most {schema['maxItems']} items")
         if "items" in schema:
             item_schema = schema["items"]
-            schemas = repeat(item_schema) if isinstance(item_schema, dict) else item_schema
+            schemas = item_schema if isinstance(item_schema, list) else repeat(item_schema)
             out = list(value)
-            if isinstance(item_schema, (dict, list)):
-                for i, (item, sub) in enumerate(zip(value, schemas, strict=False)):
-                    out[i], errs = _validate(
-                        item, sub, f"{path}[{i}]", allow_coercion=allow_coercion, allow_ambiguous=allow_ambiguous
-                    )
-                    errors.extend(errs)
+            for i, (item, sub) in enumerate(zip(value, schemas, strict=False)):
+                out[i], errs = _validate(
+                    item, sub, f"{path}[{i}]", allow_coercion=allow_coercion, allow_ambiguous=allow_ambiguous
+                )
+                errors.extend(errs)
             value = out
     elif isinstance(value, dict):
         props = schema.get("properties", {})
@@ -217,19 +222,67 @@ def _validate(value: Any, schema: dict, path: str, *, allow_coercion: bool, allo
             extra = [k for k in out if k not in props]
             if extra:
                 errors.append(f"{path}: unexpected properties {extra}; allowed properties: {list(props)}")
+        if len(out) < schema.get("minProperties", 0):
+            errors.append(f"{path}: must contain at least {schema['minProperties']} properties")
         value = out
     return value, errors
 
 
 def validate(value: Any, schema: dict, path: str = "$") -> tuple[Any, list[str]]:
     """Return (coerced_value, errors)."""
+    if _needs_standard_validator(schema):
+        from referencing.exceptions import Unresolvable
+
+        try:
+            validator = _standard_validator(json.dumps(schema))
+            return value, [f"{error.json_path}: {error.message}" for error in validator.iter_errors(value)]
+        except (Unresolvable, RecursionError) as error:
+            return value, [f"{path}: cannot resolve schema: {error}"]
     return _validate(value, schema, path, allow_coercion=True, allow_ambiguous=True)
+
+
+_SIMPLE_KEYS = frozenset(("type", "anyOf", "properties", "required", "items", "enum", "const", "additionalProperties",
+                          "minItems", "maxItems", "minProperties", "minLength", "maxLength", "pattern", "minimum",
+                          "maximum", "exclusiveMinimum", "exclusiveMaximum", "description", "title", "default",
+                          "examples", "$comment"))
+
+
+def _needs_standard_validator(schema):
+    if not isinstance(schema, dict):
+        return False
+    if schema.keys() - _SIMPLE_KEYS or isinstance(schema.get("additionalProperties"), dict):
+        return True
+    items = schema.get("items", ())
+    children = chain(schema.get("properties", {}).values(), schema.get("anyOf", ()),
+                     items if isinstance(items, (tuple, list)) else (items,))
+    return any(_needs_standard_validator(child) for child in children)
+
+
+@lru_cache(maxsize=128)
+def _standard_validator(encoded):
+    from jsonschema import Draft202012Validator
+    from referencing import Registry
+
+    schema = json.loads(encoded)
+    Draft202012Validator.check_schema(schema)
+    # An empty registry supports local references and never fetches external resources.
+    return Draft202012Validator(schema, registry=Registry())
 
 
 def valid_schema(schema: Any, depth: int = 0) -> bool:
     """Return True when ``schema`` is structurally valid for ``validate()``."""
+    if isinstance(schema, bool):
+        return True
     if not isinstance(schema, dict) or depth > 32:
         return False
+    if schema.keys() - _SIMPLE_KEYS or isinstance(schema.get("additionalProperties"), dict):
+        from jsonschema.exceptions import SchemaError
+
+        try:
+            _standard_validator(json.dumps(schema))
+        except (SchemaError, ValueError, RecursionError):
+            return False
+        return True
     if "type" in schema:
         names = schema["type"] if isinstance(schema["type"], list) else [schema["type"]]
         if not names or any(not isinstance(name, str) or name not in _PY for name in names):
@@ -246,7 +299,9 @@ def valid_schema(schema: Any, depth: int = 0) -> bool:
         return False
     if "enum" in schema and not isinstance(schema["enum"], list):
         return False
-    for key in ("minLength", "maxLength", "minItems", "maxItems"):
+    if "additionalProperties" in schema and not isinstance(schema["additionalProperties"], bool):
+        return False
+    for key in ("minLength", "maxLength", "minItems", "maxItems", "minProperties"):
         if key in schema and (type(schema[key]) is not int or schema[key] < 0):
             return False
     if "pattern" in schema:

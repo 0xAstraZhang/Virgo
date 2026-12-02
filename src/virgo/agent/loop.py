@@ -341,6 +341,7 @@ def _execute(
     results: list[ToolResult | None] = [None] * len(calls)
     events: list[ToolCallEvent | None] = [None] * len(calls)
     batch: dict = {}
+    failed_prerequisites = set()
 
     def reject(i: int, reason: str, *, phase="tool.preflight", error=None, details=None, kind=None) -> None:
         results[i] = _tool_error(calls[i], cfg, reason, phase=phase, error=error, details=details, kind=kind)
@@ -389,11 +390,16 @@ def _execute(
         if cfg.before_tool_call:
             try:
                 block = cfg.before_tool_call(ev)
+                if block is None:
+                    ev.args, errors = validate(ev.args, tool.parameters)
             except Exception as e:  # noqa: BLE001
                 reject(i, english("core.agent.hook_failed", error=safe_text(e)), error=e)
                 continue
             if block is not None:
                 reject(i, block.reason, details=block.details, kind="blocked")
+                continue
+            if errors:
+                reject(i, english("core.agent.invalid_args", errors="\n".join(errors)), phase="tool.prepare")
                 continue
         events[i] = ev
 
@@ -434,6 +440,8 @@ def _execute(
         if not signal.is_set():
             res = _annotate_error(res, calls[i], cfg, phase="tool.execute")
         boundary = copy.deepcopy(res.details.get("boundary")) if isinstance(res.details, dict) else None
+        if ev.tool.prerequisite_for and res.is_error:
+            failed_prerequisites.add(i)
         result_hook = "not_run"
         if cfg.after_tool_call:
             previous = []
@@ -460,10 +468,23 @@ def _execute(
         results[i] = res
 
     todo = [i for i, ev in enumerate(events) if ev is not None]
-    sequential = any(events[i].tool.sequential for i in todo) or len(todo) <= 1
+    sequential = len(todo) <= 1 or any(
+        tool.sequential or tool.prerequisite_for for call in calls if (tool := tools.get(call.name))
+    )
     if sequential:
-        for i in todo:
+        blocked_scopes = {}
+        for i, call in enumerate(calls):
+            tool = tools.get(call.name)
+            if events[i] is None:
+                if tool and tool.prerequisite_for:
+                    blocked_scopes[tool.prerequisite_for] = tool.name
+                continue
+            if prerequisite := blocked_scopes.get(tool.execution_scope):
+                reject(i, f"Skipped {call.name} because {prerequisite} failed in this batch.", kind="blocked")
+                continue
             run(i)
+            if tool.prerequisite_for and (results[i].is_error or i in failed_prerequisites):
+                blocked_scopes[tool.prerequisite_for] = tool.name
             _end(cfg, emit, calls[i], results[i])
     else:
         pool = ThreadPoolExecutor(max_workers=min(cfg.max_parallel, len(todo)))

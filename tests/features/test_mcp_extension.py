@@ -99,7 +99,7 @@ def test_mcp_bounds_mixed_error_result_before_session_hook(report_session):
     page = read.execute({"output_id": identifier}, context(session.main))
     assert f"next_offset={MAX_BYTES}]" in page.content[0].text
     assert page.content[1].text == large[:MAX_BYTES] and page.details["next_offset"] == MAX_BYTES
-    last = read.execute({"output_id": identifier, "offset": MAX_BYTES}, context(session.main))
+    last = read.execute({"output_id": identifier, "byte_offset": MAX_BYTES}, context(session.main))
     assert "next_offset=null]" in last.content[0].text
     assert last.content[1].text == large[MAX_BYTES:] and last.details["next_offset"] is None
 
@@ -119,7 +119,8 @@ def test_mcp_each_large_block_uses_originating_subagent_store(report_session):
         assert not result.is_error
         store = child.execution_context.outputs
         identifiers = []
-        for block, original in zip(result.content, (lines, resource), strict=True):
+        header = json.dumps({"uri": "file:///report", "mime_type": None})
+        for block, original in zip(result.content, (lines, header + "\n" + resource), strict=True):
             assert "Output truncated" in block.text
             identifier = output_id(block.text)
             identifiers.append(identifier)
@@ -155,15 +156,16 @@ def test_mcp_bounds_json_result(report_session, monkeypatch, source):
 
 def test_mcp_exact_limits_and_empty_results_do_not_spill(report_session):
     session = report_session
-    exact = " \n" * (MAX_LINES - 2)
-    exact += " " * (MAX_BYTES - len(exact) - 2)
-    assert len(exact + "\n\n") == MAX_BYTES and len((exact + "\n\n").splitlines()) == MAX_LINES
+    exact = " \n" * (MAX_LINES - 3)
+    metadata = json.dumps({"uri": "file:///empty", "mime_type": None}) + "\n"
+    exact += " " * (MAX_BYTES - len(exact) - len(metadata) - 2)
+    assert len(exact + "\n\n" + metadata) == MAX_BYTES and len((exact + "\n\n" + metadata).splitlines()) <= MAX_LINES
     direct = ToolContext("direct", session.cwd, threading.Event())
     set_report(session, {"type": "text", "text": exact}, {"type": "text", "text": ""},
                {"type": "resource", "resource": {"uri": "file:///empty", "text": ""}})
     for caller in (direct, context(session.main)):
         result = session.tool(REPORT).execute({}, caller)
-        assert not result.is_error and result.content == [TextContent(exact), TextContent(""), TextContent("")]
+        assert not result.is_error and result.content == [TextContent(exact), TextContent(""), TextContent(metadata)]
     set_report(session)
     assert session.tool(REPORT).execute({}, direct).content == [TextContent("(no content)")]
     assert not list((Path(os.environ["VIRGO_HOME"]) / "outputs").rglob("*.log"))
@@ -373,6 +375,10 @@ def test_mcp_extension_skips_unsupported_schemas(make_session, project):
     assert session.tool("mcp__echo__good") is not None
     assert session.tool("mcp__echo__bad") is None
     assert session.tool("mcp__echo__constraint") is None
+    ctx = ToolContext("status", project, threading.Event())
+    status = session.tool("mcp_status")
+    assert set(json.loads(status.execute({}, ctx).as_text())["servers"][0]["skipped_tools"]) == {"bad", "constraint"}
+    assert "echo" in status.execute({"server": "absent"}, ctx).as_text()
 
 
 def test_mcp_extension_reports_terminated_connections_and_reaps_threads(make_session, project):
@@ -649,12 +655,11 @@ def test_mcp_config_precedence_and_reconnect_reloads_settings_and_call_timeout(m
     cancel_res = sleep_tool.execute({}, ToolContext("cancel", project, aborted))
     assert cancel_res.is_error and cancel_res.details.get("cancelled") is True
 
-    # Timed-out call uses per-server callTimeout and guides /mcp reconnect.
+    # Per-call cancellation leaves the multiplexed connection available.
     timeout_res = sleep_tool.execute({}, ToolContext("to", project, threading.Event()))
-    assert timeout_res.is_error and "/mcp reconnect" in timeout_res.as_text()
-    # Subsequent call on dead connection also guides /mcp reconnect.
-    dead_res = sleep_tool.execute({}, ToolContext("dead", project, threading.Event()))
-    assert dead_res.is_error and "/mcp reconnect" in dead_res.as_text()
+    assert timeout_res.is_error and "Remote outcome unknown" in timeout_res.as_text()
+    state = session.tool("mcp_status").execute({"server": "svc"}, ToolContext("status", project, threading.Event()))
+    assert json.loads(state.as_text())["servers"][0]["state"] == "ready"
 
 
 def test_mcp_colliding_server_names_are_order_independent_across_startup_and_reconnect(
@@ -1206,6 +1211,12 @@ def test_resource_only_servers_route_overlapping_uris_and_paginate(make_session,
     store = session.main.execution_context.outputs
     payload, _, _ = store.read(store.lookup(record_id), limit=200_000)
     assert json.loads(payload)["contents"][0]["text"] == "one" * 40_000
+    binary, = invoke("read_mcp_resource", server="first", uri="schema://local/binary")["contents"]
+    assert binary["uri"] == "schema://local/binary" and binary["mimeType"] == "application/octet-stream"
+    assert binary["base64_chars"] == 80000 and "blob" not in binary
+    assert tool_results(session)[-1].details["output_id"] == binary["output_id"]
+    saved, _, _ = store.read(store.lookup(binary["output_id"]), limit=90000)
+    assert saved == b"AAEC" * 20_000
     run_turn(session, "disconnect", tool_reply("read_mcp_resource", {"server": "first", "uri": "schema://local/disconnect"}), "done")
     failed = tool_results(session)[-1]
     assert failed.is_error and "reconnect" in failed.text().lower()
@@ -1233,7 +1244,7 @@ def test_opt_in_discovery_selects_mcp_tools_for_only_the_calling_runtime(make_se
     write_servers(project / ".virgo" / "mcp.json", calculator=stdio(str(SERVER), includeTools=["echo"]))
     session.prompt("/mcp reconnect")
     run_turn(session, "add", tool_reply("tool_search", {"query": "add"}), "done", reset=True)
-    assert tool_results(session)[-1].text() == "No matching MCP tools."
+    assert tool_results(session)[-1].text().startswith("No matching MCP tools.\nTotal matches: 0. Available servers:")
     assert session.tool("mcp__calculator__add") is None
     assert all("mcp__calculator__add" not in req["tools"] for req in calls())
 
@@ -1264,12 +1275,12 @@ def test_deferred_search_accumulates_matches_across_late_publication(make_sessio
     assert add in before_search["tools"]
     for request in (second_match, no_match):
         assert [name for name in request["tools"] if name.startswith("mcp__")] == [add, report]
-    assert tool_results(session)[-1].text() == "No matching MCP tools."
+    assert tool_results(session)[-1].text().startswith("No matching MCP tools.\nTotal matches: 0. Available servers:")
 
     child = session.create_runtime("worker", "subagent", parent=session.main)
     try:
         result = session.tool("tool_search").execute({"query": "echo"}, context(child))
-        assert result.as_text() == echo
+        assert result.as_text().splitlines() == [echo, "Total matches: 1."]
         assert [t.name for t in child.request_context([]).tools if t.name.startswith("mcp__")] == [echo]
         assert [t.name for t in session.main.request_context([]).tools if t.name.startswith("mcp__")] == [add, report]
     finally:
@@ -1299,3 +1310,33 @@ def test_deferred_reconnect_refreshes_selected_schema_and_forgets_removed_names(
     run_turn(session, "check again", "ready", reset=True)
     assert session.tool("mcp__remote__retired")
     assert [name for name in calls()[0]["tools"] if name.startswith("mcp__")] == [remote]
+
+
+def test_remote_timeout_allows_new_call_without_replaying(mcp_peer, make_session):
+    config = {**mcp_peer.config("streamable-http"), "callTimeout": 0.3}
+    session = make_session(settings={"mcpServers": {"remote": config}})
+    tool = _remote_tool(session)
+    mcp_peer.mode = "hang"
+    ctx = ToolContext("timeout", session.cwd, threading.Event())
+    result = tool.execute({}, ctx)
+    assert result.is_error and "Remote outcome unknown" in result.as_text()
+    mcp_peer.mode = "ok"
+    assert tool.execute({}, ctx).as_text() == "updated"
+    assert sum(method == "tools/call" for method, _, _ in mcp_peer.requests) == 2
+
+
+def test_discovery_prefix_pages_and_server_annotations(mcp_peer, make_session):
+    mcp_peer.tools = [{"name": f"files_{n}", "description": "Inspect repository files.",
+                       "annotations": {"destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+                       "inputSchema": {"type": "object"}} for n in range(7)]
+    session = make_session(settings={"extensions": {"mcp": {"deferTools": True}},
+                                     "mcpServers": {"my-files": mcp_peer.config("http")}})
+    wait_until(lambda: session.tool("tool_search"))
+    search = session.tool("tool_search")
+    ctx = context(session.main)
+    first = search.execute({"query": "repo file"}, ctx).as_text().splitlines()
+    second = search.execute({"query": "repo file", "offset": 5}, ctx).as_text().splitlines()
+    assert first[-1] == "Total matches: 7. next_offset=5" and second[-1] == "Total matches: 7."
+    assert len(set(first[:-1] + second[:-1])) == 7
+    assert '"idempotentHint": true' in session.tool(first[0]).description
+    assert "my-files" in search.execute({"query": "absent"}, ctx).as_text()

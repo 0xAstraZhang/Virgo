@@ -1,4 +1,4 @@
-"""Heuristic attribution of sandbox write-boundary denials from shell stderr."""
+"""Correlate shell failure messages with the effective sandbox boundary."""
 
 from __future__ import annotations
 
@@ -425,12 +425,47 @@ class SandboxHint:
         }
 
 
+def _other_boundary_hint(command, output, boundary, effective):
+    from pathlib import PurePosixPath, PureWindowsPath
+
+    commands = list(_invocations(command))
+    network_clients = {"curl", "wget", "uv", "pip", "pip3", "npm", "git", "ssh", "invoke-webrequest"}
+    if effective.get("network_allowed") is False and any(c.program in network_clients for c in commands):
+        if re.search(r"could not resolve|failed to resolve|name resolution|getaddrinfo|couldn.t connect|"
+                     r"connection refused|network is unreachable|connect[^\n]*(?:operation not permitted|permission denied)",
+                     output, re.I):
+            key = "tools.output.sandbox_network_hint"
+            return SandboxHint("network_disabled", "network_allowed", key, english(key))
+    if boundary.get("backend") == "seatbelt" and any(
+        c.program in {"mdls", "mdfind", "security", "pbpaste", "pbcopy", "open"} for c in commands
+    ) and re.search(r"not permitted|not allowed|denied|connection invalid|couldn.t communicate", output, re.I):
+        key = "tools.output.sandbox_service_hint"
+        return SandboxHint("host_service_restricted", "host_services", key, english(key))
+    path_type = PureWindowsPath if boundary.get("backend") == "windows-appcontainer" else PurePosixPath
+    roots = [path_type(p) for p in effective.get("read_paths", [])]
+    denied = [path_type(p) for p in effective.get("read_deny_paths", [])]
+    for cmd in commands:
+        if cmd.program not in {"cat", "ls", "head", "tail", "get-content"}:
+            continue
+        for arg in cmd.args:
+            path = path_type(arg)
+            if not path.is_absolute() or not any(_mentions(line, arg) and _PERMISSION_RE.search(line) for line in output.splitlines()):
+                continue
+            if any(path.is_relative_to(root) for root in denied):
+                key = "tools.output.sandbox_private_read_hint"
+                return SandboxHint("read_protected_path", "read_paths", key, english(key))
+            if path_type is PureWindowsPath and not any(path.is_relative_to(root) for root in roots):
+                key = "tools.output.sandbox_read_hint"
+                return SandboxHint("read_outside_boundary", "read_paths", key, english(key))
+    return None
+
+
 def sandbox_failure_details(
     command: str,
     output_text: str,
     boundary: dict | None,
 ) -> SandboxHint | None:
-    """Classify a sandbox write-boundary denial into a structured hint."""
+    """Identify policy and command evidence that can explain a sandboxed failure."""
     if not isinstance(boundary, dict) or boundary.get("provider") != "sandbox":
         return None
     effective = (boundary.get("effective") or {}).get("native_process") or boundary.get("requested") or {}
@@ -438,7 +473,7 @@ def sandbox_failure_details(
         return None
     evidence = _denied_write(command or "", output_text or "")
     if evidence is None:
-        return None
+        return _other_boundary_hint(command, output_text, boundary, effective)
     write_paths = effective.get("write_paths") or []
     is_posix = boundary.get("backend") != "windows-appcontainer"
     if is_posix and not _tmp_is_writable(write_paths) and _TMP_PATH_RE.search(evidence):
@@ -457,6 +492,6 @@ def sandbox_failure_hint(
     output_text: str,
     boundary: dict | None,
 ) -> str | None:
-    """Return a concise sandbox write-boundary hint when a sandboxed command hits a write denial."""
+    """Return the model-visible hint for a recognized sandboxed failure."""
     hint = sandbox_failure_details(command, output_text, boundary)
     return hint.message if hint is not None else None

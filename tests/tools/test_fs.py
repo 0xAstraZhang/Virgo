@@ -705,7 +705,7 @@ def test_grep_reports_files_that_could_not_be_read(project, monkeypatch):
     def disappeared(*args, **kwargs):
         raise FileNotFoundError("vanished after listing")
 
-    monkeypatch.setattr(type(access), "read_bytes", disappeared)
+    monkeypatch.setattr(type(access), "open_read", disappeared)
     result = GREP.execute({"pattern": "needle"}, ctx(project), access=access)
     assert "no matches" in result.as_text()
     assert "could not be read: 1" in result.as_text()

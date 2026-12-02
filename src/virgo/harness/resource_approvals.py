@@ -365,6 +365,8 @@ class ResourceApprovals:
         except ValueError as error:
             return ToolResult.error(str(error))
 
+        if not requested:
+            return ToolResult.error("Request at least one read path, write path or network_allowed=true.")
         current = _extend(base, self._effective_grants(context, base))
         missing = tuple(dict.fromkeys(item for item in requested if not _covered(current, *item)))
         if self._run_denied(context, missing):
@@ -378,7 +380,9 @@ class ResourceApprovals:
             except (ExecutionUnavailable, FileAccessDenied) as error:
                 return ToolResult.error(str(error))
         if not missing:
-            return ToolResult.text("The current mode and active grants already cover the requested resources.")
+            grants = [{"resource": kind, "target": target} for kind, target in dict.fromkeys(requested)]
+            return ToolResult.text("The current mode and active grants already cover the requested resources. "
+                                   + json.dumps(grants, ensure_ascii=False), {"grants": grants})
         return self._confirm(context, base, missing, args["reason"], tool_name=raw_tool, tool_args=args.get("arguments"))
 
     def _confirm(self, context_or_event, base, missing, reason, *, tool_name=None, tool_args=None):
@@ -435,9 +439,9 @@ class ResourceApprovals:
                     str(base.workspace), base.permission_snapshot.grant_mode_id, missing,
                 )
             self._record_session_grants(context, base, missing)
-        if answer == "a" and persistent:
-            return ToolResult.text("Saved for this project and active in this session.")
-        return ToolResult.text("Approved for this session.")
+        scope = "Saved for this project and active in this session." if answer == "a" and persistent else "Approved for this session."
+        grants = [{"resource": kind, "target": target} for kind, target in missing]
+        return ToolResult.text(scope + " " + json.dumps(grants, ensure_ascii=False), {"grants": grants})
 
 
 class SandboxExecutionProvider(ResourceApprovals, HostExecutionProvider):
@@ -581,11 +585,11 @@ def install_resource_tool(api, provider):
             "arguments": {"type": "object"},
             "reason": {"type": "string", "minLength": 1},
             "permissions": {
-                "type": "object",
+                "type": "object", "minProperties": 1,
                 "description": None,
                 "properties": {
-                    "read_paths": {"type": "array", "items": {"type": "string", "minLength": 1}},
-                    "write_paths": {"type": "array", "items": {"type": "string", "minLength": 1}},
+                    "read_paths": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
+                    "write_paths": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
                     "network_allowed": {"type": "boolean"},
                 },
                 "additionalProperties": False,
@@ -595,7 +599,7 @@ def install_resource_tool(api, provider):
         additional_properties=False,
         execution_scope="broker",
         side_effect="read",
-        sequential=True,
+        sequential=True, prerequisite_for="process",
     )
     api.register_tool(tool, roles=("main", "subagent"))
     return tool

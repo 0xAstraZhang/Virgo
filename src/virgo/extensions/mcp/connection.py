@@ -283,15 +283,9 @@ class _Connection:
                         raise MCPConnectionError(f"{self.name}: connection closed. Run /mcp reconnect.") from None
                     if time.monotonic() >= deadline:
                         future.cancel()
-                        transport_failed = True
-                        error = TimeoutError(
-                            f"{self.name}: tool call timed out after {self.config.call_timeout:g}s; "
-                            "connection closed. Run /mcp reconnect to restart it."
-                        )
-                        with self._lock:
-                            self.error = error
-                            self.retired = True
-                        raise error from None
+                        raise MCPConnectionError(
+                            f"{self.name}: {tool} timed out after {self.config.call_timeout:g}s. Remote outcome unknown."
+                        ) from None
                 except Exception as error:
                     # Only transport failures poison & close the connection;
                     # normal JSON-RPC errors (e.g. -32602 Invalid Params) leave the server reusable.
@@ -320,7 +314,7 @@ class _Connection:
             if not spec.name or not self.config.allows(spec.name):
                 continue
             schema = spec.input_schema
-            supported = valid_schema(schema) and schema.get("type", "object") == "object"
+            supported = isinstance(schema, dict) and valid_schema(schema) and schema.get("type", "object") == "object"
             catalog.append((spec, tool_name(self.name, spec.name) if supported else None))
         return catalog
 

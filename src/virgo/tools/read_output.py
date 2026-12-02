@@ -183,7 +183,8 @@ class _SavedOutput:
                         break
                 for number, separator, excerpt in context.rows(lineno, line, match, max_bytes=row_budget):
                     if not try_emit(number, separator, excerpt):
-                        next_line = number
+                        if match is not None:
+                            next_line = lineno
                         break
                 if next_line is not None:
                     break
@@ -336,12 +337,19 @@ class _SavedOutput:
         )
         if not tail and offset > total:
             return ToolResult.error(english("tools.read_output.byte_past_end", offset=offset, total=total))
-        visible = visible_byte_window(data, tail=tail)
+        visible = visible_byte_window(data, tail=tail, max_bytes=self.byte_limit)
+        if data and not visible:
+            # Complete a valid scalar on tiny pages. A malformed byte needs a 3-byte display budget.
+            chars = data.decode("utf-8", errors="surrogateescape")
+            first = chars[-1] if tail else chars[0]
+            if 0xdc80 <= ord(first) <= 0xdcff:
+                return ToolResult.error("Malformed UTF-8 at this byte position. Use byte_limit of at least 3.")
+            visible = first.encode("utf-8")
         if tail:
             start += len(data) - len(visible)
         end = start + len(visible)
         next_offset = end if end < total else None
-        details = {"output_id": self.record.id, "offset": start, "next_offset": next_offset, "total_bytes": total}
+        details = {"output_id": self.record.id, "offset": start, "end_offset": end, "next_offset": next_offset, "total_bytes": total}
         if tail:
             details["tail"] = True
         body = visible.decode("utf-8", errors="replace")
@@ -350,17 +358,16 @@ class _SavedOutput:
         elif not body and start == total and not tail:
             body = english("tools.read_output.eof", total=total)
         result = ToolResult.text(body, details=details)
-        if start or next_offset is not None:
-            cursor = "null" if next_offset is None else str(next_offset)
-            result.content.insert(0, TextContent(
-                f"[read_output output_id={self.record.id} offset={start} end_offset={end} "
-                f"total_bytes={total} next_offset={cursor}]"
-            ))
+        cursor = "null" if next_offset is None else str(next_offset)
+        result.content.insert(0, TextContent(
+            f"[read_output output_id={self.record.id} offset={start} end_offset={end} "
+            f"total_bytes={total} next_offset={cursor}]"
+        ))
         return result
 
     def read(self, args):
         pattern = args.get("pattern")
-        offset = args.get("offset")
+        offset = args.get("byte_offset")
         line_offset, line_limit = args.get("line_offset"), args.get("line_limit")
         tail = bool(args.get("tail"))
         fixed, ignore_case = bool(args.get("fixed_strings")), bool(args.get("ignore_case"))
@@ -380,7 +387,7 @@ class _SavedOutput:
                 context_lines=_bounded(context, 0, MAX_OUTPUT_CONTEXT, default=0),
                 max_matches=_bounded(max_matches, 1, MAX_OUTPUT_MATCHES, default=DEFAULT_OUTPUT_MATCHES),
             )
-        if fixed or ignore_case or (context is not None and int(context) > 0) or max_matches is not None:
+        if any(key in args for key in ("fixed_strings", "ignore_case", "context", "max_matches")):
             return error("pattern_required")
         if offset is not None and (tail or line_offset is not None or line_limit is not None):
             return error("conflict_offset")
@@ -400,10 +407,12 @@ def _bounded(value, minimum, maximum, *, default):
 
 def make_reader(resolve_context):
     def execute(args, ctx):
+        if "offset" in args or "limit" in args:
+            return ToolResult.error("Use byte_offset/byte_limit for bytes or line_offset/line_limit for lines.")
         access = resolve_context(ctx)
         try:
             record = access.outputs.lookup(args["output_id"])
-            limit = _bounded(args.get("limit"), 1, MAX_BYTES, default=MAX_BYTES)
+            limit = _bounded(args.get("byte_limit"), 1, MAX_BYTES, default=MAX_BYTES)
             return _SavedOutput(access.outputs, record, ctx, limit).read(args)
         except _ScanCancelled:
             return ToolResult.error(english("tools.read_output.cancelled"), details={"cancelled": True})
@@ -413,9 +422,9 @@ def make_reader(resolve_context):
     return AgentTool.builtin(
         "read_output", execute,
         {
-            "output_id": {"type": "string"},
-            "offset": {"type": "integer", "minimum": 0},
-            "limit": {"type": "integer", "minimum": 1, "maximum": MAX_BYTES},
+            "output_id": {"type": "string", "minLength": 1},
+            "byte_offset": {"type": "integer", "minimum": 0},
+            "byte_limit": {"type": "integer", "minimum": 1, "maximum": MAX_BYTES},
             "tail": {"type": "boolean"},
             "line_offset": {"type": "integer", "minimum": 1},
             "line_limit": {"type": "integer", "minimum": 1, "maximum": MAX_LINES},

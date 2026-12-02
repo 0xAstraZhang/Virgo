@@ -266,7 +266,7 @@ def test_print_fails_if_background_work_is_pending_at_the_idle_deadline(project,
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires SIGINT delivery to a PID and POSIX process groups")
-def test_print_sigint_cancels_parallel_shell_process_groups(project, python_command, monkeypatch):
+def test_print_sigint_cleans_live_process_group_and_skips_queued_shell(project, python_command, monkeypatch):
     monkeypatch.setenv("VIRGO_SHELL", "/bin/bash")
     payload = python_command(
         "import os, sys, time\n"
@@ -308,13 +308,10 @@ raise SystemExit(main())
     ) as proc:
         try:
 
-            def both_started():
-                return all(any(project.glob(f"started-{slot}-*")) for slot in ("one", "two"))
-
-            wait_until(lambda: both_started() or proc.poll() is not None, timeout=15)
+            wait_until(lambda: any(project.glob("started-one-*")) or proc.poll() is not None, timeout=15)
             assert proc.poll() is None, proc.stdout.read()
             pids = started_pids()
-            assert len(pids) == 2
+            assert len(pids) == 1 and not list(project.glob("started-two-*"))
             for pid in pids:
                 assert os.getpgid(pid) == pid  # exec made the payload the live group leader
 
@@ -323,7 +320,7 @@ raise SystemExit(main())
             try:
                 code = proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                pytest.fail("Virgo was still running 5.0s after SIGINT with both shell calls started")
+                pytest.fail("Virgo was still running 5.0s after SIGINT with a live shell and a queued call")
             assert time.monotonic() - start < 5.0
             assert code == 130, proc.stdout.read()
             for pid in pids:

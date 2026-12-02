@@ -163,7 +163,7 @@ MCP 错误消息和诊断记录会隐去完整的请求头值。对于 `Authoriz
 `.virgo/mcp.json` 与 `.virgo/settings.json`。设置文件使用同一 `mcpServers` 键。
 项目级条目需通过 `extensions.trustedProjects` 或 `--trust-project-extensions` 显式信任。
 禁用的条目会被跳过。启动等待有时间上限，主会话与子 Agent 共享每个服务器的连接。
-`callTimeout` 可调整默认 300 秒的工具调用超时，`includeTools` / `excludeTools` 按 glob 模式过滤工具。
+`callTimeout` 可调整默认 300 秒的工具调用超时，`includeTools` / `excludeTools` 按 glob 模式过滤工具。单次调用超时会取消该请求并报告远端结果未知，连接正常时仍可发起其他调用。
 
 工具名为 `mcp__<server>__<tool>`。超长或冲突名称会追加确定性哈希后缀。
 只读工具直接执行。可能修改状态的工具在 **Read-Only** 与 **Workspace-Edit** 下需要审批，在 **No-Limit** 下直接执行。
@@ -172,7 +172,7 @@ URL 指纹由规范化的传输类型、完整配置地址（含查询字符串�
 这些输入发生变化时，需要重新授权。
 
 扩展和 MCP 的一次工具回执共用 51,200 个 UTF-8 字节和 2,000 行文本预览预算，资源文本与结构化结果也计入预算。纯文本结果超限时，多个块可合并为一条完整记录。单独缩短的块各自附有输出 ID，图像按原始顺序保留。可在发起调用的会话中使用 `read_output` 按字节或行读取全文、搜索或读尾。
-如果保存了多个块，压缩上下文或恢复会话后可用 `history_search` 查回各个输出 ID。MCP 错误文本在保存前会脱敏。
+如果保存了多个块，压缩上下文或恢复会话后可用 `history_search` 查回各个输出 ID。MCP 错误文本在保存前会脱敏。资源回执保留 URI 和 MIME 信息；读取二进制资源可获得图像或保存 Base64 文本的输出 ID。`mcp_status` 列出因输入 Schema 无效而跳过的工具。
 
 `/mcp` 命令始终可用，用于列出已配置服务器与工具数量；`/mcp reconnect` 重新加载 `mcp.json`
 与 `settings.json`，失败时保留原有连接和工具。`mcp_status` 工具仅在配置了服务器时动态向模型
@@ -182,4 +182,4 @@ URL 指纹由规范化的传输类型、完整配置地址（含查询字符串�
 
 声明 MCP resources 能力的服务器提供 `list_mcp_resources`、`list_mcp_resource_templates` 和 `read_mcp_resource`。每次调用都指定服务器，将返回的 nextCursor 作为 cursor 获取下一页，并在同一服务器读取 URI。支持仅提供资源的服务器。大响应沿用普通输出预算，可用 `read_output` 分页读取。
 
-设置 `extensions.mcp.deferTools` 为 `true` 可在有 MCP 工具时启用 `tool_search`。每次按服务器、名称或描述搜索，最多可将五个匹配的工具加入后续模型请求。没有匹配项时保留先前的选择。服务器重连或完成启动后，目录中仍存在的已选工具使用最新定义，已下线工具从选择中移除。主 Agent 和每个子 Agent 各自在其运行时存续期间维护选择。工具发现控制模型可见的定义，调用仍遵循现有权限和配置指纹审批规则。默认直接提供所有已配置工具。
+设置 `extensions.mcp.deferTools` 为 `true` 可在有 MCP 工具时启用 `tool_search`。每次按服务器、名称或描述搜索，最多可将五个匹配的工具加入后续模型请求。关键词支持前缀匹配，回执给出匹配总数，有后续页时提供偏移量。没有匹配项时保留先前的选择。服务器重连或完成启动后，目录中仍存在的已选工具使用最新定义，已下线工具从选择中移除。主 Agent 和每个子 Agent 各自在其运行时存续期间维护选择。工具发现控制模型可见的定义，调用仍遵循现有权限和配置指纹审批规则。默认直接提供所有已配置工具。

@@ -6,11 +6,11 @@ Virgo 在 `src/virgo/` 下按包层级组织静态可见的导入关系。这些
 
 主代理和子代理都可用 `history_search` 在自己的分支中搜索用户和助手文本，包括压缩前的消息，可选 `ignore_case`、`offset` 和 `limit`。再用 `history_read` 按持久条目 ID 分页读取。主代理还可在两次调用中指定相同的 `agent_id` 以查看自己某个子代理的历史。工具输出可通过 `read_output` 读取。
 
-历史搜索有下一页时，沿用相同的筛选条件，将最后一项的 `next_before_id` 作为 `before_id` 传入。后续页从该条目向前查找，新消息不会挤动结果。
+历史搜索在 `matches` 数组中列出每次匹配和它在原文中的字符偏移。续页时，将顶层 `next_before_id` 作为 `before_id` 传入；若回执含 `next_match_index`，同时将其作为 `match_index` 传入，即可继续同一消息中的匹配。`history_read` 返回 `total_chars`，越界偏移会报错。
 
 搜索按字节预算和请求的条数上限返回完整的命中项。若消息或工具回执的摘录超出前 8,192 个字符，可把命中项的 `read_offset` 直接作为 `history_read` 的 `offset`。即使按 Unicode 大小写折叠搜索，该偏移也指向原文中的摘录。
 
-设置 `scope="tool_results"` 可检索已保存的工具回执文本。提供精确的 `tool_name` 时默认检索回执。`history_search` 和 `history_read` 会显示工具调用 ID、原调用的 `is_error`（未记录时为 null）和已记录的主 `output_id`。若要检索历史查询工具自身的调用或回执，请显式指定其工具名。若一个回执引用多个保存的输出，`output_ids` 先列主 ID，再按内容顺序列出其余 ID。L1 压缩的占位文本保留主 ID 和附加记录数。可在所属会话中用 `read_output` 分页读取每条记录，恢复会话后也同样适用。如果历史查询结果本身被截断，预览会提供完整 JSON 的保存记录 ID。检索原始工具调用参数时，在两个历史工具中都指定 `scope="tool_calls"`。
+设置 `scope="tool_results"` 可检索已保存的工具回执文本。提供精确的 `tool_name` 时默认检索回执。`history_search` 和 `history_read` 会显示工具调用 ID、原调用的 `is_error`（未记录时为 null）和已记录的主 `output_id`。若要检索历史查询工具自身的调用或回执，请显式指定其工具名。若一个回执引用多个保存的输出，`output_ids` 先列主 ID，再按内容顺序列出其余 ID。L1 压缩的占位文本保留主 ID 和附加记录数。没有保存输出时，占位文本会通过可用的历史条目 ID 指向原始回执。可在所属会话中用 `read_output` 分页读取每条记录，恢复会话后也同样适用。如果历史查询结果本身被截断，预览会提供完整 JSON 的保存记录 ID。检索原始工具调用参数时，在两个历史工具中都指定 `scope="tool_calls"`。
 系统提示词的 `Platform` 行包含操作系统名称、版本标识和 Virgo 进程的运行架构。
 
 ## 包依赖分层
@@ -46,7 +46,7 @@ Virgo 在 `src/virgo/` 下按包层级组织静态可见的导入关系。这些
 
 | 层级 | 加载方式与清单 | 禁用与覆盖规则 | 故障隔离 |
 | --- | --- | --- | --- |
-| **核心工具** | 在 `AgentSession.__init__` 中直接装配（经 `harness/core_tools.py`、`harness/execution.py` 与 `harness/shell_commands.py`）：`current_time`（主机本地日期、时间和 UTC 偏移）、`session_info`、`compact_context`、`history_search`、`history_read`、`read`、`write`、`edit`、`glob`、`grep`、`present_file`（显示可读本地文件经核验的绝对路径）、`read_output`、`bash`/`powershell`，以及 `request_permissions`（无法交互审批时自动隐藏） | 不允许按文件名覆盖 | 核心初始化失败直接中止启动 |
+| **核心工具** | 在 `AgentSession.__init__` 中直接装配（经 `harness/core_tools.py`、`harness/execution.py` 与 `harness/shell_commands.py`）：`current_time`（主机本地日期、时间、星期、时区名和 UTC 偏移）、`session_info`、`compact_context`、`history_search`、`history_read`、`read`、`write`、`edit`、`glob`、`grep`、`present_file`（显示可读本地文件经核验的绝对路径）、`read_output`、`bash`/`powershell`，以及 `request_permissions`（无法交互审批时自动隐藏） | 不允许按文件名覆盖 | 核心初始化失败直接中止启动 |
 | **可选扩展** | `load_extensions()` 通过 `setup(api)` 加载随包、用户和受信任项目的扩展 | `extensions.<id>.enabled` 逐项控制，`--no-extensions` 跳过全部。自定义文件可覆盖 `mcp`、`todo` 和用户自定义实现 | 加载失败时回滚该扩展的注册。关闭 `background` 时，Shell 和子代理工具省略后台参数 |
 
 Virgo 构造模型请求时，会检查最近一条用户消息之后仍在上下文中的成功回执。如果工具用相同参数再次执行，且至少 512 个字符的纯文本结果完全一致，模型可以收到对前一次完整结果的引用。每次调用仍实际执行，会话日志保留原文。模型还会看到成功前台 Shell 命令的退出码，以及耗时达到 10 秒的工具所报告的执行时间。

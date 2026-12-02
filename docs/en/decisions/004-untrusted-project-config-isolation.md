@@ -20,7 +20,7 @@ Opening an arbitrary repository should never allow checked-in project files to e
 
 - **Explicit opt-in for project automation and routing**: Trust is required for these project settings and files, including `shell.executable`, `search` and `fetch` backends, and their `apiKeyEnv` settings. Project-level extension switches such as `extensions.web.enabled` require the same trust.
 - **No silent merge override**: Any future setting key capable of executing code, redirecting network endpoints, or disabling user protections must be added to `UNTRUSTED_PROJECT_KEYS` (or banned outright at project scope) and stripped before merging.
-- **No automatic redirect replay on MCP HTTP calls**: URL-based MCP tool calls fail on HTTP redirects rather than re-submitting a potentially side-effecting request to another origin.
+- **No automatic redirect replay on MCP HTTP calls**: URL-based MCP tool calls fail on HTTP redirects rather than re-submitting a potentially side-effecting request to another origin. A call timeout leaves the remote outcome unknown. Virgo cancels the local request and keeps a healthy connection available for subsequent calls.
 
 ## Related
 

@@ -27,15 +27,16 @@ class ToolDiscovery:
                 "properties": {"query": {
                     "type": "string", "minLength": 1,
                     "description": "Keywords for the operation or server, or an exact tool name.",
-                }},
+                }, "offset": {"type": "integer", "minimum": 0, "description": "Pass next_offset for more matches."}},
                 "required": ["query"], "additionalProperties": False,
             },
             self.search, side_effect="read", execution_scope="broker",
         )
         api.add_request_preparer("mcp_tool_search", self.prepare)
 
-    def publish(self, entries):
-        catalog = {tool.name: (tool, _terms(tool.name), _terms(tool.description)) for tool, _ in entries}
+    def publish(self, entries, servers):
+        catalog = {tool.name: (tool, servers[tool.name], _terms(tool.name) | _terms(servers[tool.name]),
+                               _terms(tool.description)) for tool, _ in entries}
         with self.lock:
             self.catalog = catalog
             for selected in self.selected.values():
@@ -49,20 +50,32 @@ class ToolDiscovery:
             return ToolResult.error("Missing originating runtime.")
         query = args["query"]
         terms = _terms(query)
+        def score_terms(words):
+            return sum(2 if term in words else int(any(word.startswith(term) for word in words)) for term in terms)
+
         ranked = []
+        servers = set()
+        offset = args.get("offset", 0)
         with self.lock:
             for tool in runtime.tools:
                 item = self.catalog.get(tool.name)
                 if item is None or item[0] is not tool:
                     continue
-                _, name_terms, description_terms = item
-                score = 3 * len(terms & name_terms) + len(terms & description_terms)
+                _, server, name_terms, description_terms = item
+                servers.add(server)
+                score = 3 * score_terms(name_terms) + score_terms(description_terms)
                 if score:
                     ranked.append((tool.name != query, -score, tool.name))
-            names = [name for _, _, name in sorted(ranked)[:5]]
+            names = [name for _, _, name in sorted(ranked)[offset:offset + 5]]
             if names:
                 self.selected.setdefault(runtime, set()).update(names)
-        return ToolResult.text("\n".join(names) or "No matching MCP tools.")
+        message = "\n".join(names) or "No matching MCP tools."
+        message += f"\nTotal matches: {len(ranked)}."
+        if offset + len(names) < len(ranked):
+            message += f" next_offset={offset + len(names)}"
+        if not names:
+            message += " Available servers: " + ", ".join(sorted(servers))
+        return ToolResult.text(message)
 
     def prepare(self, runtime, context, _model):
         with self.lock:

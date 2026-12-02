@@ -358,6 +358,7 @@ def test_subagent_reuse_survives_session_resume(make_session):
     run_turn(resumed, "recover children", tool_reply("agent_list", {}), "listed")
     assert json.loads(tool_results(resumed)[-1].text()) == [{
         "agent_id": "subagent-1", "description": "phase 1", "status": "done", "job_id": None, "read_only": False,
+        "runs": 1, "turns": 1, "questions": [],
     }]
     assert resumed.tool("agent_list", role="subagent") is None
     faux.handler(

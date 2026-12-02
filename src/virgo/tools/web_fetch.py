@@ -19,6 +19,7 @@ from urllib.parse import urljoin, urlsplit
 
 from ..agent.types import AgentTool, ToolResult
 from ..i18n import english
+from ._http_status import http_failure_status
 from .output import MAX_LINES, exceeds_budget, save_output, truncate_head
 
 DEEPSEEK_URL = "https://api.deepseek.com/v1/tools/fetch"
@@ -316,10 +317,12 @@ def _http(url, maximum, timeout, ctx, deadline, review):
                                 raise FetchError(english("tools.fetch.no_location"))
                             next_url = urljoin(url, location)
                             break
-                        if response.status_code == 429:
-                            raise FetchError(english("tools.fetch.rate_limited"))
                         if response.status_code != 200:
-                            raise FetchError(english("tools.fetch.http", status=response.status_code))
+                            status = response.status_code
+                            reason = english("tools.fetch.rate_limited") if status == 429 else english("tools.fetch.http", status=status)
+                            # Redirect query strings can contain signed tokens.
+                            final = urlsplit(url)._replace(query="", fragment="").geturl()
+                            raise FetchError(f"{reason} final_url={final} {http_failure_status(status, response.headers)}")
                         media = response.headers.get("content-type", "").split(";")[0].strip().lower()
                         if not _is_supported_media(media):
                             raise FetchError(
@@ -355,7 +358,7 @@ def _escape_json_lines(text):
 def _fetch_receipt(metadata, body, save_body):
     # The JSON envelope gets the line budget. Preview the body by bytes.
     shown, cut = truncate_head(body, max_bytes=_PREVIEW_BYTES, max_lines=_PREVIEW_BYTES)
-    result = {**metadata, "truncated": cut}
+    result = {**metadata, "truncated": cut, "characters": len(body), "total_bytes": len(body.encode("utf-8"))}
     details = {"backend": result["backend"], "characters": len(body), "truncated": cut, "result_format": "json"}
     escape_lines = False
 
@@ -476,7 +479,7 @@ def make_web_fetch(settings, *, resolve_backend, resolve_api_key, before_fetch=N
                     ) as response:
                         if response.status_code != 200:
                             raise FetchError(
-                                english("tools.fetch.deepseek_http", status=response.status_code),
+                                english("tools.fetch.deepseek_http", status=response.status_code) + " " + http_failure_status(response.status_code, response.headers),
                                 allow_fallback=response.status_code not in _DEEPSEEK_NO_FALLBACK_STATUSES,
                             )
                         data = json.loads(_body(response, maximum, call_ctx, deadline))
@@ -558,7 +561,7 @@ def make_web_fetch(settings, *, resolve_backend, resolve_api_key, before_fetch=N
     return AgentTool.builtin(
         "web_fetch", execute,
         {
-            "url": {"type": "string", "maxLength": 8192},
+            "url": {"type": "string", "minLength": 1, "maxLength": 8192},
         },
         required=["url"],
         additional_properties=False,

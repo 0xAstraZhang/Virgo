@@ -81,6 +81,20 @@ def test_agent_wait_rejects_another_conversations_job(make_session):
     assert result.is_error and "this conversation" in result.text()
 
 
+def test_agent_wait_pages_the_original_answer_even_when_json_expands_it(make_session):
+    answer = 'quote"\\' * 12000
+    session = make_session(("agent", {"prompt": "work", "description": "work"}), answer, "done",
+                           first_prompt="delegate")
+    job_id = tool_results(session)[0].details["job_id"]
+    response = run_tool(session, "recover answer", "agent_wait", {"job_ids": [job_id]})
+    item, = json.loads(response.text())["jobs"]
+    assert item["truncated"] and item["total_chars"] == len(session.services["jobs"].get(job_id).result)
+    page = run_tool(session, "continue", "read_output", {"output_id": item["output_id"],
+                                                         "byte_offset": item["next_byte_offset"]})
+    assert not page.is_error and len(item["result"]) > 1200
+    assert (item["result"] + page.content[-1].text) == session.services["jobs"].get(job_id).result
+
+
 def test_foreground_agent_returns_one_answer_without_extra_notification(make_session):
     session = make_session(("agent", {"prompt": "work", "description": "work"}), "answer", "done",
                            first_prompt="delegate")

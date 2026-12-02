@@ -75,12 +75,12 @@ def test_evidence_for_counting_and_history_retrieval_on_wire(api, make_session, 
     (project / "notes").write_bytes(b"tag tag\ntag\n")
     (project / "opaque").write_bytes(b"tag\x00end")
     args = {"query": "STRASSE", "ignore_case": True}
-    hit, = json.loads(run_tool(session, "Retrieve the marker", "history_search", args).text())
+    hit, = json.loads(run_tool(session, "Retrieve the marker", "history_search", args).text())["matches"]
     run_tool(session, "Read around it", "history_read", {"id": hit["id"], "offset": hit["read_offset"]})
     run_tool(session, "Count hits", "grep", {"pattern": "tag", "mode": "count"})
     run_tool(session, "Inspect this file", "grep", {"path": "opaque", "pattern": "tag"})
     record = save_output("ready", project, "log", execution_context=session.main.execution_context)
-    run_tool(session, "Check offset", "read_output", {"output_id": record.id, "offset": 100})
+    run_tool(session, "Check offset", "read_output", {"output_id": record.id, "byte_offset": 100})
 
     wire = capture_request(server, api, session.main.request_context(session.main.messages[:-1]))
     specs = {s["name"]: s for item in wire["tools"] for s in [item.get("function", item)]}
@@ -89,7 +89,7 @@ def test_evidence_for_counting_and_history_retrieval_on_wire(api, make_session, 
     assert "occurrences" in grep["properties"]["mode"]["description"]
     assert "read_offset" in specs["history_search"]["description"]
     search, read, count, binary, past_end = wire_receipts(wire, api)
-    assert json.loads(search) == [hit] and "Straße" in hit["excerpt"] and "KITE" not in hit["excerpt"]
+    assert json.loads(search)["matches"] == [hit] and "Straße" in hit["excerpt"] and "KITE" not in hit["excerpt"]
     assert "release code KITE-731" in json.loads(read)["text"]
     assert "notes:2" in count and "Binary files skipped: 1" in count
     assert "binary" in binary.lower() and "opaque" in binary and "(no matches)" not in binary
@@ -217,9 +217,10 @@ def test_recovery_instructions_and_receipts_on_wire(api, make_session, server, p
     for _ in range(2):
         invoke("operation")
     search = {"query": "identical evidence", "scope": "tool_results", "limit": 1}
-    first, = json.loads(invoke("history_search", **search).text())
+    page = json.loads(invoke("history_search", **search).text())
+    first, = page["matches"]
     invoke("history_read", id=first["id"])
-    invoke("history_search", **search, before_id=first["next_before_id"])
+    invoke("history_search", **search, before_id=page["next_before_id"])
     (project / "rows").write_bytes(b"hit one\nhit two\n")
     args = {"path": "rows", "pattern": "hit", "limit": 1}
     page = invoke("grep", **args)
@@ -229,7 +230,7 @@ def test_recovery_instructions_and_receipts_on_wire(api, make_session, server, p
     session.register_tool(AgentTool("report", "Read a report", {"type": "object"}, lambda *_: ToolResult(blocks)))
     report = invoke("report")
     identifier = re.search(r"Full output ID: (out_\w+)", report.text())[1]
-    invoke("read_output", output_id=identifier, offset=31 * 4097, limit=3)
+    invoke("read_output", output_id=identifier, byte_offset=31 * 4097, byte_limit=3)
 
     wire = capture_request(server, api, session.main.request_context(session.main.messages[:-1]))
     tools = {tool["name"]: tool.get("parameters", tool.get("input_schema"))
@@ -246,8 +247,8 @@ def test_recovery_instructions_and_receipts_on_wire(api, make_session, server, p
     assert all("incomplete" in receipts[name][0].lower() for name in ("glob", "grep"))
     assert "old_text" in receipts["edit"][0] and "changes[0].destination" in receipts["file_changes"][0]
     assert "End of file" in receipts["read"][0] and "6-byte" in receipts["read"][1]
-    failed, succeeded = [json.loads(body)[0] for body in receipts["history_search"]]
-    assert failed["is_error"] is True and failed["next_before_id"] == failed["id"]
+    failed, succeeded = [json.loads(body)["matches"][0] for body in receipts["history_search"]]
+    assert failed["is_error"] is True and json.loads(receipts["history_search"][0])["next_before_id"] == failed["id"]
     assert succeeded["is_error"] is False and succeeded["id"] != failed["id"]
     assert json.loads(receipts["history_read"][0])["is_error"] is True
     assert "cursor=" in receipts["grep"][1] and "rows:2:hit two" in receipts["grep"][2]

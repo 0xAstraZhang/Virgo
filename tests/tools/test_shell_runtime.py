@@ -182,14 +182,14 @@ def test_noisy_daemon_job_output_preview_and_full_spool(make_session, engine):
             assert "8KB" in notice and str(job.log) in notice and "read_output" in notice
             assert preview.details["output_id"] == str(job.log)
             assert preview.details["output_bytes"] == len(payload) and preview.details["truncated"] is True
-            assert tail.endswith("[BOOT_READY]") and "界" in tail and "\ufffd" not in tail
-            assert payload.rstrip().endswith(tail.encode())
+            assert tail.endswith("[BOOT_READY]\n") and "界" in tail and "\ufffd" not in tail
+            assert payload.endswith(tail.encode())
     finally:
         (session.cwd / "release").touch()
 
     offset = 0
     while offset < len(payload):
-        page = poll_tool(session, "read_output", output_id=preview.details["output_id"], offset=offset)
+        page = poll_tool(session, "read_output", output_id=preview.details["output_id"], byte_offset=offset)
         chunk = page.content[-1].text.encode()
         assert chunk and page.details["offset"] == offset and chunk == payload[offset:offset + len(chunk)]
         offset += len(chunk)
@@ -224,8 +224,8 @@ def test_job_result_preview_spills_full_text(make_session, long_error):
         )[0]
         parsed = json.loads(capsule)
         assert parsed["error_id"] == job.error_details["error_id"]
-    page = poll_tool(session, "read_output", output_id=preview.details["output_id"], offset=0)
-    assert page.text() == payload
+    page = poll_tool(session, "read_output", output_id=preview.details["output_id"], byte_offset=0)
+    assert page.content[-1].text == payload
 
 
 def test_short_job_result_keeps_text_without_spilling(make_session):
@@ -248,7 +248,7 @@ def test_foreground_preview_can_be_sized_without_rerunning_the_command(make_sess
     command = python_command(selected(session), "print('KEY=42'); print('x' * 8192); print('DONE')")
     preview = invoke(session, command, preview_kib=preview_kib)
     assert not preview.is_error, preview.text()
-    assert len(preview.text().encode()) <= 4096 and preview.text().endswith("DONE")
+    assert len(preview.text().encode()) <= 4096 and preview.text().endswith("DONE\n")
     assert "KEY=42" not in preview.text()
     match = poll_tool(session, "read_output", output_id=preview.details["output_id"], pattern="^KEY")
     assert match.text() == "1:KEY=42"
@@ -262,8 +262,8 @@ def test_foreground_preview_and_read_output_keep_50_kib(make_session, engine):
     preview = invoke(session, python_command(selected(session), "print('x' * 60000)"))
     assert preview.details["truncated"] is True and "50KB" in preview.text()
     assert 49 * 1024 < len(preview.text().encode()) <= 50 * 1024
-    assert session.tool("read_output").parameters["properties"]["limit"]["maximum"] == 50 * 1024
-    for args in ({}, {"limit": 50 * 1024}):
+    assert session.tool("read_output").parameters["properties"]["byte_limit"]["maximum"] == 50 * 1024
+    for args in ({}, {"byte_limit": 50 * 1024}):
         page = poll_tool(session, "read_output", output_id=preview.details["output_id"], **args)
         assert page.content[-1].text == "x" * (50 * 1024) and page.details["next_offset"] == 50 * 1024
 

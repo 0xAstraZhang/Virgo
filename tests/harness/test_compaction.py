@@ -301,9 +301,9 @@ def test_portable_compaction_reloads_image_in_kept_tail(make_session, pixel_png)
     summary, user, assistant, result, _ = restored
     assert summary.kind == "summary" and user.text().startswith("Inspect the image.")
     assert assistant.tool_calls()[0].id == result.tool_call_id == "read-1"
-    assert result.content == [TextContent("Image: pixel.png"), ImageContent(pixel_png, "image/png")]
+    assert result.content == [TextContent("Image: pixel.png (image/png, 67 bytes, 1x1)"), ImageContent(pixel_png, "image/png")]
     assert responses.convert_messages(restored)[-2]["output"] == [
-        {"type": "input_text", "text": "Image: pixel.png"},
+        {"type": "input_text", "text": "Image: pixel.png (image/png, 67 bytes, 1x1)"},
         {"type": "input_image", "image_url": f"data:image/png;base64,{pixel_png}", "detail": "auto"},
     ]
 
@@ -334,7 +334,7 @@ def test_l1_micro_compaction_prunes_old_tool_results_and_skips_l2(make_session, 
     prune_entry = session.store.last_compaction(mode="prune")
     assert prune_entry is not None and prune_entry["pruned"]
     pruned_texts = [m.text() for m in session.main.messages if isinstance(m, ToolResultMessage) and m.text().startswith(PRUNE_PREFIX)]
-    assert pruned_texts and any("a.txt" in t and "Re-read with read()" in t for t in pruned_texts)
+    assert pruned_texts and any("a.txt" in t and "history_read(id=" in t for t in pruned_texts)
     # Reloading from disk matches the pruned live context (tool policy metadata is compacted on disk).
     loaded_msgs, loaded_ids = SessionStore.load(session.store.path).build_context()
     assert loaded_ids == session.main.ids
@@ -462,7 +462,7 @@ def test_auto_compaction_waits_for_growth_from_first_reported_input(make_session
     (project / "small.txt").write_text("s" * 200)
     (project / "large.txt").write_text("L" * 4000)
     # Keep the compacted estimate well below the synthetic usage threshold across tool catalogs.
-    summary = AssistantMessage([TextContent("progress " * 150)])
+    summary = AssistantMessage([TextContent("progress " * 60)])
     install_responses(
         monkeypatch, summary,
         AssistantMessage([ToolCall("1", "read", {"path": "small.txt"})], provider="faux", model="test",

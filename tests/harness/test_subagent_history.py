@@ -30,7 +30,7 @@ def test_child_recalls_exact_text_and_long_output_after_compaction_and_reopen(ma
     owner_hit = run_tool(resumed, "look up retained child", "history_search",
                          {"agent_id": handle.id, "query": "exact value"})
     assert not owner_hit.is_error, owner_hit.text()
-    entry, = json.loads(owner_hit.text())
+    entry, = json.loads(owner_hit.text())["matches"]
     assert entry["excerpt"] == early_text
     owner_read = run_tool(resumed, "read child page", "history_read", {"agent_id": handle.id, "id": entry["id"]})
     assert json.loads(owner_read.text())["text"] == early_text
@@ -48,9 +48,9 @@ def test_child_recalls_exact_text_and_long_output_after_compaction_and_reopen(ma
         assert not last.is_error, last.text()
         seen.append(last.tool_name)
         if last.tool_name == "history_search":
-            match, = json.loads(last.text())
+            match, = json.loads(last.text())["matches"]
             if match["role"] == "toolResult":
-                return faux.reply(tools=[("read_output", {"output_id": match["output_id"], "limit": 100})])
+                return faux.reply(tools=[("read_output", {"output_id": match["output_id"], "byte_limit": 100})])
             return faux.reply(tools=[("history_read", {"id": match["id"]})])
         if last.tool_name == "history_read":
             assert json.loads(last.text())["text"] == early_text
@@ -77,7 +77,7 @@ def test_read_only_child_can_search_itself_but_cannot_select_parent_or_sibling(m
     history, _ = session.subagent_store_for().get("subagent-2").store.build_context()
     own, parent, sibling = [m for m in history if isinstance(m, ToolResultMessage)]
     assert not own.is_error, own.text()
-    assert [hit["excerpt"] for hit in json.loads(own.text())] == ["own marker"]
+    assert [hit["excerpt"] for hit in json.loads(own.text())["matches"]] == ["own marker"]
     assert parent.is_error and sibling.is_error
     assert "private marker" not in parent.text() + sibling.text()
 
@@ -101,7 +101,7 @@ def test_parent_can_recover_original_child_tool_arguments_after_compaction(make_
     hit = run_tool(session, "find a historical tool call", "history_search",
                    {"agent_id": child.id, "query": "fántasy", "scope": "tool_calls", "tool_name": "read"})
     assert not hit.is_error, hit.text()
-    item, = json.loads(hit.text())
+    item, = json.loads(hit.text())["matches"]
     assert item["id"] == entry
     result = run_tool(session, "read historical tool calls", "history_read",
                       {"agent_id": child.id, "scope": "tool_calls", "id": item["id"]})
@@ -141,4 +141,4 @@ def test_archived_assistant_entry_without_content_does_not_break_child_lookup(ma
         result = run_tool(restored, "find old message", "history_search",
                           {"agent_id": child.id, "query": "target marker", "scope": scope})
         assert not result.is_error, result.text()
-        assert len(json.loads(result.text())) == expected_count
+        assert len(json.loads(result.text())["matches"]) == expected_count

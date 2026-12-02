@@ -161,7 +161,7 @@ def _edit(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
             raw = raw[1:]
         content = raw.replace("\r\n", "\n")
         view = _EditView(content)
-        spans: list[tuple[int, int, str]] = []
+        spans: list[tuple[int, int, str, int, int, int]] = []
         fallback_notes = []
         for n, e in enumerate(args["edits"], 1):
             old = (e.get("old_text") or "").replace("\r\n", "\n")
@@ -171,7 +171,13 @@ def _edit(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
                 return ToolResult.error(english("tools.fs.edit_empty", index=n))
             found, how = _locate(view, old, allow_overlap=not replace_all)
             if not found:
-                return ToolResult.error(english("tools.fs.edit_missing", index=n, path=args["path"]))
+                hint = " Read the target lines, including their indentation."
+                for anchor in old.split("\n", 4)[:4]:
+                    if anchor.strip() and (pos := content.find(anchor.strip())) >= 0:
+                        line = content.count("\n", 0, pos) + 1
+                        hint = f" Part of old_text occurs on line {line}. Check the surrounding text and indentation."
+                        break
+                return ToolResult.error(english("tools.fs.edit_missing", index=n, path=args["path"]) + hint)
             if not replace_all and len(found) > 1:
                 lines = [str(content.count("\n", 0, start) + 1) for start, _ in found[:5]]
                 if len(found) > len(lines):
@@ -187,27 +193,28 @@ def _edit(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
                 )
             previous_start, first = 0, 1
             for start, end in found:
+                first += content.count("\n", previous_start, start)
+                previous_start = start
+                last = first + content.count("\n", start, end - 1)
+                if content[start:end] == new:
+                    continue
                 if how != "exact":
-                    # Matches arrive in source order. Scan each prefix once per replacement rule.
-                    first += content.count("\n", previous_start, start)
-                    previous_start = start
-                    last = first + content.count("\n", start, end - 1)
                     missing_newline = (how == "whitespace" and end == len(content) and old.endswith("\n")
                                        and content.count("\n", start, end) < old.count("\n"))
                     method = "whitespace_eof" if missing_newline else how
                     fallback_notes.append(english("tools.fs.edit_match_" + method, index=n, first=first, last=last))
-                spans.append((start, end, new))
+                spans.append((start, end, new, n, first, last))
         spans.sort()
-        if any(left[1] > right[0] for left, right in pairwise(spans)):
-            return ToolResult.error(english("tools.fs.edit_overlap"))
-        offsets = _raw_offsets(raw, (pos for start, end, _ in spans for pos in (start, end)))
+        for left, right in pairwise(spans):
+            if left[1] > right[0]:
+                return ToolResult.error(english("tools.fs.edit_overlap") +
+                                        f" Edits {left[3]} and {right[3]} overlap on source lines {right[4]}–{min(left[5], right[5])}.")
+        offsets = _raw_offsets(raw, (pos for start, end, *_ in spans for pos in (start, end)))
         pieces = []
         previous_end = 0
-        for start, end, replacement in spans:
+        for _start, _end, replacement, *_ in spans:
             raw_start, raw_end = next(offsets), next(offsets)
-            if replacement == content[start:end]:
-                replacement = raw[raw_start:raw_end]
-            elif "\n" in replacement:
+            if "\n" in replacement:
                 # Use the first affected line's terminator, or the preceding one at EOF.
                 newline = raw.find("\n", raw_start)
                 if newline < 0:
@@ -225,15 +232,20 @@ def _edit(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
         stream.write(final.encode("utf-8", errors="replace"))
         stream.truncate()
         commit()
-    diff = "".join(
-        difflib.unified_diff(
-            raw.splitlines(keepends=True),
-            updated.splitlines(keepends=True),
-            "a/" + p.name,
-            "b/" + p.name,
-            n=2,
-        )
-    )
+    locations = ", ".join(f"{first}-{last}" if first != last else str(first)
+                          for _, _, _, _, first, last in spans[:20])
+    if len(spans) > 20:
+        locations += f", … ({len(spans) - 20} more)"
+    summary = f"Source lines: {locations}. Line break change: {updated.count(chr(10)) - raw.count(chr(10)):+d}."
+    samples = []
+    for start, end, new, _, first, _ in spans[:4]:
+        old_sample = content[start:min(end, start + 60)] + ("…" if end - start > 60 else "")
+        new_sample = new[:60] + ("…" if len(new) > 60 else "")
+        samples.append(f"Line {first}: {old_sample!r} → {new_sample!r}")
+    diff = summary
+    if max(len(raw), len(updated)) <= 128 * 1024:
+        diff = "".join(difflib.unified_diff(raw.splitlines(keepends=True), updated.splitlines(keepends=True),
+                                            "a/" + p.name, "b/" + p.name, n=2))[:20000]
     return ToolResult.text(
         english(
             "tools.fs.edited",
@@ -241,7 +253,7 @@ def _edit(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
             count=len(spans),
             replacements=english("tools.fs.replacements" if len(spans) > 1 else "tools.fs.replacement"),
         )
-        + "".join("\n" + note for note in fallback_notes),
+        + "\n" + "\n".join([summary, *samples, *fallback_notes]),
         details={"path": str(p), "diff": diff[:20000]},
     )
 
@@ -250,14 +262,14 @@ EDIT = AgentTool.builtin(
     "edit",
     _edit,
     {
-        "path": {"type": "string"},
+        "path": {"type": "string", "minLength": 1},
         "edits": {
             "type": "array",
             "minItems": 1,
             "items": {
                 "type": "object",
                 "properties": {
-                    "old_text": {"type": "string"},
+                    "old_text": {"type": "string", "minLength": 1},
                     "new_text": {"type": "string"},
                     "replace_all": {"type": "boolean"},
                 },
