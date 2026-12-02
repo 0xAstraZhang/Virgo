@@ -127,8 +127,90 @@ def test_plain_password_cancel_restores_terminal_and_allows_another_login(projec
     assert_terminal_restored(restored, original)
 
 
-@pytest.mark.parametrize("borrow_read", [False, True])
-def test_cancelled_answer_cannot_reach_the_next_form_or_command(monkeypatch, borrow_read):
+@pytest.mark.pty
+@pytest.mark.parametrize("partial", [b"", b"abandoned"])
+def test_cancel_borrowed_terminal_read_before_submit_preserves_next_command(project, tmp_path, partial):
+    script = """
+import threading
+from virgo.cli.console import ConsoleBroker, TerminalUI
+from virgo.cli.repl import run_repl
+from virgo.harness.session import AgentSession
+
+started = threading.Event()
+class SteeringBroker(ConsoleBroker):
+    def _read_terminal_answer(self, waiting, ready, password, idle_prompt=None):
+        if idle_prompt is not None:
+            started.set()
+        return super()._read_terminal_answer(waiting, ready, password, idle_prompt)
+
+broker = SteeringBroker()
+ui = TerminalUI(broker)
+session = AgentSession(ui=ui, model='faux/demo', session=None, extensions=False)
+def question(session, args):
+    broker.resume_reading()
+    assert started.wait(5)
+    assert ui.input('Borrowed form') is None
+    ui.print('Form cancelled')
+session.commands.register('question', question)
+run_repl(session, ui, broker)
+"""
+    with PtyClient(project, tmp_path / "borrowed-home", [sys.executable, "-c", script]) as terminal:
+        terminal.wait_for(lambda data: " /help for commands" in plain(data))
+        terminal.send(b"/question\r")
+        terminal.wait_for(lambda data: "Borrowed form" in plain(data))
+        if partial:
+            terminal.send(partial)
+            terminal.wait_for(lambda data: partial in data)
+        terminal.process.send_signal(signal.SIGINT)
+        terminal.wait_for(lambda data: "Form cancelled" in plain(data))
+        terminal.send(b"fresh command\r")
+        terminal.wait_for(lambda data: "(faux) You said: fresh command" in plain(data))
+        terminal.send(b"/exit\r")
+        assert terminal.finish() == 0
+        assert_terminal_restored(termios.tcgetattr(terminal.slave), terminal.before)
+
+
+@pytest.mark.pty
+def test_form_cancel_during_idle_read_explains_handoff_to_hidden_form(project, tmp_path):
+    script = """
+import builtins
+import threading
+from virgo.cli.console import ConsoleBroker, TerminalUI
+from virgo.harness.ui import TIMED_OUT
+
+broker = ConsoleBroker()
+ui = TerminalUI(broker)
+began = threading.Event()
+readline = builtins.input
+def idle_input():
+    began.set()
+    return readline()
+builtins.input = idle_input
+broker.start_reader()
+try:
+    ui.prompt()
+    assert began.wait(5)
+    assert ui.input('Wakeup question', timeout=0.1) is TIMED_OUT
+    assert ui.input('Replacement password', password=True) == 'secret'
+    ui.print('Replacement accepted')
+finally:
+    broker.close()
+"""
+    with PtyClient(project, tmp_path / "wake-home", [sys.executable, "-c", script]) as terminal:
+        terminal.wait_for(lambda data: "Press Enter to discard the pending input line" in plain(data))
+        assert "Replacement password" not in plain(terminal.output)
+        terminal.send(b"\r")
+        terminal.wait_for(lambda data: "Replacement password" in plain(data))
+        assert not termios.tcgetattr(terminal.slave)[3] & termios.ECHO
+        terminal.send(b"secret\r")
+        terminal.wait_for(lambda data: "Replacement accepted" in plain(data))
+        assert terminal.finish() == 0
+        assert b"secret" not in terminal.output
+        assert_terminal_restored(termios.tcgetattr(terminal.slave), terminal.before)
+
+
+@pytest.mark.parametrize(("borrow_read", "pause_in_input"), [(False, False), (True, False), (True, True)])
+def test_cancelled_answer_cannot_reach_the_next_form_or_command(monkeypatch, borrow_read, pause_in_input):
     from virgo.cli.console import ConsoleBroker
 
     broker = ConsoleBroker()
@@ -142,18 +224,25 @@ def test_cancelled_answer_cannot_reach_the_next_form_or_command(monkeypatch, bor
         line = lines.get(timeout=5)
         if line is None:
             raise EOFError
+        if pause_in_input and line == "abandoned":
+            at_delivery()
         return line
 
     def at_delivery():
         delivery.set()
         assert release.wait(5)
 
+    def show_next(_):
+        next_requested.set()
+        next_shown.set()
+
     def ask_next():
-        answers.append(broker.read_value("Next", lambda _: next_shown.set()))
+        answers.append(broker.read_value("Next", show_next))
 
     monkeypatch.setattr("builtins.input", read_line)
     monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
-    broker.on_line = at_delivery
+    if not pause_in_input:
+        broker.on_line = at_delivery
     first = threading.Thread(target=lambda: answers.append(broker.read_value("First", lambda _: first_shown.set())))
     second = threading.Thread(target=ask_next)
     broker.start_reader()
@@ -283,9 +372,21 @@ def test_plain_question_timeout_can_be_cancelled_without_answering(monkeypatch):
     from virgo.harness.ui import TIMED_OUT
 
     broker = ConsoleBroker()
-    # The terminal reader is already active; provide its eventual answer explicitly.
-    broker._reading = True
-    monkeypatch.setattr(broker, "resume_reading", lambda: None)
+    lines = queue.Queue()
+    reading = threading.Event()
+
+    def read_line():
+        reading.set()
+        line = lines.get(timeout=5)
+        if line is None:
+            raise EOFError
+        return line
+
+    monkeypatch.setattr("builtins.input", read_line)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    broker.start_reader()
+    broker.resume_reading()
+    assert reading.wait(3)
     ui = TerminalUI(broker)
     shown = threading.Event()
     monkeypatch.setattr(ui, "write", lambda *args: shown.set())
@@ -297,14 +398,15 @@ def test_plain_question_timeout_can_be_cancelled_without_answering(monkeypatch):
         ui.cancel_input_timeouts()
         worker.join(0.4)
         assert worker.is_alive() and results == []
-        with broker._state_lock:
-            broker._answer = "staging"
-            broker._waiting.set()
+        reading.clear()
+        lines.put("staging")
         worker.join(3)
         assert not worker.is_alive() and results == ["staging"]
         # Cancelling one form's deadline does not disable timeouts on future forms.
+        assert reading.wait(3)
         assert ui.input("Next?", timeout=0.01) is TIMED_OUT
     finally:
+        lines.put(None)
         broker.close()
         worker.join(3)
 

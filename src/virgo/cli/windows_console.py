@@ -41,14 +41,22 @@ def supports_vt() -> bool:
     return True
 
 
-def read_answer(waiting: threading.Event, ready: threading.Event, *, password: bool) -> str | None:
+def read_answer(
+    waiting: threading.Event, ready: threading.Event | None, *, password: bool,
+    idle_prompt: threading.Event | None = None,
+) -> str | None:
     console = _console(sys.stdin)
     # ReadConsoleInput bypasses line editing and echo. Only echo visible form fields.
     decoder = codecs.getincrementaldecoder("utf-16-le")(errors="replace")
     value: list[str] = []
-    ready.set()
+    if ready is not None:
+        ready.set()
+    handoff = False
     try:
         while not waiting.is_set():
+            if idle_prompt is not None and idle_prompt.is_set() and not value and not decoder.getstate()[0]:
+                handoff = True
+                return None
             if win32event.WaitForSingleObject(console, 50) == win32event.WAIT_TIMEOUT:
                 continue
             (event,) = console.ReadConsoleInput(1)
@@ -79,4 +87,5 @@ def read_answer(waiting: threading.Event, ready: threading.Event, *, password: b
     finally:
         if waiting.is_set():
             console.FlushConsoleInputBuffer()
-        print(flush=True)
+        if not handoff:
+            print(flush=True)

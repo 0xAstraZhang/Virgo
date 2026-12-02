@@ -48,6 +48,9 @@ class ConsoleBroker:
         self._password = False
         self._read_ready = threading.Event()
         self._reading = False
+        self._read_owner: threading.Event | None = None
+        self._steering_stop: threading.Event | None = None
+        self._idle_prompt = threading.Event()
         self._state_lock = threading.Lock()
         self._cancelled = False
         self._input_timeout_cancelled = False
@@ -57,12 +60,14 @@ class ConsoleBroker:
         self._terminal_state = None
         self.closed = False
         self.on_line = lambda: None  # the user's Enter moved the cursor to a fresh line
+        self.on_pending_line = lambda: None
 
     def push(self, *item) -> None:
         self.events.put(item)
 
     def start_reader(self) -> None:
-        if os.name == "posix" and sys.stdin.isatty():
+        terminal = sys.stdin.isatty()
+        if os.name == "posix" and terminal:
             import termios
 
             self._terminal_state = (sys.stdin.fileno(), termios.tcgetattr(sys.stdin.fileno()))
@@ -77,11 +82,17 @@ class ConsoleBroker:
                     waiting = self._waiting
                     password = self._password
                     ready = self._prompt_ready
-                    complete = self._read_complete if waiting is not None else None
+                    idle = self._idle_prompt.is_set()
+                    self._idle_prompt.clear()
+                    steering = threading.Event() if terminal and waiting is None and not idle else None
+                    self._steering_stop = steering
+                    self._read_owner = waiting
                     self._reading = True
                 try:
-                    if waiting is not None and sys.stdin.isatty():
+                    if waiting is not None and terminal:
                         line = self._read_terminal_answer(waiting, ready, password)
+                    elif steering is not None:
+                        line = self._read_terminal_answer(steering, None, False, self._idle_prompt)
                     else:
                         if ready is not None:
                             ready.set()
@@ -97,12 +108,11 @@ class ConsoleBroker:
                     continue
                 finally:
                     with self._state_lock:
-                        # A form can borrow a pending REPL read. Capture its recipient
-                        # before another form can start while this line is delivered.
-                        recipient = waiting if waiting is not None else self._waiting
+                        recipient = self._read_owner
+                        if recipient is not None and recipient is self._waiting:
+                            self._read_complete.set()
+                        self._read_owner = self._steering_stop = None
                         self._reading = False
-                    if complete is not None:
-                        complete.set()
                 if line is None:
                     continue
                 self.on_line()
@@ -127,6 +137,12 @@ class ConsoleBroker:
     def resume_reading(self) -> None:
         self._read_ready.set()
 
+    def resume_prompt(self) -> None:
+        with self._state_lock:
+            if self._waiting is None:
+                self._idle_prompt.set()
+            self.resume_reading()
+
     def cancel_pending(self) -> None:
         with self._state_lock:
             if self._waiting is not None and not self._waiting.is_set():
@@ -136,7 +152,10 @@ class ConsoleBroker:
                 self._prompt_ready.set()
 
     def close(self) -> None:
-        self.closed = True
+        with self._state_lock:
+            self.closed = True
+            if self._steering_stop is not None:
+                self._steering_stop.set()
         self.cancel_pending()
         self.resume_reading()
         if self._reader is not None:
@@ -148,13 +167,14 @@ class ConsoleBroker:
             termios.tcsetattr(fd, termios.TCSANOW, original)
 
     def _read_terminal_answer(
-        self, waiting: threading.Event, ready: threading.Event, password: bool
+        self, waiting: threading.Event, ready: threading.Event | None, password: bool,
+        idle_prompt: threading.Event | None = None,
     ) -> str | None:
         """Read forms on the single reader thread, with cancellable hidden input."""
         if os.name == "nt":
             from .windows_console import read_answer
 
-            return read_answer(waiting, ready, password=password)
+            return read_answer(waiting, ready, password=password, idle_prompt=idle_prompt)
 
         import termios
 
@@ -164,10 +184,13 @@ class ConsoleBroker:
             hidden = list(original)
             hidden[3] &= ~termios.ECHO
             termios.tcsetattr(fd, termios.TCSANOW, hidden)
-        ready.set()
+        if ready is not None:
+            ready.set()
         value = bytearray()
         try:
             while not waiting.is_set() and not self.closed:
+                if idle_prompt is not None and idle_prompt.is_set() and not value:
+                    return None  # Leave any canonical typeahead for the idle readline prompt.
                 if not select.select([fd], [], [], 0.05)[0]:
                     continue
                 char = os.read(fd, 1)
@@ -192,8 +215,16 @@ class ConsoleBroker:
                 if self.closed:
                     return None
                 if password and self._reading:
-                    raise RuntimeError("A password prompt requires the current terminal read to finish")
-                ev = threading.Event()
+                    if self._steering_stop is not None:
+                        self._steering_stop.set()  # Start a fresh read with echo disabled.
+                    elif self._read_owner is None:
+                        raise RuntimeError("A password prompt requires the current terminal read to finish")
+                # A physical read can belong to only one form, even if that form
+                # was cancelled before the input source returned its line.
+                handing_off = self._steering_stop is not None and self._idle_prompt.is_set()
+                borrowed = self._reading and self._read_owner is None and not password and not handing_off
+                steering = self._steering_stop if borrowed else None
+                ev = steering or threading.Event()
                 self._answer = ""
                 self._cancelled = False
                 self._input_timeout_cancelled = False
@@ -201,11 +232,11 @@ class ConsoleBroker:
                 self._waiting = ev
                 ready = self._prompt_ready = threading.Event()
                 complete = self._read_complete = threading.Event()
-                already_reading = self._reading
-                if already_reading:
+                if borrowed:
+                    self._read_owner = ev
                     ready.set()
             try:
-                if not already_reading:
+                if not borrowed:
                     self.resume_reading()
                 ready.wait()
                 write(question + "\n> ")
@@ -216,15 +247,18 @@ class ConsoleBroker:
             finally:
                 # A cancelled form must finish flushing partial input and
                 # restoring echo before the next command can be submitted.
-                if not already_reading and not self.closed:
+                if (not borrowed or steering is not None) and not self.closed:
                     complete.wait()
                 with self._state_lock:
+                    pending_line = self._read_owner is ev and not self.closed
                     self._waiting = None
                     self._answer = ""
                     self._password = False
                     self._prompt_ready = None
                     self._read_complete = None
-                if already_reading and not self.closed:
+                if pending_line and sys.stdin.isatty():
+                    self.on_pending_line()
+                if borrowed and not self.closed:
                     # The question borrowed a read that was serving the REPL (e.g. steering
                     # while the agent works); keep reading lines for it afterwards.
                     self.resume_reading()
@@ -281,6 +315,7 @@ class TerminalUI(UI):
         self._midline = False
         self._block = None  # "text" | "thinking"
         broker.on_line = self.input_done
+        broker.on_pending_line = lambda: self.print(self.t("ui.console.discard_pending"), "dim")
 
     def input_done(self) -> None:
         self._midline = False
@@ -370,7 +405,7 @@ class TerminalUI(UI):
             # Redirected Windows output may use a legacy code page without the prompt glyph.
             prompt = "> " if os.name == "nt" and not sys.stdout.isatty() else PROMPT
             self.write(self._style(prompt, "bold"))
-        self.broker.resume_reading()
+        self.broker.resume_prompt()
 
     # -- events -------------------------------------------------------------------
     def on_event(self, ev: AgentEvent) -> None:

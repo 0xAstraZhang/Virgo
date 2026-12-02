@@ -92,6 +92,7 @@ MESSAGES = {
     "ui.command.exit": "exit Virgo",
     "ui.console.aborted": "[aborted]",
     "ui.console.choose": "\nChoose a number (empty to cancel)",
+    "ui.console.discard_pending": "Press Enter to discard the pending input line and continue.",
     "ui.console.invalid_choice": "Choose one of the listed options.",
     "ui.console.more_lines": "  (+{count} lines)",
     "ui.console.timeout": "(no answer in time)",
