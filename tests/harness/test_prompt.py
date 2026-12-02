@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import platform
+from collections import Counter
 from dataclasses import asdict
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -204,6 +206,62 @@ def test_user_system_and_project_context_survive_for_their_roles(make_session, p
             assert text in context.system
         if role != "main":
             assert not {"agent", "ask_user", "memory", "todo_write", "team_spawn"} & {t.name for t in context.tools}
+
+
+@pytest.mark.parametrize("relative_path,linked_part", [
+    ("AGENTS.md", "AGENTS.md"),
+    ("CLAUDE.md", "CLAUDE.md"),
+    (".virgo/SYSTEM.md", ".virgo/SYSTEM.md"),
+    (".virgo/APPEND_SYSTEM.md", ".virgo/APPEND_SYSTEM.md"),
+    (".virgo/SYSTEM.md", ".virgo"),
+])
+def test_host_project_prompt_links_at_startup_and_rebuild(
+    make_session, project, tmp_path, monkeypatch, relative_path, linked_part,
+):
+    candidate = project / relative_path
+    instructions = candidate.name in prompt.CONTEXT_FILES
+    user_file = tmp_path / "home" / ("AGENTS.md" if instructions else candidate.name)
+    candidate.parent.mkdir(exist_ok=True)
+    candidate.write_text("project prompt marker", encoding="utf-8")
+    user_file.write_text("user prompt marker", encoding="utf-8")
+    fallback = project / "CLAUDE.md" if candidate.name == "AGENTS.md" else None
+    if fallback:
+        fallback.write_text("secondary project marker", encoding="utf-8")
+    # Supply link metadata without requiring Windows symlink privileges.
+    links = {project / linked_part, user_file}
+    is_symlink = Path.is_symlink
+    monkeypatch.setattr(Path, "is_symlink", lambda path: path in links or is_symlink(path))
+    reads = Counter()
+    original_open = Path.open
+
+    def record_open(path, *args, **kwargs):
+        if path in (candidate, user_file, fallback):
+            reads[path] += 1
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", record_open)
+    session = make_session(settings={"execution": {"mode": "no-limit"}})
+
+    def check_context(*, linked):
+        show_user = instructions or linked
+        system = session.main.request_context([]).system
+        assert reads[candidate] == int(not linked)
+        assert reads[user_file] == int(show_user)
+        assert ("project prompt marker" in system) == (not linked)
+        assert ("user prompt marker" in system) == show_user
+        if fallback:
+            assert reads[fallback] == int(linked)
+            assert ("secondary project marker" in system) == linked
+
+    check_context(linked=True)
+    for linked in (False, True):
+        if linked:
+            links.add(project / linked_part)
+        else:
+            links.remove(project / linked_part)
+        reads.clear()
+        session.main.rebuild_system()
+        check_context(linked=linked)
 
 
 def test_permission_switch_updates_requests_and_restores_the_original_prefix(broker_session):
