@@ -22,7 +22,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from functools import lru_cache
@@ -35,6 +35,7 @@ from ..ai.types import (
     message_to_dict,
 )
 from ..paths import locked_file as _locked_file
+from ..paths import sidecar_lock
 from .compaction_records import (
     replay_compaction_context,
     validate_compaction_record,
@@ -44,6 +45,7 @@ from .compaction_records import (
 )
 
 _USAGE_KEYS = ("input", "output", "cache_read", "cache_write")
+_DISCARDABLE_ENTRY_TYPES = frozenset({"model_change", "leaf"})
 
 
 def _entry_for_disk(entry: dict) -> dict:
@@ -411,6 +413,10 @@ class SessionStore:
         )
         return item
 
+    def _cleanup_lock(self):
+        # Keep the lock outside the session directory so it survives unlink/rmdir.
+        return sidecar_lock(self.path.parent.parent / ".session-cleanup.lock")
+
     def discard_if_empty(self) -> bool:
         """Remove a saved session that has no resumable conversation or state.
 
@@ -419,18 +425,21 @@ class SessionStore:
         the file so another instance's already-written messages are retained.
         """
         with self._lock:
-            if self.save_error is not None or self.path is None or any(entry.get("type") not in {"model_change", "leaf"} for entry in self.entries):
+            if (self.save_error is not None or self.path is None or self.path.name != "session.jsonl"
+                    or any(entry.get("type") not in _DISCARDABLE_ENTRY_TYPES for entry in self.entries)):
                 return False
             try:
-                saved = self.load(self.path)
-                if saved._tail is not None or saved.id != self.id or any(entry.get("type") not in {"model_change", "leaf"} for entry in saved.entries):
-                    return False
                 _register_workspace(self.path.parent.parent, self.cwd)
-                if any(item != self.path for item in self.path.parent.iterdir()):
-                    return False
-                self.path.unlink()
-                self.path.parent.rmdir()
-                return True
+                with self._cleanup_lock():
+                    saved = self.load(self.path)
+                    if (saved._tail is not None or saved.id != self.id
+                            or any(entry.get("type") not in _DISCARDABLE_ENTRY_TYPES for entry in saved.entries)):
+                        return False
+                    if any(item != self.path for item in self.path.parent.iterdir()):
+                        return False
+                    self.path.unlink()
+                    self.path.parent.rmdir()
+                    return True
             except (OSError, UnicodeError, ValueError, TypeError, KeyError, AttributeError):
                 return False
 
@@ -543,7 +552,12 @@ class SessionStore:
         if self._create_directory:
             self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             self._create_directory = False
-        with _locked_file(self.path, "a+b") as handle:
+        # A confirmed conversation/state entry makes the journal ineligible for
+        # cleanup. Ordinary appends then need only the per-journal writer lock.
+        last_saved = self.by_id.get(self.last_saved_id)
+        may_be_empty = last_saved is None or last_saved["type"] in _DISCARDABLE_ENTRY_TYPES
+        guard = self._cleanup_lock() if self.path.name == "session.jsonl" and may_be_empty else nullcontext()
+        with guard, _locked_file(self.path, "a+b") as handle:
             if handle.seek(0, os.SEEK_END):
                 handle.seek(-1, os.SEEK_END)
                 if handle.read(1) != b"\n":
