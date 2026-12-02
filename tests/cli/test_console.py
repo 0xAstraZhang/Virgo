@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import queue
 import signal
 import sys
 import threading
@@ -124,6 +125,113 @@ def test_plain_password_cancel_restores_terminal_and_allows_another_login(projec
     assert abandoned.decode() not in history
     assert secret.decode() not in history
     assert_terminal_restored(restored, original)
+
+
+@pytest.mark.parametrize("borrow_read", [False, True])
+def test_cancelled_answer_cannot_reach_the_next_form_or_command(monkeypatch, borrow_read):
+    from virgo.cli.console import ConsoleBroker
+
+    broker = ConsoleBroker()
+    lines = queue.Queue()
+    reading, delivery, release = (threading.Event() for _ in range(3))
+    first_shown, next_requested, next_shown = (threading.Event() for _ in range(3))
+    answers = []
+
+    def read_line():
+        reading.set()
+        line = lines.get(timeout=5)
+        if line is None:
+            raise EOFError
+        return line
+
+    def at_delivery():
+        delivery.set()
+        assert release.wait(5)
+
+    def ask_next():
+        answers.append(broker.read_value("Next", lambda _: next_shown.set()))
+
+    monkeypatch.setattr("builtins.input", read_line)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    broker.on_line = at_delivery
+    first = threading.Thread(target=lambda: answers.append(broker.read_value("First", lambda _: first_shown.set())))
+    second = threading.Thread(target=ask_next)
+    broker.start_reader()
+    try:
+        if borrow_read:
+            broker.resume_reading()
+            assert reading.wait(3)
+        first.start()
+        assert first_shown.wait(3)
+        lines.put("abandoned")
+        assert delivery.wait(3)
+        broker.cancel_pending()
+        first.join(3)
+        assert answers == [None]
+
+        resume = broker.resume_reading
+
+        def request_next_read():
+            next_requested.set()
+            resume()
+
+        monkeypatch.setattr(broker, "resume_reading", request_next_read)
+        second.start()
+        assert next_requested.wait(3)
+        release.set()
+        assert next_shown.wait(3)
+        lines.put("replacement")
+        second.join(3)
+        assert answers == [None, "replacement"]
+
+        broker.resume_reading()
+        lines.put("ordinary")
+        assert broker.events.get(timeout=3) == ("line", "ordinary")
+    finally:
+        release.set()
+        lines.put(None)
+        broker.close()
+        for worker in (first, second):
+            if worker.ident is not None:
+                worker.join(3)
+
+
+def test_answer_delivered_before_cancel_is_returned_once(monkeypatch):
+    from virgo.cli.console import ConsoleBroker
+
+    broker = ConsoleBroker()
+    lines = queue.Queue()
+    shown, delivered, release = (threading.Event() for _ in range(3))
+    wait = broker._wait_for_answer
+
+    def wait_after_delivery(event, timeout):
+        answered = wait(event, timeout)
+        delivered.set()
+        assert release.wait(5)
+        return answered
+
+    monkeypatch.setattr(broker, "_wait_for_answer", wait_after_delivery)
+    monkeypatch.setattr("builtins.input", lambda: lines.get(timeout=5))
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    answers = []
+    worker = threading.Thread(target=lambda: answers.append(broker.read_value("Form", lambda _: shown.set())))
+    broker.start_reader()
+    worker.start()
+    try:
+        assert shown.wait(3)
+        lines.put("answer")
+        assert delivered.wait(3)
+        broker.cancel_pending()
+        release.set()
+        worker.join(3)
+        assert answers == ["answer"]
+        broker.resume_reading()
+        lines.put("ordinary")
+        assert broker.events.get(timeout=3) == ("line", "ordinary")
+    finally:
+        release.set()
+        broker.close()
+        worker.join(3)
 
 
 def test_print_mode_json_lines_stay_whole_across_threads(monkeypatch):
