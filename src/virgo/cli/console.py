@@ -76,19 +76,19 @@ class ConsoleBroker:
                         return
                     waiting = self._waiting
                     password = self._password
+                    ready = self._prompt_ready
                     complete = self._read_complete if waiting is not None else None
                     self._reading = True
                 try:
                     if waiting is not None and sys.stdin.isatty():
-                        line = self._read_terminal_answer(waiting, password)
+                        line = self._read_terminal_answer(waiting, ready, password)
                     else:
-                        if self._prompt_ready is not None:
-                            self._prompt_ready.set()
+                        if ready is not None:
+                            ready.set()
                         line = input()
                 except EOFError:
                     self.closed = True
-                    if self._waiting:
-                        self._waiting.set()
+                    self.cancel_pending()
                     self.push("eof")
                     return
                 except Exception:  # noqa: BLE001
@@ -97,15 +97,20 @@ class ConsoleBroker:
                     continue
                 finally:
                     with self._state_lock:
+                        # A form can borrow a pending REPL read. Capture its recipient
+                        # before another form can start while this line is delivered.
+                        recipient = waiting if waiting is not None else self._waiting
                         self._reading = False
                     if complete is not None:
                         complete.set()
-                if line is None or (waiting is not None and waiting.is_set()):
+                if line is None:
                     continue
                 self.on_line()
-                if self._waiting is not None:
-                    self._answer = line
-                    self._waiting.set()
+                if recipient is not None:
+                    with self._state_lock:
+                        if self._waiting is recipient and not recipient.is_set():
+                            self._answer = line
+                            recipient.set()
                 else:
                     try:
                         import readline
@@ -123,11 +128,12 @@ class ConsoleBroker:
         self._read_ready.set()
 
     def cancel_pending(self) -> None:
-        self._cancelled = True
-        if self._waiting is not None:
-            self._waiting.set()
-        if self._prompt_ready is not None:
-            self._prompt_ready.set()
+        with self._state_lock:
+            if self._waiting is not None and not self._waiting.is_set():
+                self._cancelled = True
+                self._waiting.set()
+            if self._prompt_ready is not None:
+                self._prompt_ready.set()
 
     def close(self) -> None:
         self.closed = True
@@ -141,12 +147,14 @@ class ConsoleBroker:
             fd, original = self._terminal_state
             termios.tcsetattr(fd, termios.TCSANOW, original)
 
-    def _read_terminal_answer(self, waiting: threading.Event, password: bool) -> str | None:
+    def _read_terminal_answer(
+        self, waiting: threading.Event, ready: threading.Event, password: bool
+    ) -> str | None:
         """Read forms on the single reader thread, with cancellable hidden input."""
         if os.name == "nt":
             from .windows_console import read_answer
 
-            return read_answer(waiting, self._prompt_ready, password=password)
+            return read_answer(waiting, ready, password=password)
 
         import termios
 
@@ -156,8 +164,7 @@ class ConsoleBroker:
             hidden = list(original)
             hidden[3] &= ~termios.ECHO
             termios.tcsetattr(fd, termios.TCSANOW, hidden)
-        if self._prompt_ready is not None:
-            self._prompt_ready.set()
+        ready.set()
         value = bytearray()
         try:
             while not waiting.is_set() and not self.closed:
@@ -198,7 +205,8 @@ class ConsoleBroker:
                 if already_reading:
                     ready.set()
             try:
-                self.resume_reading()
+                if not already_reading:
+                    self.resume_reading()
                 ready.wait()
                 write(question + "\n> ")
                 if self._wait_for_answer(ev, timeout):
@@ -210,11 +218,12 @@ class ConsoleBroker:
                 # restoring echo before the next command can be submitted.
                 if not already_reading and not self.closed:
                     complete.wait()
-                self._waiting = None
-                self._answer = ""
-                self._password = False
-                self._prompt_ready = None
-                self._read_complete = None
+                with self._state_lock:
+                    self._waiting = None
+                    self._answer = ""
+                    self._password = False
+                    self._prompt_ready = None
+                    self._read_complete = None
                 if already_reading and not self.closed:
                     # The question borrowed a read that was serving the REPL (e.g. steering
                     # while the agent works); keep reading lines for it afterwards.
