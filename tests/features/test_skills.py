@@ -27,6 +27,59 @@ def _skill(root, name, body):
     return path
 
 
+def test_direct_skill_command_matches_the_whole_catalog_name(make_session, project):
+    root = project / ".agents" / "skills"
+    _skill(root, "Data", "short skill body")
+    _skill(root, "Data Tools", "full skill body")
+    session = make_session()
+    for command in ("/skill:Data Tools", "/skill:Data Tools check totals"):
+        run_turn(session, command, "done")
+        prompt = last_message_text(calls()[-1])
+        assert "full skill body" in prompt and "short skill body" not in prompt
+        if command.endswith("check totals"):
+            assert "check totals" in prompt
+    assert session.prompt("/skill:Database").is_error
+
+
+@pytest.mark.parametrize("change", ["removed", "shadow-removed", "unoffered", "cancelled"])
+def test_skill_picker_loads_only_an_offered_current_skill(make_session, monkeypatch, project, change):
+    user = Path(os.environ["VIRGO_HOME"]) / "skills"
+    session = make_session()
+    _skill(user, "Data", "short body")
+    selected = _skill(user, "Data Tools", "long body")
+    if change == "shadow-removed":
+        selected = _skill(project / ".agents" / "skills", "Data Tools", "project body")
+    monkeypatch.setattr(session.ui, "interactive", True)
+    offered = []
+
+    def choose(_question, options):
+        offered.extend(options)
+        if change == "cancelled":
+            return None
+        if change == "unoffered":
+            _skill(user, "New", "not offered")
+            return "New"
+        selected.unlink()
+        return "Data Tools"
+
+    monkeypatch.setattr(session.ui, "select", choose)
+    result = session.prompt("/skills")
+    assert offered == ["Data", "Data Tools"]
+    assert result.is_error is (change != "cancelled")
+    assert not calls()
+
+
+def test_headless_skills_list_reflects_installed_skills_without_running(make_session):
+    session = make_session()
+    path = _skill(Path(os.environ["VIRGO_HOME"]) / "skills", "Data Tools", "a body")
+    session.prompt("/skills")
+    assert "Data Tools" in session.ui.text
+    path.unlink()
+    session.prompt("/skills")
+    assert "No skills found" in session.ui.lines[-1]
+    assert not calls()
+
+
 @pytest.mark.parametrize("mode", ["workspace-edit", "read-only", "no-limit"])
 def test_user_skill_guidance_matches_both_callers_access(make_session, broker_session, project, mode):
     user = Path(os.environ["VIRGO_HOME"]) / "skills"

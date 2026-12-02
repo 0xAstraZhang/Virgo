@@ -34,7 +34,9 @@ When a child fails or is cancelled, the parent receives recent tool outcomes, in
 
 ## Skills
 
-Use `/skills` to list available skills and `/skill:<name> [task]` to load a skill into the conversation. Project skills under `.agents/skills` or `.virgo/skills` take precedence over a user skill of the same name. The model can read the `SKILL.md` of a project skill listed with a location.
+In an interactive session, enter `/skills` to choose an available skill, or `/skills check totals` to send a task with that selection. The menu checks that the selected skill is still available when you confirm. Cancelling leaves the conversation as it was. In print mode, `/skills` lists the available names and descriptions.
+
+To load a skill directly, use `/skill:<name> [task]`. The longest complete skill name matches. For example, when both `Data` and `Data Tools` exist, `/skill:Data Tools check totals` loads `Data Tools`. Project skills under `.agents/skills` or `.virgo/skills` take precedence over a user skill of the same name. The model can read the `SKILL.md` of a project skill listed with a location.
 
 In **Workspace-Edit** and **Read-Only**, private user skills under `VIRGO_HOME` (default `~/.virgo`) are listed with a command for you to run. Running it loads the skill instructions. Relative references still point to the private skill directory, so provide any needed companion files in the workspace. In **No-Limit**, the model receives the user skill's location and can read it using normal file access.
 

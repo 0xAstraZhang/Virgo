@@ -56,6 +56,8 @@ def discover(roots: list[Path], *, access=None) -> dict[str, Skill]:
             except (OSError, ValueError):
                 continue
             name = str(meta.get('name') or file.parent.name).strip()
+            if not name:
+                continue
             description = ' '.join(str(meta.get('description') or '').split())
             if not description:
                 description = next((line.strip('# ').strip() for line in body.splitlines() if line.strip()), '')
@@ -67,7 +69,10 @@ def setup(api: ExtensionAPI) -> None:
     trusted = discover([api.paths.user / 'skills'])
     api.services['skills'] = trusted
 
-    def catalog(access):
+    def catalog(access, *, refresh_user=False):
+        nonlocal trusted
+        if refresh_user:
+            trusted = discover([api.paths.user / 'skills'])
         workspace = access.workspace
         available = {**trusted, **discover([workspace / '.virgo' / 'skills', workspace / '.agents' / 'skills'], access=access)}
         api.services['skills'] = available  # Derived display state; never an authority source.
@@ -104,15 +109,34 @@ def setup(api: ExtensionAPI) -> None:
     api.add_runtime_system_section('skills', section, order=40)
 
     def on_input(text, session):
-        if not text.startswith('/skill:'):
+        picker = (text == '/skills' or text.startswith('/skills ')) and api.ui.interactive
+        if not picker and not text.startswith('/skill:'):
             return None
-        head, _, args = text[len('/skill:'):].partition(' ')
         access = session.main.execution_context
-        available = catalog(access)
-        skill = available.get(head.strip())
-        if skill is None:
-            return Handled(api.t('features.skills.unknown', name=head,
-                                 available=', '.join(available) or api.t('features.skills.none')), is_error=True)
+        available = catalog(access, refresh_user=True)
+        if picker:
+            if not available:
+                return Handled(api.t('features.skills.empty'))
+            name = api.ui.select(api.t('features.skills.choose'), sorted(available))
+            if name is None:
+                return Handled()
+            offered = available.get(name)
+            # The menu may have stayed open while a skill was removed or shadowed.
+            access = session.main.execution_context
+            skill = catalog(access, refresh_user=True).get(name)
+            if offered is None or skill is None or skill.path != offered.path:
+                return Handled(api.t('features.skills.unavailable', name=name), is_error=True)
+            args = text[len('/skills'):]
+        else:
+            invocation = text[len('/skill:'):].strip()
+            names = (name for name in available if invocation.startswith(name)
+                     and (len(invocation) == len(name) or invocation[len(name)].isspace()))
+            name = max(names, key=len, default=None)
+            if name is None:
+                return Handled(api.t('features.skills.unknown', name=invocation,
+                                     available=', '.join(available) or api.t('features.skills.none')), is_error=True)
+            skill = available[name]
+            args = invocation[len(name):]
         try:
             body = skill.body()
         except OSError as error:
@@ -128,11 +152,11 @@ def setup(api: ExtensionAPI) -> None:
     api.on('input', on_input, priority=10)
 
     def command(session, args):
-        available = catalog(session.main.execution_context)
+        available = catalog(session.main.execution_context, refresh_user=True)
         if not available:
             api.ui.print(api.t('features.skills.empty'))
             return
         api.ui.print('\n'.join(f'  {skill.name:<20} {skill.description}' for skill in available.values()))
 
-    api.register_command('skills', command, 'list available skills (/skill:name to use one)', concurrent=True,
+    api.register_command('skills', command, 'choose an available skill, or list skills in print mode',
                          description_key='features.commands.skills')

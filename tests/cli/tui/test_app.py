@@ -71,6 +71,29 @@ async def test_completion_tab_accepts_escape_closes_and_command_stays_local(run_
         assert not app.controller.closing
 
 
+async def test_skill_menu_submits_only_the_selected_name_and_keeps_task(run_app, project):
+    for name in ("Data", "Data Tools"):
+        skill = project / ".agents" / "skills" / name / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text(f"---\nname: {name}\n---\nInstructions for [{name}].", encoding="utf-8")
+    async with run_app("done", "done") as (app, pilot):
+        for index, name in ((0, "Data"), (1, "Data Tools")):
+            app.editor.load_text("/skills Tools audit")
+            await pilot.press("enter")
+            await wait_for(pilot, lambda: app.input_request is not None)
+            choices = app.query_one("#completions", OptionList)
+            assert choices.display and choices.has_focus
+            assert [row.prompt.plain.strip("› ○") for row in choices.options] == ["Data", "Data Tools"]
+            assert not app.query_one("#auth-value").display
+            if index:
+                await pilot.press("down")
+            await pilot.press("enter")
+            await wait_for(pilot, lambda: app.input_request is None and not app.controller.busy)
+            assert len(faux.CALLS["test"]) == index + 1
+            prompt = next(m.text() for m in reversed(app.session.main.messages) if isinstance(m, UserMessage))
+            assert f"Instructions for [{name}]." in prompt and prompt.endswith("Tools audit")
+
+
 async def test_alt_enter_and_backslash_continuation_submit_one_message(run_app):
     async with run_app("received") as (app, pilot):
         session = app.session
