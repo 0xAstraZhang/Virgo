@@ -68,6 +68,9 @@ def _locate(view: _EditView, old: str, *, allow_overlap: bool = True) -> tuple[l
     spans = _matching_spans(view.content, old, allow_overlap=allow_overlap)
     if spans:
         return spans, "exact"
+    if not old.strip():
+        # Trimming a whitespace-only needle could otherwise match an empty line or EOF.
+        return [], ""
     # 1:1 character normalization keeps offsets aligned.
     no = old.translate(_CHAR_MAP)
     spans = _matching_spans(view.normalized, no, allow_overlap=allow_overlap)

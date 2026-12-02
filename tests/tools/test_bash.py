@@ -116,6 +116,32 @@ def test_failed_download_in_pipeline_is_not_reported_as_success(project, shell, 
     assert not (project / "consumed").exists()
 
 
+@pytest.mark.parametrize("command", [
+    "yes sample | head -n 1",
+    "cat > input <<'EOF'\nsample\nEOF\nyes sample 2>&1 | head -1",
+])
+@pytest.mark.skipif(os.name == "nt", reason="requires POSIX signals and utilities")
+def test_early_pipeline_reader_explains_possible_sigpipe(project, shell, command):
+    result = run(project, command, interpreter=shell)
+    assert result.is_error and result.details["exit_code"] == 141
+    assert "sample" in result.as_text() and "[Exit code 141]" in result.as_text()
+    assert "SIGPIPE" in result.as_text()
+
+
+@pytest.mark.parametrize(("command", "code"), [
+    ("printf 'sample\\n' | head -n 1", 0),
+    ("(exit 2) | head -n 1", 2),
+    ("printf '%s\\n' 'a | head'; exit 141", 141),
+    ("printf 'sample\\n' | head -n 1; exit 141", 141),
+    ("exit 141 # pipe illustration: yes | head -n 1", 141),
+])
+@pytest.mark.skipif(os.name == "nt", reason="requires POSIX shell utilities")
+def test_unrelated_shell_results_omit_sigpipe_hint(project, shell, command, code):
+    result = run(project, command, interpreter=shell)
+    assert result.details["exit_code"] == code and result.is_error == bool(code)
+    assert "SIGPIPE" not in result.as_text()
+
+
 @pytest.mark.parametrize(("endpoint", "code"), [("partial", 18), ("ok", 0)])
 def test_download_publishes_only_after_success(project, shell, download, endpoint, code):
     old = project / "kv.xml"

@@ -47,6 +47,28 @@ def leading_utf8_continuations(data: bytes, limit: int = 3) -> int:
     return _UTF8_CONTINUATIONS.match(data, 0, limit).end()
 
 
+def seek_utf8_boundary(stream, start: int, total: int, *, live: bool = False) -> int:
+    """Seek to start, advancing only when it points inside a UTF-8 character."""
+    if 0 < start < total:
+        previous = min(start, 3)
+        stream.seek(start - previous)
+        prefix = stream.read(previous)
+        _, complete = codecs.utf_8_decode(prefix, "replace", False)
+        pending = prefix[complete:]
+        if pending:
+            width = 2 if pending[0] < 0xE0 else 3 if pending[0] < 0xF0 else 4
+            remaining = stream.read(min(width - len(pending), total - start))
+            try:
+                # Only a live writer can complete a partial character at the snapshot boundary.
+                codecs.utf_8_decode(pending + remaining, "strict", not live)
+            except UnicodeDecodeError:
+                pass  # Stray bytes have their own source positions.
+            else:
+                start += len(remaining)
+    stream.seek(start)
+    return start
+
+
 def _trim_incomplete_utf8_tail(data: bytes) -> bytes:
     """An incremental decoder needs at most the last three bytes to detect a cut."""
     suffix = data[-3:]
@@ -351,9 +373,9 @@ class OutputStore(SessionArtifacts):
         live = writer is not None and not writer.closed
         with self.open_read(record) as (stream, total):
             start = max(0, total - limit) if tail else min(max(0, offset), total)
-            stream.seek(start)
-            if align_utf8 and 0 < start < total:
-                start += leading_utf8_continuations(stream.read(min(3, total - start)))
+            if align_utf8:
+                start = seek_utf8_boundary(stream, start, total, live=live)
+            else:
                 stream.seek(start)
             data = stream.read(min(limit, total - start))
             if align_utf8 and data and not tail and limit < 4 and not _trim_incomplete_utf8_tail(data):

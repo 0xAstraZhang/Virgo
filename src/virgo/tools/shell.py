@@ -205,7 +205,10 @@ def make_shell_tool(shell: Shell, jobs=None, *, execution=None, on_unavailable=N
             preview_bytes=preview_bytes,
             **({"execution_context": policy} if policy is not None else {}),
         )
-        result = _bash.format_output(out, code, status, ctx.cwd, timeout, preview_bytes=preview_bytes)
+        result = _bash.format_output(
+            out, code, status, ctx.cwd, timeout, command=args["command"], shell_kind=shell.kind,
+            preview_bytes=preview_bytes,
+        )
         result.details.update(shell=shell.kind, executable=shell.executable, version=shell.version)
         if out.boundary is not None:
             result.details["boundary"] = dict(out.boundary)

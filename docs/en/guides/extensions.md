@@ -16,7 +16,7 @@ Use `job_kill` with a background child's job ID to interrupt its current run. Th
 
 After reopening, a run with a recorded start but no terminal status appears as `incomplete`. Inspecting a trace leaves it untouched. Reusing the child repairs any incomplete trailing record before new entries are appended.
 
-In interactive sessions, `ask_user` accepts `async: true` to display a question and continue independent work. Reply with `/answer <id> <text or option letter>`. Only one question may be pending. Interrupting or switching the conversation clears it. Print mode immediately returns unanswered.
+In interactive sessions, `ask_user` accepts `async: true` to display a question and continue independent work. Reply with `/answer <id> <text or option letter>`. Only one question may be pending. Interrupting or switching the conversation clears it. The lead agent receives the tool and the instruction to seek clarification only while the attached interface can accept answers.
 
 ## Choose which extensions load
 

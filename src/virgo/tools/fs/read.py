@@ -9,10 +9,12 @@ from itertools import chain
 from pathlib import Path
 
 from ...agent.types import AgentTool, ToolContext, ToolResult, image_result
+from ...ai.types import TextContent
 from ...execution import FileAccessDenied, HostContext
 from ...file_access import resolve_read_path, resolve_write_path
 from ...i18n import english
-from ..output_text import MAX_BYTES, MAX_LINES, file_line_window
+from ...output_store import seek_utf8_boundary
+from ..output_text import MAX_BYTES, MAX_LINES, file_line_page, visible_byte_window
 from ._common import IMAGE_TYPES, display_path, get_file_lock
 
 _TAIL_EXACT_COUNT_MAX_BYTES = 10 * 1024 * 1024
@@ -31,15 +33,17 @@ def _trim_utf8_tail(data: bytes) -> bytes:
     return data[: suffix.start()] if suffix else data
 
 
+def _page_footer(result: ToolResult, footer: str) -> ToolResult:
+    # The harness bounds each text block. Keep the cursor visible even when the body fills its budget.
+    result.content.append(TextContent(footer.lstrip("\n")))
+    return result
+
+
 def _read_byte_slice(stream, file_size: int, p: Path, raw_path: str, byte_offset: int, byte_limit: int) -> ToolResult:
     head = stream.read(8192)
     if b"\x00" in head:
         return ToolResult.error(english("tools.fs.binary", path=raw_path))
-    start = min(max(0, byte_offset), file_size)
-    stream.seek(start)
-    if 0 < start < file_size:
-        start += _leading_utf8_cont(stream.read(3))
-        stream.seek(start)
+    start = seek_utf8_boundary(stream, min(max(0, byte_offset), file_size), file_size)
     data = stream.read(byte_limit)
     if start + len(data) < file_size:
         trimmed = _trim_utf8_tail(data)
@@ -55,12 +59,11 @@ def _read_byte_slice(stream, file_size: int, p: Path, raw_path: str, byte_offset
                     break
                 except UnicodeDecodeError:
                     continue
+    data = visible_byte_window(data)
     end = start + len(data)
     next_offset = end if end < file_size else None
     text = data.decode("utf-8", errors="replace")
-    if next_offset is not None:
-        text += english("tools.fs.byte_page", start=start, end=end, total=file_size, next_offset=next_offset)
-    return ToolResult.text(
+    result = ToolResult.text(
         text or english("tools.fs.empty"),
         details={
             "path": str(p),
@@ -69,6 +72,10 @@ def _read_byte_slice(stream, file_size: int, p: Path, raw_path: str, byte_offset
             "next_byte_offset": next_offset,
         },
     )
+    if next_offset is not None:
+        footer = english("tools.fs.byte_page", start=start, end=end, total=file_size, next_offset=next_offset)
+        return _page_footer(result, footer)
+    return result
 
 
 def _read_tail(stream, file_size: int, p: Path, raw_path: str, limit: int) -> ToolResult:
@@ -144,6 +151,7 @@ def _read_tail(stream, file_size: int, p: Path, raw_path: str, limit: int) -> To
                     line=total_lines if total_lines is not None else 1,
                     max_kb=MAX_BYTES // 1024,
                     path=raw_path,
+                    start=max(0, file_size - 4096),
                 )
             )
         selected.append(formatted)
@@ -153,11 +161,12 @@ def _read_tail(stream, file_size: int, p: Path, raw_path: str, limit: int) -> To
     if lines_before is not None and total_lines is not None:
         end_no = total_lines
         start_no = end_no - len(selected) + 1
+        result = ToolResult.text(text, details={"path": str(p), "lines": [start_no, end_no], "total": total_lines})
         if start_no > 1 or partial_first:
-            text += english("tools.fs.page_tail", start=start_no, end=end_no, total=total_lines)
-        return ToolResult.text(text, details={"path": str(p), "lines": [start_no, end_no], "total": total_lines})
-    text += english("tools.fs.page_tail_partial", count=len(selected), total_bytes=file_size)
-    return ToolResult.text(text, details={"path": str(p), "lines": None, "total": None, "total_bytes": file_size})
+            return _page_footer(result, english("tools.fs.page_tail", start=start_no, end=end_no, total=total_lines))
+        return result
+    result = ToolResult.text(text, details={"path": str(p), "lines": None, "total": None, "total_bytes": file_size})
+    return _page_footer(result, english("tools.fs.page_tail_partial", count=len(selected), total_bytes=file_size))
 
 
 def _read(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
@@ -206,10 +215,10 @@ def _read(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
             if b"\x00" in first:
                 return ToolResult.error(english("tools.fs.binary", path=args["path"]))
             if len(first) < 8192:
-                total, lines = file_line_window(first, offset)
+                total, lines, line_start = file_line_page(first, offset)
             else:
                 blocks = chain((first,), iter(partial(stream.read, 64 * 1024), b""))
-                total, lines = file_line_window(blocks, offset, limit if limit > 0 else None)
+                total, lines, line_start = file_line_page(blocks, offset, limit if limit > 0 else None)
     except FileNotFoundError:
         return ToolResult.error(english("tools.fs.file_missing", path=args["path"]))
     except IsADirectoryError:
@@ -235,14 +244,15 @@ def _read(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
         size += line_bytes
         chunk.append(formatted)
     if not chunk and total != 0:
-        return ToolResult.error(english("tools.fs.long_line", line=offset, max_kb=MAX_BYTES // 1024, path=args["path"]))
+        return ToolResult.error(
+            english("tools.fs.long_line", line=offset, max_kb=MAX_BYTES // 1024, path=args["path"], start=line_start)
+        )
     text = "".join(chunk)
     end = offset + len(chunk) - 1
-    if total is None or end < total:
-        text += footer(end)
-    return ToolResult.text(
+    result = ToolResult.text(
         text or english("tools.fs.empty"), details={"path": str(p), "lines": [offset, end], "total": total}
     )
+    return _page_footer(result, footer(end)) if total is None or end < total else result
 
 
 READ = AgentTool.builtin(

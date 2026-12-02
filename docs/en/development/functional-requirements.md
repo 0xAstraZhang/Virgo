@@ -11,7 +11,7 @@
 | Route commands and ordinary user text to the intended operation | Command parsing and session/runtime facade methods | Valid commands reach their handler; steering/follow-up text is not misclassified; invalid commands preserve the active session |
 | Collect explicit decisions through an input adapter with declared capabilities | Declared confirmation/input capabilities and adapter selection (`UI`) | With the same request and answer, supported adapters preserve the approval result; missing confirmation capability prevents interactive escalation |
 | Present supported interface text in the selected language | Session-scoped translator and locale resources | Help and approval dialogs use the UI language. Virgo sends its own tool schemas, feedback, and reply-language guidance in English |
-| Ask for a decision and distinguish an answer from refusal, timeout or cancellation | `ask_user` options, interaction state and timeout policy | Answers preserve user intent; noninteractive operation reports no answer; cancelled or unattended questions do not fabricate a decision |
+| Ask for a decision and distinguish an answer from refusal, timeout or cancellation | `ask_user` options, interaction state and timeout policy | The model sees the tool and clarification guidance only when the attached interface can accept answers. A cancelled question records no decision |
 
 ## Model interaction
 
