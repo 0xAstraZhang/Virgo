@@ -181,18 +181,16 @@ def matches_scopes(
         if rel is None:
             return False
         return rules.match(rel + "/" if is_dir else rel)
-    num_scopes = len(scopes)
-    # Track whether any subsequent scope contains a negation rule so we can short-circuit.
-    later_has_neg = [False] * num_scopes
-    has_neg = False
-    for idx in range(num_scopes - 1, -1, -1):
-        later_has_neg[idx] = has_neg
+    last_neg_scope = -1
+    for idx in range(len(scopes) - 1, -1, -1):
         if scopes[idx][1].has_negation:
-            has_neg = True
+            last_neg_scope = idx
+            break
 
     ignored = False
     for idx, (base_dir, rules) in enumerate(scopes):
-        if ignored and not rules.has_negation and not later_has_neg[idx]:
+        later_has_neg = idx < last_neg_scope
+        if ignored and not rules.has_negation and not later_has_neg:
             return True
         if ignored and not rules.has_negation:
             continue
@@ -203,7 +201,7 @@ def matches_scopes(
         verdict = rules.check(target)
         if verdict is not None:
             ignored = verdict
-            if ignored and not later_has_neg[idx]:
+            if ignored and not later_has_neg:
                 return True
     return ignored
 

@@ -15,9 +15,19 @@ from typing import BinaryIO, TextIO
 from .i18n import DEFAULT_LANGUAGE
 
 _locks: dict[str, tuple[threading.Lock, int]] = {}
+_sidecar_locks: dict[str, _SidecarLockState] = {}
 _locks_guard = threading.Lock()
 _SLUG_DISALLOWED = re.compile(r"[^A-Za-z0-9._-]+")
 _SLUG_MAX_TAIL = 48
+
+
+class _SidecarLockState:
+    __slots__ = ("lock", "refs", "depth")
+
+    def __init__(self) -> None:
+        self.lock = threading.RLock()
+        self.refs = 0
+        self.depth = 0
 
 
 def _lock_key(path: Path) -> str:
@@ -26,7 +36,10 @@ def _lock_key(path: Path) -> str:
 
 @contextmanager
 def file_lock(path: Path) -> Iterator[None]:
-    """Serialize in-process operations on the same canonical path without leaking lock entries."""
+    """Serialize in-process operations on the same canonical path without leaking lock entries.
+
+    Non-reentrant per canonical path.
+    """
     key = _lock_key(path)
     with _locks_guard:
         lock, refs = _locks.get(key, (threading.Lock(), 0))
@@ -45,34 +58,97 @@ def file_lock(path: Path) -> Iterator[None]:
 
 
 @contextmanager
-def locked_file(path: Path, mode: str) -> Iterator[BinaryIO]:
-    """Hold an in-process and OS-level shared read lock or exclusive write lock through flush."""
-    exclusive = mode not in ("rb", "r")
-    with file_lock(path), open(path, mode) as handle:
-        if os.name != "nt":
-            import fcntl
+def _os_file_lock(handle: BinaryIO, *, exclusive: bool) -> Iterator[None]:
+    """Acquire an OS-level advisory/mandatory lock on an already-open binary handle."""
+    if os.name != "nt":
+        import fcntl
 
-            fcntl.flock(handle, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
-            yield handle
-            return  # Close flushes before releasing flock.
-
-        import msvcrt
-
-        import pywintypes
-        import win32con
-        import win32file
-
-        from ._win32 import win32_call
-
-        native_handle = msvcrt.get_osfhandle(handle.fileno())
-        offset = pywintypes.OVERLAPPED()  # Zero offset and event for a synchronous file handle.
-        flags = win32con.LOCKFILE_EXCLUSIVE_LOCK if exclusive else 0
-        win32_call(win32file.LockFileEx, native_handle, flags, 1, 0, offset)
+        fcntl.flock(handle, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
         try:
-            yield handle
+            yield
         finally:
+            if exclusive:
+                handle.flush()
+        return  # Closing handle releases flock after flush.
+
+    import msvcrt
+
+    import pywintypes
+    import win32con
+    import win32file
+
+    from ._win32 import win32_call
+
+    native_handle = msvcrt.get_osfhandle(handle.fileno())
+    offset = pywintypes.OVERLAPPED()  # Zero offset and event for a synchronous file handle.
+    flags = win32con.LOCKFILE_EXCLUSIVE_LOCK if exclusive else 0
+    win32_call(win32file.LockFileEx, native_handle, flags, 1, 0, offset)
+    try:
+        yield
+    finally:
+        if exclusive:
             handle.flush()
-            win32_call(win32file.UnlockFileEx, native_handle, 1, 0, offset)
+        win32_call(win32file.UnlockFileEx, native_handle, 1, 0, offset)
+
+
+@contextmanager
+def locked_file(path: Path, mode: str) -> Iterator[BinaryIO]:
+    """Hold an in-process and OS-level shared read or exclusive write lock on an in-place file.
+
+    Intended for append/truncate files such as session journals (never ``os.replace()``d).
+    Non-reentrant per canonical path; for read-modify-write files published via
+    :func:`atomic_text_writer`, lock a stable companion file with :func:`sidecar_lock`.
+    """
+    exclusive = mode not in ("rb", "r")
+    with file_lock(path), open(path, mode) as handle, _os_file_lock(handle, exclusive=exclusive):
+        yield handle
+
+
+@contextmanager
+def sidecar_lock(lock_path: Path) -> Iterator[None]:
+    """Hold an exclusive in-process and cross-process lock on a stable sidecar lock file.
+
+    Intended to guard read-modify-write transactions whose target file is published via
+    ``os.replace()`` (such as ``auth.json`` or ``settings.json``). Because the sidecar lock
+    file itself is never replaced, competing processes contend on the same inode. Safe for
+    same-thread re-entry: nested calls on the owning thread reuse the already-held OS lock
+    without opening a second file descriptor.
+    """
+    key = _lock_key(lock_path)
+    with _locks_guard:
+        state = _sidecar_locks.get(key)
+        if state is None:
+            state = _SidecarLockState()
+            _sidecar_locks[key] = state
+        state.refs += 1
+    state.lock.acquire()
+    try:
+        if state.depth > 0:
+            state.depth += 1
+            try:
+                yield
+            finally:
+                state.depth -= 1
+            return
+        lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            handle = os.fdopen(fd, "r+b")
+        except BaseException:
+            os.close(fd)
+            raise
+        with handle, _os_file_lock(handle, exclusive=True):
+            state.depth = 1
+            try:
+                yield
+            finally:
+                state.depth = 0
+    finally:
+        state.lock.release()
+        with _locks_guard:
+            state.refs -= 1
+            if state.refs <= 0:
+                _sidecar_locks.pop(key, None)
 
 
 @contextmanager

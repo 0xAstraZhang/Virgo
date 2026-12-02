@@ -1252,7 +1252,7 @@ requires-dist = [
     { name = "httpx2", specifier = ">=2.16.0" },
     { name = "mcp", specifier = ">=2.3.0,<3" },
     { name = "openai", specifier = ">=3.48.0" },
-    { name = "pathspec", specifier = ">=1.0.0" },
+    { name = "pathspec", specifier = ">=1.1.1" },
     { name = "pywin32", marker = "sys_platform == 'win32'", specifier = ">=312" },
     { name = "pyyaml", specifier = ">=6.0.3" },
     { name = "send2trash", specifier = ">=1.8.3" },

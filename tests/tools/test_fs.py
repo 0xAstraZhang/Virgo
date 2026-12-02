@@ -558,6 +558,117 @@ def test_gitignore_posix_classes_match_only_filename_characters(pattern, ignored
     assert [name for name in (*ignored, *visible) if rules.match(name)] == list(ignored)
 
 
+def test_gitignore_matches_git_for_nested_scopes_info_exclude_and_parent_pruning(tmp_path):
+    """Differential check against ``git check-ignore`` and ``git status`` across scopes."""
+    import shutil
+    import subprocess
+
+    from virgo._gitignore import load_ancestor_scopes, matches_scopes
+    from virgo.execution_policy import HOST_MODE
+    from virgo.file_access import walk_files
+
+    git = shutil.which("git")
+    if git is None:
+        pytest.skip("git is unavailable on this host")
+
+    git_env = {
+        **os.environ,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+    }
+    subprocess.run([git, "init", "-q"], cwd=tmp_path, env=git_env, check=True)
+    # .git/info/exclude is lower precedence than .gitignore in both directions.
+    (tmp_path / ".git" / "info" / "exclude").write_text(
+        "from_exclude.txt\n!negated_in_exclude.txt\n",
+        encoding="utf-8",
+    )
+    (tmp_path / ".gitignore").write_text(
+        "!from_exclude.txt\n"
+        "negated_in_exclude.txt\n"
+        "/*.log\n"
+        "*/foo.txt\n"
+        "[[:alpha:]].alp\n"
+        "[[:punct:]].pun\n"
+        "*.tmp\n"
+        "excluded_dir/\n"
+        "!excluded_dir/child.txt\n"
+        "cache/**\n"
+        "!cache/keep.txt\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / ".gitignore").write_text("!keep.tmp\nlocal.dat\n", encoding="utf-8")
+
+    files = [
+        "from_exclude.txt",
+        "negated_in_exclude.txt",
+        "root.log",
+        "sub/nested.log",
+        "a/foo.txt",
+        "a/b/foo.txt",
+        "a.alp",
+        "7.alp",
+        "!.pun",
+        "a.pun",
+        "sub/keep.tmp",
+        "sub/drop.tmp",
+        "sub/local.dat",
+        "local.dat",
+        "excluded_dir/child.txt",
+        "cache/drop.txt",
+        "cache/keep.txt",
+    ]
+    for rel in files:
+        target = tmp_path / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("x", encoding="utf-8")
+
+    def reader(path: Path) -> bytes | None:
+        return path.read_bytes() if path.is_file() else None
+
+    # Compare file-level matches against git check-ignore (excluding child under pruned parent).
+    for rel in files:
+        if rel == "excluded_dir/child.txt":
+            continue
+        target = tmp_path / rel
+        git_ignored = (
+            subprocess.run(
+                [git, "check-ignore", "-q", "--no-index", "--", rel],
+                cwd=tmp_path,
+                env=git_env,
+            ).returncode
+            == 0
+        )
+        scopes = load_ancestor_scopes(target.parent, reader, stop_root=tmp_path)
+        assert matches_scopes(target, False, scopes) == git_ignored, rel
+
+    # Compare full tree traversal (including parent-dir pruning preventing child re-include)
+    # against ``git status --ignored --porcelain -uall``.
+    status = subprocess.run(
+        [git, "-c", "core.quotepath=false", "status", "--ignored", "--porcelain", "-uall"],
+        cwd=tmp_path,
+        env=git_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    git_visible = {
+        line[3:]
+        for line in status.splitlines()
+        if line.startswith("?? ") and not line[3:].endswith(".gitignore")
+    }
+    walked = {
+        path.relative_to(tmp_path).as_posix()
+        for path, _ in walk_files(tmp_path, HOST_MODE.policy, {".git"}, respect_gitignore=True)
+        if path.name != ".gitignore"
+    }
+    assert walked == git_visible
+    assert "excluded_dir/child.txt" not in walked
+    assert "cache/keep.txt" in walked
+    assert "from_exclude.txt" in walked
+    assert "negated_in_exclude.txt" not in walked
+
+
 def test_glob_match_no_exponential_backtracking_and_walk_limit(tmp_path):
     """Consecutive ** segments finish instantly and walk_files enforces max_files."""
     from virgo.execution_policy import HOST_MODE

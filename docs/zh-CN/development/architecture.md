@@ -13,7 +13,7 @@ Virgo 在 `src/virgo/` 下按包层级组织静态可见的导入关系。这些
 
 | 层级 | 包 / 模块 | 核心职责 |
 | --- | --- | --- |
-| **0. 叶子基础层** | `_gitignore`、`_win32`、`paths`、`i18n`、`diagnostics`、`execution_policy` | 通过 `pathspec.GitIgnoreSpec` 的 Python 正则后端实现支持 POSIX 字符类的策略安全 `.gitignore` 匹配、共享 Win32 绑定、配置路径与跨平台文件锁（`file_lock`/`locked_file`）、启动语言读取、会话级本地化（`en`、`zh-CN`）、无 I/O 错误采集与脱敏，以及不依赖沙箱或运行时的 deny 优先 `PermissionPolicy` 与内置执行模式 |
+| **0. 叶子基础层** | `_gitignore`、`_win32`、`paths`、`i18n`、`diagnostics`、`execution_policy` | 通过 `pathspec.GitIgnoreSpec` 的 Python 正则后端实现支持 POSIX 字符类的策略安全 `.gitignore` 匹配、共享 Win32 绑定、配置路径与跨平台文件锁（`file_lock`、原地文件 `locked_file`、原子替换旁路锁 `sidecar_lock`）、启动语言读取、会话级本地化（`en`、`zh-CN`）、无 I/O 错误采集与脱敏，以及不依赖沙箱或运行时的 deny 优先 `PermissionPolicy` 与内置执行模式 |
 | **1. 契约、进程与核心层** | `execution_types`、`process`、`ai`、`agent` | 执行契约与异常类型（`ExecutionContext`、`ProcessRequest`、`ProcessHandle`）、POSIX `HostProcess` 与 Windows `WindowsProcess` 原语、统一流式 LLM 适配层（`anthropic`、`openai`、`openai-responses`、`openai-codex`、`faux`）、OAuth/API 认证、模型目录，以及无状态 `run_loop` / `Agent` / `AgentTool` 编排（含非顺序工具批次的有界并发执行） |
 | **2a. 执行叶子组件** | `file_access`、`output_store`、`sandbox` | 彼此独立的 Broker 文件 I/O（末级 `O_NOFOLLOW` + 原子 `os.replace`）、会话级 Broker 输出存储（`OutputStore`），以及各平台原生沙箱适配器（`bubblewrap`、macOS Seatbelt、Windows 标准 AppContainer） |
 | **2b. 执行装配门面与工具** | `execution`、`tools` | 统一组合门面（`HostContext`、`SandboxContext`、`SandboxExecutor`、`is_windows_sandbox_supported`、`default_execution_mode`）及核心工具实现（`fs/`、`shell_env`/`shell`/`shell_diagnostics`/`bash`、`output`、`web`、`web_fetch`） |
@@ -91,7 +91,7 @@ Codex 账号适配器的请求共享会话 HTTP 连接池。只有在账号、�
 | `logs/diagnostics.sqlite3` | WAL 模式持久化诊断错误库（与会话存储故障隔离；通过 `diagnostic_get` 向模型暴露当前运行时范围的诊断证据） |
 | `permission-grants.sqlite3` | 持久化的**始终允许**资源授权（`resource_grants` 表，按 `(project, mode, resource, target)` 索引） |
 
-SessionStore 统一分配会话目录，包含 session.jsonl、outputs/ 和 subagents/。目录列表跳过旧版平铺日志。恢复沿用原目录，回收移动整个目录。
+SessionStore 统一分配会话目录，包含 `session.jsonl`、`outputs/` 和 `subagents/`。目录列表跳过旧版平铺日志。恢复沿用原目录，回收移动整个目录。采用防碰撞的 `<name>-<12位sha256>` 工作区目录后，按当前工作区查找的入口（`--continue`、纯文本 REPL 的 `/sessions` 以及不带路径参数的纯文本 `--resume`）仅读取新格式目录；全屏 TUI 全局会话选择器（`SessionStore.list_all`）仍会按各份日志记录的 `cwd` 枚举并打开旧格式目录中的会话，显式 `--resume <FILE>` 仍可直接恢复符合目录布局的旧会话。
 
 主代理可通过 `session_info` 获取与 `/session` 相同的会话 ID 和轨迹文件路径。仅保存在内存中的会话返回空路径（`null`）。 同时返回模型上下文窗口和估算的剩余 token 数，窗口未知时两项均为 null。
 

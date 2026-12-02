@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 import threading
 import tomllib
 from pathlib import Path
@@ -117,6 +119,123 @@ def test_locked_file_serializes_shared_reads_and_exclusive_writes(tmp_path):
         t2.join(5)
     assert order == ["write_in", "write_out", "read_in"]
     assert read_bytes == [b"line1\nline2\n"]
+
+
+def test_sidecar_lock_allows_same_thread_reentry_and_blocks_other_threads(tmp_path):
+    lock_file = tmp_path / "state.lock"
+    entered = threading.Event()
+    release = threading.Event()
+    order: list[str] = []
+
+    def holder():
+        with paths_mod.sidecar_lock(lock_file):
+            order.append("outer_in")
+            with paths_mod.sidecar_lock(lock_file):
+                order.append("inner_in")
+                entered.set()
+                assert release.wait(5)
+                order.append("inner_out")
+            order.append("outer_out")
+
+    t1 = threading.Thread(target=holder)
+    t1.start()
+    try:
+        assert entered.wait(5)
+
+        def waiter():
+            with paths_mod.sidecar_lock(lock_file):
+                order.append("waiter_in")
+
+        t2 = threading.Thread(target=waiter)
+        t2.start()
+        assert not t2.join(0.05) and order == ["outer_in", "inner_in"]
+    finally:
+        release.set()
+    t1.join(5)
+    t2.join(5)
+    assert order == ["outer_in", "inner_in", "inner_out", "outer_out", "waiter_in"]
+    assert not paths_mod._sidecar_locks
+
+
+def test_sidecar_lock_serializes_cross_process_atomic_replace(tmp_path):
+    target = tmp_path / "counter.json"
+    lock_file = target.with_suffix(".lock")
+    target.write_text(json.dumps({"count": 0}), encoding="utf-8")
+
+    worker_code = (
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "from virgo.paths import atomic_text_writer, sidecar_lock\n"
+        "target, lock_file, rounds = Path(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3])\n"
+        "for _ in range(rounds):\n"
+        "    with sidecar_lock(lock_file):\n"
+        "        data = json.loads(target.read_text(encoding='utf-8'))\n"
+        "        data['count'] += 1\n"
+        "        with atomic_text_writer(target, prefix='.counter-') as handle:\n"
+        "            json.dump(data, handle)\n"
+    )
+    procs = [
+        subprocess.Popen([sys.executable, "-c", worker_code, str(target), str(lock_file), "20"])
+        for _ in range(2)
+    ]
+    for proc in procs:
+        assert proc.wait(timeout=15) == 0
+    assert json.loads(target.read_text(encoding="utf-8")) == {"count": 40}
+
+
+def test_locked_file_serializes_cross_process_append_and_read(tmp_path):
+    target = tmp_path / "journal.jsonl"
+    target.write_bytes(b"first\n")
+
+    writer_code = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from virgo.paths import locked_file\n"
+        "target = Path(sys.argv[1])\n"
+        "with locked_file(target, 'a+b') as handle:\n"
+        "    sys.stdout.write('locked\\n')\n"
+        "    sys.stdout.flush()\n"
+        "    sys.stdin.readline()\n"
+        "    handle.write(b'second\\n')\n"
+    )
+    reader_code = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from virgo.paths import locked_file\n"
+        "target = Path(sys.argv[1])\n"
+        "with locked_file(target, 'rb') as handle:\n"
+        "    sys.stdout.buffer.write(handle.read())\n"
+    )
+    writer = subprocess.Popen(
+        [sys.executable, "-c", writer_code, str(target)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert writer.stdout is not None and writer.stdin is not None
+        assert writer.stdout.readline().strip() == "locked"
+        reader = subprocess.Popen(
+            [sys.executable, "-c", reader_code, str(target)],
+            stdout=subprocess.PIPE,
+        )
+        try:
+            with pytest.raises(subprocess.TimeoutExpired):
+                reader.wait(timeout=0.1)
+            writer.stdin.write("go\n")
+            writer.stdin.flush()
+            out, _ = reader.communicate(timeout=10)
+            assert reader.returncode == 0
+            assert out == b"first\nsecond\n"
+        finally:
+            if reader.poll() is None:
+                reader.kill()
+                reader.wait(timeout=5)
+        assert writer.wait(timeout=10) == 0
+    finally:
+        if writer.poll() is None:
+            writer.kill()
+            writer.wait(timeout=5)
 
 
 @pytest.mark.parametrize("bad_value", [123, ["en"], {"code": "en"}, True])
