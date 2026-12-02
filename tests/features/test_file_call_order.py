@@ -1,3 +1,4 @@
+import errno
 import threading
 from pathlib import Path
 
@@ -12,7 +13,9 @@ def _symlink(alias, target):
     try:
         alias.symlink_to(target)
     except OSError as error:
-        pytest.skip(f"Creating file symlinks is unavailable: {error}")
+        if error.errno in (errno.ENOSYS, errno.ENOTSUP) or getattr(error, "winerror", None) in (50, 1314):
+            pytest.skip(f"Creating file symlinks is unavailable: {error}")
+        raise
 
 
 def _run_with_held_write(session, monkeypatch, calls):
