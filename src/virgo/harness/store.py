@@ -535,8 +535,6 @@ class SessionStore:
     def _write(self, obj: dict) -> None:
         if self.path is None:
             return
-        if self._tail is not None:
-            raise ValueError(f"Resume {self.path} before appending to its incomplete trailing record")
         line = json.dumps(_entry_for_disk(obj), ensure_ascii=False, default=str).encode("utf-8") + b"\n"
         if self.path.name == "session.jsonl":
             _register_workspace(self.path.parent.parent, self.cwd)
@@ -552,6 +550,11 @@ class SessionStore:
             if handle.seek(0, os.SEEK_END):
                 handle.seek(-1, os.SEEK_END)
                 if handle.read(1) != b"\n":
+                    # Another writer may have torn or repaired the tail since load.
+                    handle.seek(0)
+                    _, tail = _read_records(handle, self.path)
+                    if tail is not None:
+                        raise ValueError(f"Resume {self.path} before appending to its incomplete trailing record")
                     line = b"\n" + line
             else:
                 header = {"type": "session", "version": self.VERSION, "id": self.id,
