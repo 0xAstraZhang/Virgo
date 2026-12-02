@@ -771,8 +771,7 @@ class AgentSession:
                 raise ValueError(self.t("language.busy"))
             if persist:
                 self.settings.save_user({"language": code})
-            else:
-                self.settings.set("language", code)
+            self.settings.set("language", code)
             self.translator.set_language(code)
             self.session_options["settings"] = {**(self.session_options.get("settings") or {}), "language": code}
         try:

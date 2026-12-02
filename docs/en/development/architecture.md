@@ -91,6 +91,8 @@ By default, Virgo stores user state under `~/.virgo` (overrideable via `VIRGO_HO
 | `logs/diagnostics.sqlite3` | WAL-mode durable diagnostic error store (isolated from session saves; runtime-scoped evidence exposed to the model via `diagnostic_get`) |
 | `permission-grants.sqlite3` | Saved **Always allow** resource grants (`resource_grants` table keyed by `(project, mode, resource, target)`) |
 
+Saving a user default keeps the loaded project, environment and startup overrides in effect. An explicit selection through `/language`, `/model` or `/effort` also applies to the active session.
+
 SessionStore owns the directory containing `session.jsonl`, `outputs/` and `subagents/`. The catalog skips older flat journals. Resuming reuses the directory and trash moves it as a unit. The digest uses the resolved workspace path with its filesystem spelling. Workspace-scoped lookups (`--continue`, plain REPL `/sessions`, and plain-mode `--resume` without a path) scan only the new slug directory; the fullscreen TUI global session picker (`SessionStore.list_all`) still enumerates legacy slug directories by each journal's recorded `cwd`, and explicit `--resume <FILE>` still opens valid legacy journals.
 
 The main agent can use `session_info` to obtain the same session ID and transcript path as `/session`. A memory-only conversation returns a null path. It also reports the model context window and estimated remaining tokens, both null when the window is unknown.

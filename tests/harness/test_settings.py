@@ -426,3 +426,86 @@ def test_concurrent_save_user_preserves_both_patches(project):
     assert first.exitcode == second.exitcode == 0
     saved = json.loads((Paths(project).user / "settings.json").read_text())
     assert (saved["language"], saved["effort"]) == ("zh-CN", "high")
+
+
+def test_saving_user_defaults_respects_loaded_layers(project, monkeypatch):
+    paths = Paths(project)
+    user_file = paths.user / "settings.json"
+    user_file.write_text(json.dumps({"effort": "low", "custom": {"keep": True}}))
+    paths.project.mkdir()
+    (paths.project / "settings.json").write_text(json.dumps({"providers": {"demo": {"api": "openai"}}}))
+    monkeypatch.setenv("VIRGO_MODEL", "faux/environment")
+    overrides = {"language": "en"}
+    settings = Settings.load(paths, overrides, trust_project_extensions=True)
+    settings.save_user({"language": "zh-CN", "model": "faux/user", "providers": {"demo": {"api": "anthropic"}}})
+
+    assert json.loads(user_file.read_text()) == {
+        "language": "zh-CN", "model": "faux/user", "effort": "low", "custom": {"keep": True},
+        "providers": {"demo": {"api": "anthropic"}},
+    }
+    reloaded = Settings.load(paths, overrides, trust_project_extensions=True)
+    assert settings.data == reloaded.data
+    assert settings.sources == reloaded.sources
+    assert settings.get("language") == "en"
+    assert settings.get("providers.demo.api") == "openai"
+    assert settings.get("model") == "faux/environment"
+    assert Settings.load(paths).get("language") == "zh-CN"
+
+
+def test_language_command_changes_active_session_despite_startup_default(make_session):
+    session = make_session(settings={"language": "en"})
+    session.prompt("/language zh-CN")
+    session.settings.save_user({"custom": {"keep": True}})
+    assert session.translator.language == session.settings.get("language") == "zh-CN"
+    assert Settings.load(session.paths, {"language": "en"}).get("language") == "en"
+    assert Settings.load(session.paths).get("language") == "zh-CN"
+
+
+def test_saving_user_default_keeps_startup_execution_mode_and_untrusted_provider_filter(project):
+    paths = Paths(project)
+    paths.project.mkdir()
+    (paths.project / "settings.json").write_text(json.dumps({"providers": {"from-project": {"api": "openai"}}}))
+    settings = Settings.load(paths, {"execution": {"mode": "read-only"}})
+    settings.save_user({"execution": {"mode": "no-limit"}, "providers": {"from-user": {"api": "openai"}}})
+    assert settings.get("execution.mode") == "read-only"
+    assert settings.get("providers") == {"from-user": {"api": "openai"}}
+    assert Settings.load(paths).get("execution.mode") == "no-limit"
+
+
+def test_explicit_session_setting_survives_user_layer_shape_change(project):
+    paths = Paths(project)
+    settings = Settings.load(paths)
+    settings.set("custom.display.compact", True)
+    settings.save_user({"custom": "saved default"})
+    assert settings.get("custom") == {"display": {"compact": True}}
+    assert Settings.load(paths).get("custom") == "saved default"
+
+
+def test_saving_with_implicit_platform_mode_uses_loaded_platform_default(project, monkeypatch):
+    paths = Paths(project)
+    (paths.user / "settings.json").write_text("{}")
+    monkeypatch.setattr("virgo.harness.settings.default_execution_mode", lambda: "no-limit")
+    settings = Settings.load(paths)
+    settings.save_user({"effort": "high"})
+    assert settings.get("execution.mode") == "no-limit"
+    assert json.loads((paths.user / "settings.json").read_text()) == {"effort": "high"}
+
+
+def test_session_replacement_preserves_constructor_defaults_and_tracks_sources(project):
+    from virgo.harness.settings import DEFAULTS, deep_merge
+
+    paths = Paths(project)
+    defaults = deep_merge(DEFAULTS, {"custom": {"first": 1, "second": 2}})
+    settings = Settings(defaults, paths)
+    settings.set("custom", {"active": 3})
+    settings.set("custom.active", 4)
+    settings.save_user({"effort": "high"})
+    assert defaults["custom"] == {"first": 1, "second": 2}
+    assert settings.get("custom") == {"active": 4}
+    assert {k: v for k, v in settings.sources.items() if k.startswith("custom")} == {
+        "custom": "session", "custom.active": "session"
+    }
+    settings.set("custom", {"last": 5})
+    assert {k: v for k, v in settings.sources.items() if k.startswith("custom")} == {
+        "custom": "session", "custom.last": "session"
+    }

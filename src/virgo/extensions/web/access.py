@@ -39,11 +39,14 @@ class WebAccess:
         if choice == "deepseek" and not self.deepseek_key(self.api.model):
             raise ValueError(self.api.t(f"features.{self.operation}.key"))
         builtin = choice not in {"auto", "off"}
-        self.api.settings.save_user({self.operation: {
+        selection = {
             "mode": "builtin" if builtin else choice,
             "backend": choice if builtin else self.default_backend,
             **extra,
-        }})
+        }
+        self.api.settings.save_user({self.operation: selection})
+        for key, value in selection.items():
+            self.api.settings.set(f"{self.operation}.{key}", value)
         web_service(self.api).clear()
 
     def client_available(self, backend, model):

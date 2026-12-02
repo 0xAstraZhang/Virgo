@@ -63,7 +63,7 @@ class UserSettingsPatch:
     remove_provider_keys: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
 
-def _remove_provider_keys(data: dict, provider: str, keys: tuple[str, ...], *, prune_root: bool = True) -> None:
+def _remove_provider_keys(data: dict, provider: str, keys: tuple[str, ...]) -> None:
     providers = data.get("providers")
     config = providers.get(provider) if isinstance(providers, dict) else None
     if not isinstance(config, dict) or config.keys().isdisjoint(keys):
@@ -72,7 +72,7 @@ def _remove_provider_keys(data: dict, provider: str, keys: tuple[str, ...], *, p
         config.pop(key, None)
     if not config:
         del providers[provider]
-        if prune_root and not providers:
+        if not providers:
             del data["providers"]
 
 
@@ -203,10 +203,42 @@ def _trusted_projects(user: dict) -> set[Path]:
     return resolved
 
 
+def _set_path(data: dict, dotted: str, value: Any) -> None:
+    parts = dotted.split(".")
+    for part in parts[:-1]:
+        if not isinstance(data.get(part), dict):
+            data[part] = {}
+        data = data[part]
+    data[parts[-1]] = value
+
+
+def _setting_paths(value: Any, prefix: str = ""):
+    if isinstance(value, dict):
+        for key, child in value.items():
+            dotted = f"{prefix}.{key}" if prefix else key
+            yield dotted
+            yield from _setting_paths(child, dotted)
+
+
+def _record_session_source(sources: dict[str, str], dotted: str, value: Any) -> None:
+    # A set replaces its whole subtree. Its ancestors now include a session value.
+    for key in tuple(sources):
+        if key.startswith(dotted + "."):
+            del sources[key]
+    sources.update(dict.fromkeys(_setting_paths(value, dotted), "session"))
+    while dotted:
+        sources[dotted] = "session"
+        dotted = dotted.rpartition(".")[0]
+
+
 class Settings:
     def __init__(self, data: dict, paths: Paths):
-        self.data = data
+        self.data = copy.deepcopy(data)
         self.paths = paths
+        self._defaults = data
+        self._project: dict = {}
+        self._environment: dict = {}
+        self._session_values: dict[str, Any] = {}
         self.overrides: dict = {}
         self.sources: dict[str, str] = {}
         self.migration_warnings: list[str] = []
@@ -258,26 +290,31 @@ class Settings:
                             for layer in (user, normalized_overrides))
         platform_defaults = {} if explicit_mode else {"execution": {"mode": default_execution_mode()}}
         env_model = os.environ.get("VIRGO_MODEL")
-        data = deep_merge(DEFAULTS, platform_defaults, user, project,
-                          {"model": env_model} if env_model else {}, normalized_overrides)
-        _validate(data)
-        settings = cls(data, paths)
-
-        def record_sources(layer, source, prefix=""):
-            for key, value in layer.items():
-                dotted = f"{prefix}.{key}" if prefix else key
-                settings.sources[dotted] = source
-                if isinstance(value, dict):
-                    record_sources(value, source, dotted)
-
-        record_sources(DEFAULTS, "default")
-        record_sources(user, "user")
-        record_sources(project, "project")
-        record_sources(normalized_overrides, "startup")
+        settings = cls(deep_merge(DEFAULTS, platform_defaults), paths)
+        settings._project = project
+        settings._environment = {"model": env_model} if env_model else {}
         settings.overrides = normalized_overrides
+        settings.data, settings.sources = settings._resolve(user)
         settings.migration_warnings = list(dict.fromkeys(notices))
         settings.project_extensions_trusted = project_trusted
         return settings
+
+    def _resolve(self, user: dict) -> tuple[dict, dict[str, str]]:
+        layers = (
+            ("default", self._defaults), ("user", user), ("project", self._project),
+            ("environment", self._environment), ("startup", self.overrides),
+        )
+        data = deep_merge(*(layer for _, layer in layers))
+        sources = {}
+
+        for source, layer in layers:
+            sources.update(dict.fromkeys(_setting_paths(layer), source))
+        sources = {key: sources[key] for key in _setting_paths(data)}
+        for dotted, value in self._session_values.items():
+            _set_path(data, dotted, copy.deepcopy(value))
+            _record_session_source(sources, dotted, value)
+        _validate(data)
+        return data, sources
 
     def get(self, dotted: str, default: Any = None) -> Any:
         cur: Any = self.data
@@ -291,13 +328,15 @@ class Settings:
         parts = dotted.split(".")
         checked = parts[0] in {"permissions", "execution", "sandbox", "extensions", "subagents", "tui"}
         data = copy.deepcopy(self.data) if checked else self.data
-        cur = data
-        for part in parts[:-1]:
-            cur = cur.setdefault(part, {})
-        cur[parts[-1]] = value
+        _set_path(data, dotted, value)
         if checked:
             _validate(data)
         self.data = data
+        for key in tuple(self._session_values):
+            if key.startswith(dotted + "."):
+                del self._session_values[key]
+        self._session_values[dotted] = copy.deepcopy(value)
+        _record_session_source(self.sources, dotted, value)
 
     def extension_enabled(self, name: str) -> bool:
         # A filename stem can itself contain dots. Look it up as one extension ID.
@@ -317,24 +356,20 @@ class Settings:
             patch = UserSettingsPatch(patch)
         notices: list[str] = []
         normalized = _normalize_layer(patch.values, notices)
-        candidate = deep_merge(self.data, normalized)
+        _validate(deep_merge(self.data, normalized))
         saved = read_settings(path)
         if saved is None:
             saved = {"execution": {"mode": default_execution_mode()}}
         data = deep_merge(saved, patch.values)
         for provider, keys in patch.remove_provider_keys.items():
             _remove_provider_keys(data, provider, keys)
-            _remove_provider_keys(candidate, provider, keys, prune_root=False)
-            # Removing a user key reveals the trusted project or startup value.
-            higher = self._provider_overrides(provider)
-            inherited = {key: higher[key] for key in keys if key in higher}
-            if inherited:
-                candidate.setdefault("providers", {}).setdefault(provider, {}).update(inherited)
-        _validate(candidate)
+        user = _normalize_layer(data, notices)
+        candidate, sources = self._resolve(user)
         with atomic_text_writer(path, prefix=".settings-") as handle:
             json.dump(data, handle, ensure_ascii=False, indent=2)
             handle.write("\n")
         self.data = candidate
+        self.sources = sources
         self.migration_warnings = list(dict.fromkeys([*self.migration_warnings, *notices]))
 
     def _provider_overrides(self, provider: str) -> dict:
