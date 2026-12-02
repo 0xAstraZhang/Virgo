@@ -212,9 +212,28 @@ def _set_path(data: dict, dotted: str, value: Any) -> None:
     data[parts[-1]] = value
 
 
+def _setting_paths(value: Any, prefix: str = ""):
+    if isinstance(value, dict):
+        for key, child in value.items():
+            dotted = f"{prefix}.{key}" if prefix else key
+            yield dotted
+            yield from _setting_paths(child, dotted)
+
+
+def _record_session_source(sources: dict[str, str], dotted: str, value: Any) -> None:
+    # A set replaces its whole subtree. Its ancestors now include a session value.
+    for key in tuple(sources):
+        if key.startswith(dotted + "."):
+            del sources[key]
+    sources.update(dict.fromkeys(_setting_paths(value, dotted), "session"))
+    while dotted:
+        sources[dotted] = "session"
+        dotted = dotted.rpartition(".")[0]
+
+
 class Settings:
     def __init__(self, data: dict, paths: Paths):
-        self.data = data
+        self.data = copy.deepcopy(data)
         self.paths = paths
         self._defaults = data
         self._project: dict = {}
@@ -288,18 +307,12 @@ class Settings:
         data = deep_merge(*(layer for _, layer in layers))
         sources = {}
 
-        def record_sources(layer, source, prefix=""):
-            for key, value in layer.items():
-                dotted = f"{prefix}.{key}" if prefix else key
-                sources[dotted] = source
-                if isinstance(value, dict):
-                    record_sources(value, source, dotted)
-
         for source, layer in layers:
-            record_sources(layer, source)
+            sources.update(dict.fromkeys(_setting_paths(layer), source))
+        sources = {key: sources[key] for key in _setting_paths(data)}
         for dotted, value in self._session_values.items():
             _set_path(data, dotted, copy.deepcopy(value))
-            sources[dotted] = "session"
+            _record_session_source(sources, dotted, value)
         _validate(data)
         return data, sources
 
@@ -323,7 +336,7 @@ class Settings:
             if key.startswith(dotted + "."):
                 del self._session_values[key]
         self._session_values[dotted] = copy.deepcopy(value)
-        self.sources[dotted] = "session"
+        _record_session_source(self.sources, dotted, value)
 
     def extension_enabled(self, name: str) -> bool:
         # A filename stem can itself contain dots. Look it up as one extension ID.

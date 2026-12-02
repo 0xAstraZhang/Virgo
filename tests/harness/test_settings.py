@@ -479,3 +479,33 @@ def test_explicit_session_setting_survives_user_layer_shape_change(project):
     settings.save_user({"custom": "saved default"})
     assert settings.get("custom") == {"display": {"compact": True}}
     assert Settings.load(paths).get("custom") == "saved default"
+
+
+def test_saving_with_implicit_platform_mode_uses_loaded_platform_default(project, monkeypatch):
+    paths = Paths(project)
+    (paths.user / "settings.json").write_text("{}")
+    monkeypatch.setattr("virgo.harness.settings.default_execution_mode", lambda: "no-limit")
+    settings = Settings.load(paths)
+    settings.save_user({"effort": "high"})
+    assert settings.get("execution.mode") == "no-limit"
+    assert json.loads((paths.user / "settings.json").read_text()) == {"effort": "high"}
+
+
+def test_session_replacement_preserves_constructor_defaults_and_tracks_sources(project):
+    from virgo.harness.settings import DEFAULTS, deep_merge
+
+    paths = Paths(project)
+    defaults = deep_merge(DEFAULTS, {"custom": {"first": 1, "second": 2}})
+    settings = Settings(defaults, paths)
+    settings.set("custom", {"active": 3})
+    settings.set("custom.active", 4)
+    settings.save_user({"effort": "high"})
+    assert defaults["custom"] == {"first": 1, "second": 2}
+    assert settings.get("custom") == {"active": 4}
+    assert {k: v for k, v in settings.sources.items() if k.startswith("custom")} == {
+        "custom": "session", "custom.active": "session"
+    }
+    settings.set("custom", {"last": 5})
+    assert {k: v for k, v in settings.sources.items() if k.startswith("custom")} == {
+        "custom": "session", "custom.last": "session"
+    }
