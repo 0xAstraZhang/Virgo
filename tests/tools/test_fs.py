@@ -498,6 +498,51 @@ def test_gitignore_rule_edge_cases():
     assert not matches_scopes(base / "z.o", False, scopes)
 
 
+def test_gitignore_anchored_wildcards_bom_and_posix_classes():
+    from virgo._gitignore import matches_scopes, parse_gitignore
+
+    base = Path("/repo")
+
+    # Root-anchored wildcard must not cross directory separators.
+    anchored_log = [(base, parse_gitignore("/*.log\n"))]
+    assert matches_scopes(base / "app.log", False, anchored_log)
+    assert not matches_scopes(base / "sub/app.log", False, anchored_log)
+
+    # Canonical whitelist pattern: ignore root entries except /src.
+    whitelist = [(base, parse_gitignore("/*\n!/src\n"))]
+    assert matches_scopes(base / "secret.txt", False, whitelist)
+    assert matches_scopes(base / "other", True, whitelist)
+    assert not matches_scopes(base / "src", True, whitelist)
+    assert not matches_scopes(base / "src/main.py", False, whitelist)
+
+    # Single-level wildcard directory segment must not match deeper paths.
+    one_level = [(base, parse_gitignore("*/foo.txt\n"))]
+    assert matches_scopes(base / "a/foo.txt", False, one_level)
+    assert not matches_scopes(base / "a/b/foo.txt", False, one_level)
+
+    # Root-anchored negation un-ignores only root matches, not nested files.
+    neg_root = [(base, parse_gitignore("*.log\n!/*.log\n"))]
+    assert not matches_scopes(base / "root.log", False, neg_root)
+    assert matches_scopes(base / "sub/nested.log", False, neg_root)
+
+    # Leading UTF-8 BOM must not corrupt rule 1.
+    bom_rules = [(base, parse_gitignore("\ufeff*.log\n"))]
+    assert matches_scopes(base / "debug.log", False, bom_rules)
+
+    # POSIX character classes must parse accurately.
+    posix_class = [(base, parse_gitignore("[[:digit:]].txt\n"))]
+    assert matches_scopes(base / "7.txt", False, posix_class)
+    assert not matches_scopes(base / "a.txt", False, posix_class)
+
+    # Nested .gitignore negation overrides an ancestor ignore rule.
+    nested_scopes = [
+        (base, parse_gitignore("*.log\n")),
+        (base / "sub", parse_gitignore("!keep.log\n")),
+    ]
+    assert not matches_scopes(base / "sub/keep.log", False, nested_scopes)
+    assert matches_scopes(base / "sub/drop.log", False, nested_scopes)
+
+
 def test_glob_match_no_exponential_backtracking_and_walk_limit(tmp_path):
     """Consecutive ** segments finish instantly and walk_files enforces max_files."""
     from virgo.execution_policy import HOST_MODE
