@@ -411,6 +411,24 @@ def test_commands_and_templates(make_session, project):
     assert "Unknown command" in s.ui.text
 
 
+@pytest.mark.parametrize("placeholder", ["$0", "${0:-default}"])
+def test_empty_template_position_zero_reports_error_and_session_continues(make_session, project, placeholder):
+    prompts = project / ".virgo" / "prompts"
+    prompts.mkdir(parents=True)
+    (prompts / "bad.md").write_text(placeholder, encoding="utf-8")
+    session = make_session("ok")
+
+    session.prompt("/bad")
+
+    assert calls() == []
+    assert session.command_exit_code == 1
+    assert f"/bad: Cannot expand {placeholder}" in session.ui.text
+    session.prompt("continue")
+    assert session.command_exit_code == 0
+    assert len(calls()) == 1
+    assert session.main.agent.last_text == "ok"
+
+
 def test_command_hooks(make_session, python_command):
     hook = python_command(
         textwrap.dedent("""
