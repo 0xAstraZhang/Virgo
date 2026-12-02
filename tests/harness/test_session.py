@@ -36,7 +36,7 @@ from virgo.ai.types import (
 from virgo.cli import main as cli
 from virgo.harness.session import AgentSession, Runtime
 from virgo.harness.settings import Paths
-from virgo.harness.store import SessionStore, _locked_file
+from virgo.harness.store import SessionSaveError, SessionStore, _locked_file
 
 from tests.support import REPO_ROOT
 from tests.support.harness import (
@@ -599,6 +599,47 @@ def test_append_preserves_valid_unterminated_record(make_session, project, heade
     loaded = SessionStore.load(path)
     assert loaded.leaf == previous and loaded.entries[-1] == move
     assert [m.text() for m in loaded.build_context()[0]] == ([] if header_only else ["preserved"])
+
+
+def test_open_writer_rejects_new_torn_tail(project):
+    store = SessionStore.new(Paths(project).sessions, project)
+    first = store.append_message(UserMessage("earlier"))
+    path = store.path
+    prefix = path.read_bytes()
+    path.write_bytes(prefix + TORN_MESSAGE)
+
+    with pytest.raises(SessionSaveError, match="Resume .*incomplete trailing record"):
+        store.append_message(UserMessage("unsaved"))
+    assert path.read_bytes() == prefix + TORN_MESSAGE
+    recovered, tail = SessionStore.resume(path)
+    assert tail is not None and path.read_bytes() == prefix
+    second = recovered.append_message(UserMessage("next"))
+    assert SessionStore.load(path).build_context()[1] == [first, second]
+
+
+@pytest.mark.parametrize("ending", ["valid", "terminated", "repaired"])
+def test_open_writer_accepts_current_complete_tail(project, ending):
+    store = SessionStore.new(Paths(project).sessions, project)
+    first = store.append_message(UserMessage("earlier"))
+    path = store.path
+    prefix = path.read_bytes()
+    if ending == "repaired":
+        path.write_bytes(prefix + TORN_MESSAGE)
+        store = SessionStore.load(path)
+        subprocess.run(
+            [sys.executable, "-c", "import sys; from virgo.harness.store import SessionStore; "
+             "assert SessionStore.resume(sys.argv[1])[1] is not None", str(path)],
+            check=True, timeout=15,
+        )
+        assert path.read_bytes() == prefix
+    elif ending == "valid":
+        path.write_bytes(prefix.rstrip(b"\n"))
+
+    second = store.append_message(UserMessage("next"))
+    restored, tail = SessionStore.resume(path)
+    assert tail is None
+    assert [entry["id"] for entry in restored.entries] == [first, second]
+    assert [msg.text() for msg in restored.build_context()[0]] == ["earlier", "next"]
 
 
 @pytest.mark.parametrize("outcome", ["completed", "repair-io-error"])
