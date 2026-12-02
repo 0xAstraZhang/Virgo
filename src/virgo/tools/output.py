@@ -58,9 +58,16 @@ def bound(text: str, cwd: Path, prefix: str, keep: str = "head", *, max_bytes: i
 
 
 def budget(text: str, cwd: Path, prefix: str, keep: str = "head", *, execution_context=None) -> str:
+    """Fit the preview within the byte and line limits."""
+    return budget_with_record(text, cwd, prefix, keep, execution_context=execution_context)[0]
+
+
+def budget_with_record(
+    text: str, cwd: Path, prefix: str, keep: str = "head", *, execution_context=None,
+) -> tuple[str, OutputRecord | None]:
     """Fit both the preview and its private output ID within the byte and line limits."""
     if not exceeds_budget(text):
-        return text
+        return text, None
     record = save_output(text, cwd, prefix, execution_context=execution_context)
     total, _ = _line_window(_blocks(text), 1, 0)
     where = english("tools.output.last" if keep == "tail" else "tools.output.first")
@@ -73,7 +80,28 @@ def budget(text: str, cwd: Path, prefix: str, keep: str = "head", *, execution_c
     truncate = truncate_tail if keep == "tail" else truncate_head
     shown, _ = truncate(text, max_lines=MAX_LINES - len(notice.splitlines()),
                         max_bytes=MAX_BYTES - len(_encode(notice)))
-    return render(shown, len(shown.splitlines()))
+    return render(shown, len(shown.splitlines())), record
+
+
+def output_ids(details) -> list[str]:
+    """Return the primary ID followed by any other retained output IDs."""
+    if not isinstance(details, dict) or not isinstance(primary := details.get("output_id"), str):
+        return []
+    stored = details.get("output_ids")
+    others = [item for item in stored if isinstance(item, str)] if isinstance(stored, list) else []
+    return list(dict.fromkeys([primary, *others]))
+
+
+def add_output_records(details, records: list[OutputRecord]):
+    """Index new records without replacing existing primary IDs or opaque metadata."""
+    if not records or (details is not None and not isinstance(details, dict)):
+        return details
+    identifiers = list(dict.fromkeys([*output_ids(details), *(record.id for record in records)]))
+    result = {} if details is None else details
+    result["output_id"] = identifiers[0]
+    if len(identifiers) > 1:
+        result["output_ids"] = identifiers
+    return result
 
 
 def save_output_bytes(data: bytes, cwd: Path, prefix: str, *, execution_context=None) -> OutputRecord:

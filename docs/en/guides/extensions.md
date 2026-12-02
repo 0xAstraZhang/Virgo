@@ -30,6 +30,14 @@ Use `job_kill` with a background child's job ID to interrupt its current run. Th
 
 After reopening, a run with a recorded start but no terminal status appears as `incomplete`. Inspecting a trace leaves it untouched. Reusing the child repairs any incomplete trailing record before new entries are appended.
 
+When a child fails or is cancelled, the parent receives recent tool outcomes, including up to five completed operations per `file_changes` call and the number omitted. A reported move includes its source and destination. The receipt also retains the stopping reason and reports when side effects are unknown.
+
+## Skills
+
+Use `/skills` to list available skills and `/skill:<name> [task]` to load a skill into the conversation. Project skills under `.agents/skills` or `.virgo/skills` take precedence over a user skill of the same name. The model can read the `SKILL.md` of a project skill listed with a location.
+
+In **Workspace-Edit** and **Read-Only**, private user skills under `VIRGO_HOME` (default `~/.virgo`) are listed with a command for you to run. Running it loads the skill instructions. Relative references still point to the private skill directory, so provide any needed companion files in the workspace. In **No-Limit**, the model receives the user skill's location and can read it using normal file access.
+
 ## Questions for the user
 
 In interactive sessions, `ask_user` accepts `async: true` to display a question and continue independent work. Reply with `/answer <id> <text or option letter>`. Only one question may be pending. Interrupting or switching the conversation clears it. The lead agent sees `ask_user` only when the interface can accept answers. The tool description explains when to ask for clarification.
@@ -180,6 +188,8 @@ either limit displays a preview with an `output_id`. Use `read_output` in the
 originating session to search (`pattern`), tail (`tail=true`), or page through the
 full block by lines (`line_offset`/`line_limit`) or bytes (`offset`/`limit`).
 Smaller blocks and images keep their original content and order.
+When several blocks are saved, `history_search` can recover their output IDs
+after context compaction or session resume. MCP error text is redacted before it is saved.
 
 `/mcp` is always available to list configured servers and tool counts, and
 `/mcp reconnect` reloads `mcp.json` and `settings.json` (a failed reload keeps

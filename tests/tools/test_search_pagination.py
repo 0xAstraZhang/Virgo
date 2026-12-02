@@ -1,4 +1,4 @@
-"""Model-visible glob results and continuation of multiline content searches."""
+"""Model-visible glob results and grep continuation in all output modes."""
 
 import re
 import threading
@@ -8,6 +8,9 @@ import pytest
 
 from virgo.agent.types import ToolContext
 from virgo.tools import GLOB, GREP
+from virgo.tools.output import MAX_BYTES
+
+from tests.support.harness import calls, run_tool
 
 
 @pytest.mark.parametrize("pattern", ["**", "**/**", "./**"])
@@ -95,3 +98,155 @@ def test_single_multiline_match_resumes_after_output_byte_limit(project):
     assert not second.is_error
     expected = [f"large:{n}:{line}" for n, line in enumerate(source, 1)]
     assert first_rows + second.as_text().splitlines() == expected
+
+
+@pytest.mark.parametrize("mode", ["content", "files", "count"])
+@pytest.mark.parametrize("multiline", [False, True], ids=["singleline", "multiline"])
+@pytest.mark.parametrize("fixed_strings", [False, True], ids=["regex", "literal"])
+def test_grep_uses_model_visible_offsets_until_exact_last_page(project, mode, multiline, fixed_strings):
+    if multiline:
+        pattern = "hit one\nhit two" if fixed_strings else r"hit (?:one)\r?\nhit two"
+    else:
+        pattern = "hit" if fixed_strings else r"h[io]t"
+    source = ["hit one", "hit two", "outside", "hit three", "hit one", "hit two"]
+    expected = []
+    for path in ("a", "b", "c"):
+        (project / path).write_bytes("\n".join(source).encode("utf-8"))
+        if mode == "content":
+            indexes = (1, 2, 5, 6) if multiline else (1, 2, 4, 5, 6)
+            expected.extend(f"{path}:{i}:{source[i - 1]}" for i in indexes)
+        elif mode == "count":
+            expected.append(f"{path}:{2 if multiline else 5}")
+        else:
+            expected.append(path)
+    (project / "other").write_text("outside", encoding="utf-8")
+    ctx = ToolContext("grep", project, threading.Event())
+    args = {"pattern": pattern, "mode": mode, "multiline": multiline, "fixed_strings": fixed_strings, "limit": 2}
+
+    for start in (0, 1):
+        offset = start
+        delivered = []
+        for _ in range(len(expected)):
+            result = GREP.execute({**args, "offset": offset}, ctx)
+            assert not result.is_error
+            lines = result.as_text().splitlines()
+            cursor = re.search(r"\boffset=(\d+)\b", lines[0])
+            rows = lines[1:] if cursor else lines
+            assert rows and rows == expected[offset:offset + 2]
+            assert result.details["matches" if mode == "content" else "files"] == len(rows)
+            if mode == "count":
+                assert result.details["matches"] == sum(int(row.rsplit(":", 1)[1]) for row in rows)
+            delivered.extend(rows)
+            offset += len(rows)
+            assert bool(cursor) is (offset < len(expected))
+            if cursor:
+                assert int(cursor[1]) == result.details["next_offset"] == offset
+            else:
+                assert "next_offset" not in result.details
+                break
+        assert delivered == expected[start:]
+
+
+def test_budget_does_not_count_a_rejected_content_row(project, monkeypatch):
+    monkeypatch.setattr("virgo.tools.fs.search._MAX_GREP_OUTPUT_BYTES", 24)
+    (project / "rows").write_text("hit 1234\nhit 5678\n", encoding="utf-8")
+    ctx = ToolContext("grep", project, threading.Event())
+    args = {"pattern": "hit", "path": "rows"}
+    first = GREP.execute(args, ctx)
+    assert first.details["matches"] == 1
+    heading, row = first.as_text().splitlines()
+    assert row == "rows:1:hit 1234"
+    cursor = re.search(r"\boffset=(\d+)\b", heading)
+    assert cursor
+    second = GREP.execute({**args, "offset": int(cursor[1])}, ctx)
+    assert second.as_text() == "rows:2:hit 5678"
+
+
+@pytest.mark.parametrize("multiline", [False, True], ids=["singleline", "multiline"])
+@pytest.mark.parametrize(
+    "source,budget,context,expected",
+    [
+        ("before\n" * 100 + "hit one\n", 40, 100, ["rows:101:hit one"]),
+        ("hit one\nafter long context\n", 24, 1, ["rows:1:hit one"]),
+        ("hit one\nafter\nquiet\nbefore\nhit two\n", 56, 1, ["rows:1:hit one", "rows:5:hit two"]),
+    ],
+    ids=["first-match-survives-before-context", "no-cursor-for-after-context", "separator-and-context-exhaustion"],
+)
+def test_context_and_separators_never_consume_match_offsets(
+    project, monkeypatch, multiline, source, budget, context, expected,
+):
+    monkeypatch.setattr("virgo.tools.fs.search._MAX_GREP_OUTPUT_BYTES", budget)
+    (project / "rows").write_text(source, encoding="utf-8")
+    ctx = ToolContext("grep", project, threading.Event())
+    args = {"pattern": "hit", "path": "rows", "context": context, "multiline": multiline}
+    offset = 0
+    for want in expected:
+        result = GREP.execute({**args, "offset": offset}, ctx)
+        lines = result.as_text().splitlines()
+        actual = [line for line in lines if line.startswith("rows:")]
+        assert result.details["matches"] == 1
+        assert actual == [want]
+        assert len("\n".join(line for line in lines if line.startswith(("rows", "--"))).encode()) <= budget
+        assert lines[-1] != "--"
+        offset += 1
+        cursor = re.search(r"\boffset=(\d+)\b", lines[0])
+        assert bool(cursor) is (offset < len(expected))
+        if cursor:
+            assert int(cursor[1]) == offset
+
+
+@pytest.mark.parametrize("mode", ["files", "count"])
+def test_long_file_rows_page_under_production_byte_budget(project, mode):
+    directory = project / ("界" * 60)
+    directory.mkdir()
+    expected = []
+    for n in range(6000):
+        file = directory / (f"{n:04}" + "界" * 60)
+        file.write_bytes(b"hit\n")
+        row = str(file.relative_to(project))
+        expected.append(f"{row}:1" if mode == "count" else row)
+    ctx = ToolContext("grep", project, threading.Event())
+    args = {"pattern": "hit", "mode": mode, "limit": 6000}
+    first = GREP.execute(args, ctx)
+    assert not first.is_error
+    assert len(first.as_text().encode()) <= 2 * 1024 * 1024 + 256
+    heading, *rows = first.as_text().splitlines()
+    assert len("\n".join(rows).encode()) <= 2 * 1024 * 1024
+    cursor = re.search(r"\boffset=(\d+)\b", heading)
+    assert cursor and int(cursor[1]) == len(rows) < len(expected)
+    second = GREP.execute({**args, "offset": int(cursor[1])}, ctx)
+    assert rows + second.as_text().splitlines() == expected
+
+
+def test_grep_provider_sees_match_cursor_even_when_page_is_saved(make_session, project):
+    source = [f"hit {n:03} " + "x" * 400 for n in range(141)]
+    (project / "rows").write_text("\n".join(source), encoding="utf-8")
+    session = make_session(extensions=False, refresh_models=False)
+    args = {"pattern": "hit", "path": "rows", "limit": 140}
+
+    def visible(tool, arguments):
+        result = run_tool(session, "collect grep matches", tool, arguments)
+        assert not result.is_error
+        return [block["text"] for block in calls()[-1]["messages"][-1]["content"]]
+
+    inline, = visible("grep", args)
+    assert len(inline.encode()) <= MAX_BYTES
+    match_cursor = re.search(r"\boffset=(\d+)\b", inline.splitlines()[0])
+    output_id = re.search(r"Full output ID: (out_\w+)", inline)
+    assert match_cursor and output_id
+
+    byte_offset, saved_chunks = 0, []
+    for _ in range(3):
+        heading, body = visible("read_output", {"output_id": output_id[1], "offset": byte_offset})
+        byte_cursor = re.search(r"\bnext_offset=(\d+|null)\b", heading)
+        assert byte_cursor
+        saved_chunks.append(body)
+        if byte_cursor[1] == "null":
+            break
+        assert int(byte_cursor[1]) > byte_offset
+        byte_offset = int(byte_cursor[1])
+    else:
+        pytest.fail("saved grep page did not end")
+    saved_rows = "".join(saved_chunks).splitlines()[1:]
+    last_page, = visible("grep", {**args, "offset": int(match_cursor[1])})
+    assert saved_rows + last_page.splitlines() == [f"rows:{i}:{line}" for i, line in enumerate(source, 1)]

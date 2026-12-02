@@ -38,7 +38,8 @@ from virgo.agent import AgentTool, ToolResult
 from virgo.ai.types import ImageContent, TextContent
 from virgo.diagnostics import capture_error, safe_text
 from virgo.file_access import same_directory
-from virgo.tools.output import budget, exceeds_budget
+from virgo.i18n import english
+from virgo.tools.output import add_output_records, budget_with_record, exceeds_budget
 
 from .config import CALL_TIMEOUT as CALL_TIMEOUT
 from .config import MCPCallCancelled, MCPConnectionError, _json_object, _norm, _secrets, tool_name
@@ -54,8 +55,9 @@ if TYPE_CHECKING:
 STARTUP_WAIT = 2.0
 
 
-def _content(result: types.CallToolResult, cwd: Path, name: str, *, execution_context, secrets) -> ToolResult:
-    converted = ToolResult([], is_error=bool(result.is_error))
+def _content(result: types.CallToolResult, cwd: Path, name: str, *, execution_context, secrets, details) -> ToolResult:
+    converted = ToolResult([], details=details, is_error=bool(result.is_error))
+    records = []
     sensitive = diagnostics._secrets(secrets) if result.is_error else ()
 
     def add_text(text: str) -> None:
@@ -71,9 +73,11 @@ def _content(result: types.CallToolResult, cwd: Path, name: str, *, execution_co
                 converted.is_error = True
         else:
             try:
-                text = budget(text, cwd, name, execution_context=execution_context)
+                text, record = budget_with_record(text, cwd, name, execution_context=execution_context)
+                if record is not None:
+                    records.append(record)
             except Exception:
-                text = "The MCP tool already ran, but its oversized output could not be stored."
+                text = english("tools.output.store_failed")
                 converted.is_error = True
         converted.content.append(TextContent(text))
 
@@ -110,6 +114,7 @@ def _content(result: types.CallToolResult, cwd: Path, name: str, *, execution_co
             add_text(structured)
     if not converted.content:
         add_text("(no content)")
+    converted.details = add_output_records(converted.details, records)
     return converted
 
 
@@ -142,10 +147,9 @@ def _agent_tool(api, connection: _Connection, spec, name: str) -> AgentTool:
         converted = _content(
             result, ctx.cwd, name,
             execution_context=runtime.execution_context if runtime is not None else None,
-            secrets=connection._secrets,
+            secrets=connection._secrets, details=details,
         )
-        details["boundary"] = connection.boundary
-        converted.details = details
+        converted.details["boundary"] = connection.boundary
         return converted
 
     description = (spec.description or "").strip() or (
@@ -173,11 +177,17 @@ def _resource_tools(api, connections):
             try:
                 result = connection.resource(name, args, ctx.signal)
                 payload = result.model_dump_json(by_alias=True, exclude_none=True)
-                return ToolResult.text(budget(payload, ctx.cwd, name, execution_context=runtime.execution_context))
             except MCPCallCancelled as error:
                 return ToolResult.error(str(error), details={"status": "aborted", "cancelled": True})
             except Exception as error:
                 return ToolResult.error(f"{connection.name}: {safe_text(error, secrets=connection._secrets)}")
+            try:
+                preview, record = budget_with_record(payload, ctx.cwd, name, execution_context=runtime.execution_context)
+            except Exception as error:
+                return ToolResult.error(english("tools.output.store_failed"), details={
+                    "error": capture_error(error, phase="tool.execute", secrets=connection._secrets),
+                })
+            return ToolResult.text(preview, add_output_records(None, [record]) if record is not None else None)
 
         field_usage = ("Exact resource URI obtained from this server's resource list or template."
                        if field == "uri" else "Opaque nextCursor from this server's previous page. Omit to start.")

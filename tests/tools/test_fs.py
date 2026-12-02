@@ -462,10 +462,10 @@ def test_grep_modes_and_fixed_strings(project):
     assert counted.as_text().splitlines() == ["a.py:2", "b.py:1"]
     assert counted.details == {"files": 2, "matches": 3, "mode": "count"}
 
-    # limit in files/count mode caps files and appends the file-limit notice.
+    # limit in files/count mode caps files and puts the continuation first.
     limited = GREP.execute({"pattern": "foo", "mode": "files", "limit": 2}, ctx(project))
     lines = limited.as_text().splitlines()
-    assert len(lines) == 3 and "stopped after 2 files" in lines[-1]
+    assert "offset=2" in lines[0] and lines[1:] == ["a.py", "b.py"]
 
     # Invalid mode returns a clear error.
     bad = GREP.execute({"pattern": "foo", "mode": "bogus"}, ctx(project))

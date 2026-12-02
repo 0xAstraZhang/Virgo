@@ -46,6 +46,14 @@ def _observed_result(
 ) -> ToolResultMessage:
     """Refer only to a full text result still present in this provider request."""
     content = message.content
+    details = message.details
+    if (
+        isinstance(details, dict) and details.get("result_format") == "json"
+        and len(content) == 1 and isinstance(content[0], TextContent)
+        and content[0].text.startswith("{") and content[0].text.endswith("}")
+    ):
+        # The tool already included status and timing in a bounded JSON receipt.
+        return message
     if not message.is_error and len(content) == 1 and isinstance(block := content[0], TextContent):
         if len(block.text) >= 512 and not block.native and not block.citations:
             key = (call.name, block.text)
@@ -59,7 +67,6 @@ def _observed_result(
     if message.is_error and model.api in ("openai", "openai-responses", "openai-codex"):
         # These protocols carry function output but lack Anthropic's is_error flag.
         facts.append("Tool result: failed")
-    details = message.details
     if isinstance(details, dict) and isinstance(details.get("execution"), dict) and details["execution"].get("started"):
         if (details.get("shell") is not None and not message.is_error
                 and details.get("status") == "ok" and details.get("exit_code") == 0):

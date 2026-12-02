@@ -140,6 +140,8 @@ MESSAGES = {
     "tools.fetch.no_address": "The page hostname has no usable address.",
     "tools.fetch.no_location": "Redirect has no Location header.",
     "tools.fetch.public_only": "Web fetch only supports public Internet addresses.",
+    "tools.fetch.receipt_url_size": "The page was retrieved, but its full URL metadata exceeds the tool result budget. "
+    "Read the saved page with read_output.",
     "tools.fetch.redirects": "Web fetch exceeded the 5 redirect limit.",
     "tools.fetch.size_config": "fetch.maxBytes must be an integer from 1 to 16777216.",
     "tools.fetch.timeout": "Web fetch timed out before a complete page was received.",
@@ -164,11 +166,11 @@ MESSAGES = {
     "tools.fs.edit_unchanged": "No changes: new_text is identical to old_text.",
     "tools.fs.edited": "Edited {path} ({count} {replacements}).",
     "tools.fs.empty": "(empty file)",
-    "tools.fs.file_limit": "... stopped after {limit} files; refine the pattern or raise limit",
     "tools.fs.file_missing": "File not found: {path}",
     "tools.fs.image": "Image: {name}",
-    "tools.fs.grep_budget": "... stopped at {max_kb}KB output limit; refine pattern, narrow path, or use offset",
-    "tools.fs.grep_page": "[Partial multiline search results. If this page is shortened, read it with the provided output_id. Then continue grep with offset={next_offset} for the next matching lines.]",
+    "tools.fs.grep_context_omitted": "[Some surrounding context exceeded the page's output budget.]",
+    "tools.fs.grep_page": "[Continue grep with offset={next_offset} for more matches. If this page is shortened, use read_output with its output_id and byte offsets to finish reading the page.]",
+    "tools.fs.grep_row_too_large": "The first matching row exceeds the search output budget.",
     "tools.fs.grep_skipped_large": "[Files skipped for size (over {mib} MiB): {count}]",
     "tools.fs.grep_unreadable": "[Search incomplete. Files that could not be read: {count}]",
     "tools.fs.invalid_mode": "Invalid grep mode: {mode}. Use 'content', 'files', or 'count'.",
@@ -177,7 +179,6 @@ MESSAGES = {
     "tools.fs.large_image": "Image is larger than 5MB.",
     "tools.fs.long_line": "Line {line} exceeds {max_kb} KiB. Page through the file with "
     "read(path={path!r}, byte_offset={start}, byte_limit=4096). Byte offsets count from the start of the file.",
-    "tools.fs.match_limit": "... stopped after {limit} matches; refine the pattern or raise limit",
     "tools.fs.more_matches": "... {count} more; narrow the pattern",
     "tools.fs.no_matches": "(no matches)",
     "tools.fs.not_directory": "Not a directory: {path}",
@@ -205,7 +206,7 @@ MESSAGES = {
     "tools.glob.parameters.properties.type.description": "Entry types to return: 'files' (default), 'directories', or 'all'",
     "tools.grep.description": "Search file contents with a Python regular expression (or literal string when "
     "fixed_strings=true). Skips binary files and files over 5 MiB. Directory searches respect .gitignore by default. Output depends on mode: 'content' "
-    "('path:line:text', default), 'files' (matching paths), or 'count' ('path:count').",
+    "('path:line:text', default), 'files' (matching paths), or 'count' ('path:count'). Reuse the displayed offset to continue searching.",
     "tools.grep.parameters.properties.pattern.description": "Search expression, interpreted as a Python regular expression unless fixed_strings=true.",
     "tools.grep.parameters.properties.ignore_case.description": "Match without regard to case (default false).",
     "tools.grep.label": "Grep",
@@ -242,6 +243,7 @@ MESSAGES = {
     "tools.output.pipe_reader": "[head may have closed the pipe early, causing SIGPIPE in a writer. "
     "If you need the producer's exit status, capture its output before sampling it.]",
     "tools.output.first": "first",
+    "tools.output.store_failed": "The tool already ran, but its oversized output could not be stored.",
     "tools.output.last": "last",
     "tools.output.sandbox_readonly_hint": "[Sandbox hint: This sandbox is read-only (no write_paths). Only $TMPDIR "
     "is writable for per-command temporary files; use request_permissions if you need write access.]",
@@ -271,7 +273,7 @@ MESSAGES = {
     "tools.read.parameters.properties.offset.description": "1-based line to start from",
     "tools.read.parameters.properties.path.description": "File path, relative to the working directory or "
     "absolute",
-    "tools.read.parameters.properties.tail.description": "Read the last lines of the file (cannot be combined with offset)",
+    "tools.read.parameters.properties.tail.description": "Read the last lines of the file without offset. For files over 10 MiB, tail output omits line numbers.",
     "tools.present_file.description": "Present a finished local file to the user. Pass its exact path after saving and verifying it. The UI displays the confirmed absolute path.",
     "tools.present_file.parameters.properties.path.description": "Existing file to show, relative to the working directory or absolute.",
     "tools.present_file.label": "Present file",
@@ -369,8 +371,8 @@ MESSAGES = {
     "tools.shell.none_available": "No supported shell is available; install PowerShell 7 or Bash and use "
     "/shell.",
     "tools.shell.param_command": "Command text to run using the Shell syntax named in this tool.",
-    "tools.shell.param_background": "Run in the background; job_output/job_kill/job_list manage the job.",
-    "tools.shell.param_interactive": "Enable UTF-8 character input through job_input for a background process. Uses a pipe.",
+    "tools.shell.param_background": "Run in the background. Choose either background=true or yield_time. Use job_output/job_kill/job_list to manage the job.",
+    "tools.shell.param_interactive": "Enable UTF-8 input through a pipe with job_input. Requires background=true or yield_time.",
     "tools.shell.param_preview_kib": "Foreground output preview size in KiB. Longer output is available through read_output.",
     "tools.shell.param_timeout": "Command time limit in seconds (foreground default {default}, maximum {maximum}).",
     "tools.shell.param_workdir": "Directory for this command only. Relative paths start at the task working directory.",

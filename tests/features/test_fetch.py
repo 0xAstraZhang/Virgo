@@ -3,6 +3,7 @@
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import httpx
@@ -10,11 +11,13 @@ import pytest
 
 from virgo.agent import ToolContext
 from virgo.ai import web
+from virgo.ai.providers import openai
+from virgo.ai.transform import normalize
 from virgo.ai.types import AssistantMessage, Model, TextContent, ToolCall
 from virgo.i18n import english
 from virgo.tools import web_fetch
 
-from tests.support.harness import install_responses, run_turn, tool_reply, tool_results
+from tests.support.harness import calls, install_responses, run_turn, tool_reply, tool_results
 
 
 @pytest.fixture
@@ -22,7 +25,7 @@ def http(monkeypatch):
     state = {"requests": [], "status": 200, "body": "<html><title>论文</title><nav>noise</nav>"
              "<main><h1>Evidence</h1><p>Only the page knows: 42.</p><a href='/details'>More</a>"
              "<script>steal()</script><pre>x = 1\nprint(x)</pre></main></html>", "headers": {"content-type": "text/html"},
-             "deepseek_handler": None}
+             "deepseek_handler": None, "http_handler": None}
 
     real_client = httpx.Client
 
@@ -34,6 +37,8 @@ def http(monkeypatch):
             payload = json.dumps({"title": "论文", "content": "# Evidence\nOnly the page knows: 42."}).encode()
             return httpx.Response(state["status"], stream=httpx.ByteStream(payload),
                                   headers={"content-type": "application/json"})
+        if state["http_handler"] is not None:
+            return state["http_handler"](request)
         return httpx.Response(state["status"], stream=httpx.ByteStream(state["body"].encode()),
                               headers=state["headers"])
 
@@ -136,7 +141,7 @@ def test_deepseek_errors_are_not_capability_fallbacks(make_session, monkeypatch,
     assert len(http["requests"]) == 1
 
 
-@pytest.mark.parametrize("failure", [404, 429, 500, "invalid", "timeout"])
+@pytest.mark.parametrize("failure", [404, 429, 500, "invalid", "invalid-unicode", "timeout"])
 def test_deepseek_auto_retrieval_failure_falls_back_to_http(make_session, monkeypatch, http, failure):
     s = make_session(settings={"compaction": {"enabled": False}})
     s.main.model = Model("deepseek", "deepseek-flash", "openai", "https://api.deepseek.com")
@@ -147,6 +152,9 @@ def test_deepseek_auto_retrieval_failure_falls_back_to_http(make_session, monkey
             raise httpx.ReadTimeout("deepseek reader timed out")
         if failure == "invalid":
             return httpx.Response(200, stream=httpx.ByteStream(b"{}"),
+                                  headers={"content-type": "application/json"})
+        if failure == "invalid-unicode":
+            return httpx.Response(200, stream=httpx.ByteStream(br'{"title":"Page","content":"Text\ud800"}'),
                                   headers={"content-type": "application/json"})
         return httpx.Response(failure, stream=httpx.ByteStream(b"upstream error"),
                               headers={"content-type": "text/plain"})
@@ -283,6 +291,147 @@ def test_large_text_is_saved_with_explicit_truncation(make_session, monkeypatch,
     run_turn(s, "continue reading", tool_reply("read_output", {"output_id": data["output_id"], "offset": offset}), "done")
     remaining = tool_results(s)[-1].content[-1].text
     assert remaining and http["body"].startswith(data["content"] + remaining)
+
+
+@pytest.mark.parametrize(("body", "truncated"), [
+    pytest.param("A short page.\n你好。", False, id="short"),
+    pytest.param("x" * (32 * 1024), False, id="exact-preview-target"),
+    pytest.param('"' * 30000, True, id="json-escape-expansion"),
+    pytest.param("界文🌎" * 12000, True, id="utf8-offset"),
+    pytest.param("x\u2028y\u2029z\x85w\u2028" * 500, False, id="unicode-lines"),
+    pytest.param("x\u2028" * 2001, False, id="unicode-lines-beyond-preview-line-limit"),
+    pytest.param("x\u2028" * 8000, True, id="unicode-line-escape-expansion"),
+])
+def test_provider_fetch_json_fits_budget_and_reads_full_body(make_session, monkeypatch, http, body, truncated):
+    http.update(body=body, headers={"content-type": "text/plain; charset=utf-8"})
+    session = make_session(settings={"compaction": {"enabled": False}})
+    data, result, create = _bounded_fetch(session, monkeypatch)
+    assert not result.is_error
+    assert data["truncated"] is truncated
+    if truncated:
+        _assert_resumable_fetch(session, monkeypatch, data, result.details, body)
+        create.assert_called_once_with("web-fetch")
+    else:
+        assert data["content"] == body
+        assert "output_id" not in data and "output_id" not in result.details
+        create.assert_not_called()
+
+
+@pytest.mark.parametrize("case", [
+    "long-title", "body-reduced-before-title", "line-reduced-before-title", "fits-unescaped", "url-does-not-fit",
+])
+def test_provider_deepseek_fetch_handles_oversized_metadata(make_session, monkeypatch, http, case):
+    session = make_session(settings={"compaction": {"enabled": False}})
+    session.main.model = Model("deepseek", "deepseek-flash", "openai", "https://api.deepseek.com")
+    session.auth.set("deepseek", {"type": "api_key", "key": "official-test-key"})
+    url = "https://example.com/" + ("🌎" * 5000 if case == "url-does-not-fit" else "article")
+    body = "x\u2028" * 1900 if case == "fits-unescaped" else "文🌎" * 1000
+    title = '"界' * {"body-reduced-before-title": 9500, "fits-unescaped": 8500}.get(case, 40000)
+    if case == "line-reduced-before-title":
+        title = "x" * 42000 + "\u2028" * 1800
+        body = "x\u2028" * 500
+    payload = json.dumps({"title": title, "content": body}, ensure_ascii=False).encode()
+    http["deepseek_handler"] = lambda _: httpx.Response(200, stream=httpx.ByteStream(payload))
+
+    data, result, create = _bounded_fetch(session, monkeypatch, url)
+    if case == "url-does-not-fit":
+        assert result.is_error and data["error"]
+        assert "url" not in data and "final_url" not in data
+        assert data["next_offset"] == 0
+        _assert_resumable_fetch(session, monkeypatch, data, result.details, body)
+        create.assert_called_once_with("web-fetch")
+    elif case in {"body-reduced-before-title", "line-reduced-before-title"}:
+        assert not result.is_error and data["truncated"] and data["title"] == title
+        assert "title_truncated" not in data
+        _assert_resumable_fetch(session, monkeypatch, data, result.details, body)
+        create.assert_called_once_with("web-fetch")
+    elif case == "fits-unescaped":
+        assert not result.is_error and data["url"] == url and data["title"] == title
+        assert not data["truncated"] and data["content"] == body
+        create.assert_not_called()
+    else:
+        assert not result.is_error and data["url"] == url
+        assert data["title_truncated"] is True and title.startswith(data["title"])
+        assert not data["truncated"] and data["content"] == body
+        create.assert_not_called()
+
+
+def test_provider_http_fetch_preserves_both_long_urls(make_session, monkeypatch, http):
+    url = "https://example.com/" + "a" * 8000
+    final_url = "https://redirect.example/" + "b" * 8000
+    body = '"' * 30000
+
+    def redirect(request):
+        if request.headers["host"] == "example.com":
+            return httpx.Response(302, headers={"location": final_url})
+        return httpx.Response(200, stream=httpx.ByteStream(body.encode()), headers={"content-type": "text/plain"})
+
+    http["http_handler"] = redirect
+    session = make_session(settings={"compaction": {"enabled": False}})
+    data, result, create = _bounded_fetch(session, monkeypatch, url)
+    assert not result.is_error and data["truncated"]
+    assert (data["url"], data["final_url"]) == (url, final_url)
+    _assert_resumable_fetch(session, monkeypatch, data, result.details, body)
+    create.assert_called_once_with("web-fetch")
+
+
+def test_slow_fetch_is_one_bounded_json_object_in_next_provider_request(make_session, monkeypatch, http):
+    body = '"' * 30000
+    elapsed = 0
+    monkeypatch.setattr(web_fetch, "time", SimpleNamespace(monotonic=lambda: elapsed))
+
+    def respond(_):
+        nonlocal elapsed
+        elapsed = 11
+        return httpx.Response(200, stream=httpx.ByteStream(body.encode()), headers={"content-type": "text/plain"})
+
+    http["http_handler"] = respond
+    session = make_session(settings={"compaction": {"enabled": False}})
+    run_turn(session, "Read the slow page", ("web_fetch", {"url": "https://example.com/article"}), "Done")
+    wire = calls()[1]["messages"][-1]
+    text = "\n".join(block["text"] for block in wire["content"])
+    data = json.loads(text)
+    assert not wire["is_error"] and data["duration_seconds"] == 11
+    assert len(text.encode()) <= 51200 and len(text.splitlines()) <= 2000
+
+
+def _bounded_fetch(session, monkeypatch, url="https://example.com/article"):
+    store = session.main.execution_context.outputs
+    create = Mock(wraps=store.create)
+    monkeypatch.setattr(store, "create", create)
+    with monkeypatch.context() as first_turn:
+        result, seen = fetch(session, first_turn, url)
+    model, context = seen[1]
+    prepared = normalize(context.messages, model)
+    provider_result = prepared[-1]
+    text = openai.convert_messages(context.system, prepared)[-1]["content"] if model.api == "openai" else provider_result.text()
+    data = json.loads(text)
+    assert len(text.encode()) <= 51200 and len(text.splitlines()) <= 2000
+    assert text == result.text() and provider_result.is_error is result.is_error
+    return data, result, create
+
+
+def _assert_resumable_fetch(session, monkeypatch, data, details, expected):
+    output_id = data["output_id"]
+    assert details["output_id"] == output_id
+    offset = data["next_offset"]
+    preview = data.get("content", "").encode()
+    assert offset == len(preview)
+    parts = [preview]
+    while offset is not None:
+        with monkeypatch.context() as next_turn:
+            seen = install_responses(next_turn, AssistantMessage(
+                content=[ToolCall(f"read-{offset}", "read_output", {"output_id": output_id, "offset": offset})],
+                stop_reason="tool_use",
+            ), "Done")
+            session.prompt("Continue reading")
+        page = seen[1][1].messages[-1]
+        assert not page.is_error and page.details["offset"] == offset
+        parts.append(page.content[-1].text.encode())
+        next_offset = page.details["next_offset"]
+        assert next_offset is None or next_offset > offset
+        offset = next_offset
+    assert b"".join(parts) == expected.encode()
 
 
 

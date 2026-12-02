@@ -39,6 +39,7 @@ from ..ai.types import (
     ToolSpec,
     UserMessage,
 )
+from ..tools.output import output_ids
 from .compaction_records import compacted_message, render_user_notes, summary_message
 from .telemetry import record_call
 
@@ -409,6 +410,7 @@ def _prune_stub(msg: ToolResultMessage, call: ToolCall | None, raw: str) -> str:
     lines = raw.count("\n") + (1 if raw else 0)
     args = call.arguments if call is not None and isinstance(call.arguments, dict) else {}
     details = msg.details if isinstance(msg.details, dict) else {}
+    identifiers = output_ids(details)
 
     descriptors: list[str] = []
     if isinstance(args.get("path"), str):
@@ -419,15 +421,18 @@ def _prune_stub(msg: ToolResultMessage, call: ToolCall | None, raw: str) -> str:
         descriptors.append(f"pattern={_clip(args['pattern'], 40)!r}")
     if isinstance(args.get("url"), str):
         descriptors.append(f"url={_clip(args['url'], 60)!r}")
-    if isinstance(details.get("output_id"), str):
-        descriptors.append(f"output_id={details['output_id']}")
+    if identifiers:
+        descriptors.append(f"output_id={identifiers[0]}")
     if isinstance(details.get("exit_code"), int):
         descriptors.append(f"exit={details['exit_code']}")
 
     target = f"({', '.join(descriptors)})" if descriptors else ""
     status = ", error" if msg.is_error else ""
-    if isinstance(details.get("output_id"), str):
-        hint = f"Inspect with read_output(output_id={details['output_id']!r}) if needed."
+    if identifiers:
+        hint = f"Inspect with read_output(output_id={identifiers[0]!r}) if needed."
+        if len(identifiers) > 1:
+            extra = len(identifiers) - 1
+            hint += f" See history_search for {extra} additional output {'record' if extra == 1 else 'records'}."
     elif msg.tool_name == "read" and isinstance(args.get("path"), str):
         hint = "Re-read with read() if needed."
     else:

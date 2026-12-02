@@ -6,7 +6,7 @@ Virgo organizes statically visible imports into package layers under `src/virgo/
 
 Main and child agents can use `history_search` (optional `ignore_case`, `offset`, and `limit`) to find user and assistant text on their own branch, including messages before compaction. `history_read` pages through a match by persistent entry ID. The lead can pass the same `agent_id` to both tools to inspect one of its children. Tool output remains available through `read_output`.
 
-Set `scope="tool_results"` to search stored tool receipt text. A `tool_name` filter defaults to that scope. Matches include the tool call ID and any recorded `output_id`; use `history_read` for the receipt and `read_output` for the retained log. To inspect original call arguments, use `scope="tool_calls"` in both `history_search` and `history_read`.
+Set `scope="tool_results"` to search stored tool receipt text. A `tool_name` filter defaults to that scope. `history_search` and `history_read` include the tool call ID and any primary `output_id`. If the receipt references more than one saved output, `output_ids` lists the primary ID followed by the remaining IDs in content order. Level 1 compaction keeps the primary ID and the count of additional outputs in its placeholder. Use `read_output` from the owning session to page through each saved record, including after session resume. If a history result itself is truncated, its preview points to a saved copy of the full JSON. To inspect original call arguments, use `scope="tool_calls"` in both history tools.
 The system prompt’s `Platform` line includes the OS name, release, and CPU architecture of the running Virgo process.
 
 ## Package layers

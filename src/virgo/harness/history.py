@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 
 from ..agent.types import AgentTool, ToolResult
+from ..tools.output import output_ids
 
 _DEFAULT_LIMIT = 10
 _MAX_LIMIT = 50
@@ -67,9 +68,11 @@ def install_history_tools(session):
                 continue
             if role == "toolResult":
                 fields.update(tool_name=message["tool_name"], tool_call_id=message["tool_call_id"])
-                details = message.get("details")
-                if isinstance(details, dict) and isinstance(details.get("output_id"), str):
-                    fields["output_id"] = details["output_id"]
+                identifiers = output_ids(message.get("details"))
+                if identifiers:
+                    fields["output_id"] = identifiers[0]
+                    if len(identifiers) > 1:
+                        fields["output_ids"] = identifiers
             yield fields, text
 
     def search(args, ctx):

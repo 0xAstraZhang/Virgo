@@ -7,6 +7,7 @@ import stat
 from contextlib import ExitStack
 
 from ..agent.types import AgentTool, ToolResult
+from ..diagnostics import safe_text
 from ..execution import FileAccessDenied, HostContext
 from ..file_access import resolve_write_path
 from ..paths import file_lock
@@ -86,7 +87,10 @@ def _changes(args, ctx, *, access=None):
     except (OSError, ValueError) as error:
         if isinstance(error, FileAccessDenied) and not completed:
             raise
-        return ToolResult.error(f"Applied: {json.dumps(completed, ensure_ascii=False)}. Stopped: {error}", details={"applied": completed})
+        return ToolResult.error(
+            f"Applied: {json.dumps(completed, ensure_ascii=False)}. Stopped: {error}",
+            details={"applied": completed, "stopped_reason": safe_text(error)},
+        )
     summary = [f"Applied all {len(completed)} changes."]
     summary.extend(change["receipt"] for change in completed if "receipt" in change)
     return ToolResult.text("\n".join(summary), details={"applied": completed})

@@ -5,6 +5,7 @@ from __future__ import annotations
 import bisect
 import fnmatch
 import re
+from collections import deque
 from functools import cache
 from itertools import chain, islice
 from pathlib import Path
@@ -13,7 +14,7 @@ from ...agent.types import AgentTool, ToolContext, ToolResult
 from ...execution import FileAccessDenied, HostContext
 from ...file_access import IGNORE_DIRS, resolve_read_path
 from ...i18n import english
-from ..output_text import SearchContext, compile_search, search_excerpt
+from ..output_text import _encode, compile_search, search_excerpt
 from ._common import MAX_GREP_FILE_BYTES, display_path, get_max_walk_files
 
 _MAX_BRACE_EXPANSIONS = 64
@@ -323,12 +324,13 @@ def _matching_line_spans(lines, hits, signal):
 
 
 def _append_multiline_page(text, hits, path, context, offset, limit, append_row, signal):
-    """Append one file's page and return (matching lines seen, shown, stopped early)."""
+    """Append one file's rows and report matching lines seen, shown and held for the next page."""
     lines = text.splitlines(keepends=True)
     # Keep their original lengths for regex offsets; only strip terminators for display.
     line_ends = "\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029"
     seen = shown = 0
     last_hit = last_shown = 0
+    context_cut = False
 
     def show_context(first, end, reserve=0):
         nonlocal last_shown
@@ -336,11 +338,10 @@ def _append_multiline_page(text, hits, path, context, offset, limit, append_row,
         end = min(end, len(lines))
         if first > end:
             return True
-        if last_shown and first > last_shown + 1 and not append_row("--", reserve=reserve):
-            return False
         for n in range(first, end + 1):
             excerpt = search_excerpt(lines[n - 1].rstrip(line_ends))
-            if not append_row(f"{path}-{n}-{excerpt}", reserve=reserve):
+            if not append_row(f"{path}-{n}-{excerpt}", separator=0 < last_shown < n - 1,
+                              reserve=reserve, context_row=True):
                 return False
             last_shown = n
         return True
@@ -352,29 +353,71 @@ def _append_multiline_page(text, hits, path, context, offset, limit, append_row,
         if seen <= offset:
             last_shown = number
             continue
-        if shown >= limit:
-            if last_hit and context:
+        if shown >= limit or context_cut:
+            if last_hit and context and not context_cut:
                 show_context(last_hit + 1, min(last_hit + context, number - 1))
             return seen, shown, True
         line = lines[number - 1].rstrip(line_ends)
         excerpt = search_excerpt(line, span=(min(len(line), span[0]), min(len(line), span[1])))
         row = f"{path}:{number}:{excerpt}"
         if context:
-            reserve = len(row.encode("utf-8")) + 1
+            reserve = len(_encode(row)) + 1
             # Defer after-context until we know which following rows are real hits.
-            if last_hit and not show_context(last_hit + 1, min(number - 1, last_hit + context), reserve):
-                return seen, shown, True
-            if not show_context(number - context, number - 1, reserve):
-                # A very large before-context must not prevent the first matching line from being seen.
-                if not shown and append_row(row):
-                    shown += 1
+            context_cut = ((last_hit and not show_context(last_hit + 1, min(number - 1, last_hit + context), reserve))
+                           or not show_context(number - context, number - 1, reserve))
+            if context_cut and shown:
                 return seen, shown, True
         if not append_row(row):
             return seen, shown, True
         shown += 1
         last_hit = last_shown = number
-    complete = not (last_hit and context) or show_context(last_hit + 1, last_hit + context)
-    return seen, shown, not complete
+    if last_hit and context and not context_cut:
+        show_context(last_hit + 1, last_hit + context)
+    return seen, shown, False
+
+
+def _append_singleline_page(lines, rx, path, context, offset, limit, append_row, signal):
+    """Stream one file's rows, reserving space for the match ahead of its before-context."""
+    before = deque(maxlen=context)
+    seen = shown = after = last_shown = 0
+    context_cut = False
+    for number, line in enumerate(lines, 1):
+        if signal.is_set():
+            return seen, shown, True
+        match = rx.search(line)
+        if match is None:
+            if after and not context_cut:
+                context_cut = not append_row(f"{path}-{number}-{search_excerpt(line)}", context_row=True)
+                if not context_cut:
+                    last_shown = number
+                after -= 1
+            elif context and not context_cut:
+                before.append((number, search_excerpt(line)))
+            continue
+        seen += 1
+        if seen <= offset:
+            if context:
+                before.append((number, search_excerpt(line)))
+            continue
+        if shown >= limit or context_cut:
+            return seen, shown, True
+        row = f"{path}:{number}:{search_excerpt(line, match)}"
+        reserve = len(_encode(row)) + 1 if before else 0
+        for n, excerpt in before:
+            if not append_row(f"{path}-{n}-{excerpt}", separator=0 < last_shown < n - 1,
+                              reserve=reserve, context_row=True):
+                context_cut = True
+                break
+            last_shown = n
+        if context_cut and shown:
+            return seen, shown, True
+        if not append_row(row, separator=bool(context) and not context_cut and 0 < last_shown < number - 1):
+            return seen, shown, True
+        shown += 1
+        last_shown = number
+        after = context
+        before.clear()
+    return seen, shown, False
 
 
 def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
@@ -426,7 +469,7 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
         )
     )
     cwd = Path(ctx.cwd).resolve()
-    ctxn = int(args.get("context") or 0)
+    ctxn = max(0, int(args.get("context") or 0))
     offset = max(0, int(args.get("offset") or 0))
     limit = int(args.get("limit") or 100)
     needle = _literal_search_bytes(
@@ -435,23 +478,38 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
 
     out: list[str] = []
     out_bytes = 0
-    budget_hit = False
-    budget_limit = _MAX_GREP_OUTPUT_BYTES
-    matches = 0
+    context_omitted = False
+    more_matches = False
+    remaining_offset = offset
     emitted_matches = 0
-    file_hits = 0
     emitted_files = 0
     skipped_large = 0
     unreadable = 0
 
-    def append_row(row: str, *, reserve: int = 0) -> bool:
-        nonlocal out_bytes, budget_hit
-        row_bytes = len(row.encode("utf-8")) + bool(out)
-        if out_bytes + row_bytes + reserve > budget_limit:
-            budget_hit = True
+    def append_row(row: str, *, separator: bool = False, reserve: int = 0, context_row: bool = False) -> bool:
+        nonlocal out_bytes, context_omitted
+        row_bytes = len(_encode(row)) + bool(out) + (3 if separator else 0)
+        if out_bytes + row_bytes + reserve > _MAX_GREP_OUTPUT_BYTES:
+            context_omitted |= context_row
             return False
+        if separator:
+            out.append("--")
         out.append(row)
         out_bytes += row_bytes
+        return True
+
+    def append_file(path, remaining_hits=()):
+        nonlocal remaining_offset, emitted_files, emitted_matches
+        if remaining_offset:
+            remaining_offset -= 1
+            return True
+        if emitted_files >= limit:
+            return False
+        count = 1 + sum(1 for _ in remaining_hits) if mode == "count" else 0
+        if not append_row(f"{path}:{count}" if mode == "count" else path):
+            return False
+        emitted_files += 1
+        emitted_matches += count
         return True
 
     for f in files:
@@ -485,13 +543,9 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
 
         path = display_path(f, cwd)
         if mode == "files" and needle is not None:
-            file_hits += 1
-            if file_hits <= offset:
-                continue
-            emitted_files += 1
-            if emitted_files > limit:
+            if not append_file(path):
+                more_matches = True
                 break
-            out.append(path)
             continue
 
         if multiline:
@@ -500,99 +554,51 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
             first_hit = next(found_iter, None)
             if first_hit is None:
                 continue
-            if mode in {"files", "count"}:
-                file_hits += 1
-                if file_hits <= offset:
-                    continue
-                emitted_files += 1
-                if emitted_files > limit:
+            if mode != "content":
+                if not append_file(path, found_iter):
+                    more_matches = True
                     break
-                if mode == "count":
-                    count = 1 + sum(1 for _ in found_iter)
-                    matches += count
-                    out.append(f"{path}:{count}")
-                else:
-                    out.append(path)
                 continue
-            seen, shown, stopped = _append_multiline_page(
-                text, chain((first_hit,), found_iter), path, ctxn,
-                max(0, offset - matches), limit - emitted_matches, append_row, ctx.signal,
+            seen, shown, more_matches = _append_multiline_page(
+                text, chain((first_hit,), found_iter), path, ctxn, remaining_offset, limit - emitted_matches,
+                append_row, ctx.signal,
             )
-            matches += seen
-            emitted_matches += shown
-            if stopped:
+        elif mode != "content":
+            matching = (line for line in _grep_lines(raw) if rx.search(line))
+            if next(matching, None) is not None and not append_file(path, matching):
+                more_matches = True
                 break
             continue
+        else:
+            seen, shown, more_matches = _append_singleline_page(
+                _grep_lines(raw), rx, path, min(ctxn, len(raw)), remaining_offset, limit - emitted_matches,
+                append_row, ctx.signal,
+            )
 
-        lines = _grep_lines(raw)
-        if mode in {"files", "count"}:
-            matching = (line for line in lines if rx.search(line))
-            if next(matching, None) is not None:
-                file_hits += 1
-                if file_hits <= offset:
-                    continue
-                emitted_files += 1
-                if emitted_files > limit:
-                    break
-                if mode == "count":
-                    count = 1 + sum(1 for _ in matching)
-                    matches += count
-                    out.append(f"{path}:{count}")
-                else:
-                    out.append(path)
-            continue
-
-        context = SearchContext(max(0, min(ctxn, len(raw))))
-        last_emitted = 0
-        for number, line in enumerate(lines, 1):
-            match = rx.search(line)
-            if match is not None:
-                matches += 1
-                if matches <= offset:
-                    # Still maintain before-context for subsequent non-skipped matches.
-                    if ctxn:
-                        context.before.append((number, "-", search_excerpt(line)))
-                    continue
-                emitted_matches += 1
-                if emitted_matches > limit:
-                    break
-            elif not ctxn:
-                continue
-            elif matches <= offset:
-                context.before.append((number, "-", search_excerpt(line)))
-                continue
-            for n, sep, text in context.rows(number, line, match):
-                if last_emitted and ctxn and n > last_emitted + 1:
-                    if not append_row("--"):
-                        break
-                if not append_row(f"{path}{sep}{n}{sep}{text}"):
-                    break
-                last_emitted = n
-            if budget_hit:
-                break
-        if emitted_matches > limit or budget_hit:
+        remaining_offset = max(0, remaining_offset - seen)
+        emitted_matches += shown
+        if more_matches:
             break
 
     if ctx.signal.is_set():
         return ToolResult.error(english("tools.fs.cancelled"), details={"cancelled": True})
 
+    details = {"mode": mode}
+    if mode != "content":
+        details["files"] = emitted_files
+    if mode != "files":
+        details["matches"] = emitted_matches
+    shown = emitted_matches if mode == "content" else emitted_files
+    if more_matches:
+        if not shown:
+            return ToolResult.error(english("tools.fs.grep_row_too_large"), details=details)
+        details["next_offset"] = offset + shown
+        # The harness can shorten this page to its prefix and save the rest for read_output.
+        notices.insert(0, english("tools.fs.grep_page", next_offset=offset + shown))
     if not out:
         out.append(english("tools.fs.no_matches"))
-    if mode in {"files", "count"}:
-        if emitted_files > limit:
-            out.append(english("tools.fs.file_limit", limit=limit))
-        details = {"files": min(emitted_files, limit), "mode": mode}
-        if mode == "count":
-            details["matches"] = matches
-    else:
-        if multiline and (budget_hit or matches > offset + emitted_matches):
-            # Keep the continuation ahead of the outer harness's head-only inline preview.
-            notices.insert(0, english("tools.fs.grep_page", next_offset=offset + emitted_matches))
-        elif budget_hit:
-            out.append(english("tools.fs.grep_budget", max_kb=_MAX_GREP_OUTPUT_BYTES // 1024))
-        elif emitted_matches > limit:
-            out.append(english("tools.fs.match_limit", limit=limit))
-        details = {"matches": min(emitted_matches, limit), "mode": "content"}
+    if context_omitted:
+        notices.append(english("tools.fs.grep_context_omitted"))
     if skipped_large:
         out.append(english("tools.fs.grep_skipped_large", count=skipped_large, mib=MAX_GREP_FILE_BYTES // (1024 * 1024)))
     if unreadable:

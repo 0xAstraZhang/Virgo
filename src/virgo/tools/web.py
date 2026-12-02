@@ -286,8 +286,8 @@ def make_web_search(
     return AgentTool.builtin(
         "web_search", execute,
         {
-            "query": {"type": "string"},
-            "limit": {"type": "integer"},
+            "query": {"type": "string", "minLength": 1},
+            "limit": {"type": "integer", "minimum": 1, "maximum": MAX_RESULTS},
         },
         required=["query"],
         additional_properties=False,

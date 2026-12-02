@@ -26,6 +26,15 @@ class Skill:
             raise OSError('Skill resource is unavailable')
         return parse_frontmatter(data.decode('utf-8'))[1].strip()
 
+    def readable_by(self, access) -> bool:
+        if self.access is not None:
+            return True  # Project skills were already read through this context during discovery.
+        try:
+            access.check_read(self.path.resolve())
+        except (OSError, RuntimeError):
+            return False
+        return True
+
 
 def discover(roots: list[Path], *, access=None) -> dict[str, Skill]:
     skills: dict[str, Skill] = {}
@@ -65,16 +74,32 @@ def setup(api: ExtensionAPI) -> None:
         return available
 
     def section(context):
-        available = catalog(context.execution_context)
+        access = context.execution_context
+        available = catalog(access)
         if not available:
             return None
-        items = '\n'.join(
-            f'<skill><name>{escape(skill.name, quote=False)}</name><description>{escape(skill.description, quote=False)}</description>'
-            f'<location>{escape(str(skill.path), quote=False)}</location></skill>' for skill in available.values()
-        )
-        return ('<skills>\nSkills provide optional specialized instructions. Read a skill\'s SKILL.md before using it. '
-                'Paths mentioned inside a skill are relative to the skill\'s directory.\n'
-                f'<available_skills>\n{items}\n</available_skills>\n</skills>')
+        items = []
+        private_skills = False
+        for skill in available.values():
+            name = escape(skill.name, quote=False)
+            description = escape(skill.description, quote=False)
+            if skill.readable_by(access):
+                source = f'<location>{escape(str(skill.path), quote=False)}</location>'
+            else:
+                source = f'<user_command>/skill:{name}</user_command>'
+                private_skills = True
+            items.append(f'<skill><name>{name}</name><description>{description}</description>{source}</skill>')
+        guidance = 'Read a skill\'s SKILL.md before using it. Paths mentioned inside a skill are relative to the skill\'s directory.\n'
+        if private_skills:
+            guidance = ('Read SKILL.md for skills that show a location. '
+                        'Paths mentioned inside a skill are relative to the skill\'s directory.\n')
+            if context.role == 'subagent':
+                guidance += 'Ask the parent to have the user run a listed skill command and share the relevant instructions.\n'
+            else:
+                guidance += 'Ask the user to run a listed skill command to load a private user skill.\n'
+        entries = '\n'.join(items)
+        return ('<skills>\nSkills provide optional specialized instructions. '
+                f'{guidance}<available_skills>\n{entries}\n</available_skills>\n</skills>')
 
     api.add_runtime_system_section('skills', section, order=40)
 
@@ -82,7 +107,8 @@ def setup(api: ExtensionAPI) -> None:
         if not text.startswith('/skill:'):
             return None
         head, _, args = text[len('/skill:'):].partition(' ')
-        available = catalog(session.main.execution_context)
+        access = session.main.execution_context
+        available = catalog(access)
         skill = available.get(head.strip())
         if skill is None:
             return Handled(api.t('features.skills.unknown', name=head,
@@ -91,7 +117,12 @@ def setup(api: ExtensionAPI) -> None:
             body = skill.body()
         except OSError as error:
             return Handled(f'Skill resource denied: {error}', is_error=True)
-        block = f'<skill name="{skill.name}" location="{skill.path}">\nPaths are relative to {skill.path.parent}.\n\n{body}\n</skill>'
+        if skill.readable_by(access):
+            opening = f'<skill name="{skill.name}" location="{skill.path}">\nPaths are relative to {skill.path.parent}.'
+        else:
+            opening = (f'<skill name="{skill.name}">\nRelative paths refer to the private skill directory. '
+                       'Ask the user to provide any needed companion files in the workspace.')
+        block = f'{opening}\n\n{body}\n</skill>'
         return f'{block}\n\n{args.strip()}' if args.strip() else block
 
     api.on('input', on_input, priority=10)
