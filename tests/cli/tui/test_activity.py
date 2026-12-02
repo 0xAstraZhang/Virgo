@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import threading
 from contextlib import asynccontextmanager
+from functools import partial
 from time import strftime
 from types import SimpleNamespace
 
@@ -51,9 +52,11 @@ def live_turn(make_session, monkeypatch):
     async def start(size=(80, 24)):
         ui = FullscreenUI()
         app = VirgoApp(make_session(ui=ui), ui)
+        monkeypatch.setattr(app, "set_interval", partial(app.set_interval, pause=True))
         async with app.run_test(size=size) as pilot:
+            # Drain the startup reset before beginning the manually clocked turn.
+            await app.poll()
             await pilot.pause()
-            app._poll_timer.pause()
             app.activity.begin(clock.now, None)
             await poll_events(app, AgentEvent("agent_start"), AgentEvent("turn_start"))
             yield app, pilot, clock
