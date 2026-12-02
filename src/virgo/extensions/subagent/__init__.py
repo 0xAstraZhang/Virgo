@@ -10,20 +10,23 @@ from __future__ import annotations
 
 import json
 import threading
+from collections import deque
 from collections.abc import Callable
+from dataclasses import dataclass, field
 
-from ..agent.types import AgentTool, ToolContext, ToolResult
-from ..ai.types import AssistantMessage, TextContent, ToolResultMessage, UserMessage, message_from_dict
-from ..diagnostics import safe_text
-from ..harness.extensions import ExtensionAPI
-from ..harness.subagents import (
+from ...agent import Agent
+from ...agent.types import AgentTool, ToolContext, ToolResult
+from ...ai.types import TextContent, UserMessage, message_from_dict
+from ...diagnostics import safe_text
+from ...harness.extensions import ExtensionAPI
+from ...harness.subagents import (
     SubagentBusyError,
     SubagentHandle,
     SubagentLookupError,
     SubagentModeConflictError,
 )
-from ..i18n import english
-from ..tools.output import MAX_BYTES
+from ...i18n import english
+from ...tools.output import MAX_BYTES
 
 _UNSET = object()
 _MAX_ORIGINATING_USER_TOKENS = 2000
@@ -154,11 +157,18 @@ def _failure_reason(message):
 
 def _failure_progress(messages, details):
     """Project recent child work and diagnostic IDs into a bounded handoff for the parent."""
-    results = [message for message in messages if isinstance(message, ToolResultMessage)]
-    if details.get("cancelled"):
-        results = [message for message in results if not (
-            isinstance(message.details, dict) and (message.details.get("execution") or {}).get("started") is False
-        )]
+    results = deque(maxlen=8)
+    total = completed = 0
+    for message in messages:
+        if message["role"] != "toolResult":
+            continue
+        data = message.get("details")
+        if details.get("cancelled") and isinstance(data, dict) and (data.get("execution") or {}).get("started") is False:
+            continue
+        total += 1
+        if not message.get("is_error"):
+            completed += 1
+        results.append(message)
     if not results:
         return ""
 
@@ -166,7 +176,8 @@ def _failure_progress(messages, details):
     related = list(details.get("related_errors", []))
     seen = {record.get("error_id") for record in [*related, details.get("error")] if isinstance(record, dict)}
     reasons = 0
-    for message in reversed(results[-8:]):
+    for result in reversed(results):
+        message = message_from_dict(result)
         data = message.details if isinstance(message.details, dict) else {}
         item = {"tool": message.tool_name, "call_id": message.tool_call_id,
                 "outcome": "returned_error" if message.is_error else "returned_success"}
@@ -187,13 +198,22 @@ def _failure_progress(messages, details):
     recent.reverse()
     if related:
         details["related_errors"] = related
-    details["child_progress"] = {"completed_calls": sum(not message.is_error for message in results),
+    details["child_progress"] = {"completed_calls": completed,
                                  "recent_tools": recent, "side_effects": "unknown"}
-    return english("features.agent.progress", count=len(results)) + "\n".join(
+    return english("features.agent.progress", count=total) + "\n".join(
         f"- {item['tool']} ({item['call_id']}): {item['outcome']}"
         + (f" — {item['path']}" if item.get("path") else "")
         + (f" — {item['reason']}" if item.get("reason") else "") for item in recent
     )
+
+
+@dataclass
+class _ChildInbox:
+    job_id: str | None
+    signal: threading.Event | None
+    agent: Agent | None = None
+    initial: list[UserMessage] = field(default_factory=list)
+    queued: int = 0
 
 
 class Subagents:
@@ -202,16 +222,39 @@ class Subagents:
         self._lock = threading.Lock()
         self._running = {}
 
+    def open_inbox(self, owner, name, job_id, signal):
+        inbox = _ChildInbox(job_id, signal)
+        with self._lock:
+            self._running[owner, name] = inbox
+        return inbox
+
+    def close_inbox(self, owner, name, inbox):
+        with self._lock:
+            if self._running.get((owner, name)) is inbox:
+                del self._running[owner, name]
+        if inbox.job_id is not None:
+            self.api.services["agent_messages"].close_child_run(owner, inbox.job_id)
+
     def send(self, args, ctx):
         parent = self.api.runtime_for_context(ctx)
         if parent is None:
             return ToolResult.error("Missing originating runtime.")
+        target = args["agent_id"]
         with self._lock:
-            agent = self._running.get((parent.origin.root, args["agent_id"]))
-            if agent is None or agent.signal.is_set():
+            inbox = self._running.get((parent.origin.root, target))
+            if inbox is None or (inbox.signal is not None and inbox.signal.is_set()):
                 return ToolResult.error("Child is not accepting input. Check the job status before sending a follow-up.")
-            agent.steer(UserMessage(args["message"], kind="agent_send"))
-        return ToolResult.text("Queued for this run. Its completion reports how many instructions reached the child.")
+            if args.get("_job_id", inbox.job_id) != inbox.job_id:
+                return ToolResult.error("That child run has ended. Check its current job_id before sending another message.")
+            message = UserMessage(args["message"], kind="agent_send")
+            if inbox.agent is None:
+                inbox.initial.append(message)
+            else:
+                inbox.agent.steer(message)
+            inbox.queued += 1
+        receipt = {"status": "queued", "agent_id": target, "job_id": inbox.job_id,
+                   "delivery": "Queued for this run. Its completion reports how many instructions reached the child."}
+        return ToolResult.text(json.dumps(receipt), receipt)
 
     def _acquire(self, registry, agent_id, parent, **options):
         model = parent.model
@@ -242,12 +285,13 @@ class Subagents:
         agent_id: str | None = None,
         parent_tool_call_id: str | None = None,
         job_id: str | None = None,
+        inbox: _ChildInbox | None = None,
         handle: SubagentHandle | None = None,
         resumed: bool = False,
         read_only: bool | None = None,
         user_instructions=_UNSET,
     ) -> ToolResult:
-        """Run a new or reused child with the caller's authority and inherited limits."""
+        """Run a new or reused child with the caller's authority and request budget."""
         api = self.api
         origin_parent = origin_parent or api.current_runtime().origin
         owner = origin_parent.root
@@ -264,78 +308,75 @@ class Subagents:
                 return acquired
             handle, resumed = acquired
         name = handle.id
+        if inbox is None:
+            inbox = self.open_inbox(owner, name, job_id, signal)
         rt = None
-        pending = 0
         failure = cleanup_error = None
         final_status = "error"
         trace_start = len(handle.store.entries)
         try:
-            total_limit = api.settings.get("subagents.maxTotalTurns")
-            remaining = total_limit - handle.assistant_turns()
             registry.record_run(
                 handle,
                 description=description,
                 parent_tool_call_id=parent_tool_call_id,
                 job_id=job_id,
             )
-            if remaining > 0:
-                model = parent.model if parent.model.spec == handle.model else api.resolve(handle.model)
-                messages, ids = handle.store.build_context()
-                child_tools = None
-                child_execution_context = execution_context
-                child_system_extra = user_instructions
-                if handle.read_only:
-                    child_tools = [
-                        tool for tool in api.tools_for("subagent")
-                        if tool.read_only and tool.execution_scope != "process" and tool.name != "request_permissions"
-                    ]
-                    base_context = execution_context or parent.execution_context
-                    provider = api.services.get("execution")
-                    narrow = getattr(provider, "read_only_context", None)
-                    child_execution_context = (
-                        narrow(base_context) if callable(narrow) and base_context is not None else base_context
-                    )
-                    child_system_extra = (
-                        "This sub-agent is restricted to read-only tools: file writes, edits, shell commands, "
-                        "and mutating external tools are unavailable."
-                    )
-                    if user_instructions:
-                        child_system_extra += "\n\n" + user_instructions
-                rt = api.create_runtime(
-                    name,
-                    "subagent",
-                    parent=parent,
-                    cwd=cwd,
-                    store=handle.store,
-                    messages=messages,
-                    ids=ids,
-                    tools=child_tools,
-                    system_extra=child_system_extra,
-                    max_turns=min(int(api.settings.get("subagents.maxTurns", 20)), remaining),
-                    model=model,
-                    effort=api.settings.get("subagents.effort"),
-                    signal=signal,
-                    compaction=True,
-                    origin_parent=origin_parent,
-                    execution_context=child_execution_context,
-                    parent_tool_call_id=parent_tool_call_id,
-                    description=description,
-                    job_id=job_id,
+            model = parent.model if parent.model.spec == handle.model else api.resolve(handle.model)
+            messages, ids = handle.store.build_context()
+            child_tools = None
+            child_execution_context = execution_context
+            child_system_extra = user_instructions
+            if handle.read_only:
+                child_tools = [
+                    tool for tool in api.tools_for("subagent")
+                    if tool.read_only and tool.execution_scope != "process" and tool.name != "request_permissions"
+                ]
+                base_context = execution_context or parent.execution_context
+                provider = api.services.get("execution")
+                narrow = getattr(provider, "read_only_context", None)
+                child_execution_context = (
+                    narrow(base_context) if callable(narrow) and base_context is not None else base_context
                 )
-                key = (owner, name)
-                with self._lock:
-                    self._running[key] = rt.agent
-                try:
-                    rt.agent.prompt(prompt)
-                finally:
-                    with self._lock:
-                        self._running.pop(key)
-                        pending = rt.agent.discard_steering(lambda m: getattr(m, "kind", None) == "agent_send")
+                child_system_extra = (
+                    "This sub-agent is restricted to read-only tools: file writes, edits, shell commands, "
+                    "and mutating external tools are unavailable."
+                )
+                if user_instructions:
+                    child_system_extra += "\n\n" + user_instructions
+            rt = api.create_runtime(
+                name,
+                "subagent",
+                parent=parent,
+                cwd=cwd,
+                store=handle.store,
+                messages=messages,
+                ids=ids,
+                tools=child_tools,
+                system_extra=child_system_extra,
+                model=model,
+                effort=api.settings.get("subagents.effort"),
+                signal=signal,
+                compaction=True,
+                origin_parent=origin_parent,
+                execution_context=child_execution_context,
+                parent_tool_call_id=parent_tool_call_id,
+                description=description,
+                job_id=job_id,
+            )
+            with self._lock:
+                # Publish the runtime and drain its startup inbox in the same
+                # critical section so later sends cannot overtake the first batch.
+                inbox.agent = rt.agent
+                inbox.signal = rt.agent.signal
+                prompts = [prompt, *inbox.initial]
+                inbox.initial.clear()
+            rt.agent.prompt(prompts)
         except Exception as error:
             failure = api.report_error(
                 error, phase="subagent.run", store=owner, context={"agent": name, "role": "subagent"}
             )
         finally:
+            self.close_inbox(owner, name, inbox)
             if rt is not None:
                 try:
                     api.release_runtime(rt)
@@ -349,11 +390,21 @@ class Subagents:
 
         # The child's exclusive trace retains this run's tool results even when
         # compaction removes the originating prompt and results from model context.
-        new_messages = [
-            message_from_dict(entry["message"])
-            for entry in handle.store.entries[trace_start:] if entry["type"] == "message"
-        ]
-        last = next((m for m in reversed(new_messages) if isinstance(m, AssistantMessage)), None)
+        def run_messages():
+            for i in range(trace_start, len(handle.store.entries)):
+                entry = handle.store.entries[i]
+                if entry["type"] == "message":
+                    yield entry["message"]
+
+        turns = delivered = 0
+        last_data = None
+        for message in run_messages():
+            if message["role"] == "assistant":
+                turns += 1
+                last_data = message
+            elif message["role"] == "user" and message.get("kind") == "agent_send":
+                delivered += 1
+        last = message_from_dict(last_data) if last_data is not None else None
         details: dict = {
             "agent": name,
             "agent_id": name,
@@ -374,13 +425,13 @@ class Subagents:
             if cleanup_error != details.get("error"):
                 details["related_errors"] = [cleanup_error]
 
-        delivered = sum(isinstance(m, UserMessage) and m.kind == "agent_send" for m in new_messages)
         receipt = ""
+        pending = max(0, inbox.queued - delivered)
         if delivered or pending:
             receipt = f"\n[agent_send: {delivered} delivered to conversation, {pending} expired]"
 
         def failed(text: str) -> ToolResult:
-            text += receipt + _failure_progress(new_messages, details)
+            text += receipt + _failure_progress(run_messages(), details)
             return ToolResult.error(f"{text}\n\n[agent_id: {name}]", details=details)
 
         try:
@@ -392,13 +443,6 @@ class Subagents:
                 final_status = "aborted"
                 details.update(status="aborted", cancelled=True)
                 return failed(english("features.agent.aborted"))
-            if remaining <= 0 or (last is not None and last.stop_reason == "turn_limit"):
-                details["status"] = "turn_limit"
-                turns_left = max(0, total_limit - handle.assistant_turns())
-                details["remaining_turns"] = turns_left
-                if not turns_left:
-                    return failed(english("features.agent.total_turn_limit", turns=total_limit))
-                return failed(english("features.agent.turn_limit", turns=rt.agent.cfg.max_turns, remaining=turns_left))
             if last is None:
                 details["error"] = api.report_error(
                     english("features.agent.no_answer"),
@@ -422,7 +466,6 @@ class Subagents:
             if not answer.strip():
                 details["status"] = "empty_answer"
                 return failed(english("features.agent.no_answer"))
-            turns = sum(isinstance(m, AssistantMessage) for m in new_messages)
             final_status = "done"
             tag = f"[agent_id: {name}]{receipt}"
             details["turns"] = turns
@@ -438,6 +481,14 @@ class Subagents:
 def setup(api: ExtensionAPI) -> None:
     subs = Subagents(api)
     api.services["subagents"] = subs
+
+    from .messages import AgentMessages
+    from .wait import register_wait, wait_for_children
+
+    messages = AgentMessages(api, subs.send)
+    api.services["agent_messages"] = messages
+    messages.install()
+    register_wait(api)
 
     def execute(args: dict, ctx: ToolContext) -> ToolResult:
         prompt, desc = args["prompt"], args.get("description") or args["prompt"][:60]
@@ -477,60 +528,69 @@ def setup(api: ExtensionAPI) -> None:
                 user_instructions=user_instructions, **options,
             )
 
-        if args.get("background"):
-            if not background_enabled:
-                return ToolResult.error(english("features.agent.background_disabled"))
-            registry = api.subagent_store_for(origin_parent.root)
-            acquired = subs._acquire(registry, agent_id, runtime, description=desc, cwd=ctx.cwd,
-                                     parent_tool_call_id=ctx.call_id, read_only=read_only)
-            if isinstance(acquired, ToolResult):
-                return acquired
-            handle, resumed = acquired
+        background = bool(args.get("background"))
+        registry = api.subagent_store_for(origin_parent.root)
+        acquired = subs._acquire(registry, agent_id, runtime, description=desc, cwd=ctx.cwd,
+                                 parent_tool_call_id=ctx.call_id, read_only=read_only)
+        if isinstance(acquired, ToolResult):
+            return acquired
+        handle, resumed = acquired
+        result = None
+        inbox = None
 
-            def bind_job(job):
-                job.child_agent_id = handle.id
-                handle.job_id = job.id
+        def bind_job(job):
+            nonlocal inbox
+            job.child_agent_id = handle.id
+            handle.job_id = job.id
+            job.awaiting_receipt = not background
+            job.required_for_completion = not background
+            inbox = subs.open_inbox(origin_parent.root, handle.id, job.id, job.signal)
 
-            def run_background(signal):
-                return run(signal, job_id=handle.job_id, handle=handle, resumed=resumed)
+        def run_child(signal):
+            nonlocal result
+            result = run(signal, job_id=handle.job_id, handle=handle, resumed=resumed, inbox=inbox)
+            return result
 
-            try:
-                job = jobs.start_callable(
-                    f"{handle.id}: {desc}",
-                    run_background,
-                    store=origin_parent.root,
-                    agent=ctx.agent,
-                    tool_call_id=ctx.call_id,
-                    cwd=ctx.cwd,
-                    on_created=bind_job,
-                )
-            except BaseException:
-                registry.release(handle, status="error")
-                raise
-            if ctx.signal.is_set():
-                # Abort may have arrived just before the job was registered.
-                # Latch it before this tool returns and the parent can start a new run.
-                jobs.kill(job)
+        try:
+            job = jobs.start_callable(
+                f"{handle.id}: {desc}", run_child, store=origin_parent.root, agent=ctx.agent,
+                tool_call_id=ctx.call_id, cwd=ctx.cwd, on_created=bind_job,
+            )
+        except BaseException:
+            if inbox is not None:
+                subs.close_inbox(origin_parent.root, handle.id, inbox)
+            registry.release(handle, status="error")
+            raise
+        if ctx.signal.is_set():
+            # Latch abort if it arrived before this job was registered.
+            jobs.kill(job)
+        details = {
+            "agent": handle.id, "agent_id": handle.id, "job_id": job.id, "background": background,
+            "resumed": resumed, "read_only": handle.read_only, "description": desc,
+        }
+        if background:
             return ToolResult.text(
-                english("features.agent.background", id=job.id, agent_id=handle.id, description=desc),
-                details={
-                    "agent": handle.id,
-                    "agent_id": handle.id,
-                    "job_id": job.id,
-                    "background": True,
-                    "resumed": resumed,
-                    "read_only": handle.read_only,
-                    "description": desc,
-                },
+                english("features.agent.background", id=job.id, agent_id=handle.id, description=desc), details,
             )
 
-        return run(ctx.signal, agent_id=agent_id, read_only=read_only)
-
-    api.register_tool(AgentTool.builtin(
-        "agent_send", subs.send,
-        {"agent_id": {"type": "string"}, "message": {"type": "string", "minLength": 1}},
-        required=["agent_id", "message"], additional_properties=False, execution_scope="delegate",
-    ))
+        ended, questions = wait_for_children(api, runtime, [job], ctx, all_jobs=True, foreground=True)
+        if job.receipt_ready or job.done.is_set():
+            if result is None:
+                return ToolResult.error(f"{job.id} failed: {job.result}", {**details, "status": job.status})
+            # Preserve child answer blocks so long answers keep their paging and resume ID.
+            result.content.append(TextContent(f"[job_id: {job.id}]"))
+            return result
+        if ended == "cancelled":
+            jobs.kill(job)
+        receipt = {**details, "wait_ended": ended, "status": job.status}
+        if questions:
+            receipt["questions"] = questions
+            receipt["next"] = "Reply with agent_send using the question's agent_id and reply_to=message_id."
+        elif ended == "cancelled":
+            receipt["next"] = "Cancellation requested; check agent_list before resuming this conversation."
+        else:
+            receipt["next"] = "User input interrupted the wait. Use agent_wait on this job_id when ready."
+        return ToolResult.text(json.dumps(receipt, ensure_ascii=False), receipt)
 
     def install_tools() -> None:
         jobs = api.services.get("jobs")

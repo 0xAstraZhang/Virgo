@@ -1,9 +1,8 @@
-"""Background job supervision owned by Core.
+"""Supervise shell jobs and delegated agent runs.
 
-A job is long work that must not block the conversation: a shell command or an
-agent child. Starting one returns its id at once; when it finishes, its owner
-gets a notification that is injected before the next model call if the owner is
-busy, or starts a new turn if it is idle.
+Foreground child calls wait for a completion or an actionable event. Background
+callers receive a job ID immediately. A waiter can claim a completion directly;
+otherwise the job notifies the originating conversation.
 
 Core owns the lifecycle, owner accounting, notifications, cancellation,
 cleanup and output budget. Optional extensions wrap this manager with their
@@ -59,7 +58,10 @@ class Job:
     input_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     awaiting_receipt: bool = False
     receipt_ready: bool = False
-    reported: bool = False  # its completion notification has been delivered
+    agent_waiters: int = 0
+    question_waiters: int = 0
+    required_for_completion: bool = False
+    reported: bool = False  # Completion was handed to a waiter or asynchronous delivery finished.
     done: threading.Event = field(default_factory=threading.Event)
     accounting_store: object = field(default=None, repr=False)
     agent: str = "main"
@@ -168,11 +170,13 @@ class JobManager:
             return job
 
     def active(self) -> list[Job]:
-        return [j for j in self.jobs.values() if j.status == "running"]
+        with self._lock:
+            return [j for j in self.jobs.values() if j.status == "running"]
 
     def unreported(self) -> list[Job]:
         """Running jobs, and finished ones whose notification is still being delivered."""
-        return [j for j in self.jobs.values() if not j.reported]
+        with self._lock:
+            return [j for j in self.jobs.values() if not j.reported]
 
     def _report(self, job: Job, error, *, phase: str, kind=None, code=None, context=None) -> dict:
         kind = kind or ("aborted" if job.signal.is_set() else "fatal")
@@ -588,7 +592,7 @@ class JobManager:
             # cannot prevent the original lead from querying it on its next run.
             self.session.retain_diagnostics(job.accounting_store, evidence)
             with self._completed:
-                if job.awaiting_receipt:
+                if job.awaiting_receipt or job.agent_waiters:
                     job.receipt_ready = True
                     self._completed.notify_all()
                     return
@@ -669,21 +673,68 @@ class JobManager:
         return ToolResult.text("\n".join(lines), details, is_error=status in {"failed", "killed"})
 
     def _wake_waiters(self, _text, _session):
+        self.wake_agent_waiters()
+
+    def wake_agent_waiters(self):
         with self._completed:
             self._completed.notify_all()
 
-    def wait_any(self, jobs: list[Job], timeout: float, signal: threading.Event,
-                 pending_input: Callable[[], bool]) -> tuple[list[Job], bool]:
-        deadline = time.monotonic() + timeout
+    def notify_child_question(self, job_id: str, publish: Callable[[], None]) -> bool:
+        """Publish to a synchronous waiter, or let the caller notify the originating parent."""
         with self._completed:
-            while True:
-                completed = [job for job in jobs if job.done.is_set()]
-                remaining = deadline - time.monotonic()
-                if completed or remaining <= 0 or signal.is_set():
-                    return completed, False
-                if pending_input():
-                    return [], True
-                self._completed.wait(min(remaining, 0.2))
+            job = self.jobs.get(job_id)
+            if job is None or not (job.awaiting_receipt or job.question_waiters):
+                return True
+            publish()
+            self._completed.notify_all()
+            return False
+
+    def wait_for_jobs(self, selected: list[Job], *, all_jobs: bool, signal: threading.Event,
+                      pending_input: Callable[[], bool], questions: Callable[[set[str]], list],
+                      batch: dict | None, foreground: bool = False, timeout: float | None = None) -> tuple[str, list]:
+        """Join child runs, or observe jobs for a bounded time while retaining their asynchronous notifications."""
+        if timeout == 0:
+            return ("cancelled" if signal.is_set() else "snapshot"), []
+        deadline = None if timeout is None else time.monotonic() + timeout
+        children = [job for job in selected if job.kind == "agent"]
+        with self._completed:
+            # Keep the cohort until this model response's whole tool batch returns.
+            # A sibling may start waiting after the tool that reported a question already returned.
+            cohort = batch.setdefault("core.jobs.waited_children", set()) if batch is not None else set()
+            cohort.update(job.id for job in children)
+            for job in children:
+                job.question_waiters += 1
+                if deadline is None:
+                    job.agent_waiters += 1
+                    if all_jobs:
+                        job.required_for_completion = True
+            ready = all if all_jobs else any
+            try:
+                while True:
+                    if signal.is_set():
+                        return "cancelled", []
+                    if pending := questions(cohort):
+                        # Any open question in this parent batch must release its other
+                        # foreground calls too, even when those children are still busy.
+                        return "needs_reply", pending
+                    if ready(job.done.is_set() or (deadline is None and job.receipt_ready) for job in selected):
+                        return "completed", []
+                    if pending_input():
+                        return "user_input", []
+                    interval = 0.2  # A direct ToolContext can be cancelled without a bus wake.
+                    if deadline is not None:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            return "timeout", []
+                        interval = min(interval, remaining)
+                    self._completed.wait(interval)
+            finally:
+                for job in children:
+                    job.question_waiters -= 1
+                    if deadline is None:
+                        job.agent_waiters -= 1
+                    if foreground:
+                        job.awaiting_receipt = False
 
     def shutdown(self) -> None:
         """Stop every owned job and bound the wait for its notification."""

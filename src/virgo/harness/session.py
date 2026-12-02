@@ -67,6 +67,10 @@ if TYPE_CHECKING:
 _DEFAULT_EFFORT = object()
 
 
+class UnansweredAgentQuestions(RuntimeError):
+    """The parent stopped after receiving a question required to finish its task."""
+
+
 class AgentSession:
     def __init__(
         self,
@@ -602,7 +606,7 @@ class AgentSession:
                 kwargs["request_budget"] = parent.request_budget
                 kwargs["signal"] = ChildCancellation(parent.agent.signal, kwargs.get("signal"))
                 parent_limit = parent.agent.cfg.max_turns
-                if parent_limit is not None:
+                if role != "subagent" and parent_limit is not None:
                     kwargs["max_turns"] = min(parent_limit, kwargs.get("max_turns") or parent_limit)
             kwargs.setdefault("accounting_store", kwargs.get("store") if role == "main" else origin_parent.root)
             try:
@@ -1278,22 +1282,40 @@ class AgentSession:
     def context_tokens(self) -> int:
         return self.main.context_tokens()
 
-    def wait_idle(self, timeout: float = 600.0) -> bool:
-        """Process notifications and report whether the session reached idle."""
-        deadline = time.monotonic() + timeout
+    def wait_idle(self, timeout: float | None = None) -> bool:
+        """Drain the task. An explicit timeout bounds all waits, including joined children."""
+        deadline = time.monotonic() + (600.0 if timeout is None else timeout)
+        draining_child = False
         while True:
             self._wakeup.clear()
             if not self.main.can_run():
                 return False
-            if time.monotonic() < deadline and self.run_pending():
+            remaining = deadline - time.monotonic()
+            root = self.main.origin.root
+            required = {
+                job.id for job in self.services["jobs"].unreported()
+                if job.accounting_store is root and job.required_for_completion
+            } if timeout is None else set()
+            # A completion can be queued just as an over-deadline child leaves unreported().
+            may_run = remaining > 0 or draining_child or bool(required)
+            draining_child = bool(required)
+            if may_run and self.run_pending():
                 continue
             if not self.has_pending_work() and not self.wakeups:
                 return True
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            messages = self.services.get("agent_messages")
+            if required and messages is not None:
+                questions = messages.questions(root, required, announced_only=True)
+                if required == {q["job_id"] for q in questions}:
+                    # Delivery precedes announcement. Drain a question that arrived between
+                    # the initial run_pending() and taking the mailbox snapshot.
+                    if self.run_pending():
+                        continue
+                    raise UnansweredAgentQuestions(", ".join(q["message_id"] for q in questions))
+            if not required and remaining <= 0:
                 return False
-            # Extensions can also finish pending work without delivering a notification.
-            self._wakeup.wait(min(0.1, remaining))
+            # Extensions can finish pending work without delivering a notification.
+            self._wakeup.wait(0.1 if required else min(0.1, remaining))
 
     @property
     def io_bridge(self) -> AsyncSDKBridge:

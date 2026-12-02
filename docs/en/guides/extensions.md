@@ -4,17 +4,31 @@
 
 Virgo loads optional Python extensions through `setup(api)` at session startup. The bundled extensions are `diagnostic_get`, `skills`, `ask_user`, `subagent`, `background`, `web`, `mcp`, and `todo`.
 
+## Subagents
+
 When the parent delegates with `agent`, the `prompt` parameter offers a template organized into Task, Constraints, and Expected result. It asks the parent to restate applicable user constraints, including session-wide restrictions, and allows the Constraints section to be omitted when none apply. Each child also receives bounded, read-only excerpts of the originating branch's user messages. These can include messages from before compaction and the beginning and end of long prompts. The excerpts may omit relevant instructions. Parent assistant turns and tool output stay in the parent conversation.
 
 To select a model for newly created children, set `subagents.model` in your user settings (`~/.virgo/settings.json`). Use a model ID or specify the provider explicitly, for example `{"subagents": {"model": "anthropic/claude-haiku-4-5"}}`. The default, `null`, uses the parent’s model at creation. An existing `agent_id` keeps its model across further runs and session resume. Project settings and startup overrides cannot select the child model.
 
 Set `subagents.effort` to a reasoning level supported by the child model. The default, `null`, uses the parent’s effort when compatible and otherwise uses the child model’s default. An unsupported explicit effort, unavailable model or missing credentials produces an error on delegation.
 
-Use `agent_send(agent_id, message)` to queue an instruction while a child is working. The run reports delivered and expired counts at completion. Use `agent` with the ID for a finished child. Use `agent_list` to recover child IDs, descriptions, status, `read_only` mode and available background job IDs, including after reopening the parent session. Pass `read_only: true` on `agent` to restrict the child to read-only tools across all permission modes (removing file writes, edits, `file_changes`, shell commands, mutating external/MCP tools, and `request_permissions`, while keeping read-only file, broker, read-only MCP, and web tools consistent with Virgo's Read-Only mode). In a sandbox, the child can read paths covered by the parent’s active read or write grants without another prompt. The `read_only` mode is locked at creation and survives reuse and session resume.
+A subagent has an independent conversation identified by `agent_id`. Use `agent` with that ID to continue the conversation with another task. Use `agent_list` to find children in the current session, including after reopening a saved session. With `--no-session`, a child can be reused while its session remains open. Child turns are uncapped. Remove the retired `subagents.maxTurns` and `subagents.maxTotalTurns` settings from older configurations.
+
+| Task | Tool and receipt |
+| --- | --- |
+| Delegate | `agent(description, prompt)` waits in the foreground. Pass `background=true` to receive a launch receipt and continue other work. The `job_id` identifies this execution. The `agent_id` can be reused once the child is idle. |
+| Wait | `agent_wait(job_ids=[…])` waits for all selected child runs. Set `mode="any"` to return when the first one finishes. The runtime handles the wait without polling the parent model. The receipt lists job IDs, observed states, and the reason for returning. A child question or user input can end the wait before completion. |
+| Send an update | Use `agent_send(agent_id, message)` to send information to a running child. From a child, use `agent_id="parent"`. A queued receipt reports acceptance for delivery. A progress update reaches the lead on its next model turn. |
+| Ask and answer | A child sends `kind="question"` to `"parent"`. The parent receives the question and its `message_id`, including during a foreground delegation. Answer with `kind="reply"` and `reply_to=message_id` to let the original execution continue. The parent can also send a question to an active child and receive its reply. A stale question ID produces a delivery error. |
+| Find earlier evidence | `history_search` and `history_read` access the caller’s original messages and tool receipts across compaction. The parent can pass the child’s `agent_id`. A child can access its own conversation. |
+
+Pass `read_only: true` on `agent` to restrict the child to read-only tools across all permission modes (removing file writes, edits, `file_changes`, shell commands, mutating external/MCP tools, and `request_permissions`, while keeping read-only file, broker, read-only MCP, and web tools consistent with Virgo's Read-Only mode). In a sandbox, the child can read paths covered by the parent’s active read or write grants without another prompt. The `read_only` mode is locked at creation and survives reuse and session resume.
 
 Use `job_kill` with a background child's job ID to interrupt its current run. The receipt includes its `agent_id`. Wait for the run to finish and release the child before resuming its history with `agent`. A terminal receipt reports whether the history is available or another run already holds it. Cancellation and cleanup failures return an error.
 
 After reopening, a run with a recorded start but no terminal status appears as `incomplete`. Inspecting a trace leaves it untouched. Reusing the child repairs any incomplete trailing record before new entries are appended.
+
+## Questions for the user
 
 In interactive sessions, `ask_user` accepts `async: true` to display a question and continue independent work. Reply with `/answer <id> <text or option letter>`. Only one question may be pending. Interrupting or switching the conversation clears it. Print mode immediately returns unanswered.
 
@@ -54,6 +68,8 @@ has been removed. The `read_only` property is still available when inspecting a
 tool.
 
 Supply model-facing descriptions and parameter schemas directly on `AgentTool`. Extensions that used `i18n_key` or `i18n_values` should put the final text in the declaration. Call `spec()` without a translator. Use `api.t(...)` for UI controls previously rendered with `ctx.t(...)`. Third-party tool declarations and returned data keep their source language.
+
+Document each tool parameter, including nested fields, the accepted values and the effect of omitting it. Put the outcome and any actionable state, output IDs or continuation instructions in `ToolResult.content`, which reaches the model. Keep presentation-only data in `ToolResult.details`. If a tool returns no content, Virgo reports whether the tool returned or failed and that it supplied no content.
 
 Tool callbacks receive a Python `int` for integer parameters, including integral JSON values such as `1.0`. Enumeration matching distinguishes booleans from numbers. An optional field that accepts `null` receives `None` when the caller supplies it. Omitting the field leaves the key absent.
 

@@ -137,12 +137,10 @@ def test_resume_after_committing_checkpoint_before_outcome_does_not_repeat_summa
                for m in calls()[0]["messages"])
 
 
-def test_child_turn_limit_reports_a_registered_request_without_summarizing(make_session):
-    session = make_session(persist=True, settings={"subagents": {"maxTurns": 1}})
-    run_turn(session, "Delegate", ("agent", {"prompt": "Prepare a checkpoint.", "description": "review"}),
-             ("compact_context", {}), "Done")
-    child = session.subagent_store_for().get("subagent-1")
-    history, _ = child.store.build_context()
-    assert child.store.last_compaction() is None
+def test_loop_turn_limit_reports_a_registered_request_without_summarizing(make_session):
+    session = make_session(persist=True)
+    session.main.agent.cfg.max_turns = 1
+    run_turn(session, "Prepare a checkpoint.", ("compact_context", {}))
+    history, _ = session.store.build_context()
+    assert session.store.last_compaction() is None
     assert any(isinstance(m, UserMessage) and m.kind == "notification" and "turn limit" in m.text() for m in history)
-    assert any(isinstance(m, ToolResultMessage) and m.details.get("status") == "turn_limit" for m in session.main.messages)

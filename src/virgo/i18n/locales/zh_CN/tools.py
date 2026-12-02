@@ -1,14 +1,21 @@
 """Simplified Chinese tools messages."""
 
 MESSAGES = {
+    "tools.agent_wait.label": "等待子代理",
+    "tools.agent_wait.description": "等待本会话的子代理执行。返回每项作业状态、答复或输出引用以及等待结束原因。收到子代理提问或用户输入时返回，进行中的作业继续执行。通过 agent_send 回复问题后可再次等待。",
+    "tools.agent_wait.parameters.properties.job_ids.description": "要等待的一个或多个作业 ID，使用 agent 回执中的 job_id。",
+    "tools.agent_wait.parameters.properties.mode.description": "all（默认）等待列出的全部作业；any 在至少一个作业结束时返回。失败或取消也属于终态。",
     "tools.compact_context.label": "请求上下文压缩",
     "tools.file_changes.label": "跨文件修改",
     "tools.file_changes.description": "按顺序修改普通文件。每项提供 op 和 path，edit 还需 edits，create 需要 content，"
     "move 需要尚不存在的 destination，delete 会删除文件。执行前检查权限，中途失败时报告已完成的操作。",
     "tools.agent_list.label": "列出子代理",
+    "tools.history_search.parameters.properties.agent_id.description": "省略时访问本代理的历史。主代理可指定 agent_list 列出的子代理，子代理只可读取自身历史。",
     "tools.history_search.label": "搜索对话",
+    "tools.history_read.parameters.properties.agent_id.description": "省略时访问本代理的历史。主代理可指定 agent_list 列出的子代理，子代理只可读取自身历史。",
+    "tools.history_read.parameters.properties.scope.description": "选择 tool_calls 以分页读取工具调用的名称、ID 和参数，每行一条 JSON。省略时返回消息或工具回执原文。",
     "tools.history_read.label": "读取对话消息",
-    "tools.agent_send.label": "向子 Agent 追加指令",
+    "tools.agent_send.label": "向代理发送消息",
     "tools.job_input.label": "向进程发送输入",
     "tools.job_list.label": "列出后台任务",
     "tools.todo_write.label": "待办清单",

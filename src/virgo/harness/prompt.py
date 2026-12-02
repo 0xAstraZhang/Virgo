@@ -37,7 +37,7 @@ IDENTITY = {
     ),
     "subagent": (
         "You are a Virgo sub-agent with an independent context. "
-        "Only your final answer is returned to the agent that delegated your task."
+        "Work on the delegated task in this conversation. The parent receives your final answer and can continue this conversation later."
     ),
 }
 

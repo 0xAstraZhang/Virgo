@@ -55,19 +55,22 @@ def _observed_result(
                 content = [TextContent(f"[This call returned the same text as {call.name} call {ref}.]")]
             else:
                 seen[key] = call
+    facts = []
+    if message.is_error and model.api in ("openai", "openai-responses", "openai-codex"):
+        # These protocols carry function output but lack Anthropic's is_error flag.
+        facts.append("Tool result: failed")
     details = message.details
     if isinstance(details, dict) and isinstance(details.get("execution"), dict) and details["execution"].get("started"):
-        facts = []
         if (details.get("shell") is not None and not message.is_error
                 and details.get("status") == "ok" and details.get("exit_code") == 0):
             facts.append("Shell exit code: 0")
         duration = details.get("duration")
         if type(duration) in (int, float) and 10 <= duration <= sys.float_info.max:
             facts.append(f"Tool duration: {duration:g}s")
-        if facts:
-            receipt = TextContent("[" + ", ".join(facts) + "]")
-            if not content or content[-1] != receipt:
-                content = [*content, receipt]
+    if facts:
+        receipt = TextContent("[" + ", ".join(facts) + "]")
+        if not content or content[-1] != receipt:
+            content = [*content, receipt]
     if content is not message.content:
         message = copy.copy(message)
         message.content = content

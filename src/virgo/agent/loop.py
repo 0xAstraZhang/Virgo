@@ -340,6 +340,7 @@ def _execute(
 ) -> tuple[list, bool]:
     results: list[ToolResult | None] = [None] * len(calls)
     events: list[ToolCallEvent | None] = [None] * len(calls)
+    batch: dict = {}
 
     def reject(i: int, reason: str, *, phase="tool.preflight", error=None, details=None, kind=None) -> None:
         results[i] = _tool_error(calls[i], cfg, reason, phase=phase, error=error, details=details, kind=kind)
@@ -419,7 +420,7 @@ def _execute(
                 results[i] = _execution_facts(ToolResult.error(english("core.agent.operation_aborted"), details={"cancelled": True}))
                 return
         ctx = ToolContext(ev.call_id, ev.cwd, signal, cfg.name, origin=ev.origin,
-                          dispatch_event=ev)
+                          dispatch_event=ev, batch=batch)
         start = time.monotonic()
         outcome = "unknown"
         try:

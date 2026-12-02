@@ -228,10 +228,10 @@ def test_completed_call_keeps_cancelled_result_and_execution_facts():
     history = [call, result, UserMessage("Follow-up")]
     original = copy.deepcopy(history)
     normalized = normalize(history, _DEEPSEEK)
-    assert normalized == original
+    assert history == original and normalized[1].details == result.details
     wire = openai.convert_messages("", normalized)
     assert wire[0]["tool_calls"][0]["id"] == wire[1]["tool_call_id"] == "call"
-    assert wire[1]["content"] == "Operation aborted."
+    assert wire[1]["content"] == "Operation aborted.\n[Tool result: failed]"
 
 
 @pytest.mark.parametrize("model", [_DEEPSEEK, _ANTHROPIC, _RESPONSES, _CODEX])
@@ -253,7 +253,10 @@ def test_repeated_tool_output_refers_to_visible_full_result_without_changing_the
     assert normalize(second, model)[1].text() == body
     assert normalize(first + [UserMessage("Read it again")] + second, model)[-1].text() == body
     for other in (pair("third", body + "!"), pair("third", body, {"command": "other"}), pair("third", body, error=True)):
-        assert normalize(first + other, model)[-1].text() == other[-1].text()
+        expected = other[-1].text()
+        if other[-1].is_error and model.api != "anthropic":
+            expected += "\n[Tool result: failed]"
+        assert normalize(first + other, model)[-1].text() == expected
     annotated = pair("third", body)
     annotated[-1].content[0].citations = [{"url": "https://example.com"}]
     assert normalize(first + annotated, model)[-1].content == annotated[-1].content

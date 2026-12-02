@@ -22,8 +22,14 @@ class ToolDiscovery:
         self.tool = AgentTool(
             "tool_search", "Find MCP tools by server, tool name or description. Each search adds up to five "
             "matching definitions to future requests from this agent while the tools remain available.",
-            {"type": "object", "properties": {"query": {"type": "string", "minLength": 1}},
-             "required": ["query"], "additionalProperties": False},
+            {
+                "type": "object",
+                "properties": {"query": {
+                    "type": "string", "minLength": 1,
+                    "description": "Keywords for the operation or server, or an exact tool name.",
+                }},
+                "required": ["query"], "additionalProperties": False,
+            },
             self.search, side_effect="read", execution_scope="broker",
         )
         api.add_request_preparer("mcp_tool_search", self.prepare)

@@ -40,7 +40,7 @@ def test_subagent_fresh_context_and_no_recursion(make_session):
     faux.handler("test", lambda ctx: respond(ctx) or faux.reply("main done"))
     s.prompt("delegate")
     r = tool_results(s)
-    assert r[0].text() == "sub result: found files\n\n[agent_id: subagent-1]"
+    assert r[0].text() == f"sub result: found files\n\n[agent_id: subagent-1]\n[job_id: {r[0].details['job_id']}]"
     assert r[0].details["agent_id"] == "subagent-1"
     assert s.main.agent.last_text == "main done"
 
@@ -55,7 +55,7 @@ def test_subagent_returns_complete_answer_after_length_continuation(make_session
     )
     (result,) = tool_results(session)
     assert not result.is_error
-    assert result.text() == "Report" + tail + "\n\n[agent_id: subagent-1]"
+    assert result.text() == f"Report{tail}\n\n[agent_id: subagent-1]\n[job_id: {result.details['job_id']}]"
 
 
 def test_subagent_returns_complete_answer_after_overflow_compaction(make_session):
@@ -74,13 +74,14 @@ def test_subagent_returns_complete_answer_after_overflow_compaction(make_session
     assert not any(message["role"] == "assistant" for message in continuation)
     (result,) = tool_results(session)
     assert not result.is_error
-    assert result.text() == "First finding\n\n[agent_id: subagent-1]"
+    assert result.text() == f"First finding\n\n[agent_id: subagent-1]\n[job_id: {result.details['job_id']}]"
     assert result.details["turns"] == 2
 
 
 def test_failed_child_reports_completed_write_after_compaction(make_session, project):
     session = make_session(
         ("agent", {"description": "create", "prompt": "Save and verify."}),
+        *[("glob", {"pattern": "*.txt"})] * 9,
         ("write", {"path": "marker.txt", "content": "created"}),
         faux.reply("Verifying ", stop_reason="length"),
         faux.error("context overflow", kind="overflow"),
@@ -93,7 +94,9 @@ def test_failed_child_reports_completed_write_after_compaction(make_session, pro
     (result,) = tool_results(session)
     assert result.is_error
     assert "marker.txt" in result.text()
-    assert result.details["child_progress"]["completed_calls"] == 1
+    progress = result.details["child_progress"]
+    assert progress["completed_calls"] == 10 and len(progress["recent_tools"]) == 8
+    assert progress["recent_tools"][-1]["path"] == str(project / "marker.txt")
 
 
 def test_subagent_request_exposes_only_its_own_tools(make_session):
@@ -133,6 +136,7 @@ def test_long_foreground_answer_keeps_resume_id_visible(make_session, answer):
                            faux.reply(answer), "done", first_prompt="delegate")
     body = convert_messages("", tool_results(session)[-1:])[0]["content"]
     assert "subagent-1" in body and "read_output" in body and "fixture" in body
+    assert tool_results(session)[-1].details["job_id"] in body
     assert "END" not in body
 
 
@@ -175,7 +179,8 @@ def test_subagent_inherits_parent_readonly_file_boundary(broker_session, project
     session.prompt("Inspect without changing files.")
     assert not target.exists()
     assert {"write", "edit", "bash", "read"}.issubset(child_tools)
-    assert tool_results(session)[0].text() == "Read-only inspection complete.\n\n[agent_id: subagent-1]"
+    result = tool_results(session)[0]
+    assert result.text() == f"Read-only inspection complete.\n\n[agent_id: subagent-1]\n[job_id: {result.details['job_id']}]"
 
 
 def test_subagent_reuse_preserves_context_within_session(make_session):
@@ -414,54 +419,57 @@ def test_trashing_session_waits_for_active_background_subagent_writer(make_sessi
     assert not trace_dir.exists()
 
 
-def test_subagent_default_budget(make_session):
-    settings = make_session().settings
-    assert settings.get("subagents.maxTurns") == 20
-    assert settings.get("subagents.maxTotalTurns") == 40
-    assert settings.get("subagents.effort") is None
+def test_subagent_has_no_turn_limit_settings_or_tool_arguments(make_session):
+    session = make_session()
+    assert set(session.settings.get("subagents")) == {"model", "effort"}
+    tool = session.tool("agent")
+    assert tool.parameters["additionalProperties"] is False
+    assert not any("turn" in field.lower() for field in tool.parameters["properties"])
 
 
-def test_subagent_zero_total_turns_starts_no_model_request(make_session):
-    session = make_session(settings={"subagents": {"maxTotalTurns": 0}})
-    result = session.services["subagents"].run("inspect", "inspect", None)
-    assert result.is_error and result.details["status"] == "turn_limit"
-    assert not faux.CALLS["test"]
+def test_retired_zero_subagent_budget_does_not_block_delegation(make_session):
+    session = make_session(
+        ("agent", {"description": "inspect", "prompt": "Inspect the project."}),
+        "Child finished.", "Acknowledged.",
+        settings={"subagents": {"maxTurns": 0, "maxTotalTurns": 0}}, first_prompt="delegate",
+    )
+    (child,) = tool_results(session)
+    assert not child.is_error and "Child finished." in child.text()
+    assert "subagents.maxTurns" in " ".join(session.settings.migration_warnings)
+    assert "subagents.maxTotalTurns" in " ".join(session.settings.migration_warnings)
 
 
-def test_subagent_total_turns_survive_compaction_and_session_resume(make_session):
-    settings = {"subagents": {"maxTurns": 2, "maxTotalTurns": 3}}
-    first = make_session(persist=True, settings=settings)
-    # Give the parent a durable transcript before reopening it.
-    first.prompt("start")
-    lookup = faux.reply(tools=[("glob", {"pattern": "*"})])
-    faux.handler("test", lambda _: lookup)
-    child = first.services["subagents"].run("look", "first", None)
-    assert child.details["status"] == "turn_limit"
-    assert child.details["remaining_turns"] == 1 and "Remaining assistant turns for this agent_id: 1" in child.as_text()
+def test_child_runs_independently_of_its_parent_loop_turn_limit(make_session):
+    session = make_session()
+    session.main.agent.cfg.max_turns = 2
+    run_turn(session, "Delegate", ("agent", {"description": "inspect", "prompt": "Inspect."}),
+             ("glob", {"pattern": "*"}), ("glob", {"pattern": "*.py"}), "Child done.", "Acknowledged.")
+    (result,) = tool_results(session)
+    assert not result.is_error and "Child done." in result.text()
+    assert session.main.agent.last_text == "Acknowledged."
+
+
+def test_subagent_completes_50_turns_and_continues_after_compaction_and_resume(make_session):
+    first = make_session(persist=True)
+    delegate = {"description": "inspect", "prompt": "Look up the project."}
+    run_turn(first, "Delegate", ("agent", delegate), *[("glob", {"pattern": "*"})] * 49,
+             "Finished the long task.", "Acknowledged.")
+    (child,) = tool_results(first)
+    assert not child.is_error and child.details["turns"] == 50
+    requests = faux.CALLS["test"]
+    assert sum("You are a Virgo sub-agent" not in request["system"] for request in requests) == 2
     handle = first.subagent_store_for().get(child.details["agent_id"])
-    handle.store.append("compaction", summary="Previous findings", kept_ids=[])
+    handle.store.append("compaction", summary="Completed the long inspection.", kept_ids=[])
     first.shutdown()
 
-    resumed = make_session(session=first.store.path, settings=settings)
-    calls = []
-
-    def respond(ctx):
-        calls.append(ctx)
-        return lookup
-
-    faux.handler("test", respond)
-    run = resumed.services["subagents"].run
-    limited = run("continue", "second", None, agent_id=handle.id)
-    assert limited.is_error and limited.details["status"] == "turn_limit"
-    assert len(calls) == 1
+    resumed = make_session(session=first.store.path)
+    follow_up = {**delegate, "agent_id": handle.id, "prompt": "Continue the same inspection."}
     for _ in range(2):
-        exhausted = run("continue", "third", None, agent_id=handle.id)
-        assert exhausted.is_error and exhausted.details["status"] == "turn_limit"
-        assert "subagents.maxTotalTurns" in exhausted.as_text()
-    assert len(calls) == 1
+        run_turn(resumed, "Follow up", ("agent", follow_up), "Continued.", "Acknowledged.")
+        result = tool_results(resumed)[-1]
+        assert not result.is_error and "Continued." in result.text()
+        assert result.details["agent_id"] == handle.id and result.details["resumed"]
     assert not resumed.subagent_store_for().get(handle.id).active
-    faux.push("test", faux.reply("fresh"))
-    assert not run("another task", "fourth", None).is_error
 
 
 @pytest.mark.parametrize("override,expected", [(None, "high"), ("low", "low")])
@@ -832,7 +840,7 @@ def test_read_only_subagent_exposes_only_read_only_non_shell_tools_even_in_no_li
     result = tool_results(session)[0]
     assert not result.is_error
     assert result.details["read_only"] is True
-    assert result.text() == "audited safely\n\n[agent_id: subagent-1]"
+    assert result.text() == f"audited safely\n\n[agent_id: subagent-1]\n[job_id: {result.details['job_id']}]"
 
 
 def test_read_only_subagent_narrows_sandbox_boundary_and_hides_request_permissions(broker_session, project):
