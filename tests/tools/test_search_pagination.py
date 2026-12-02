@@ -2,6 +2,7 @@
 
 import re
 import threading
+from pathlib import Path
 
 import pytest
 
@@ -12,14 +13,14 @@ from virgo.tools import GLOB, GREP
 @pytest.mark.parametrize("pattern", ["**", "**/**", "./**"])
 def test_recursive_glob_includes_all_levels(project, pattern):
     (project / "sub" / "nested").mkdir(parents=True)
-    for name in ["root.txt", "sub/child.txt", "sub/nested/deep.txt"]:
+    files = [Path("root.txt"), Path("sub/child.txt"), Path("sub/nested/deep.txt")]
+    for name in files:
         (project / name).touch()
     ctx = ToolContext("glob", project, threading.Event())
     result = GLOB.execute({"pattern": pattern, "type": "all"}, ctx)
     assert not result.is_error
-    assert set(result.as_text().splitlines()) == {
-        "root.txt", "sub/", "sub/child.txt", "sub/nested/", "sub/nested/deep.txt",
-    }
+    directories = [Path("sub"), Path("sub/nested")]
+    assert set(result.as_text().splitlines()) == {str(path) for path in files} | {f"{path}/" for path in directories}
 
 
 def test_multiline_content_pages_use_distinct_matching_lines(project):
@@ -55,10 +56,11 @@ def test_multiline_zero_width_has_no_source_line_in_empty_file(project, mode):
     assert GREP.execute(args, ctx).as_text() == "(no matches)"
 
 
-def test_multiline_grep_keeps_match_visible_on_wide_line(project):
-    (project / "wide").write_text("q" * 610 + "TARGET\nEND_OF_MATCH\n")
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n"], ids=["lf", "crlf"])
+def test_multiline_grep_keeps_match_visible_on_wide_line(project, newline):
+    (project / "wide").write_bytes(b"q" * 610 + b"TARGET" + newline + b"END_OF_MATCH" + newline)
     ctx = ToolContext("search", project, threading.Event())
-    result = GREP.execute({"path": "wide", "pattern": "TARGET\nEND_OF_MATCH", "multiline": True}, ctx)
+    result = GREP.execute({"path": "wide", "pattern": r"TARGET\r?\nEND_OF_MATCH", "multiline": True}, ctx)
     first, second = result.as_text().splitlines()
     assert first.startswith("wide:1:…") and first.endswith("TARGET")
     assert second == "wide:2:END_OF_MATCH"
