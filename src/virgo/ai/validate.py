@@ -65,8 +65,15 @@ def _is(value: Any, t: str) -> bool:
     return isinstance(value, _PY.get(t, object))
 
 
-def _matches(value: Any, types: str | list[str]) -> bool:
-    return any(_is(value, t) for t in types) if isinstance(types, list) else _is(value, types)
+def _json_equal(left: Any, right: Any) -> bool:
+    """JSON numbers compare by value, and booleans belong to a separate type."""
+    if isinstance(left, dict):
+        return (isinstance(right, dict) and left.keys() == right.keys()
+                and all(_json_equal(value, right[key]) for key, value in left.items()))
+    if isinstance(left, list):
+        return (isinstance(right, list) and len(left) == len(right)
+                and all(_json_equal(a, b) for a, b in zip(left, right, strict=True)))
+    return isinstance(left, bool) == isinstance(right, bool) and left == right
 
 
 def _coerce(value: Any, t: str, *, allow_ambiguous: bool = True) -> Any:
@@ -91,8 +98,6 @@ def _coerce(value: Any, t: str, *, allow_ambiguous: bool = True) -> Any:
             return None
     if allow_ambiguous and t == "string" and isinstance(value, (int, float)) and not isinstance(value, bool):
         return str(value) if not isinstance(value, float) or math.isfinite(value) else value
-    if t == "integer" and isinstance(value, float) and math.isfinite(value) and value.is_integer():
-        return int(value)
     if allow_ambiguous and t == "array" and not isinstance(value, list) and value is not None:
         return [value]
     return value
@@ -106,12 +111,10 @@ def _validate(value: Any, schema: dict, path: str, *, allow_coercion: bool, allo
     if "anyOf" in schema:
         branches = schema["anyOf"]
         # Exact match first, then unambiguous coercion (e.g. JSON string for an array).
-        for coerce_pass, ambig in ((False, False), (True, False)):
-            if coerce_pass and not allow_coercion:
-                break
+        for coerce_pass in ((False, True) if allow_coercion else (False,)):
             for branch in branches:
                 coerced, branch_errors = _validate(
-                    value, branch, path, allow_coercion=coerce_pass, allow_ambiguous=ambig
+                    value, branch, path, allow_coercion=coerce_pass, allow_ambiguous=False
                 )
                 if not branch_errors:
                     value = coerced
@@ -123,9 +126,13 @@ def _validate(value: Any, schema: dict, path: str, *, allow_coercion: bool, allo
             return value, [f"{path}: value does not match any allowed schema"]
 
     types = schema.get("type")
-    if types is not None and not _matches(value, types):
+    if types is not None:
         names = types if isinstance(types, list) else [types]
-        if allow_coercion:
+        match = next((name for name in names if _is(value, name)), None)
+        if match is not None:
+            if match == "integer" and isinstance(value, float):
+                value = int(value)
+        elif allow_coercion:
             for t in names:
                 coerced = _coerce(value, t, allow_ambiguous=allow_ambiguous)
                 if _is(coerced, t):
@@ -136,7 +143,7 @@ def _validate(value: Any, schema: dict, path: str, *, allow_coercion: bool, allo
         else:
             return value, [f"{path}: expected {'/'.join(names)}, got {type(value).__name__}"]
 
-    if "enum" in schema and value not in schema["enum"]:
+    if "enum" in schema and not any(_json_equal(value, option) for option in schema["enum"]):
         errors.append(f"{path}: must be one of {schema['enum']}")
 
     if isinstance(value, str):
@@ -185,13 +192,13 @@ def _validate(value: Any, schema: dict, path: str, *, allow_coercion: bool, allo
         for key, item in value.items():
             if key not in props:
                 continue
-            if item is None and key not in required:
-                del out[key]  # Treat explicit null for optional fields as absent.
-            else:
-                out[key], errs = _validate(
-                    item, props[key], f"{path}.{key}", allow_coercion=allow_coercion, allow_ambiguous=allow_ambiguous
-                )
-                if errs:
+            out[key], errs = _validate(
+                item, props[key], f"{path}.{key}", allow_coercion=allow_coercion, allow_ambiguous=allow_ambiguous
+            )
+            if errs:
+                if item is None and key not in required:
+                    del out[key]  # Tolerate a null placeholder for an optional, nonnullable field.
+                else:
                     invalid[key] = errs
         if invalid:
             # Report nested errors in schema order, even when the caller reordered the fields.

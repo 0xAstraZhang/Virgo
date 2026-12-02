@@ -55,6 +55,8 @@ tool.
 
 Supply model-facing descriptions and parameter schemas directly on `AgentTool`. Extensions that used `i18n_key` or `i18n_values` should put the final text in the declaration. Call `spec()` without a translator. Use `api.t(...)` for UI controls previously rendered with `ctx.t(...)`. Third-party tool declarations and returned data keep their source language.
 
+Tool callbacks receive a Python `int` for integer parameters, including integral JSON values such as `1.0`. Enumeration matching distinguishes booleans from numbers. An optional field that accepts `null` receives `None` when the caller supplies it. Omitting the field leaves the key absent.
+
 ## Todos (`todo`)
 
 Enabled by default as a built-in extension. It works directly in **Read-Only**

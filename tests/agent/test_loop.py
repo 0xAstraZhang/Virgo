@@ -538,3 +538,23 @@ def test_provider_error_ends_run_without_crash():
     agent, events = run_agent([], faux.error("kaput"))
     assert agent.messages[-1].stop_reason == "error"
     assert events[-1].type == "agent_end"
+
+
+def test_tool_receives_validated_integer_and_nullable_arguments():
+    calls = []
+
+    def record(args, ctx):
+        calls.append(args)
+        return "recorded"
+
+    tool = AgentTool("record", "", {"type": "object", "properties": {
+        "count": {"type": "integer"}, "note": {"type": ["string", "null"]}, "option": {"enum": [1]},
+    }}, record)
+    agent, _ = run_agent([tool], faux.reply(tools=[
+        ("record", {"count": 1.0, "note": None, "option": 1}),
+        ("record", {"count": 1.0, "option": True}),
+    ]), faux.reply("done"))
+    results = [message for message in agent.messages if isinstance(message, ToolResultMessage)]
+    assert [result.is_error for result in results] == [False, True]
+    assert calls == [{"count": 1, "note": None, "option": 1}]
+    assert type(calls[0]["count"]) is int
