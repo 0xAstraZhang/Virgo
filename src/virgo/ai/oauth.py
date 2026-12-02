@@ -83,7 +83,10 @@ def _request(url: str, fields: dict, signal=None, *, json_body=False) -> tuple[i
     except httpx.HTTPError:
         _check(signal)
         raise AuthError("OAuth request failed. Check your connection and try again.") from None
-    _check(signal)
+    # A successful refresh may already have invalidated the saved token. Its
+    # caller must validate and persist the replacement before observing cancellation.
+    if fields.get("grant_type") != "refresh_token" or not response.is_success:
+        _check(signal)
     try:
         body = response.json()
     except (ValueError, TypeError):

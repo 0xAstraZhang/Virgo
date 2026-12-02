@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import multiprocessing
 import os
 import threading
 import time
+from unittest.mock import patch
 
+import httpx
 import pytest
 
 from virgo import ai
@@ -50,6 +53,107 @@ def test_expired_credentials_refresh_once_across_store_instances(tmp_path, monke
     assert calls == ["xai"]
     assert all(result["access"] == "new" for result in results)
     assert AuthStore(path).all()["xai"]["refresh"] == "rotated"
+
+
+@pytest.mark.parametrize("cancel_at", ["before", "response", "parsed"])
+def test_refresh_cancellation_preserves_issuer_rotation(tmp_path, monkeypatch, cancel_at):
+    from virgo.ai import oauth
+
+    path = tmp_path / "auth.json"
+    old = {"type": "oauth", "access": "old", "refresh": "old-refresh", "expires": 0}
+    AuthStore(path).set("xai", old)
+    signal = threading.Event()
+    calls = []
+
+    def post(url, **kwargs):
+        calls.append(kwargs["data"]["refresh_token"])
+        if cancel_at == "response":
+            signal.set()
+        return httpx.Response(200, json={"access_token": "new", "refresh_token": "rotated"})
+
+    refresh = oauth.refresh
+
+    def finish_refresh(*args, **kwargs):
+        updated = refresh(*args, **kwargs)
+        if cancel_at == "parsed":
+            signal.set()
+        return updated
+
+    monkeypatch.setattr(oauth.httpx, "post", post)
+    monkeypatch.setattr(oauth, "refresh", finish_refresh)
+    if cancel_at == "before":
+        signal.set()
+    with pytest.raises(ValueError, match="cancelled"):
+        AuthStore(path).credential("xai", signal)
+
+    if cancel_at == "before":
+        assert AuthStore(path).all()["xai"] == old
+        assert calls == []
+    else:
+        saved = AuthStore(path).all()["xai"]
+        assert (saved["access"], saved["refresh"]) == ("new", "rotated")
+        assert AuthStore(path).credential("xai") == saved
+        assert calls == ["old-refresh"]
+
+
+@pytest.mark.parametrize(("status", "body"), [
+    (401, {"error": "invalid_grant"}),
+    (200, {"refresh_token": "invalid-without-access"}),
+])
+def test_invalid_refresh_response_keeps_existing_credential(tmp_path, monkeypatch, status, body):
+    from virgo.ai import oauth
+
+    store = AuthStore(tmp_path / "auth.json")
+    old = {"type": "oauth", "access": "old", "refresh": "old-refresh", "expires": 0}
+    store.set("xai", old)
+    monkeypatch.setattr(oauth.httpx, "post", lambda *a, **kw: httpx.Response(status, json=body))
+    with pytest.raises(oauth.AuthError):
+        store.credential("xai")
+    assert AuthStore(store.path).all()["xai"] == old
+
+
+def _refresh_in_process(path, at_lock, calls, results):
+    from virgo.ai import oauth
+
+    store = AuthStore(path)
+    locked = store.locked
+
+    def enter_lock():
+        # Both processes have read the expired credential before either can lock.
+        at_lock.wait(timeout=10)
+        return locked()
+
+    def post(url, **kwargs):
+        with calls.get_lock():
+            calls.value += 1
+        return httpx.Response(200, json={"access_token": "new", "refresh_token": "rotated"})
+
+    with patch.object(store, "locked", enter_lock), patch.object(oauth.httpx, "post", post):
+        results.put(store.credential("xai"))
+
+
+def test_concurrent_processes_share_one_refresh_response(tmp_path):
+    store = AuthStore(tmp_path / "auth.json")
+    store.set("xai", {"type": "oauth", "access": "old", "refresh": "old-refresh", "expires": 0})
+    ctx = multiprocessing.get_context("spawn")
+    at_lock, calls, results = ctx.Barrier(2), ctx.Value("i", 0), ctx.Queue()
+    workers = [ctx.Process(target=_refresh_in_process, args=(store.path, at_lock, calls, results))
+               for _ in range(2)]
+    try:
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(15)
+            assert worker.exitcode == 0
+        saved = AuthStore(store.path).all()["xai"]
+        assert calls.value == 1 and saved["refresh"] == "rotated"
+        assert results.get(timeout=1) == results.get(timeout=1) == saved
+    finally:
+        for worker in workers:
+            if worker.is_alive():
+                worker.kill()
+                worker.join()
+        results.close()
 
 
 def test_refresh_failure_keeps_saved_credential(tmp_path, monkeypatch):
