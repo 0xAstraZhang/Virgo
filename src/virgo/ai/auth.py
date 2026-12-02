@@ -84,10 +84,10 @@ class AuthStore:
 
                 updated = refresh(provider, copy.deepcopy(credential), signal=signal)
                 credential = {**credential, **updated}
-                if signal is not None and signal.is_set():
-                    raise ValueError("Authentication cancelled")
                 data[provider] = credential
                 self._write(data)
+                if signal is not None and signal.is_set():
+                    raise ValueError("Authentication cancelled")
             return credential
 
 
