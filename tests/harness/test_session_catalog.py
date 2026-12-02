@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import builtins
 import json
+import multiprocessing
 import os
 from datetime import datetime
 from pathlib import Path
@@ -10,8 +12,9 @@ from pathlib import Path
 import pytest
 
 from virgo.ai.types import UserMessage
+from virgo.harness import store as store_module
 from virgo.harness.settings import Paths
-from virgo.harness.store import SessionStore, _session_info
+from virgo.harness.store import SessionSaveError, SessionStore, _session_info
 
 from tests.support.harness import TORN_MESSAGE, write_legacy_session, write_session_records
 
@@ -177,6 +180,106 @@ def test_cleanup_rechecks_file_for_another_instances_messages(tmp_path):
     other.append_message(UserMessage("keep this new message"))
     assert not original.discard_if_empty()
     assert SessionStore.load(original.path).build_context()[0][0].text() == "keep this new message"
+
+
+def _receive(pipe):
+    assert pipe.poll(15), "timed out waiting for journal worker"
+    return pipe.recv()
+
+
+def _append_while_cleaning(path, pipe, order):
+    with pipe, pytest.MonkeyPatch.context() as patch:
+        store = SessionStore.load(path)
+        if order in {"already-open", "at-unlink"}:
+            original_open = builtins.open
+
+            def open_journal(target, mode="r", *args, **kwargs):
+                if order == "at-unlink" and mode == "a+b" and target != path:
+                    # The cleaner can now finish while the writer waits to enter
+                    # its transaction. With no guard, the writer sends its receipt.
+                    pipe.send(("guard", None))
+                handle = original_open(target, mode, *args, **kwargs)
+                if order == "already-open" and target == path and mode == "a+b":
+                    pipe.send("journal open")
+                    assert _receive(pipe) == "write"
+                return handle
+
+            patch.setattr(builtins, "open", open_journal)
+        pipe.send("ready")
+        assert _receive(pipe) == "append"
+        try:
+            entry = store.append_message(UserMessage("confirmed by writer"))
+        except SessionSaveError as error:
+            pipe.send(("failed", str(error)))
+        else:
+            pipe.send(("saved", entry))
+
+
+@pytest.mark.parametrize("order", ["append-first", "already-open", "cleanup-first", "at-unlink"])
+def test_cleanup_and_append_share_a_commit_boundary(tmp_path, monkeypatch, order):
+    store = SessionStore.new(tmp_path / "sessions", tmp_path)
+    store.append("model_change", model="faux/test")
+    path = store.path
+    ctx = multiprocessing.get_context("spawn")
+    parent, child = ctx.Pipe()
+    process = ctx.Process(target=_append_while_cleaning, args=(path, child, order))
+    process.start()
+    child.close()
+    try:
+        assert _receive(parent) == "ready"
+        if order == "cleanup-first":
+            assert store.discard_if_empty()
+            parent.send("append")
+            status, detail = _receive(parent)
+            assert status == "failed" and str(path) in detail and not path.exists()
+        elif order == "at-unlink":
+            # Stop exactly after the clean read, at the deletion boundary.
+            unlink = Path.unlink
+            writer = []
+
+            def unlink_while_appending(target, *args, **kwargs):
+                assert target == path
+                parent.send("append")
+                writer.append(_receive(parent))
+                return unlink(target, *args, **kwargs)
+
+            monkeypatch.setattr(Path, "unlink", unlink_while_appending)
+            assert store.discard_if_empty()
+            (status, detail), = writer
+            if status == "guard":
+                status, detail = _receive(parent)
+            if status == "saved":
+                assert SessionStore.load(path).build_context()[1] == [detail]
+            else:
+                assert status == "failed" and str(path) in detail and not path.exists()
+        else:
+            if order == "already-open":
+                parent.send("append")
+                assert _receive(parent) == "journal open"
+            register = store_module._register_workspace
+            saved = []
+
+            def register_during_cleanup(directory, cwd):
+                # Workspace registration precedes removal. Have a second process
+                # commit here and verify its receipt against an independent reader.
+                parent.send("write" if order == "already-open" else "append")
+                status, entry = _receive(parent)
+                assert status == "saved"
+                assert SessionStore.load(path).build_context()[1] == [entry]
+                saved.append(entry)
+                register(directory, cwd)
+
+            monkeypatch.setattr(store_module, "_register_workspace", register_during_cleanup)
+            assert not store.discard_if_empty()
+            assert len(saved) == 1
+            assert SessionStore.resume(path)[0].build_context()[1] == saved
+        process.join(15)
+        assert process.exitcode == 0
+    finally:
+        parent.close()
+        if process.is_alive():
+            process.terminate()
+            process.join(5)
 
 
 def test_cleanup_preserves_legacy_workspace_creation_when_oldest_record_is_empty(tmp_path):
