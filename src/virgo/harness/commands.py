@@ -14,7 +14,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from ..i18n import Translator, available_languages
+from ..i18n import Translator, available_languages, english
 from .contracts import CommandHost
 from .preferences import configure_preference, effort_label
 from .ui import effort_levels
@@ -132,24 +132,24 @@ def load_templates(dirs: list[Path], *, reserved: frozenset[str] = frozenset(), 
 _VAR = re.compile(r"\$\{(\d+):-([^}]*)\}|\$\{@:(\d+)(?::(\d+))?\}|\$(\d+)|\$@|\$ARGUMENTS")
 
 
-def expand_template(body: str, args: str) -> str:
+def expand_template(body: str, args: str, *, t=english) -> str:
     try:
         argv = shlex.split(args)
     except ValueError:
         argv = args.split()
 
     def sub(m: re.Match) -> str:
-        if m.group(1):
-            i = int(m.group(1))
-            return argv[i - 1] if len(argv) >= i else m.group(2)
+        position = m.group(1) or m.group(5)
+        if position:
+            i = int(position)
+            if i == 0 and not argv:
+                raise ValueError(t("harness.template.empty_position", placeholder=m.group()))
+            return argv[i - 1] if len(argv) >= i else (m.group(2) or "")
         if m.group(3):
             start = int(m.group(3)) - 1
             length = int(m.group(4)) if m.group(4) else None
             sel = argv[start:] if length is None else argv[start : start + length]
             return " ".join(sel)
-        if m.group(5):
-            i = int(m.group(5))
-            return argv[i - 1] if len(argv) >= i else ""
         return args.strip()
 
     out = _VAR.sub(sub, body)

@@ -101,6 +101,7 @@ MESSAGES = {
     "harness.help.instructions": "Type text to chat. While the agent works, typed lines are sent as steering "
     "messages.",
     "harness.help.template": "(prompt template)",
+    "harness.template.empty_position": "Cannot expand {placeholder} without arguments. Template positions start at $1.",
     "harness.help.title": "Commands:",
     "harness.hints.compact": "[focus]",
     "harness.hints.diagnostics": "[error-id | --before cursor]",
