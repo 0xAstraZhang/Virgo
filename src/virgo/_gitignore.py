@@ -111,6 +111,22 @@ _GLOBSTAR = re.compile(r"\*{2,}(?:/\*{2,})*(?=/|$)")
 _STARS = re.compile(r"\*+")
 
 
+_POSIX_CLASSES: dict[str, str] = {
+    "[:alnum:]": "0-9A-Za-z",
+    "[:alpha:]": "A-Za-z",
+    "[:blank:]": " \t",
+    "[:cntrl:]": r"\x00-\x1f\x7f",
+    "[:digit:]": "0-9",
+    "[:graph:]": r"\x21-\x7e",
+    "[:lower:]": "a-z",
+    "[:print:]": r"\x20-\x7e",
+    "[:punct:]": r"!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~",
+    "[:space:]": r" \t\r\n\f\v",
+    "[:upper:]": "A-Z",
+    "[:xdigit:]": "0-9A-Fa-f",
+}
+
+
 def _compile_glob(pattern: str) -> re.Pattern[str] | None:
     """Translate a gitignore glob pattern into a bounded-backtracking regex."""
     out: list[str] = ["^"]
@@ -158,6 +174,15 @@ def _compile_glob(pattern: str) -> re.Pattern[str] | None:
                     body.append(re.escape(pattern[j + 1]))
                     j += 2
                     continue
+                if pattern.startswith("[:", j):
+                    end = pattern.find(":]", j + 2)
+                    if end >= 0:
+                        named = _POSIX_CLASSES.get(pattern[j:end + 2])
+                        if named is None:
+                            return None
+                        body.append(named)
+                        j = end + 2
+                        continue
                 if c == "]":
                     closed = True
                     j += 1
@@ -180,9 +205,9 @@ def _compile_glob(pattern: str) -> re.Pattern[str] | None:
             continue
         out.append(re.escape(ch))
         i += 1
-    out.append("$")
+    out.append(r"\Z")
     try:
-        return re.compile("".join(out))
+        return re.compile("".join(out), re.DOTALL)
     except re.error:
         return None
 
@@ -190,7 +215,8 @@ def _compile_glob(pattern: str) -> re.Pattern[str] | None:
 def parse_gitignore(text: str) -> tuple[GitIgnoreRule, ...]:
     """Parse the contents of a .gitignore or .git/info/exclude file."""
     rules: list[GitIgnoreRule] = []
-    for raw in text.splitlines():
+    for raw in text.removeprefix("\ufeff").split("\n"):
+        raw = raw.removesuffix("\r")
         line = raw.rstrip(" ")
         if len(line) < len(raw) and _escaped_after(line):
             line += " "
@@ -215,7 +241,8 @@ def parse_gitignore(text: str) -> tuple[GitIgnoreRule, ...]:
                     dir_only=dir_only,
                     anchored=anchored,
                     literal=literal,
-                    suffix=suffix,
+                    # A leading star may consume only one path component.
+                    suffix=None if anchored else suffix,
                 )
             )
     return _RuleSet(rules)

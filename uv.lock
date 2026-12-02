@@ -1217,7 +1217,9 @@ version = "0.3.0"
 source = { editable = "." }
 dependencies = [
     { name = "anthropic" },
+    { name = "anyio" },
     { name = "httpx" },
+    { name = "httpx2" },
     { name = "mcp" },
     { name = "openai" },
     { name = "pywin32", marker = "sys_platform == 'win32'" },
@@ -1228,7 +1230,6 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "anyio" },
     { name = "pytest" },
     { name = "ruff" },
 ]
@@ -1236,7 +1237,9 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "anthropic", specifier = ">=2.7.0" },
+    { name = "anyio", specifier = ">=4.16.0" },
     { name = "httpx", specifier = ">=0.28.1" },
+    { name = "httpx2", specifier = ">=2.16.0" },
     { name = "mcp", specifier = ">=2.3.0,<3" },
     { name = "openai", specifier = ">=3.48.0" },
     { name = "pywin32", marker = "sys_platform == 'win32'", specifier = ">=312" },
@@ -1247,7 +1250,6 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "anyio", specifier = ">=4.16.0" },
     { name = "pytest", specifier = ">=9.2.0" },
     { name = "ruff", specifier = ">=0.17.4" },
 ]

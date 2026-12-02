@@ -14,7 +14,7 @@ from ..execution import default_execution_mode
 from ..execution_policy import DEFAULT_MODES, normalize_approval_policy
 from ..file_access import same_directory
 from ..i18n import DEFAULT_LANGUAGE
-from ..paths import Paths, atomic_text_writer, read_settings, startup_language
+from ..paths import Paths, atomic_text_writer, read_settings, sidecar_lock, startup_language
 
 REMOVED_FEATURES = frozenset({
     "schedule", "workflow", "team", "tasks", "memory", "goal", "plan", "code_review", "workMode", "profile",
@@ -308,12 +308,16 @@ class Settings:
 
     def save_user(self, patch: dict | UserSettingsPatch) -> None:
         """Persist only explicit changes, preserving unrelated user configuration."""
+        path = self.paths.user / "settings.json"
+        with sidecar_lock(path.with_suffix(".lock")):
+            self._save_user(path, patch)
+
+    def _save_user(self, path: Path, patch: dict | UserSettingsPatch) -> None:
         if not isinstance(patch, UserSettingsPatch):
             patch = UserSettingsPatch(patch)
         notices: list[str] = []
         normalized = _normalize_layer(patch.values, notices)
         candidate = deep_merge(self.data, normalized)
-        path = self.paths.user / "settings.json"
         saved = read_settings(path)
         if saved is None:
             saved = {"execution": {"mode": default_execution_mode()}}
@@ -327,7 +331,6 @@ class Settings:
             if inherited:
                 candidate.setdefault("providers", {}).setdefault(provider, {}).update(inherited)
         _validate(candidate)
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with atomic_text_writer(path, prefix=".settings-") as handle:
             json.dump(data, handle, ensure_ascii=False, indent=2)
             handle.write("\n")

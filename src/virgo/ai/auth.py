@@ -5,24 +5,15 @@ from __future__ import annotations
 import copy
 import json
 import os
-import threading
 import time
-from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
-from ..paths import atomic_text_writer
+from ..paths import atomic_text_writer, sidecar_lock
 from .types import Model
-
-try:
-    import fcntl
-except ImportError:  # Windows still serializes in-process callers.
-    fcntl = None
 
 
 class AuthStore:
-    _lock = threading.RLock()
-
     def __init__(self, path: str | Path | None = None):
         self.path = Path(path) if path else Path(os.environ.get("VIRGO_HOME", Path.home() / ".virgo")) / "auth.json"
 
@@ -37,19 +28,8 @@ class AuthStore:
             raise ValueError(f"Invalid credentials file: {self.path}")
         return data
 
-    @contextmanager
     def locked(self):
-        with self._lock:
-            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            fd = os.open(self.path.with_suffix(".lock"), os.O_CREAT | os.O_RDWR, 0o600)
-            with os.fdopen(fd, "a") as handle:
-                if fcntl:
-                    fcntl.flock(handle, fcntl.LOCK_EX)
-                try:
-                    yield
-                finally:
-                    if fcntl:
-                        fcntl.flock(handle, fcntl.LOCK_UN)
+        return sidecar_lock(self.path.with_suffix(".lock"))
 
     def _write(self, data: dict) -> None:
         with atomic_text_writer(self.path, prefix=".auth-") as handle:

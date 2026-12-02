@@ -22,7 +22,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime
 from functools import lru_cache
@@ -34,7 +34,7 @@ from ..ai.types import (
     message_from_dict,
     message_to_dict,
 )
-from ..paths import file_lock
+from ..paths import locked_file as _locked_file
 from .compaction_records import (
     replay_compaction_context,
     validate_compaction_record,
@@ -42,17 +42,6 @@ from .compaction_records import (
 from .compaction_records import (
     stored_details as _stored_details,
 )
-
-if os.name == "nt":
-    import msvcrt
-
-    import pywintypes
-    import win32con
-    import win32file
-
-    from .._win32 import win32_call
-else:
-    import fcntl
 
 _USAGE_KEYS = ("input", "output", "cache_read", "cache_write")
 
@@ -105,26 +94,6 @@ def _title_and_count(entries: list) -> tuple[str, int]:
             if not title and message.get("role") == "user" and not message.get("kind"):
                 title = " ".join(text_of_dict(message).split())[:80]
     return title, count
-
-
-@contextmanager
-def _locked_file(path: Path, mode: str):
-    """Hold a shared read lock or an exclusive write lock through the final flush."""
-    with file_lock(path.resolve()), open(path, mode) as handle:
-        if os.name != "nt":
-            fcntl.flock(handle, fcntl.LOCK_SH if mode == "rb" else fcntl.LOCK_EX)
-            yield handle
-            return  # Close flushes before releasing flock.
-
-        native_handle = msvcrt.get_osfhandle(handle.fileno())
-        offset = pywintypes.OVERLAPPED()  # Zero offset and event for a synchronous file handle.
-        flags = 0 if mode == "rb" else win32con.LOCKFILE_EXCLUSIVE_LOCK
-        win32_call(win32file.LockFileEx, native_handle, flags, 1, 0, offset)
-        try:
-            yield handle
-        finally:
-            handle.flush()
-            win32_call(win32file.UnlockFileEx, native_handle, 1, 0, offset)
 
 
 @dataclass(frozen=True)

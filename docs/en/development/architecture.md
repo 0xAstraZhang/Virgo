@@ -13,7 +13,7 @@ The system prompt’s `Platform` line includes the OS name, release, and CPU arc
 
 | Layer | Packages / modules | Primary responsibility |
 | --- | --- | --- |
-| **0. Leaf foundations** | `_gitignore`, `_win32`, `paths`, `i18n`, `diagnostics`, `execution_policy` | Pure `.gitignore` matching, shared Win32 bindings, configuration paths and startup-language lookup, session-scoped localization (`en`, `zh-CN`), no-I/O error capture and redaction, and deny-first `PermissionPolicy` / built-in execution modes with zero sandbox or harness imports |
+| **0. Leaf foundations** | `_gitignore`, `_win32`, `paths`, `i18n`, `diagnostics`, `execution_policy` | Policy-safe `.gitignore` matching with POSIX character classes, shared Win32 bindings, configuration paths, cross-platform file locking (`file_lock`, in-place `locked_file`, and atomic-replace `sidecar_lock`), startup-language lookup, session-scoped localization (`en`, `zh-CN`), no-I/O error capture and redaction, and deny-first `PermissionPolicy` / built-in execution modes with zero sandbox or harness imports |
 | **1. Contracts, processes & core** | `execution_types`, `process`, `ai`, `agent` | Execution data/error contracts (`ExecutionContext`, `ProcessRequest`, `ProcessHandle`), POSIX `HostProcess` and Windows `WindowsProcess` primitives, unified streaming LLM adapters (`anthropic`, `openai`, `openai-responses`, `openai-codex`, `faux`), OAuth/API auth, model catalog, and stateless `run_loop` / `Agent` / `AgentTool` orchestration (including bounded parallel execution of non-sequential tool batches) |
 | **2a. Execution leaves** | `file_access`, `output_store`, `sandbox` | Mutually independent Broker file I/O (`O_NOFOLLOW` + atomic `os.replace`), session-persisted Broker output storage (`OutputStore`), and native OS sandbox adapters (`bubblewrap`, macOS Seatbelt, Windows Standard AppContainer) |
 | **2b. Execution facade & tools** | `execution`, `tools` | Composition facade (`HostContext`, `SandboxContext`, `SandboxExecutor`, `is_windows_sandbox_supported`, `default_execution_mode`) and built-in tool implementations (`fs/`, `shell_env`/`shell`/`shell_diagnostics`/`bash`, `output`, `web`, `web_fetch`) |
@@ -83,15 +83,15 @@ By default, Virgo stores user state under `~/.virgo` (overrideable via `VIRGO_HO
 
 | Path | Purpose |
 | --- | --- |
-| `settings.json`, `auth.json`, `mcp.json` | User settings, OAuth/API credentials, and user MCP server definitions |
+| `settings.json`, `auth.json`, `mcp.json` | User settings, OAuth/API credentials, and user MCP server definitions. Changes to settings and credentials lock `settings.lock` and `auth.lock` respectively across the read, merge, and atomic replacement |
 | `AGENTS.md`, `SYSTEM.md`, `APPEND_SYSTEM.md` | User-level prompt context and system prompt overrides (`SYSTEM.md` replaces only the `main` identity; `AGENTS.md` and `APPEND_SYSTEM.md` apply to both `main` and subagents) |
 | `extensions/`, `skills/`, `prompts/` | User Python extensions, `SKILL.md` skills, and Markdown slash-command templates |
-| `sessions/<workspace-slug>/` | Append-only JSONL session trees (`session`, `message`, `compaction`, `model_change`, `leaf`, `custom` records) with cross-platform file locking and incomplete-tail recovery on resume. The picker and workspace switch reuse validated catalog metadata after hashing the locked file. Resuming from disk reads the current journal and builds the runtime's branch |
+| `sessions/<workspace-slug>/` | Append-only JSONL session trees (`session`, `message`, `compaction`, `model_change`, `leaf`, `custom` records) under length-bounded workspace slugs (`<name>-<24 hex digits of SHA-256>`) with cross-platform file locking and incomplete-tail recovery on resume. The picker and workspace switch reuse validated catalog metadata after hashing the locked file. Resuming from disk reads the current journal and builds the runtime's branch |
 | `<session-dir>/outputs/` | Broker-private `OutputStore` spools (`out_<12-hex>`, searchable / tail / line- or UTF-8-aligned byte-paged inspection via `read_output`, cleaned on session trash) |
 | `logs/diagnostics.sqlite3` | WAL-mode durable diagnostic error store (isolated from session saves; runtime-scoped evidence exposed to the model via `diagnostic_get`) |
 | `permission-grants.sqlite3` | Saved **Always allow** resource grants (`resource_grants` table keyed by `(project, mode, resource, target)`) |
 
-SessionStore owns the directory containing session.jsonl, outputs/ and subagents/. The catalog skips older flat journals. Resuming reuses the directory and trash moves it as a unit.
+SessionStore owns the directory containing `session.jsonl`, `outputs/` and `subagents/`. The catalog skips older flat journals. Resuming reuses the directory and trash moves it as a unit. The digest uses the resolved workspace path with its filesystem spelling. Workspace-scoped lookups (`--continue`, plain REPL `/sessions`, and plain-mode `--resume` without a path) scan only the new slug directory; the fullscreen TUI global session picker (`SessionStore.list_all`) still enumerates legacy slug directories by each journal's recorded `cwd`, and explicit `--resume <FILE>` still opens valid legacy journals.
 
 The main agent can use `session_info` to obtain the same session ID and transcript path as `/session`. A memory-only conversation returns a null path. It also reports the model context window and estimated remaining tokens, both null when the window is unknown.
 
