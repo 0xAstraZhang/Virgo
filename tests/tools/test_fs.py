@@ -6,7 +6,7 @@ import os
 import stat
 import threading
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pytest
 
@@ -552,10 +552,11 @@ def test_gitignore_anchored_wildcards_bom_and_posix_classes():
     ("/a[![:digit:]]b", ("axb",), ("a/b", "a7b")),
 ])
 def test_gitignore_posix_classes_match_only_filename_characters(pattern, ignored, visible):
-    from virgo._gitignore import parse_gitignore
+    from virgo._gitignore import matches_scopes, parse_gitignore
 
-    rules = parse_gitignore(pattern)
-    assert [name for name in (*ignored, *visible) if rules.match(name)] == list(ignored)
+    base = PurePosixPath("/repo")
+    scopes = [(base, parse_gitignore(pattern))]
+    assert [name for name in (*ignored, *visible) if matches_scopes(base / name, False, scopes)] == list(ignored)
 
 
 def test_gitignore_matches_git_for_nested_scopes_info_exclude_and_parent_pruning(tmp_path):
@@ -579,7 +580,7 @@ def test_gitignore_matches_git_for_nested_scopes_info_exclude_and_parent_pruning
     subprocess.run([git, "init", "-q"], cwd=tmp_path, env=git_env, check=True)
     # .git/info/exclude is lower precedence than .gitignore in both directions.
     (tmp_path / ".git" / "info" / "exclude").write_text(
-        "from_exclude.txt\n!negated_in_exclude.txt\n",
+        "from_exclude.txt\n!negated_in_exclude.txt\n*.trace\n",
         encoding="utf-8",
     )
     (tmp_path / ".gitignore").write_text(
@@ -590,6 +591,9 @@ def test_gitignore_matches_git_for_nested_scopes_info_exclude_and_parent_pruning
         "[[:alpha:]].alp\n"
         "[[:punct:]].pun\n"
         "*.tmp\n"
+        "!included/\n"
+        "/q[!0-9]r\n"
+        "tabbed\t\n"
         "excluded_dir/\n"
         "!excluded_dir/child.txt\n"
         "cache/**\n"
@@ -613,11 +617,17 @@ def test_gitignore_matches_git_for_nested_scopes_info_exclude_and_parent_pruning
         "sub/keep.tmp",
         "sub/drop.tmp",
         "sub/local.dat",
+        "included/app.trace",
+        "q/r",
+        "q-r",
+        "tabbed",
         "local.dat",
         "excluded_dir/child.txt",
         "cache/drop.txt",
         "cache/keep.txt",
     ]
+    if os.name == "posix":
+        files.append("tabbed\t")
     for rel in files:
         target = tmp_path / rel
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -645,7 +655,7 @@ def test_gitignore_matches_git_for_nested_scopes_info_exclude_and_parent_pruning
     # Compare full tree traversal (including parent-dir pruning preventing child re-include)
     # against ``git status --ignored --porcelain -uall``.
     status = subprocess.run(
-        [git, "-c", "core.quotepath=false", "status", "--ignored", "--porcelain", "-uall"],
+        [git, "-c", "core.quotepath=false", "status", "--ignored", "--porcelain", "-z", "-uall"],
         cwd=tmp_path,
         env=git_env,
         capture_output=True,
@@ -654,7 +664,7 @@ def test_gitignore_matches_git_for_nested_scopes_info_exclude_and_parent_pruning
     ).stdout
     git_visible = {
         line[3:]
-        for line in status.splitlines()
+        for line in status.split("\0")
         if line.startswith("?? ") and not line[3:].endswith(".gitignore")
     }
     walked = {

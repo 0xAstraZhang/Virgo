@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import copy
 import json
+import multiprocessing
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -377,3 +379,50 @@ def test_legacy_features_settings_are_retired_with_error(project, legacy_feature
 def test_retired_execution_and_permission_settings_rejected(project, retired_config):
     with pytest.raises(ValueError, match="execution\\.mode"):
         Settings.load(Paths(project), retired_config)
+
+
+def _save_settings_patch(cwd, key, value, started, read, release):
+    from virgo.harness import settings as settings_module
+
+    settings = Settings.load(Paths(cwd))
+    original = settings_module.read_settings
+
+    def read_then_wait(path):
+        data = original(path)
+        read.set()
+        if release is not None and not release.wait(10):
+            raise TimeoutError("test did not release settings writer")
+        return data
+
+    with patch.object(settings_module, "read_settings", read_then_wait):
+        if started is not None:
+            started.set()
+        settings.save_user({key: value})
+
+
+def test_concurrent_save_user_preserves_both_patches(project):
+    ctx = multiprocessing.get_context("spawn")
+    release = ctx.Event()
+    first_read, second_started, second_read = ctx.Event(), ctx.Event(), ctx.Event()
+    first = ctx.Process(target=_save_settings_patch,
+                        args=(project, "language", "zh-CN", None, first_read, release))
+    second = ctx.Process(target=_save_settings_patch,
+                         args=(project, "effort", "high", second_started, second_read, None))
+    first.start()
+    try:
+        assert first_read.wait(10)
+        second.start()
+        assert second_started.wait(10)
+        # An unlocked writer would now read the same snapshot and lose a patch.
+        assert not second_read.wait(0.3)
+    finally:
+        release.set()
+        for worker in (first, second):
+            if worker.pid is not None:
+                worker.join(10)
+                if worker.is_alive():
+                    worker.kill()
+                    worker.join()
+    assert first.exitcode == second.exitcode == 0
+    saved = json.loads((Paths(project).user / "settings.json").read_text())
+    assert (saved["language"], saved["effort"]) == ("zh-CN", "high")

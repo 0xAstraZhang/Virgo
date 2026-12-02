@@ -13,10 +13,12 @@ from pathlib import Path
 import pytest
 
 from virgo import paths as paths_mod
+from virgo.ai.types import UserMessage
+from virgo.harness.store import SessionStore
 from virgo.paths import Paths, startup_language
 
 
-def test_sessions_slug_avoids_collisions_and_long_path_overflow(tmp_path):
+def test_sessions_slug_avoids_collisions_and_long_path_overflow(tmp_path, make_session):
     dashed = tmp_path / "foo-bar"
     nested = tmp_path / "foo" / "bar"
     dashed.mkdir(parents=True)
@@ -28,13 +30,58 @@ def test_sessions_slug_avoids_collisions_and_long_path_overflow(tmp_path):
     assert slug_dashed.parent == tmp_path / "sessions"
     assert slug_nested.parent == tmp_path / "sessions"
 
+    store = make_session(cwd=dashed, persist=True).store
+    store.append_message(UserMessage("first workspace"))
+    assert make_session(cwd=nested, session="continue").store.id != store.id
+
     # A deeply nested workspace exceeding 255 bytes must stay well below the filename limit.
     deep = tmp_path
     for idx in range(16):
         deep = deep / f"segment_{idx:02d}_aaaaaaaaaaaa"
+    deep.mkdir(parents=True)
     deep_sessions = Paths(deep, home=tmp_path).sessions
     assert len(str(deep)) > 255
     assert len(deep_sessions.name.encode("utf-8")) <= 80
+    saved = SessionStore.new(deep_sessions, deep)
+    saved.append_message(UserMessage("deep workspace"))
+    assert SessionStore.load(saved.path).id == saved.id
+
+
+def test_workspace_case_spelling_preserves_session_identity(tmp_path, make_session):
+    workspace = tmp_path / "MixedCase"
+    workspace.mkdir()
+    alias = tmp_path / "mixedcase"
+    if not alias.exists():
+        alias.mkdir()
+    original = make_session(cwd=workspace, persist=True).store
+    original.append_message(UserMessage("case alias"))
+    resumed = make_session(cwd=alias, session="continue").store
+    assert (resumed.id == original.id) == alias.samefile(workspace)
+
+
+def test_locked_file_refuses_truncating_open(tmp_path):
+    path = tmp_path / "journal"
+    path.write_bytes(b"original")
+    with pytest.raises(ValueError):
+        with paths_mod.locked_file(path, "wb"):
+            pass
+    assert path.read_bytes() == b"original"
+
+
+def test_sidecar_reentry_through_another_spelling(tmp_path):
+    lock = tmp_path / "State.lock"
+    lock.touch()
+    alias = tmp_path / "state.lock"
+    if not alias.exists():
+        os.link(lock, alias)
+    code = (
+        "from pathlib import Path\n"
+        "import sys\n"
+        "from virgo.paths import sidecar_lock\n"
+        "with sidecar_lock(Path(sys.argv[1])), sidecar_lock(Path(sys.argv[2])):\n"
+        "    pass\n"
+    )
+    subprocess.run([sys.executable, "-c", code, str(lock), str(alias)], check=True, timeout=5)
 
 
 def test_file_lock_canonicalizes_relative_and_symlink_paths(tmp_path):
@@ -72,7 +119,8 @@ def test_file_lock_canonicalizes_relative_and_symlink_paths(tmp_path):
 
         t2 = threading.Thread(target=waiter)
         t2.start()
-        assert not t2.join(0.05) and order == ["real_in"]
+        t2.join(0.05)
+        assert t2.is_alive() and order == ["real_in"]
     finally:
         release.set()
     t1.join(5)
@@ -148,13 +196,13 @@ def test_sidecar_lock_allows_same_thread_reentry_and_blocks_other_threads(tmp_pa
 
         t2 = threading.Thread(target=waiter)
         t2.start()
-        assert not t2.join(0.05) and order == ["outer_in", "inner_in"]
+        t2.join(0.05)
+        assert t2.is_alive() and order == ["outer_in", "inner_in"]
     finally:
         release.set()
     t1.join(5)
     t2.join(5)
     assert order == ["outer_in", "inner_in", "inner_out", "outer_out", "waiter_in"]
-    assert not paths_mod._sidecar_locks
 
 
 def test_sidecar_lock_serializes_cross_process_atomic_replace(tmp_path):
@@ -248,10 +296,27 @@ def test_startup_language_rejects_non_string_value(tmp_path, bad_value):
         startup_language(Paths(tmp_path, home=user_dir))
 
 
+def test_atomic_writer_releases_fd_if_stream_setup_fails(tmp_path, monkeypatch):
+    opened = []
+
+    def fail(fd, *args, **kwargs):
+        opened.append(fd)
+        raise OSError("stream setup failed")
+
+    monkeypatch.setattr(os, "fdopen", fail)
+    with pytest.raises(OSError, match="stream setup failed"):
+        with paths_mod.atomic_text_writer(tmp_path / "settings.json", prefix=".tmp-"):
+            pytest.fail("writer should not have opened")
+    assert not list(tmp_path.glob(".tmp-*"))
+    assert not (tmp_path / "settings.json").exists()
+    with pytest.raises(OSError):
+        os.fstat(opened[0])
+
+
 def test_direct_production_dependencies_are_declared_in_pyproject():
     pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
     data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
     deps = data["project"]["dependencies"]
     names = {dep.split(";")[0].split("[")[0].split(">")[0].split("<")[0].split("=")[0].strip().lower() for dep in deps}
-    for required in ("anyio", "httpx2", "pathspec"):
+    for required in ("anyio", "httpx2"):
         assert required in names, f"{required} must be declared in [project].dependencies"

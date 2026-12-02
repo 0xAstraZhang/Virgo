@@ -5,29 +5,22 @@ import hashlib
 import json
 import os
 import re
+import sys
 import tempfile
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
+from functools import cached_property
 from pathlib import Path
 from typing import BinaryIO, TextIO
 
 from .i18n import DEFAULT_LANGUAGE
 
 _locks: dict[str, tuple[threading.Lock, int]] = {}
-_sidecar_locks: dict[str, _SidecarLockState] = {}
+_held_sidecars = threading.local()
 _locks_guard = threading.Lock()
 _SLUG_DISALLOWED = re.compile(r"[^A-Za-z0-9._-]+")
 _SLUG_MAX_TAIL = 48
-
-
-class _SidecarLockState:
-    __slots__ = ("lock", "refs", "depth")
-
-    def __init__(self) -> None:
-        self.lock = threading.RLock()
-        self.refs = 0
-        self.depth = 0
 
 
 def _lock_key(path: Path) -> str:
@@ -99,7 +92,9 @@ def locked_file(path: Path, mode: str) -> Iterator[BinaryIO]:
     Non-reentrant per canonical path; for read-modify-write files published via
     :func:`atomic_text_writer`, lock a stable companion file with :func:`sidecar_lock`.
     """
-    exclusive = mode not in ("rb", "r")
+    if mode not in {"rb", "a+b", "r+b"}:
+        raise ValueError(f"Unsupported locked file mode: {mode}")
+    exclusive = mode != "rb"
     with file_lock(path), open(path, mode) as handle, _os_file_lock(handle, exclusive=exclusive):
         yield handle
 
@@ -112,43 +107,30 @@ def sidecar_lock(lock_path: Path) -> Iterator[None]:
     ``os.replace()`` (such as ``auth.json`` or ``settings.json``). Because the sidecar lock
     file itself is never replaced, competing processes contend on the same inode. Safe for
     same-thread re-entry: nested calls on the owning thread reuse the already-held OS lock
-    without opening a second file descriptor.
+    without acquiring it again.
     """
-    key = _lock_key(lock_path)
-    with _locks_guard:
-        state = _sidecar_locks.get(key)
-        if state is None:
-            state = _SidecarLockState()
-            _sidecar_locks[key] = state
-        state.refs += 1
-    state.lock.acquire()
-    try:
-        if state.depth > 0:
-            state.depth += 1
-            try:
-                yield
-            finally:
-                state.depth -= 1
+    lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with open(lock_path, "a+b", opener=_open_private) as handle:
+        # The sidecar is stable across atomic replacement of the data file.
+        # Its identity also covers case, symlink, and hard-link aliases.
+        info = os.stat(lock_path)
+        identity = (os.getpid(), info.st_dev, info.st_ino or _lock_key(lock_path))
+        held = getattr(_held_sidecars, "locks", None)
+        if held is None:
+            held = _held_sidecars.locks = set()
+        if identity in held:
+            yield
             return
-        lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            handle = os.fdopen(fd, "r+b")
-        except BaseException:
-            os.close(fd)
-            raise
-        with handle, _os_file_lock(handle, exclusive=True):
-            state.depth = 1
+        with _os_file_lock(handle, exclusive=True):
+            held.add(identity)
             try:
                 yield
             finally:
-                state.depth = 0
-    finally:
-        state.lock.release()
-        with _locks_guard:
-            state.refs -= 1
-            if state.refs <= 0:
-                _sidecar_locks.pop(key, None)
+                held.remove(identity)
+
+
+def _open_private(path: str, flags: int) -> int:
+    return os.open(path, flags, 0o600)
 
 
 @contextmanager
@@ -157,21 +139,28 @@ def atomic_text_writer(path: Path, *, prefix: str, suffix: str = ".tmp") -> Iter
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=prefix, suffix=suffix)
     try:
         try:
-            stream = os.fdopen(fd, "w", encoding="utf-8")
-        except BaseException:
+            with os.fdopen(fd, "w", encoding="utf-8", closefd=False) as stream:
+                yield stream
+        finally:
             os.close(fd)
-            raise
-        with stream:
-            yield stream
         os.replace(name, path)
     finally:
         Path(name).unlink(missing_ok=True)
 
 
 def _workspace_slug(cwd: Path) -> str:
-    """Build a collision-free, length-bounded directory name for a resolved workspace."""
-    canonical = os.path.normcase(str(cwd))
-    digest = hashlib.sha256(canonical.encode("utf-8", errors="surrogateescape")).hexdigest()[:12]
+    """Hash the resolved directory spelling, preserving distinct case-sensitive names."""
+    if sys.platform == "darwin" and cwd.is_dir():
+        import fcntl
+
+        # realpath on macOS preserves caller casing even on insensitive volumes.
+        fd = os.open(cwd, os.O_EVTONLY)
+        try:
+            raw = fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024))
+            cwd = Path(os.fsdecode(raw.split(b"\0", 1)[0]))
+        finally:
+            os.close(fd)
+    digest = hashlib.sha256(os.fsencode(cwd)).hexdigest()[:24]
     tail = _SLUG_DISALLOWED.sub("-", cwd.name).strip("._-")[:_SLUG_MAX_TAIL].rstrip("._-")
     return f"{tail or 'root'}-{digest}"
 
@@ -200,7 +189,7 @@ class Paths:
         """User-level then project-level location of the same resource."""
         return [self.user.joinpath(*parts), self.project.joinpath(*parts)]
 
-    @property
+    @cached_property
     def sessions(self) -> Path:
         return self.state / "sessions" / _workspace_slug(self.cwd)
 
