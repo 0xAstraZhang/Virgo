@@ -139,6 +139,7 @@ def build_params(model: Model, ctx: Context, opts: StreamOptions) -> dict:
 
 
 def classify_error(e: Exception) -> tuple[str, str]:
+    import httpx2
     import openai
 
     if isinstance(e, ProviderError):
@@ -149,7 +150,9 @@ def classify_error(e: Exception) -> tuple[str, str]:
         return "overflow", text
     if status in (400, 413) and _OVERFLOW.search(text):
         return "overflow", text
-    if isinstance(e, openai.APIConnectionError) or status in (408, 409, 429) or (status and status >= 500):
+    dropped = isinstance(e, (openai.APIConnectionError, httpx2.TimeoutException, httpx2.NetworkError,
+                             httpx2.RemoteProtocolError))
+    if dropped or status in (408, 409, 429) or (status and status >= 500):
         return "retryable", text
     return "fatal", text
 

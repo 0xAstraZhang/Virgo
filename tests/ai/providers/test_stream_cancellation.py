@@ -24,7 +24,7 @@ import pytest
 
 from virgo import ai
 
-from tests.support.http import bypass_proxies
+from tests.support.http import bypass_proxies, sse
 from tests.support.sdk_streams import PARTIAL, POST_PATH, PROVIDERS, api_name, cli_args, text_reply
 from tests.support.workers import in_worker
 
@@ -273,6 +273,69 @@ def test_truncated_stream_without_cancel_retains_diagnostics(server, provider):
     assert details["code"] == "PROVIDER_STREAM_FAILED" and details["phase"] == "provider.stream"
     assert details["error_id"] and details["context"]["api"] == api_name(provider)
     assert details["context"]["http"]["request_id"] == "req-cut"
+
+
+@pytest.fixture
+def interrupted_openai_stream(monkeypatch):
+    def install(provider, error_type, *, search_started=False):
+        requests = []
+        prefix = text_reply(provider, PARTIAL)[0]
+        if search_started:
+            prefix += sse([{
+                "type": "response.web_search_call.searching", "output_index": 1, "item_id": "ws_1",
+            }], named=True)
+
+        class Body(httpx2.AsyncByteStream):
+            async def __aiter__(self):
+                yield prefix + b"data: [DONE]\n\n"
+
+            async def aclose(self):
+                # The SDK wraps failures in its event iterator, but closing the
+                # unfinished response can also raise a transport exception directly.
+                raise error_type("interrupted response")
+
+        def respond(request):
+            requests.append(request.url.path)
+            return httpx2.Response(200, headers={
+                "content-type": "text/event-stream", "x-request-id": "req-interrupted",
+            }, stream=Body())
+
+        monkeypatch.setattr(openai, "DefaultAsyncHttpxClient", partial(
+            openai.DefaultAsyncHttpxClient, transport=httpx2.MockTransport(respond),
+        ))
+        return requests
+    return install
+
+
+@pytest.mark.parametrize("provider", ["openai", "responses"])
+@pytest.mark.parametrize("error_type", [httpx2.ReadTimeout, httpx2.RemoteProtocolError])
+def test_openai_interrupted_response_keeps_partial_and_diagnostics(interrupted_openai_stream, provider, error_type):
+    requests = interrupted_openai_stream(provider, error_type)
+    events = list(stream(provider, "https://fixture.invalid", threading.Event()))
+
+    assert requests == [POST_PATH[provider]]
+    assert [e.type for e in events if e.type in ("error", "done")] == ["error"]
+    result = events[-1].partial
+    assert (result.stop_reason, result.error_kind, result.text()) == ("error", "retryable", PARTIAL)
+    assert result.error_details["exception_type"].endswith(error_type.__name__)
+    assert result.error_details["context"]["http"]["request_id"] == "req-interrupted"
+
+
+@pytest.mark.parametrize("search_started", [False, True])
+def test_openai_interruption_respects_retry_budget_and_hosted_work(
+    make_session, monkeypatch, interrupted_openai_stream, search_started,
+):
+    requests = interrupted_openai_stream("responses", httpx2.ReadTimeout, search_started=search_started)
+    session = make_session(refresh_models=False, settings={"retry": {"maxRetries": 1}})
+    session.main.model = model("responses", "https://fixture.invalid")
+    monkeypatch.setattr(session.main.agent.signal, "wait", lambda _delay: False)
+    session.prompt("Inspect the result")
+
+    result = session.main.messages[-1]
+    assert requests == [POST_PATH["responses"]] * (1 if search_started else 2)
+    assert result.native_started is search_started
+    assert (result.stop_reason, result.error_kind) == ("error", "retryable")
+    assert result.text().startswith(PARTIAL)
 
 
 @pytest.mark.parametrize("provider", PROVIDERS)
