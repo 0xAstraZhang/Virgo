@@ -543,6 +543,21 @@ def test_gitignore_anchored_wildcards_bom_and_posix_classes():
     assert matches_scopes(base / "sub/drop.log", False, nested_scopes)
 
 
+@pytest.mark.parametrize(("pattern", "ignored", "visible"), [
+    ("[[:cntrl:]].txt", ("\x1f.txt", "\x7f.txt"), ("7.txt", "x.txt")),
+    ("[[:space:]].txt", (" .txt", "\t.txt", "\n.txt"), ("t.txt", "r.txt")),
+    ("[[:punct:][:digit:]].txt", ("].txt", "[.txt", "\\.txt", "-.txt", "7.txt"), ("x.txt",)),
+    (r"/[\][:digit:]][[:blank:]].txt", ("] .txt", "7\t.txt"), ("]t.txt", "a .txt")),
+    ("/a[[:graph:]]b", ("a!b", "a7b"), ("a/b", "a b")),
+    ("/a[![:digit:]]b", ("axb",), ("a/b", "a7b")),
+])
+def test_gitignore_posix_classes_match_only_filename_characters(pattern, ignored, visible):
+    from virgo._gitignore import parse_gitignore
+
+    rules = parse_gitignore(pattern)
+    assert [name for name in (*ignored, *visible) if rules.match(name)] == list(ignored)
+
+
 def test_glob_match_no_exponential_backtracking_and_walk_limit(tmp_path):
     """Consecutive ** segments finish instantly and walk_files enforces max_files."""
     from virgo.execution_policy import HOST_MODE

@@ -13,7 +13,7 @@ Virgo 在 `src/virgo/` 下按包层级组织静态可见的导入关系。这些
 
 | 层级 | 包 / 模块 | 核心职责 |
 | --- | --- | --- |
-| **0. 叶子基础层** | `_gitignore`、`_win32`、`paths`、`i18n`、`diagnostics`、`execution_policy` | 基于 `pathspec.GitIgnoreSpec` 的策略安全 `.gitignore` 匹配、共享 Win32 绑定、配置路径与跨平台文件锁（`file_lock`/`locked_file`）、启动语言读取、会话级本地化（`en`、`zh-CN`）、无 I/O 错误采集与脱敏，以及不依赖沙箱或运行时的 deny 优先 `PermissionPolicy` 与内置执行模式 |
+| **0. 叶子基础层** | `_gitignore`、`_win32`、`paths`、`i18n`、`diagnostics`、`execution_policy` | 通过 `pathspec.GitIgnoreSpec` 的 Python 正则后端实现支持 POSIX 字符类的策略安全 `.gitignore` 匹配、共享 Win32 绑定、配置路径与跨平台文件锁（`file_lock`/`locked_file`）、启动语言读取、会话级本地化（`en`、`zh-CN`）、无 I/O 错误采集与脱敏，以及不依赖沙箱或运行时的 deny 优先 `PermissionPolicy` 与内置执行模式 |
 | **1. 契约、进程与核心层** | `execution_types`、`process`、`ai`、`agent` | 执行契约与异常类型（`ExecutionContext`、`ProcessRequest`、`ProcessHandle`）、POSIX `HostProcess` 与 Windows `WindowsProcess` 原语、统一流式 LLM 适配层（`anthropic`、`openai`、`openai-responses`、`openai-codex`、`faux`）、OAuth/API 认证、模型目录，以及无状态 `run_loop` / `Agent` / `AgentTool` 编排（含非顺序工具批次的有界并发执行） |
 | **2a. 执行叶子组件** | `file_access`、`output_store`、`sandbox` | 彼此独立的 Broker 文件 I/O（末级 `O_NOFOLLOW` + 原子 `os.replace`）、会话级 Broker 输出存储（`OutputStore`），以及各平台原生沙箱适配器（`bubblewrap`、macOS Seatbelt、Windows 标准 AppContainer） |
 | **2b. 执行装配门面与工具** | `execution`、`tools` | 统一组合门面（`HostContext`、`SandboxContext`、`SandboxExecutor`、`is_windows_sandbox_supported`、`default_execution_mode`）及核心工具实现（`fs/`、`shell_env`/`shell`/`shell_diagnostics`/`bash`、`output`、`web`、`web_fetch`） |

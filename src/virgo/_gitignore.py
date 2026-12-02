@@ -36,13 +36,15 @@ _POSIX_CLASSES: dict[str, str] = {
     "[:xdigit:]": "0-9A-Fa-f",
 }
 _POSIX_CLASS_RE = re.compile("|".join(re.escape(name) for name in _POSIX_CLASSES))
+_BRACKET_MARKER_RE = re.compile(r"\x00([0-9]+)\x00")
 
 
-def _expand_posix_classes(pattern: str) -> str:
-    """Translate POSIX character classes inside bracket expressions for Python ``re``."""
-    if "[:" not in pattern:
-        return pattern
+def _mask_posix_brackets(pattern: str) -> tuple[str, list[str]]:
+    """Save POSIX bracket regexes for insertion after pathspec translates the glob."""
+    if "[:" not in pattern or "\x00" in pattern:
+        return pattern, []
     out: list[str] = []
+    brackets: list[str] = []
     i = 0
     n = len(pattern)
     while i < n:
@@ -53,34 +55,42 @@ def _expand_posix_classes(pattern: str) -> str:
             continue
         if ch == "[":
             j = i + 1
-            if j < n and pattern[j] in ("!", "^"):
+            negated = j < n and pattern[j] in "!^"
+            if negated:
                 j += 1
+            body: list[str] = []
             if j < n and pattern[j] == "]":
+                body.append(r"\]")
                 j += 1
-            closed = False
+            has_posix_class = False
             while j < n:
-                if pattern[j] == "\\" and j + 1 < n:
+                char = pattern[j]
+                if char == "\\" and j + 1 < n:
+                    body.append(re.escape(pattern[j + 1]))
                     j += 2
                     continue
-                if pattern[j] == "[" and pattern[j : j + 2] == "[:":
-                    end_cls = pattern.find(":]", j + 2)
-                    if end_cls != -1:
-                        j = end_cls + 2
-                        continue
-                if pattern[j] == "]":
-                    closed = True
-                    j += 1
+                if char == "[" and (match := _POSIX_CLASS_RE.match(pattern, j)):
+                    body.append(_POSIX_CLASSES[match[0]])
+                    has_posix_class = True
+                    j = match.end()
+                    continue
+                if char == "]":
                     break
+                body.append(r"\[" if char == "[" else char)
                 j += 1
-            if closed:
-                inner = pattern[i + 1 : j - 1]
-                expanded = _POSIX_CLASS_RE.sub(lambda m: _POSIX_CLASSES[m.group(0)], inner)
-                out.append("[" + expanded + "]")
-                i = j
+            if j < n:
+                if has_posix_class:
+                    out.append(f"\x00{len(brackets)}\x00")
+                    # Bracket expressions consume a filename character, even for
+                    # classes whose ASCII ranges include '/' and for negation.
+                    brackets.append(f"(?!/)[{'^' if negated else ''}{''.join(body)}]")
+                else:
+                    out.append(pattern[i : j + 1])
+                i = j + 1
                 continue
         out.append(ch)
         i += 1
-    return "".join(out)
+    return "".join(out), brackets
 
 
 class _VirgoGitIgnorePattern(GitIgnoreSpecPattern):
@@ -88,13 +98,17 @@ class _VirgoGitIgnorePattern(GitIgnoreSpecPattern):
 
     @classmethod
     def pattern_to_regex(cls, pattern: str) -> tuple[str | None, bool | None]:
-        expanded = _expand_posix_classes(pattern)
-        regex, include = super().pattern_to_regex(expanded)
+        masked, brackets = _mask_posix_brackets(pattern)
+        regex, include = super().pattern_to_regex(masked)
+        if regex is None:
+            return regex, include
+        if brackets:
+            regex = _BRACKET_MARKER_RE.sub(lambda match: brackets[int(match[1])], regex)
         # In Git, ``cache/**`` ignores everything *inside* ``cache/`` but not the
         # directory itself, allowing nested negations such as ``!cache/keep.txt``.
         # GitIgnoreSpecPattern emits a bare trailing ``/`` solely for ``.../**``
         # rules (directory-only rules end with ``(?P<ps_d>/)``).
-        if regex is not None and regex.endswith("/"):
+        if regex.endswith("/"):
             regex += "."
         return regex, include
 
@@ -116,7 +130,7 @@ class GitIgnoreRules:
         return self.spec.match_file(target, separators=("/",))
 
 
-_EMPTY_RULES = GitIgnoreRules(GitIgnoreSpec([]), False)
+_EMPTY_RULES = GitIgnoreRules(GitIgnoreSpec([], backend="simple"), False)
 
 
 def _relative_posix(path: Path, base_dir: Path) -> str | None:
@@ -149,7 +163,8 @@ def parse_gitignore(text: str) -> GitIgnoreRules:
         patterns.append(compiled)
     if not patterns:
         return _EMPTY_RULES
-    return GitIgnoreRules(GitIgnoreSpec(patterns), has_negation)
+    # POSIX bracket regexes use a negative lookahead, which requires Python re.
+    return GitIgnoreRules(GitIgnoreSpec(patterns, backend="simple"), has_negation)
 
 
 def matches_scopes(
