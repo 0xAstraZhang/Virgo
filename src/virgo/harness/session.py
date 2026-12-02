@@ -1035,7 +1035,12 @@ class AgentSession:
                     except OSError as error:
                         self.ui.print(f"Prompt template resource denied: {error}", "error")
                         return
-                text = expand_template(body, args)
+                try:
+                    text = expand_template(body, args, t=self.t)
+                except ValueError as error:
+                    self.ui.print(f"/{name}: {error}", "error")
+                    self.command_exit_code = 1
+                    return
             else:
                 if name in {
                     "schedule", "schedules", "team", "tasks", "task", "memory", "goal",

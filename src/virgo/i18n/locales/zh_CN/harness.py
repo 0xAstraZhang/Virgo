@@ -97,6 +97,7 @@ MESSAGES = {
     "harness.fetch.usage": "用法： /fetch [auto|http|deepseek|off]",
     "harness.help.instructions": "输入文字开始对话。智能体运行时输入的内容会作为引导消息发送。",
     "harness.help.template": "（提示词模板）",
+    "harness.template.empty_position": "无参数时无法展开 {placeholder}。模板的位置参数从 $1 开始。",
     "harness.help.title": "命令：",
     "harness.hints.compact": "[重点]",
     "harness.hints.diagnostics": "[错误ID]",
