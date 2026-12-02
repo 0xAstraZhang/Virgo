@@ -151,7 +151,7 @@ def _events(responder: Responder, ctx: Context, out: AssistantMessage, opts: Str
         idx = len(out.content) - 1
         yield StreamEvent("text_start", out, idx)
         for piece in _chunks(r.text):
-            out.content[idx].text += piece
+            out.content[idx].append_text(piece)
             yield StreamEvent("text_delta", out, idx, piece)
         yield StreamEvent("text_end", out, idx)
     for call in r.tool_calls:

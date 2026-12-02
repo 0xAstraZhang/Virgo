@@ -312,8 +312,8 @@ def parse_events(events: Iterable, model: Model, out: AssistantMessage, opts: St
             yield from start(index, {"type": "message"})
             ci = slots[index]
             delta = event.get("delta", "")
-            text_offsets.setdefault((index, event.get("content_index", 0)), len(out.content[ci].text))
-            out.content[ci].text += delta
+            text_offsets.setdefault((index, event.get("content_index", 0)), out.content[ci].text_length())
+            out.content[ci].append_text(delta)
             refusal = refusal or kind == "response.refusal.delta"
             yield StreamEvent("text_delta", out, ci, delta)
         elif kind == "response.output_text.annotation.added":
@@ -326,7 +326,7 @@ def parse_events(events: Iterable, model: Model, out: AssistantMessage, opts: St
             yield from start(index, {"type": "reasoning"})
             ci = slots[index]
             delta = event.get("delta", "")
-            out.content[ci].thinking += delta
+            out.content[ci].append_thinking(delta)
             yield StreamEvent("thinking_delta", out, ci, delta)
         elif kind == "response.function_call_arguments.delta" and index in slots:
             delta = event.get("delta", "")

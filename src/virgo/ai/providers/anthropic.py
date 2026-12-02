@@ -303,10 +303,10 @@ def _events(items, out: AssistantMessage):
             d = ev.delta
             blk = out.content[i]
             if d.type == "text_delta":
-                blk.text += d.text
+                blk.append_text(d.text)
                 yield StreamEvent("text_delta", out, i, d.text)
             elif d.type == "thinking_delta":
-                blk.thinking += d.thinking
+                blk.append_thinking(d.thinking)
                 yield StreamEvent("thinking_delta", out, i, d.thinking)
             elif d.type == "signature_delta":
                 blk.signature = (blk.signature or "") + d.signature

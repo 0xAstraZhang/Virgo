@@ -201,14 +201,14 @@ def _events(items, out: AssistantMessage):
                 out.content.append(ThinkingContent(""))
                 think_i = len(out.content) - 1
                 yield StreamEvent("thinking_start", out, think_i)
-            out.content[think_i].thinking += reasoning
+            out.content[think_i].append_thinking(reasoning)
             yield StreamEvent("thinking_delta", out, think_i, reasoning)
         if d.content:
             if text_i is None:
                 out.content.append(TextContent(""))
                 text_i = len(out.content) - 1
                 yield StreamEvent("text_start", out, text_i)
-            out.content[text_i].text += d.content
+            out.content[text_i].append_text(d.content)
             yield StreamEvent("text_delta", out, text_i, d.content)
         for tc in d.tool_calls or []:
             if tc.index not in calls:
