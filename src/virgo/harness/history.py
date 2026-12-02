@@ -38,7 +38,7 @@ def install_history_tools(session):
             return ToolResult.error("Unknown agent_id in this conversation. Use agent_list to find its children.")
         return child.store.branch_snapshot()
 
-    def messages(entries, scope, *, tool_name=None, entry_id=None):
+    def messages(entries, scope, *, tool_name=None, entry_id=None, omit_lookups=False):
         for entry in reversed(entries):
             if entry["type"] != "message" or (entry_id is not None and entry["id"] != entry_id):
                 continue
@@ -54,9 +54,12 @@ def install_history_tools(session):
                                ensure_ascii=False)
                     for block in content if block["type"] == "tool_call"
                     and (tool_name is None or block["name"] == tool_name)
+                    and not (omit_lookups and block["name"] in ("history_search", "history_read"))
                 ]
                 if calls:
                     yield {**fields, "scope": scope}, "\n".join(calls)
+                continue
+            if omit_lookups and message.get("tool_name") in ("history_search", "history_read"):
                 continue
             if tool_name is not None and message.get("tool_name") != tool_name:
                 continue
@@ -67,7 +70,8 @@ def install_history_tools(session):
             if not text:
                 continue
             if role == "toolResult":
-                fields.update(tool_name=message["tool_name"], tool_call_id=message["tool_call_id"])
+                fields.update(tool_name=message["tool_name"], tool_call_id=message["tool_call_id"],
+                              is_error=message.get("is_error"))
                 identifiers = output_ids(message.get("details"))
                 if identifiers:
                     fields["output_id"] = identifiers[0]
@@ -90,17 +94,25 @@ def install_history_tools(session):
         scope = args.get("scope", "tool_results" if tool_name else "conversation")
         if tool_name and scope == "conversation":
             return ToolResult.error("tool_name applies to tool_calls or tool_results.")
-        for fields, text in messages(entries, scope, tool_name=tool_name):
+        if before := args.get("before_id"):
+            if offset:
+                return ToolResult.error("Use before_id without offset to continue a history search.")
+            index = next((i for i, entry in enumerate(entries) if entry["id"] == before), None)
+            if index is None:
+                return ToolResult.error("before_id is unavailable on this branch. Start a new history_search.")
+            entries = entries[:index]
+        for fields, text in messages(entries, scope, tool_name=tool_name, omit_lookups=tool_name is None):
             haystack = text.casefold() if ignore_case else text
             pos = haystack.find(needle)
             if pos >= 0:
                 if skipped < offset:
                     skipped += 1
                     continue
+                if len(matches) == limit:
+                    matches[-1]["next_before_id"] = matches[-1]["id"]
+                    break
                 start = max(0, pos - 80)
                 matches.append({**fields, "excerpt": text[start : start + 320]})
-                if len(matches) == limit:
-                    break
         return ToolResult.text(json.dumps(matches, ensure_ascii=False))
 
     def read(args, ctx):
@@ -128,6 +140,7 @@ def install_history_tools(session):
             search,
             {
                 "query": {"type": "string", "minLength": 1},
+                "before_id": {"type": "string", "minLength": 1},
                 "scope": {"type": "string", "enum": _SCOPES},
                 "tool_name": {"type": "string", "minLength": 1},
                 "ignore_case": {"type": "boolean"},

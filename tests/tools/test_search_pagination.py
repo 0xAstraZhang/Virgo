@@ -250,3 +250,85 @@ def test_grep_provider_sees_match_cursor_even_when_page_is_saved(make_session, p
     saved_rows = "".join(saved_chunks).splitlines()[1:]
     last_page, = visible("grep", {**args, "offset": int(match_cursor[1])})
     assert saved_rows + last_page.splitlines() == [f"rows:{i}:{line}" for i, line in enumerate(source, 1)]
+
+
+@pytest.mark.parametrize(("tool", "pattern"), [("grep", "needle"), ("glob", "*.txt")])
+def test_directory_enumeration_failure_reports_partial_search(make_session, project, monkeypatch, tool, pattern):
+    import os
+
+    locked = project / "locked"
+    locked.mkdir()
+    (locked / "missing.txt").write_text("needle")
+    session = make_session()
+    scandir = os.scandir
+
+    def scan(path):
+        if path == locked:
+            raise PermissionError("unreadable directory")
+        return scandir(path)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "scandir", scan)
+        result = run_tool(session, "search", tool, {"pattern": pattern})
+        assert "incomplete" in result.text().lower() and "1" in result.text()
+        (project / "found.txt").write_text("needle")
+        partial = run_tool(session, "search", tool, {"pattern": pattern})
+        assert "found.txt" in partial.text() and "incomplete" in partial.text().lower()
+    complete = run_tool(session, "search", tool, {"pattern": pattern})
+    assert "missing.txt" in complete.text() and "incomplete" not in complete.text().lower()
+
+
+@pytest.mark.parametrize("mode", ["content", "count", "files"])
+def test_grep_continuation_avoids_rereading_completed_files(make_session, project, monkeypatch, mode):
+    session = make_session()
+    for n in range(100):
+        (project / f"{n:03}.txt").write_text("hit\n")
+    context_type = type(session.main.execution_context)
+    original = context_type.read_bytes
+    reads = []
+
+    def counted(self, path, **kw):
+        if path.suffix == ".txt":
+            reads.append(path.name)
+        return original(self, path, **kw)
+
+    monkeypatch.setattr(context_type, "read_bytes", counted)
+
+    def collect(limit):
+        args = {"pattern": "hit", "mode": mode, "limit": limit}
+        rows = []
+        for _ in range(11):
+            page = run_tool(session, "search", "grep", args)
+            assert not page.is_error, page.text()
+            lines = page.text().splitlines()
+            if not lines[0].startswith("["):
+                return rows + lines
+            rows.extend(lines[1:])
+            # Use the fast cursor when supplied, otherwise reproduce the original offset-only behavior.
+            cursor = re.search(r"cursor=([\w:]+)", lines[0])
+            if cursor:
+                args["cursor"] = cursor[1]
+            else:
+                args["offset"] = int(re.search(r"offset=(\d+)", lines[0])[1])
+        pytest.fail("pagination did not end")
+
+    expected = collect(100)
+    assert len(expected) == len(reads) == 100
+    reads.clear()
+    assert collect(10) == expected
+    assert len(reads) <= 109, f"{len(reads)} file reads"
+
+def test_grep_cursor_checks_query_and_boundary_and_keeps_skip_local(project):
+    a, b = project / "a", project / "b"
+    a.write_text("hit 1\nhit 2\n")
+    b.write_text("hit 3\n")
+    args = {"pattern": "hit", "limit": 1}
+    ctx = ToolContext("grep", project, threading.Event())
+    first = GREP.execute(args, ctx)
+    cursor = first.details["next_cursor"]
+    assert GREP.execute({**args, "cursor": cursor, "pattern": "other"}, ctx).is_error
+    assert GREP.execute({**args, "cursor": cursor, "offset": 1}, ctx).is_error
+    a.write_text("changed")
+    assert GREP.execute({**args, "cursor": cursor}, ctx).as_text() == "b:1:hit 3"
+    a.unlink()
+    assert "restart" in GREP.execute({**args, "cursor": cursor}, ctx).as_text().lower()

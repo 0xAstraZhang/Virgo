@@ -186,12 +186,7 @@ command, arguments, and environment overrides. For URLs it covers the canonical 
 configured URL (including the query), and the expanded headers sorted by lowercase name.
 Changing any of these inputs requires a new approval.
 
-Each MCP text block has its own limit of 51,200 UTF-8 bytes and 2,000 lines,
-including embedded resource text and JSON rendered as text. A block that exceeds
-either limit displays a preview with an `output_id`. Use `read_output` in the
-originating session to search (`pattern`), tail (`tail=true`), or page through the
-full block by lines (`line_offset`/`line_limit`) or bytes (`offset`/`limit`).
-Smaller blocks and images keep their original content and order.
+Extension and MCP text within one tool result shares a preview budget of 51,200 UTF-8 bytes and 2,000 lines, including text from resources and structured results. Oversized text-only results can use one saved record for several blocks. Independently shortened blocks carry their own output IDs. Images remain available in source order. Use `read_output` in the originating session to retrieve the full text by bytes or lines, to search it, or to read its tail.
 When several blocks are saved, `history_search` can recover their output IDs
 after context compaction or session resume. MCP error text is redacted before it is saved.
 

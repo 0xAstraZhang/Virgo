@@ -155,8 +155,9 @@ def test_mcp_bounds_json_result(report_session, monkeypatch, source):
 
 def test_mcp_exact_limits_and_empty_results_do_not_spill(report_session):
     session = report_session
-    exact = " \n" * (MAX_LINES - 1)
-    exact += " " * (MAX_BYTES - len(exact))
+    exact = " \n" * (MAX_LINES - 2)
+    exact += " " * (MAX_BYTES - len(exact) - 2)
+    assert len(exact + "\n\n") == MAX_BYTES and len((exact + "\n\n").splitlines()) == MAX_LINES
     direct = ToolContext("direct", session.cwd, threading.Event())
     set_report(session, {"type": "text", "text": exact}, {"type": "text", "text": ""},
                {"type": "resource", "resource": {"uri": "file:///empty", "text": ""}})

@@ -163,8 +163,8 @@ def file_line_window(raw: bytes | Iterable[bytes], offset: int, limit: int | Non
     return total, lines
 
 
-def exceeds_budget(text: str) -> bool:
-    return len(text) > MAX_BYTES or len(_encode(text)) > MAX_BYTES or len(text.splitlines()) > MAX_LINES
+def exceeds_budget(text: str, max_bytes: int = MAX_BYTES, max_lines: int = MAX_LINES) -> bool:
+    return len(text) > max_bytes or len(_encode(text)) > max_bytes or len(text.splitlines()) > max_lines
 
 
 _SEARCH_LINE_CHARS = 500

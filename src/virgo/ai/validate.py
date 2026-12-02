@@ -123,6 +123,14 @@ def _validate(value: Any, schema: dict, path: str, *, allow_coercion: bool, allo
                 continue
             break
         else:
+            # Tagged object variants can report the selected operation's own field errors.
+            if isinstance(value, dict):
+                tagged = [branch for branch in branches if any(
+                    key in value and len(prop.get("enum", [])) == 1 and _json_equal(value[key], prop["enum"][0])
+                    for key, prop in branch.get("properties", {}).items()
+                )]
+                if len(tagged) == 1:
+                    return _validate(value, tagged[0], path, allow_coercion=allow_coercion, allow_ambiguous=False)
             return value, [f"{path}: value does not match any allowed schema"]
 
     types = schema.get("type")
@@ -208,7 +216,7 @@ def _validate(value: Any, schema: dict, path: str, *, allow_coercion: bool, allo
         if schema.get("additionalProperties") is False:
             extra = [k for k in out if k not in props]
             if extra:
-                errors.append(f"{path}: unexpected properties {extra}")
+                errors.append(f"{path}: unexpected properties {extra}; allowed properties: {list(props)}")
         value = out
     return value, errors
 

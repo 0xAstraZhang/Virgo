@@ -102,9 +102,11 @@ def _prepare_edit(args: dict) -> dict:
         except json.JSONDecodeError:
             pass
     aliases = {"oldText": "old_text", "newText": "new_text", "replaceAll": "replace_all"}
-    top = {key: a.pop(key) for key in (*aliases, *aliases.values()) if key in a}
-    if top and "edits" not in a:
-        a["edits"] = [top]
+    # Mixed forms retain their unexpected keys for normal preflight validation.
+    if "edits" not in a:
+        top = {key: a.pop(key) for key in (*aliases, *aliases.values()) if key in a}
+        if top:
+            a["edits"] = [top]
     if isinstance(a.get("edits"), list):
 
         def canonical(edit):
@@ -112,8 +114,8 @@ def _prepare_edit(args: dict) -> dict:
                 return edit
             fields = dict(edit)
             for alias, key in aliases.items():
-                if alias in fields:
-                    fields.setdefault(key, fields.pop(alias))
+                if alias in fields and key not in fields:
+                    fields[key] = fields.pop(alias)
             return fields
 
         a["edits"] = [canonical(edit) for edit in a["edits"]]

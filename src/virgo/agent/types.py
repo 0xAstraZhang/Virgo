@@ -91,6 +91,8 @@ class AgentTool:
                 schema["description"] = ENGLISH_TOOL_TEXT[key]
             for field_name, child in schema.get("properties", {}).items():
                 describe(child, f"{path}.properties.{field_name}")
+            for branch in schema.get("anyOf", []):
+                describe(branch, path)
             if "items" in schema:
                 describe(schema["items"], f"{path}.items")
 

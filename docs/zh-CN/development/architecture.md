@@ -6,7 +6,9 @@ Virgo 在 `src/virgo/` 下按包层级组织静态可见的导入关系。这些
 
 主代理和子代理都可用 `history_search` 在自己的分支中搜索用户和助手文本，包括压缩前的消息，可选 `ignore_case`、`offset` 和 `limit`。再用 `history_read` 按持久条目 ID 分页读取。主代理还可在两次调用中指定相同的 `agent_id` 以查看自己某个子代理的历史。工具输出可通过 `read_output` 读取。
 
-设置 `scope="tool_results"` 可检索已保存的工具回执文本。提供精确的 `tool_name` 时默认检索回执。`history_search` 和 `history_read` 会显示工具调用 ID 和已记录的主 `output_id`。若一个回执引用多个保存的输出，`output_ids` 先列主 ID，再按内容顺序列出其余 ID。L1 压缩的占位文本保留主 ID 和附加记录数。可在所属会话中用 `read_output` 分页读取每条记录，恢复会话后也同样适用。如果历史查询结果本身被截断，预览会提供完整 JSON 的保存记录 ID。检索原始工具调用参数时，在两个历史工具中都指定 `scope="tool_calls"`。
+历史搜索有下一页时，沿用相同的筛选条件，将最后一项的 `next_before_id` 作为 `before_id` 传入。后续页从该条目向前查找，新消息不会挤动结果。
+
+设置 `scope="tool_results"` 可检索已保存的工具回执文本。提供精确的 `tool_name` 时默认检索回执。`history_search` 和 `history_read` 会显示工具调用 ID、原调用的 `is_error`（未记录时为 null）和已记录的主 `output_id`。若要检索历史查询工具自身的调用或回执，请显式指定其工具名。若一个回执引用多个保存的输出，`output_ids` 先列主 ID，再按内容顺序列出其余 ID。L1 压缩的占位文本保留主 ID 和附加记录数。可在所属会话中用 `read_output` 分页读取每条记录，恢复会话后也同样适用。如果历史查询结果本身被截断，预览会提供完整 JSON 的保存记录 ID。检索原始工具调用参数时，在两个历史工具中都指定 `scope="tool_calls"`。
 系统提示词的 `Platform` 行包含操作系统名称、版本标识和 Virgo 进程的运行架构。
 
 ## 包依赖分层

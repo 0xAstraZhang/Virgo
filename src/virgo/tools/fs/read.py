@@ -43,8 +43,12 @@ def _read_byte_slice(stream, file_size: int, p: Path, raw_path: str, byte_offset
     head = stream.read(8192)
     if b"\x00" in head:
         return ToolResult.error(english("tools.fs.binary", path=raw_path))
-    start = seek_utf8_boundary(stream, min(max(0, byte_offset), file_size), file_size)
+    if byte_offset > file_size:
+        return ToolResult.error(english("tools.fs.byte_past_end", offset=byte_offset, total=file_size))
+    start = seek_utf8_boundary(stream, byte_offset, file_size)
     data = stream.read(byte_limit)
+    if not data and start < file_size:
+        return ToolResult.error("The file changed while reading this byte range. Read again to obtain its current size.")
     if start + len(data) < file_size:
         trimmed = _trim_utf8_tail(data)
         if trimmed:
@@ -63,8 +67,10 @@ def _read_byte_slice(stream, file_size: int, p: Path, raw_path: str, byte_offset
     end = start + len(data)
     next_offset = end if end < file_size else None
     text = data.decode("utf-8", errors="replace")
+    if not data:
+        text = english("tools.fs.byte_eof", total=file_size) if file_size else "(empty file, 0 bytes)"
     result = ToolResult.text(
-        text or english("tools.fs.empty"),
+        text,
         details={
             "path": str(p),
             "byte_range": [start, end],

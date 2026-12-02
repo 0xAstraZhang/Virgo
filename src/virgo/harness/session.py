@@ -34,7 +34,7 @@ from ..execution import is_windows_sandbox_supported
 from ..execution_policy import is_native_windows, normalize_approval_policy
 from ..i18n import Translator, english, normalize_language
 from ..output_store import OutputStore
-from ..tools.output import add_output_records, budget_with_record
+from ..tools.output import budget_result_text
 from ..tools.shell import Shell
 from . import preferences
 from .commands import Commands, expand_template, load_templates, parse_frontmatter, register_builtins
@@ -988,35 +988,19 @@ class AgentSession:
 
     def _after_tool(self, ev: ToolCallEvent, res: ToolResult) -> ToolResult:
         res = self.bus.chain("tool_result", res, ev, self)
-        records = []
-        bounded = []
-        storage_error = None
-        for block in res.content:
-            if isinstance(block, TextContent):
-                try:
-                    preview, record = budget_with_record(
-                        block.text, ev.cwd, ev.tool_name, execution_context=ev.origin.runtime.execution_context,
-                    )
-                except Exception as error:
-                    storage_error = storage_error or capture_error(error, phase="tool.result_hook", context={
-                        "tool_name": ev.tool_name, "tool_call_id": ev.call_id,
-                    })
-                    block = TextContent(english("tools.output.store_failed"))
-                else:
-                    if record is not None:
-                        records.append(record)
-                        block = TextContent(preview)
-            bounded.append(block)
-        res.content = bounded
-        if storage_error is not None:
-            res.is_error = True
+        # Built-in file/output byte pages have an independently bounded cursor and a promised body range.
+        error = budget_result_text(res, ev.cwd, ev.tool_name, ev.origin.runtime.execution_context,
+                                   page_with_cursor=ev.tool_name in {"read", "read_output"})
+        if error is not None:
+            storage_error = capture_error(error, phase="tool.result_hook", context={
+                "tool_name": ev.tool_name, "tool_call_id": ev.call_id,
+            })
             if not isinstance(res.details, dict):
                 res.details = {} if res.details is None else {"tool_details": res.details}
             if isinstance(res.details.get("error"), dict):
                 res.details["related_errors"] = [*(res.details.get("related_errors") or []), storage_error]
             else:
                 res.details["error"] = storage_error
-        res.details = add_output_records(res.details, records)
         return res
 
     # -- running -----------------------------------------------------------------

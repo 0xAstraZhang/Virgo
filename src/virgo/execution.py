@@ -143,13 +143,13 @@ class _BrokerFiles:
     def walk_files(self, path: Path, ignore: set[str], *, max_depth: int | None = None,
                    max_files: int | None = None, respect_gitignore: bool = False,
                    include_directories: bool = False, need_stat: bool = True,
-                   dir_filter=None, signal=None):
+                   dir_filter=None, signal=None, on_directory_error=None):
         return walk_files(
             path, self.policy, ignore, max_depth=max_depth,
             max_files=MAX_WALK_FILES if max_files is None else max_files,
             respect_gitignore=respect_gitignore, gitignore_root=self.workspace,
             include_directories=include_directories, need_stat=need_stat,
-            dir_filter=dir_filter, signal=signal,
+            dir_filter=dir_filter, signal=signal, on_directory_error=on_directory_error,
         )
 
 @dataclass(frozen=True)

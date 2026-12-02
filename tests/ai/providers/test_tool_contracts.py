@@ -1,5 +1,8 @@
 """Tool instructions and receipts at model request boundaries."""
 
+import json
+import os
+import re
 import sys
 import threading
 from pathlib import Path
@@ -10,6 +13,7 @@ from virgo import ai
 from virgo.agent import AgentTool, ToolResult
 from virgo.ai.providers import faux
 from virgo.ai.types import Context, Model, StreamOptions, TextContent
+from virgo.tools.output import MAX_BYTES
 
 from tests.support.harness import run_tool, run_turn, tool_results, wait_until
 
@@ -20,6 +24,8 @@ def undocumented(schema, path):
         if not child.get("description"):
             yield field
         yield from undocumented(child, field)
+    for branch in schema.get("anyOf", []):
+        yield from undocumented(branch, path)
     if "items" in schema:
         yield from undocumented(schema["items"], path + "[]")
 
@@ -139,3 +145,83 @@ def test_provider_receipts_distinguish_live_stopping_undelivered_partial_and_pag
     assert (project / "first.txt").read_text() == "first"
     assert (project / "existing.txt").read_text() == "retained fixture text"
     assert "reta" in page and "byte_offset=4" in page
+
+
+def test_file_changes_move_error_names_the_missing_field(make_session):
+    session = make_session()
+    result = run_tool(session, "move", "file_changes", {"changes": [{"op": "move", "path": "a"}]})
+    assert result.is_error and "changes[0].destination" in result.text() and "required" in result.text()
+
+
+@pytest.mark.parametrize("api", PROVIDER_APIS)
+def test_recovery_instructions_and_receipts_on_wire(api, make_session, server, project, monkeypatch):
+    session = make_session(refresh_models=False)
+    calls = []
+
+    def invoke(name, **args):
+        calls.append(name)
+        return run_tool(session, "Inspect the fixture", name, args)
+
+    locked = project / "locked"
+    locked.mkdir()
+    (locked / "inside.txt").write_bytes(b"marker")
+    (project / "data").write_bytes(b"abcdef")
+    scandir = os.scandir
+
+    def scan(path):
+        if path == locked:
+            raise PermissionError("fixture directory is unreadable")
+        return scandir(path)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "scandir", scan)
+        invoke("glob", pattern="*.txt")
+        invoke("grep", pattern="marker")
+    invoke("edit", path="data", edits=[{"old_text": "ab", "new_text": "AB"}], old_text="cd", new_text="CD")
+    invoke("file_changes", changes=[{"op": "move", "path": "data"}])
+    invoke("read", path="data", byte_offset=6)
+    invoke("read", path="data", byte_offset=100)
+    assert (project / "data").read_bytes() == b"abcdef"
+
+    outcomes = iter([False, True])
+    session.register_tool(AgentTool("operation", "Inspect a receipt", {"type": "object"},
+                                   lambda *_: ToolResult.text("identical evidence", is_error=next(outcomes))))
+    for _ in range(2):
+        invoke("operation")
+    search = {"query": "identical evidence", "scope": "tool_results", "limit": 1}
+    first, = json.loads(invoke("history_search", **search).text())
+    invoke("history_read", id=first["id"])
+    invoke("history_search", **search, before_id=first["next_before_id"])
+    (project / "rows").write_bytes(b"hit one\nhit two\n")
+    args = {"path": "rows", "pattern": "hit", "limit": 1}
+    page = invoke("grep", **args)
+    cursor = re.search(r"cursor=([\w:]+)", page.text())[1]
+    invoke("grep", **args, cursor=cursor)
+    blocks = [TextContent(f"{i:02} " + "x" * 4093) for i in range(32)]
+    session.register_tool(AgentTool("report", "Read a report", {"type": "object"}, lambda *_: ToolResult(blocks)))
+    report = invoke("report")
+    identifier = re.search(r"Full output ID: (out_\w+)", report.text())[1]
+    invoke("read_output", output_id=identifier, offset=31 * 4097, limit=3)
+
+    wire = capture_request(server, api, session.main.request_context(session.main.messages[:-1]))
+    tools = {tool["name"]: tool.get("parameters", tool.get("input_schema"))
+             for item in wire["tools"] for tool in [item.get("function", item)]}
+    move = next(b for b in tools["file_changes"]["properties"]["changes"]["items"]["anyOf"]
+                if b["properties"]["op"]["enum"] == ["move"])
+    assert "directory" in move["properties"]["destination"]["description"]
+    assert "Source or target" in move["properties"]["path"]["description"]
+    assert "cursor" in tools["grep"]["properties"]["cursor"]["description"]
+    assert "next_before_id" in tools["history_search"]["properties"]["before_id"]["description"]
+    receipts = {}
+    for name, body in zip(calls, wire_receipts(wire, api), strict=True):
+        receipts.setdefault(name, []).append(body)
+    assert all("incomplete" in receipts[name][0].lower() for name in ("glob", "grep"))
+    assert "old_text" in receipts["edit"][0] and "changes[0].destination" in receipts["file_changes"][0]
+    assert "End of file" in receipts["read"][0] and "6-byte" in receipts["read"][1]
+    failed, succeeded = [json.loads(body)[0] for body in receipts["history_search"]]
+    assert failed["is_error"] is True and failed["next_before_id"] == failed["id"]
+    assert succeeded["is_error"] is False and succeeded["id"] != failed["id"]
+    assert json.loads(receipts["history_read"][0])["is_error"] is True
+    assert "cursor=" in receipts["grep"][1] and "rows:2:hit two" in receipts["grep"][2]
+    assert identifier in receipts["report"][0] and len(receipts["report"][0].encode()) <= MAX_BYTES
+    assert "31 " in receipts["read_output"][0]

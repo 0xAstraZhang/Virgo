@@ -2,15 +2,14 @@
 
 MESSAGES = {
     "tools.file_changes.parameters.properties.changes.description": "Apply 1–64 changes in array order. A failure leaves earlier changes in place.",
-    "tools.file_changes.parameters.properties.changes.items.properties.op.description": "Operation on path: edit, create, move or delete.",
-    "tools.file_changes.parameters.properties.changes.items.properties.path.description": "Source or target file path, relative to the working directory or absolute.",
-    "tools.file_changes.parameters.properties.changes.items.properties.destination.description": "For move, a new file path in an existing directory.",
+    "tools.file_changes.parameters.properties.changes.items.properties.op.description": "Operation on path.",
+    "tools.file_changes.parameters.properties.changes.items.properties.path.description": "Source or target path, relative to cwd or absolute.",
+    "tools.file_changes.parameters.properties.changes.items.properties.destination.description": "Unused destination path in an existing directory.",
     "tools.file_changes.parameters.properties.changes.items.properties.content.description": "For create, the entire new file contents, including intended trailing newline.",
     "tools.file_changes.label": "File changes",
-    "tools.file_changes.description": "Apply ordered regular-file changes. Each takes op and path: edit requires edits "
-    "(old_text/new_text pairs), create requires content, move requires an unused destination with an existing parent, "
-    "delete removes the file. Permissions are checked upfront. Edit receipts give replacement counts and original "
-    "line ranges for fallback matches. On failure completed operations remain applied; retry only the unfinished changes.",
+    "tools.file_changes.description": "Apply regular-file changes in order after checking all paths. Edit receipts report "
+    "replacement counts and original line ranges for fallback matches. If a change fails, earlier changes remain applied. "
+    "Retry only unfinished changes.",
     "tools.agent_list.label": "List sub-agents",
     "tools.agent_list.description": "List reusable sub-agents in this session with their IDs, descriptions, status, read_only mode and the job ID of their most recent execution when available. Use the agent ID to continue a conversation and the job ID to inspect a specific run.",
     "tools.history_search.parameters.properties.agent_id.description": "Omit for your own history. A lead may select a child ID from agent_list; a child may only read its own history.",
@@ -18,10 +17,13 @@ MESSAGES = {
     "tools.history_search.parameters.properties.scope.description": "Use conversation for text, tool_results for receipts, or tool_calls for call names and arguments. Defaults to tool_results with tool_name, otherwise conversation.",
     "tools.history_search.parameters.properties.tool_name.description": "Exact tool name to filter tool receipts or calls, e.g. read or edit.",
     "tools.history_search.label": "Search conversation",
-    "tools.history_search.description": "Search your conversation, including before compaction. A lead can pass agent_id to inspect one of its children. Returns recent matching message IDs and excerpts. Use scope=tool_calls for original arguments or tool_results for receipts and available output IDs.",
+    "tools.history_search.description": "Search branch history, including before compaction. Returns recent IDs and excerpts. "
+    "Tool receipts include is_error and saved output IDs. Specify tool_name to find history lookups themselves. "
+    "Continue with the last hit’s next_before_id.",
     "tools.history_search.parameters.properties.ignore_case.description": "Perform case-insensitive substring matching (default false).",
     "tools.history_search.parameters.properties.limit.description": "Maximum matches to return (1-50, default 10).",
-    "tools.history_search.parameters.properties.offset.description": "Skip the first N matching entries for pagination (default 0).",
+    "tools.history_search.parameters.properties.offset.description": "Skip N matches in this view (default 0). For stable paging use before_id.",
+    "tools.history_search.parameters.properties.before_id.description": "Pass next_before_id with the same query and filters to page through older matches. Omit offset.",
     "tools.history_read.parameters.properties.agent_id.description": "Omit for your own history. A lead may select a child ID from agent_list; a child may only read its own history.",
     "tools.history_read.parameters.properties.id.description": "Exact entry ID returned by history_search.",
     "tools.history_read.parameters.properties.offset.description": "Character offset, initially 0. Use next_offset from the previous page.",
@@ -111,7 +113,7 @@ MESSAGES = {
     "tools.edit.description": "Replace unique, non-overlapping spans in one file (or all occurrences of a span when replace_all=true). Matches exact text first, then "
     "normalizes selected punctuation and spaces, then ignores trailing whitespace on whole lines. "
     "Whitespace-only old_text must match exactly. Fallback matches report the original line range.",
-    "tools.edit.parameters.properties.edits.description": "Non-overlapping replacements for the same original file; all must match before writing.",
+    "tools.edit.parameters.properties.edits.description": "Non-overlapping replacements for the same original file. Put all replacement fields inside edits. All must match before writing.",
     "tools.edit.parameters.properties.edits.items.properties.old_text.description": "Original text to match. Include enough surrounding context to identify one location unless replacing all.",
     "tools.edit.parameters.properties.path.description": "Existing text file to edit, relative to the working directory or absolute.",
     "tools.edit.label": "Edit",
@@ -166,11 +168,15 @@ MESSAGES = {
     "tools.fs.edit_overlap": "Edits overlap; merge them into a single edit.",
     "tools.fs.edit_unchanged": "No changes: new_text is identical to old_text.",
     "tools.fs.edited": "Edited {path} ({count} {replacements}).",
+    "tools.fs.byte_eof": "End of file at byte offset {total} ({total} bytes total).",
+    "tools.fs.byte_past_end": "Byte offset {offset} is past the end of this {total}-byte file.",
     "tools.fs.empty": "(empty file)",
     "tools.fs.file_missing": "File not found: {path}",
     "tools.fs.image": "Image: {name}",
     "tools.fs.grep_context_omitted": "[Some surrounding context exceeded the page's output budget.]",
-    "tools.fs.grep_page": "[Continue grep with offset={next_offset} for more matches. If this page is shortened, use read_output with its output_id and byte offsets to finish reading the page.]",
+    "tools.fs.grep_page": "[Continue grep with cursor={cursor} (or rescan with offset={next_offset}). Finish any shortened page with read_output first.]",
+    "tools.fs.grep_stale": "This cursor does not match the current grep query or file listing. Restart the search without cursor.",
+    "tools.grep.parameters.properties.cursor.description": "Opaque cursor from the previous page. Repeat the query and filters, omitting offset.",
     "tools.fs.grep_row_too_large": "The first matching row exceeds the search output budget.",
     "tools.fs.grep_skipped_large": "[Files skipped for size (over {mib} MiB): {count}]",
     "tools.fs.grep_unreadable": "[Search incomplete. Files that could not be read: {count}]",
@@ -181,6 +187,7 @@ MESSAGES = {
     "tools.fs.long_line": "Line {line} exceeds {max_kb} KiB. Page through the file with "
     "read(path={path!r}, byte_offset={start}, byte_limit=4096). Byte offsets count from the start of the file.",
     "tools.fs.more_matches": "... {count} more; narrow the pattern",
+    "tools.fs.scan_unreadable_dirs": "[Search incomplete. Directories that could not be scanned: {count}]",
     "tools.fs.no_matches": "(no matches)",
     "tools.fs.not_directory": "Not a directory: {path}",
     "tools.fs.offset": "offset {offset} is past the end of the file ({total} lines).",
@@ -207,7 +214,7 @@ MESSAGES = {
     "tools.glob.parameters.properties.type.description": "Entry types to return: 'files' (default), 'directories', or 'all'",
     "tools.grep.description": "Search file contents with a Python regular expression (or literal string when "
     "fixed_strings=true). Skips binary files and files over 5 MiB. Directory searches respect .gitignore by default. Output depends on mode: 'content' "
-    "('path:line:text', default), 'files' (matching paths), or 'count' ('path:count'). Reuse the displayed offset to continue searching.",
+    "('path:line:text', default), 'files' (matching paths), or 'count' ('path:count'). Copy the displayed cursor to continue the same search without rereading earlier files.",
     "tools.grep.parameters.properties.pattern.description": "Search expression, interpreted as a Python regular expression unless fixed_strings=true.",
     "tools.grep.parameters.properties.ignore_case.description": "Match without regard to case (default false).",
     "tools.grep.label": "Grep",
@@ -269,7 +276,7 @@ MESSAGES = {
     "or byte_offset/byte_limit to inspect slices of very long lines.",
     "tools.read.label": "Read",
     "tools.read.parameters.properties.byte_limit.description": "UTF-8 bytes per page (default 50KB). A smaller limit still returns the first complete character.",
-    "tools.read.parameters.properties.byte_offset.description": "0-based byte offset for reading a slice of a file with very long lines",
+    "tools.read.parameters.properties.byte_offset.description": "0-based byte offset. At EOF returns the file size. Beyond EOF returns an error.",
     "tools.read.parameters.properties.limit.description": "Maximum number of lines",
     "tools.read.parameters.properties.offset.description": "1-based line to start from",
     "tools.read.parameters.properties.path.description": "File path, relative to the working directory or "

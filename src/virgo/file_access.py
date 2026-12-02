@@ -292,7 +292,7 @@ def walk_files(path: Path, policy: PermissionPolicy, ignore: set[str], *,
                max_depth: int | None = None, max_files: int = MAX_WALK_FILES,
                respect_gitignore: bool = False, gitignore_root: Path | None = None,
                include_directories: bool = False, need_stat: bool = True,
-               dir_filter=None, signal=None):
+               dir_filter=None, signal=None, on_directory_error=None):
     """Yield (Path, stat_result | None) within read policy and entry budget.
 
     Uses ``os.scandir`` to avoid redundant ``lstat``/``realpath`` syscalls on
@@ -338,7 +338,9 @@ def walk_files(path: Path, policy: PermissionPolicy, ignore: set[str], *,
         try:
             with os.scandir(current) as iterator:
                 entries = list(iterator)
-        except OSError:
+        except OSError as error:
+            if on_directory_error is not None:
+                on_directory_error(error)
             continue
 
         dir_entries = []

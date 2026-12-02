@@ -39,7 +39,7 @@ from virgo.ai.types import ImageContent, TextContent
 from virgo.diagnostics import capture_error, safe_text
 from virgo.file_access import same_directory
 from virgo.i18n import english
-from virgo.tools.output import add_output_records, budget_with_record, exceeds_budget
+from virgo.tools.output import add_output_records, budget_result_text, budget_with_record
 
 from .config import CALL_TIMEOUT as CALL_TIMEOUT
 from .config import MCPCallCancelled, MCPConnectionError, _json_object, _norm, _secrets, tool_name
@@ -57,7 +57,6 @@ STARTUP_WAIT = 2.0
 
 def _content(result: types.CallToolResult, cwd: Path, name: str, *, execution_context, secrets, details) -> ToolResult:
     converted = ToolResult([], details=details, is_error=bool(result.is_error))
-    records = []
     sensitive = diagnostics._secrets(secrets) if result.is_error else ()
 
     def add_text(text: str) -> None:
@@ -67,18 +66,6 @@ def _content(result: types.CallToolResult, cwd: Path, name: str, *, execution_co
                 text = diagnostics._redact(text, sensitive)
             except Exception:
                 text = "[text unavailable: diagnostic redaction failed]"
-        if execution_context is None:
-            if exceeds_budget(text):
-                text = "The MCP tool already ran. Storing its oversized output requires an originating runtime."
-                converted.is_error = True
-        else:
-            try:
-                text, record = budget_with_record(text, cwd, name, execution_context=execution_context)
-                if record is not None:
-                    records.append(record)
-            except Exception:
-                text = english("tools.output.store_failed")
-                converted.is_error = True
         converted.content.append(TextContent(text))
 
     for item in result.content:
@@ -114,7 +101,7 @@ def _content(result: types.CallToolResult, cwd: Path, name: str, *, execution_co
             add_text(structured)
     if not converted.content:
         add_text("(no content)")
-    converted.details = add_output_records(converted.details, records)
+    budget_result_text(converted, cwd, name, execution_context)
     return converted
 
 

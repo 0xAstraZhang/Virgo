@@ -188,3 +188,38 @@ def test_foreground_short_command_avoids_disk_spool_and_registry_rewrite(make_se
     assert not big.is_error and big.details["truncated"] and big.details["output_id"]
     assert registry.exists()
     assert outputs.lookup(big.details["output_id"])._path.is_file()
+
+
+def test_mixed_edit_forms_reject_before_writing(make_session, project):
+    from tests.support.harness import run_tool
+
+    target = project / "config"
+    original = b"alpha=1\nbeta=1\n"
+    target.write_bytes(original)
+    session = make_session()
+    for old, new in (("old_text", "new_text"), ("oldText", "newText")):
+        result = run_tool(session, "edit", "edit", {
+            "path": "config", "edits": [{"old_text": "alpha=1", "new_text": "alpha=2"}],
+            old: "beta=1", new: "beta=2",
+        })
+        assert result.is_error and old in result.text() and "edits" in result.text()
+        assert target.read_bytes() == original
+
+
+def test_byte_read_distinguishes_empty_eof_and_out_of_range(make_session, project):
+    from tests.support.harness import run_tool
+
+    session = make_session()
+    (project / "data").write_bytes(b"abcdef")
+    (project / "empty").touch()
+    empty = run_tool(session, "read", "read", {"path": "empty", "byte_offset": 0})
+    assert not empty.is_error and "empty file" in empty.text()
+    assert "0 bytes" in empty.text()
+    (project / "unicode").write_bytes("界".encode())
+    aligned = run_tool(session, "read", "read", {"path": "unicode", "byte_offset": 1})
+    assert not aligned.is_error and "End of file" in aligned.text() and "3 bytes" in aligned.text()
+    for offset, failed in ((6, False), (100, True)):
+        result = run_tool(session, "read", "read", {"path": "data", "byte_offset": offset})
+        assert result.is_error is failed
+        assert "6" in result.text() and "empty file" not in result.text()
+        assert str(offset) in result.text()

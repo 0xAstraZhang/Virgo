@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..ai.types import TextContent
 from ..i18n import english
 from ..output_store import OutputRecord, private_output_store
 from .output_text import DEFAULT_OUTPUT_MATCHES as DEFAULT_OUTPUT_MATCHES
@@ -64,9 +65,10 @@ def budget(text: str, cwd: Path, prefix: str, keep: str = "head", *, execution_c
 
 def budget_with_record(
     text: str, cwd: Path, prefix: str, keep: str = "head", *, execution_context=None,
+    max_bytes: int = MAX_BYTES, max_lines: int = MAX_LINES,
 ) -> tuple[str, OutputRecord | None]:
     """Fit both the preview and its private output ID within the byte and line limits."""
-    if not exceeds_budget(text):
+    if not exceeds_budget(text, max_bytes, max_lines):
         return text, None
     record = save_output(text, cwd, prefix, execution_context=execution_context)
     total, _ = _line_window(_blocks(text), 1, 0)
@@ -76,11 +78,63 @@ def budget_with_record(
         return english("tools.output.budget", shown=shown, where=where, count=count, total=total, path=record)
 
     # Reserve space for the largest possible count, the separators and the actual ID.
-    notice = render("", min(total, MAX_LINES))
+    notice = render("", min(total, max_lines))
     truncate = truncate_tail if keep == "tail" else truncate_head
-    shown, _ = truncate(text, max_lines=MAX_LINES - len(notice.splitlines()),
-                        max_bytes=MAX_BYTES - len(_encode(notice)))
+    shown, _ = truncate(text, max_lines=max_lines - len(notice.splitlines()),
+                        max_bytes=max_bytes - len(_encode(notice)))
     return render(shown, len(shown.splitlines())), record
+
+
+def _text_preview_plan(content):
+    """Budget text including the separators used by text-only provider protocols."""
+    texts = [block.text for block in content if isinstance(block, TextContent)]
+    count = len(texts)
+    if count <= 1:
+        return content, MAX_BYTES, MAX_LINES
+    if sum(map(len, texts)) + count - 1 <= MAX_BYTES and not exceeds_budget("\n".join(texts)):
+        return content, MAX_BYTES, MAX_LINES
+    if count == len(content) and (count > 64 or all(not exceeds_budget(text) for text in texts)):
+        # Many individually small blocks should require just one output lookup.
+        return [TextContent("\n".join(texts))], MAX_BYTES, MAX_LINES
+    if count > 64:
+        # Per-block receipts would themselves consume the budget. Index the images in the saved text.
+        images, parts = [], []
+        for block in content:
+            if isinstance(block, TextContent):
+                parts.append(block.text)
+            else:
+                images.append(block)
+                parts.append(f"[Image {len(images)}]")
+        return [TextContent("\n".join(parts)), *images], MAX_BYTES, MAX_LINES
+    # Keep independently large blocks and interleaved images in their original positions.
+    return content, (MAX_BYTES - count + 1) // count, (MAX_LINES - count + 1) // count
+
+
+def budget_result_text(result, cwd, name, execution_context, *, page_with_cursor=False):
+    """Retain original text before shortening it. Return the first storage failure for diagnostics."""
+    content, max_bytes, max_lines = ((result.content, MAX_BYTES, MAX_LINES) if page_with_cursor
+                                     else _text_preview_plan(result.content))
+    bounded, records = [], []
+    failure = None
+    for block in content:
+        if isinstance(block, TextContent) and exceeds_budget(block.text, max_bytes, max_lines):
+            if execution_context is None:
+                result.is_error = True
+                block = TextContent("The tool already ran. Storing its oversized output requires an originating runtime.")
+            else:
+                try:
+                    preview, record = budget_with_record(block.text, cwd, name, execution_context=execution_context,
+                                                         max_bytes=max_bytes, max_lines=max_lines)
+                    records.append(record)
+                    block = TextContent(preview)
+                except Exception as error:
+                    failure = failure or error
+                    result.is_error = True
+                    block = TextContent(english("tools.output.store_failed"))
+        bounded.append(block)
+    result.content = bounded
+    result.details = add_output_records(result.details, records)
+    return failure
 
 
 def output_ids(details) -> list[str]:

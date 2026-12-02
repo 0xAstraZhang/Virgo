@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import bisect
 import fnmatch
+import hashlib
+import json
 import re
 from collections import deque
+from dataclasses import dataclass
 from functools import cache
 from itertools import chain, islice
 from pathlib import Path
@@ -157,11 +160,28 @@ def _dir_pruner(variants: tuple[tuple[str, ...], ...], *, include_directories: b
     return can_contain
 
 
+@dataclass
+class _Scan:
+    unreadable_dirs: int = 0
+    reached_limit: int | None = None
+
+    def directory_error(self, _error):
+        self.unreadable_dirs += 1
+
+    def notices(self):
+        notes = []
+        if self.unreadable_dirs:
+            notes.append(english("tools.fs.scan_unreadable_dirs", count=self.unreadable_dirs))
+        if self.reached_limit is not None:
+            notes.append(english("tools.fs.scan_incomplete", limit=self.reached_limit))
+        return notes
+
+
 def _walk(
     access,
     base: Path,
     args: dict,
-    notices: list[str],
+    scan: _Scan,
     *,
     max_depth: int | None = None,
     include_directories: bool = False,
@@ -181,12 +201,13 @@ def _walk(
             include_directories=include_directories,
             need_stat=need_stat,
             dir_filter=dir_filter,
+            on_directory_error=scan.directory_error,
             signal=signal,
         )
     )
     yield from islice(entries, max_walk)
     if (signal is None or not signal.is_set()) and next(entries, None) is not None:
-        notices.append(english("tools.fs.scan_incomplete", limit=max_walk))
+        scan.reached_limit = max_walk
 
 
 def _glob(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
@@ -209,14 +230,14 @@ def _glob(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
     variants = _compile_glob(args["pattern"])
     pruner = _dir_pruner(variants, include_directories=include_dirs)
 
-    notices: list[str] = []
+    scan = _Scan()
     hits: list[tuple[Path, float, bool]] = []
     unrestricted = access.policy.unrestricted
     for path, _info in _walk(
         access,
         base,
         args,
-        notices,
+        scan,
         max_depth=max_depth,
         include_directories=include_dirs,
         need_stat=False,
@@ -252,7 +273,7 @@ def _glob(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
         lines.append(english("tools.fs.no_matches"))
     if len(hits) > limit:
         lines.append(english("tools.fs.more_matches", count=len(hits) - limit))
-    return ToolResult.text("\n".join(notices + lines), details={"count": len(hits)})
+    return ToolResult.text("\n".join(scan.notices() + lines), details={"count": len(hits)})
 
 
 GLOB = AgentTool.builtin(
@@ -451,7 +472,7 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
     glob_variants = _compile_glob(args["glob"]) if args.get("glob") else ()
     exclude_variants = _compile_glob(args["exclude_glob"]) if args.get("exclude_glob") else ()
     pruner = _dir_pruner(glob_variants) if glob_variants else None
-    notices: list[str] = []
+    scan = _Scan()
     files = (
         [base]
         if base.is_file()
@@ -461,7 +482,7 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
                 access,
                 base,
                 args,
-                notices,
+                scan,
                 need_stat=False,
                 dir_filter=pruner,
                 signal=ctx.signal,
@@ -470,7 +491,6 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
     )
     cwd = Path(ctx.cwd).resolve()
     ctxn = max(0, int(args.get("context") or 0))
-    offset = max(0, int(args.get("offset") or 0))
     limit = int(args.get("limit") or 100)
     needle = _literal_search_bytes(
         args["pattern"], fixed_strings=fixed_strings, ignore_case=ignore_case, multiline=multiline
@@ -480,7 +500,26 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
     out_bytes = 0
     context_omitted = False
     more_matches = False
-    remaining_offset = offset
+    cursor = args.get("cursor")
+    offset = max(0, int(args.get("offset") or 0))
+    resume_entry = None
+    resume_skip = 0
+    if cursor is not None:
+        if "offset" in args:
+            return ToolResult.error("Use cursor or offset, not both.")
+        match = re.fullmatch(r"(\d{1,16}):(\d{1,16}):(\d{1,16}):[0-9a-f]{16}", cursor, re.ASCII)
+        if match is None:
+            return ToolResult.error(english("tools.fs.grep_stale"))
+        resume_entry, resume_skip, offset = map(int, match.groups())
+    remaining_offset = 0 if cursor else offset
+
+    def checkpoint(entry, file, skip, delivered):
+        # Validate the boundary against the live, permission-filtered walk on each call.
+        identity = [str(base), str(file), args["pattern"], mode, fixed_strings, ignore_case, multiline,
+                    args.get("glob"), args.get("exclude_glob"), bool(args.get("include_ignored")), entry, skip, delivered]
+        check = hashlib.blake2s(json.dumps(identity).encode(), digest_size=8).hexdigest()
+        return f"{entry}:{skip}:{delivered}:{check}"
+
     emitted_matches = 0
     emitted_files = 0
     skipped_large = 0
@@ -512,9 +551,18 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
         emitted_matches += count
         return True
 
-    for f in files:
+    for entry, f in enumerate(files):
         if ctx.signal.is_set():
             return ToolResult.error(english("tools.fs.cancelled"), details={"cancelled": True})
+        skip_in_file = remaining_offset
+        if resume_entry is not None:
+            if entry < resume_entry:
+                continue
+            skip_in_file = resume_skip
+            if checkpoint(entry, f, skip_in_file, offset) != cursor:
+                return ToolResult.error(english("tools.fs.grep_stale"))
+            resume_entry = None
+        file_skip = 0
         if glob_variants or exclude_variants:
             rel = f.relative_to(base).as_posix() if base_is_dir else f.name
             if glob_variants and not _match_variants(rel, glob_variants):
@@ -560,7 +608,7 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
                     break
                 continue
             seen, shown, more_matches = _append_multiline_page(
-                text, chain((first_hit,), found_iter), path, ctxn, remaining_offset, limit - emitted_matches,
+                text, chain((first_hit,), found_iter), path, ctxn, skip_in_file, limit - emitted_matches,
                 append_row, ctx.signal,
             )
         elif mode != "content":
@@ -571,10 +619,11 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
             continue
         else:
             seen, shown, more_matches = _append_singleline_page(
-                _grep_lines(raw), rx, path, min(ctxn, len(raw)), remaining_offset, limit - emitted_matches,
+                _grep_lines(raw), rx, path, min(ctxn, len(raw)), skip_in_file, limit - emitted_matches,
                 append_row, ctx.signal,
             )
 
+        file_skip = skip_in_file + shown
         remaining_offset = max(0, remaining_offset - seen)
         emitted_matches += shown
         if more_matches:
@@ -583,6 +632,9 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
     if ctx.signal.is_set():
         return ToolResult.error(english("tools.fs.cancelled"), details={"cancelled": True})
 
+    if resume_entry is not None:
+        return ToolResult.error(english("tools.fs.grep_stale"))
+    notices = scan.notices()
     details = {"mode": mode}
     if mode != "content":
         details["files"] = emitted_files
@@ -594,7 +646,10 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
             return ToolResult.error(english("tools.fs.grep_row_too_large"), details=details)
         details["next_offset"] = offset + shown
         # The harness can shorten this page to its prefix and save the rest for read_output.
-        notices.insert(0, english("tools.fs.grep_page", next_offset=offset + shown))
+        next_cursor = checkpoint(entry, f, file_skip, offset + shown)
+        details["next_cursor"] = next_cursor
+        notices.insert(0, english("tools.fs.grep_page", next_offset=offset + shown,
+                                  cursor=next_cursor))
     if not out:
         out.append(english("tools.fs.no_matches"))
     if context_omitted:
@@ -620,6 +675,7 @@ GREP = AgentTool.builtin(
         "ignore_case": {"type": "boolean"},
         "multiline": {"type": "boolean"},
         "context": {"type": "integer", "minimum": 0},
+        "cursor": {"type": "string", "minLength": 1, "maxLength": 96},
         "offset": {"type": "integer", "minimum": 0},
         "limit": {"type": "integer", "minimum": 1},
         "include_ignored": {"type": "boolean"},

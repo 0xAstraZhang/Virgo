@@ -17,7 +17,7 @@ _PATH = {"type": "string", "minLength": 1}
 _FIELDS = {
     "edit": {"edits": EDIT.parameters["properties"]["edits"]},
     "create": {"content": {"type": "string"}},
-    "move": {"destination": _PATH},
+    "move": {"destination": dict(_PATH)},
     "delete": {},
 }
 

@@ -222,3 +222,16 @@ def test_failed_spill_reports_actual_execution_without_retry(make_session, monke
         assert _read_all(session, record.stem) == first
     else:
         assert not records
+
+
+def test_many_small_text_blocks_share_one_recoverable_preview(make_session):
+    session = make_session()
+    blocks = [f"{idx:02} " + "x" * 4093 for idx in range(32)]
+    blocks.insert(4, "")  # Preserve empty text boundaries in the saved full result.
+    session.register_tool(AgentTool("many_blocks", "Emit blocks", {"type": "object"},
+                                   lambda *_: ToolResult([TextContent(text) for text in blocks])))
+    result = run_tool(session, "read", "many_blocks", {})
+    assert not result.is_error
+    assert len(result.text().encode()) <= MAX_BYTES
+    [record] = re.findall(_OUTPUT_ID, result.text())
+    assert _read_all(session, record) == "\n".join(blocks)

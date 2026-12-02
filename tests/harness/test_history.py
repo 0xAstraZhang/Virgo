@@ -63,7 +63,7 @@ def test_tool_receipt_search_after_compaction_and_reopen(make_session):
     assert search(query="check failed", scope="tool_results", tool_name="edit") == []
     hits = search(query="check failed", scope="tool_results", tool_name="bash")
     assert hits == [{"id": entry, "role": "toolResult", "tool_name": "bash", "tool_call_id": "call-a",
-                     "output_id": str(record), "excerpt": "check failed at step 7"}]
+                     "is_error": False, "output_id": str(record), "excerpt": "check failed at step 7"}]
     assert search(query="raw field", scope="tool_results") == []
     assert run_tool(session, "other branch", "history_read", {"id": sibling}).is_error
     receipt = run_tool(session, "read receipt", "history_read", {"id": entry, "offset": 6})
@@ -118,3 +118,57 @@ def test_history_search_supports_ignore_case_offset_and_limit(make_session):
         ).text()
     )
     assert [h["id"] for h in page] == [ids[3], ids[2]]
+
+
+def test_historical_receipts_preserve_outcome_on_search_and_read(make_session):
+    from virgo.agent import AgentTool, ToolResult
+
+    session = make_session()
+    outcomes = iter([False, True])
+    session.register_tool(AgentTool("probe", "Return a receipt", {"type": "object"},
+                                   lambda *_: ToolResult.text("identical", is_error=next(outcomes))))
+    for _ in range(2):
+        run_tool(session, "execute", "probe", {})
+    hits = json.loads(run_tool(session, "search", "history_search", {"tool_name": "probe", "query": "identical"}).text())
+    assert [hit["is_error"] for hit in hits] == [True, False]
+    for hit in hits:
+        item = json.loads(run_tool(session, "read", "history_read", {"id": hit["id"]}).text())
+        assert item["is_error"] is hit["is_error"] and item["text"] == "identical"
+
+
+def test_history_pages_are_stable_as_new_matching_receipts_arrive(make_session):
+    session = make_session()
+    for n in range(3):
+        run_tool(session, "write", "write", {"path": f"historic-{n}", "content": "a"})
+    args = {"query": "historic-", "scope": "tool_results", "limit": 1}
+    for n in (2, 1, 0):
+        hits = json.loads(run_tool(session, "search", "history_search", args).text())
+        assert len(hits) == 1 and f"historic-{n}" in hits[0]["excerpt"]
+        if n:
+            run_tool(session, "write", "write", {"path": "historic-new", "content": "a"})
+            args["before_id"] = hits[0]["next_before_id"]
+        else:
+            assert "next_before_id" not in hits[0]
+    bad = run_tool(session, "search", "history_search", {**args, "before_id": "unknown"})
+    assert bad.is_error
+
+def test_receipt_history_offsets_do_not_count_lookup_echoes(make_session):
+    session = make_session()
+    for n in range(3):
+        run_tool(session, "write", "write", {"path": f"needle-{n}", "content": "a"})
+    for offset in range(3):
+        args = {"query": "needle-", "scope": "tool_results", "limit": 1, "offset": offset}
+        hit, = json.loads(run_tool(session, "search", "history_search", args).text())
+        assert f"needle-{2 - offset}" in hit["excerpt"]
+    lookups = run_tool(session, "search", "history_search", {"query": "needle-", "tool_name": "history_search"})
+    assert json.loads(lookups.text())[0]["tool_name"] == "history_search"
+
+
+def test_historical_receipt_with_unrecorded_outcome(make_session):
+    session = make_session()
+    entry = session.store.append("message", message={
+        "role": "toolResult", "content": [{"type": "text", "text": "legacy receipt"}],
+        "tool_name": "operation", "tool_call_id": "legacy",
+    })
+    result = run_tool(session, "read", "history_read", {"id": entry["id"]})
+    assert json.loads(result.text())["is_error"] is None
