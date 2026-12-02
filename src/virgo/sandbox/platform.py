@@ -445,32 +445,35 @@ class NativePolicy:
                         continue
                     chunk = os.read(info_read, 4096)
                     if not chunk:
-                        break
+                        if not startup:
+                            # A wrapper setup rejection exits unsuccessfully before writing its receipt.
+                            try:
+                                code = proc.wait(timeout=1)
+                            except subprocess.TimeoutExpired:
+                                code = None
+                            if code is not None and code > 0:
+                                raise SandboxUnavailable(
+                                    f"bubblewrap could not establish isolation (exit {code})",
+                                    reason="backend_unavailable",
+                                )
+                        raise SandboxProcessError(
+                            "bubblewrap closed its startup pipe without a valid acknowledgement; "
+                            "command execution is unknown. Do not replay it."
+                        )
                     startup.extend(chunk)
                     if len(startup) > 65536:
                         raise SandboxProcessError(
                             "bubblewrap returned an oversized startup acknowledgement; "
                             "command execution is unknown. Do not replay it."
                         )
-                    if b"child-pid" in startup and b"}" in startup:
+                    if b"}" in chunk:
                         try:
-                            parsed = json.loads(startup.decode("utf-8"))
-                            if isinstance(parsed, dict) and "child-pid" in parsed:
-                                break
-                        except ValueError:
-                            pass
-                if b"child-pid" not in startup:
-                    try:
-                        proc.wait(timeout=1)
-                    except subprocess.TimeoutExpired:
-                        pass
-                    code = proc.returncode
-                    cleanup_process(proc)
-                    proc = None
-                    raise SandboxUnavailable(
-                        f"bubblewrap could not establish isolation (exit {code})",
-                        reason="backend_unavailable",
-                    )
+                            parsed = json.loads(startup)
+                        except (ValueError, RecursionError):
+                            continue
+                        pid = parsed.get("child-pid") if isinstance(parsed, dict) else None
+                        if type(pid) is int and pid > 0:
+                            break
                 acknowledged = True
                 return proc
 

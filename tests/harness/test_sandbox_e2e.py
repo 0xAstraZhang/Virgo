@@ -1539,3 +1539,75 @@ def test_linux_bwrap_wide_ro_and_explicit_tmp_grant(tmp_path):
     (ws / ".virgo").unlink()
     (ws / ".virgo").symlink_to(private_file)
     assert private_file.resolve() not in pol_with_sym.protected_paths()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="bubblewrap pipe protocol uses POSIX descriptors")
+@pytest.mark.parametrize(("startup", "exit_code", "started"), [
+    (b'{"child-pid": 42}\n', 0, True),
+    (b'{"child-pid":', 0, "unknown"),
+    (b'{"chi', 1, "unknown"),
+    (b'{"child-pid": null}\n', 0, "unknown"),
+    (b'', 0, "unknown"),
+    (b'', 1, False),
+], ids=["complete", "truncated-value", "truncated-key", "invalid-pid", "empty-success", "wrapper-rejected"])
+def test_bubblewrap_startup_receipt(make_session, project, monkeypatch, startup, exit_code, started):
+    from virgo.sandbox import native as dispatcher
+    from virgo.sandbox import platform as sandbox
+
+    probes = []
+    launcher = project.parent / "startup.py"
+    launcher.write_text(
+        "import os, sys\n"
+        f"os.write(int(sys.argv[1]), {startup!r})\n"
+        f"sys.exit({exit_code})\n",
+        encoding="utf-8",
+    )
+
+    def prefix(_self, executable, _scratch, _cwd, info_fd, **_kw):
+        probes.append(info_fd)
+        return [str(executable), str(launcher), str(info_fd)]
+
+    monkeypatch.setattr(sandbox, "platform_backend", lambda: ("bubblewrap", Path(sys.executable)))
+    monkeypatch.setattr(dispatcher, "platform_backend", sandbox.platform_backend)
+    monkeypatch.setattr(sandbox.NativePolicy, "_linux", prefix)
+    session = make_session(settings={"execution": {"mode": "workspace-edit"}}, approval="never", refresh_models=False)
+    result = run(session, "echo fixture")
+    assert len(probes) == 1
+    assert result.details["boundary"]["payload_started"] == started
+    if started is True:
+        assert not result.is_error, result.text()
+    else:
+        assert result.is_error
+        assert result.details["status"] == ("execution_unavailable" if started is False else "execution_failed")
+        assert result.details["boundary"]["side_effects"] == ("none" if started is False else "possible")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="bubblewrap pipe protocol uses POSIX descriptors")
+@pytest.mark.parametrize("before_launch", [True, False], ids=["before-launch", "awaiting-ack"])
+def test_bubblewrap_startup_cancellation(project, monkeypatch, before_launch):
+    from virgo.sandbox import platform as sandbox
+
+    cancellation = threading.Event()
+    scratch_paths = []
+
+    def prefix(_self, executable, scratch, _cwd, _info_fd, **_kw):
+        scratch_paths.append(scratch)
+        return [str(executable), "-I", "-S", "-c", "pass"]
+
+    def cancel_during_wait(*_):
+        cancellation.set()
+        return [], [], []
+
+    monkeypatch.setattr(sandbox, "platform_backend", lambda: ("bubblewrap", Path(sys.executable)))
+    monkeypatch.setattr(sandbox.NativePolicy, "_linux", prefix)
+    monkeypatch.setattr(sandbox, "select", SimpleNamespace(select=cancel_during_wait))
+    policy = sandbox.NativePolicy(project, False, False, (), ())
+    if before_launch:
+        cancellation.set()
+    expected = sandbox.SandboxCancelled if before_launch else sandbox.SandboxProcessError
+    with pytest.raises(expected) as error:
+        policy.spawn(["echo", "fixture"], project, {}, subprocess.DEVNULL, cancellation)
+    assert len(scratch_paths) == (0 if before_launch else 1)
+    assert all(not path.exists() for path in scratch_paths)
+    if not before_launch:
+        assert "Do not replay" in str(error.value)

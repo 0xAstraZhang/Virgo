@@ -20,7 +20,7 @@ Windows 后端使用 pywin32 查询系统资源并管理句柄。Virgo 负责授
 - `virgo.execution_types` 定义共享执行契约（`ExecutionContext`、`ProcessRequest`、`ProcessHandle`、`ExecutionUnavailable`、`ExecutionFailed`、`ExecutionCancelled`、`FileAccessDenied` 及环境辅助函数），`virgo.process` 提供 POSIX `HostProcess` 与 Windows `WindowsProcess` 托管原语，避免与 `virgo.execution` 或 `virgo.tools` 产生循环依赖。
 - `SandboxExecutor.run_process(request, context, cancellation)` 是本地进程的统一启动入口。`ProcessRequest` 显式声明 `argv`、`cwd`、基础 `env`、经过校验的可选 `env_overrides` 与标准流。无限制上下文（包括 No-Limit Shell 与通过 `HostContext.unrestricted` 启动的 Host stdio MCP 服务器）直接在宿主执行，不探测原生沙箱后端。
 - 原生 Shell 适配器将 `PermissionPolicy` 编译到各平台后端：
-  - **Linux（`bubblewrap`）**：`--ro-bind / /` 宽只读宿主视图、遮蔽 `private_paths`、丢弃 Linux capabilities、`--info-fd` 启动确认，且不依赖 `libseccomp`。
+  - **Linux（`bubblewrap`）**：`--ro-bind / /` 宽只读宿主视图、遮蔽 `private_paths`、丢弃 Linux capabilities、`--info-fd` 启动确认，且不依赖 `libseccomp`。 启动器须返回完整的 JSON 对象，包含正整数子进程 PID。回执残缺、无效，或管道为空且未确认启动器拒绝执行时，系统报告执行结果未知、可能已产生影响，并禁止重放。
   - **macOS（Seatbelt）**：直接使用 `/usr/bin/sandbox-exec`（每个执行器仅探测一次）配合 `HostProcess` 进程组托管。
   - **原生 Windows（标准 AppContainer `windows-appcontainer`）**：支持 NTFS 与 ReFS Dev Drive、会话级单 SID 与单次 OS 传播的 `SetNamedSecurityInfoW` 可继承 ACE、自动为 `.venv` 底层 Python 与用户自有 `PATH` 工具链授予只读 ACE、对未获批 `.virgo` 调用 `protect_readonly_path()`、在祖先目录缺少 `S-1-15-2-1` 时映射会话内 `DefineDosDeviceW` 虚拟盘符、预写 JSON 崩溃恢复日志，以及直接 `CreateProcessW` + `WindowsProcess` 关闭即终止的 Job Object 托管。
 - 启动确认、取消、进程树清理与禁止自动重放诊断均由这些后端实现负责。不可用的原生边界绝不会静默回退到 Host（交互式 Shell 会话可在载荷启动前向用户请求一次性的显式 No-Limit 回退）。载荷释放后的任何失败（`ExecutionFailed`）绝不会触发自动重放。
