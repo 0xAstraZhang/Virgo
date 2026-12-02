@@ -13,20 +13,68 @@ from typing import Any, Literal
 # ---------------------------------------------------------------------------
 
 
+class _StreamedString:
+    """A required dataclass field whose public value is always the current string."""
+
+    def __set_name__(self, cls, name):
+        cls._stream_field = name
+
+    def __get__(self, block, owner=None):
+        if block is None:
+            # Dataclasses query the descriptor on the class to discover a default.
+            raise AttributeError("required field")
+        state = vars(block)
+        value = state[block._stream_field]
+        if isinstance(value, list):
+            state[block._stream_field] = value = "".join(value)
+        return value
+
+    def __set__(self, block, value):
+        vars(block)[block._stream_field] = value
+
+
+class _StreamedContent:
+    _stream_field: str
+
+    def _append(self, delta: str) -> None:
+        state = vars(self)
+        pieces = state[self._stream_field]
+        if isinstance(pieces, str):
+            self._length = len(pieces)
+            state[self._stream_field] = pieces = [pieces]
+        pieces.append(delta)
+        self._length += len(delta)
+
+    def __getstate__(self):
+        # Copies keep the prefix at capture time and never share mutable pieces.
+        getattr(self, self._stream_field)
+        return vars(self)
+
+
 @dataclass
-class TextContent:
-    text: str
+class TextContent(_StreamedContent):
+    text: str = _StreamedString()
     type: Literal["text"] = "text"
     citations: list[dict] = field(default_factory=list)
     native: dict | None = None  # original annotated message for same-provider replay
 
+    def append_text(self, delta: str) -> None:
+        self._append(delta)
+
+    def text_length(self) -> int:
+        value = vars(self)["text"]
+        return len(value) if isinstance(value, str) else self._length
+
 
 @dataclass
-class ThinkingContent:
-    thinking: str
+class ThinkingContent(_StreamedContent):
+    thinking: str = _StreamedString()
     signature: str | None = None
     redacted: bool = False  # Anthropic redacted_thinking: payload lives in `signature`
     type: Literal["thinking"] = "thinking"
+
+    def append_thinking(self, delta: str) -> None:
+        self._append(delta)
 
 
 @dataclass
