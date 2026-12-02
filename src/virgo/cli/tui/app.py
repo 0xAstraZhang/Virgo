@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import re
 import time
-from collections import deque
 from pathlib import Path, PurePath
 
 from rich.cells import cell_len, split_text
@@ -26,7 +25,7 @@ from ...harness.session import AgentSession
 from ...harness.store import SessionStore
 from ..i18n import tr
 from .activity import RunActivity
-from .bridge import Confirmation, FullscreenUI, InputRequest
+from .bridge import Confirmation, FullscreenUI, InputRequest, Update, append_update
 from .choices import ChoiceList, CommandChoice, MarkedChoiceList, PromptPanel
 from .controller import RunController, saved_workspace
 from .conversation import ConversationState
@@ -129,7 +128,7 @@ class ConversationPane(Vertical):
     def __init__(self, controller: RunController):
         super().__init__()
         self.controller = controller
-        self.updates = deque()
+        self.updates: list[Update] = []
 
     @property
     def state(self) -> ConversationState:
@@ -549,7 +548,8 @@ class VirgoApp(SelectionCopyMixin, App[int]):
                     await self.change_conversation(path, initial)
             for pane in self._panes:
                 if pane is not self._pane:
-                    pane.updates.extend(pane.controller.poll())
+                    for update in pane.controller.poll():
+                        append_update(pane.updates, update)
             if self.controller.closing:
                 self.request_close()
             updates = list(self._pane.updates)

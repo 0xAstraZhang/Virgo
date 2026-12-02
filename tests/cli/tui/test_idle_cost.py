@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import gc
 import time
+import tracemalloc
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -10,10 +12,12 @@ from rich.text import Text
 from textual.css.query import DOMQuery
 from textual.widgets import Markdown, Static
 
+from virgo.agent.types import AgentEvent
 from virgo.ai.stream import StreamEvent
 from virgo.ai.types import AssistantMessage, TextContent
 from virgo.cli.tui import transcript as transcript_module
 from virgo.cli.tui.app import VirgoApp
+from virgo.cli.tui.bridge import FullscreenUI
 
 from tests.support.tui import deliver, mounted_transcript, refresh_transcript
 
@@ -100,3 +104,54 @@ async def test_text_stall_frames_skip_hidden_repaints_and_visible_relayouts(monk
             assert all(call.kwargs == {"layout": False} for call in repaint.call_args_list)
             markdown.assert_not_called()
             relayout.assert_not_called()
+
+
+def _push_text(ui, message, delta):
+    message.content[0].text += delta
+    stream = StreamEvent("text_delta", message, index=0, delta=delta)
+    ui.on_event(AgentEvent("message_update", message=message, stream_event=stream))
+
+
+def test_blocked_bridge_retains_linear_memory_for_one_growing_block():
+    def measure(count):
+        ui = FullscreenUI()
+        message = AssistantMessage([TextContent("")])
+        delta = "0123456789abcdef"
+        gc.collect()
+        tracemalloc.start()
+        try:
+            for _ in range(count):
+                _push_text(ui, message, delta)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        update, = ui.drain()
+        assert update.payload.stream_event.partial.text() == delta * count
+        return peak
+
+    small, large = measure(500), measure(2000)
+    assert large <= 6 * small, (small, large)
+
+
+async def test_hidden_pane_coalesces_across_polls_and_restores_full_text(ui, make_session):
+    session = make_session(ui=ui, persist=True)
+    app = VirgoApp(session, ui)
+    message = AssistantMessage([TextContent("")])
+    async with app.run_test(size=(80, 24)):
+        original = app._pane
+        _push_text(ui, message, "shown")
+        await app.poll()
+        assert app.transcript.activity_card.events[0].text == "shown"
+        unsubscribe = session.bus.on("pending_work", lambda *_: True)
+        try:
+            await app.change_conversation("new")
+        finally:
+            unsubscribe()
+        assert app._pane is not original
+        for _ in range(25):
+            _push_text(ui, message, " more")
+            await app.poll()
+        assert len(original.updates) == 1
+        await app.change_conversation(original.key)
+        await app.poll()
+        assert app.transcript.activity_card.events[0].text == "shown" + " more" * 25

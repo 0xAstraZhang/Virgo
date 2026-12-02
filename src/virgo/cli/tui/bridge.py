@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import copy
 import itertools
-import queue
 import threading
 import time
 from dataclasses import dataclass, field
@@ -24,6 +23,23 @@ class Update:
     kind: str
     payload: Any = None
     created_at: float = field(default_factory=time.monotonic, compare=False)
+
+
+def append_update(pending: list[Update], update: Update) -> None:
+    """Keep only the latest consecutive snapshot of a single agent's content block."""
+    if pending and update.kind == "event" and pending[-1].kind == "event":
+        previous, current = pending[-1].payload, update.payload
+        if (
+            previous.type == current.type == "message_update"
+            and previous.agent == current.agent
+            and (stream := current.stream_event) is not None
+            and stream.type in ("text_delta", "thinking_delta", "toolcall_delta")
+            and (prior := previous.stream_event) is not None
+            and (prior.type, prior.index) == (stream.type, stream.index)
+        ):
+            pending[-1] = update
+            return
+    pending.append(update)
 
 
 @dataclass(frozen=True)
@@ -71,7 +87,7 @@ class FullscreenUI(UI):
     supports_confirm_once = True
 
     def __init__(self) -> None:
-        self._queue: queue.SimpleQueue[Update] = queue.SimpleQueue()
+        self._queue: list[Update] = []
         self._lock = threading.RLock()
         self._ids = itertools.count(1)
         self._waiting: dict[int, _Waiting] = {}
@@ -80,40 +96,16 @@ class FullscreenUI(UI):
         self._closed = False
 
     def push(self, kind: str, payload: Any = None) -> None:
-        self._queue.put(Update(kind, payload))
+        with self._lock:
+            append_update(self._queue, Update(kind, payload))
 
     def language_changed(self) -> None:
         self.push("language_changed")
 
     def drain(self) -> list[Update]:
-        updates = []
-        while True:
-            try:
-                update = self._queue.get_nowait()
-            except queue.Empty:
-                return updates
-            # Collapse token deltas within one content block only. Native tool
-            # status and block boundaries can create timeline events, so their
-            # positions must survive even when an entire run fits in one frame.
-            if updates and self._stream_update(update) and self._stream_update(updates[-1]):
-                previous, current = updates[-1].payload, update.payload
-                if (
-                    previous.agent == current.agent
-                    and previous.stream_event.type == current.stream_event.type
-                    and previous.stream_event.index == current.stream_event.index
-                ):
-                    updates[-1] = update
-                    continue
-            updates.append(update)
-
-    @staticmethod
-    def _stream_update(update: Update) -> bool:
-        return (
-            update.kind == "event"
-            and update.payload.type == "message_update"
-            and update.payload.stream_event is not None
-            and update.payload.stream_event.type in ("text_delta", "thinking_delta", "toolcall_delta")
-        )
+        with self._lock:
+            updates, self._queue = self._queue, []
+            return updates
 
     def on_event(self, ev: AgentEvent) -> None:
         self.push("event", copy.deepcopy(ev))
