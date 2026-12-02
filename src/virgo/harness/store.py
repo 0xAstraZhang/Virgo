@@ -22,7 +22,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Sequence
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from functools import lru_cache
@@ -493,14 +493,23 @@ class SessionStore:
 
     def append_on_branch(self, anchor: str | None, type: str, **data) -> tuple[str | None, dict]:
         """Append to an anchored branch even when another branch is active."""
+        with self.branch_writer() as append:
+            return append(anchor, type, data)
+
+    @contextmanager
+    def branch_writer(self):
+        """Report a failed append after the caller has finished updating its branch cursor."""
         try:
-            with self._lock:
-                parent = self.resolve_anchor(anchor)
-                entry = self._append_locked(parent, type, data)
-                return entry["id"], entry
+            yield self._append_to_anchor
         except SessionSaveError:
             self.notify_save_failure()
             raise
+
+    def _append_to_anchor(self, anchor: str | None, type: str, data: dict) -> tuple[str, dict]:
+        with self._lock:
+            parent = self.resolve_anchor(anchor)
+            entry = self._append_locked(parent, type, data)
+            return entry["id"], entry
 
     def trash(self) -> None:
         """Move the saved session directory to the system trash and stop writing to its path."""

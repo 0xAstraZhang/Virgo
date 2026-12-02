@@ -97,6 +97,8 @@ SessionStore 统一分配会话目录，包含 `session.jsonl`、`outputs/` 和 
 
 主代理可通过 `session_info` 获取与 `/session` 相同的会话 ID 和轨迹文件路径。仅保存在内存中的会话返回空路径（`null`）。 同时返回模型上下文窗口和估算的剩余 token 数，窗口未知时两项均为 null。
 
+分支记录写入失败时，系统在分支锁内将游标推进到保留在内存中的记录。释放分支锁和存储锁后，存储层才通知失败监听器，因此即使前台正在记录审批，也能上报后台错误。审计记录写入失败时，`request_permissions` 会在授权生效前退出。
+
 主模型首次请求（含恢复会话后）和配置变化时，在适配器分派前追加 `custom/request_header`，记录提供方、模型、API、请求的推理强度、协议发送值、解析后的有效值及输出上限。用量继续记在助手消息上。
 
 在原生 Windows 上，AppContainer 会话租约日志单独保存在 `%LOCALAPPDATA%\Virgo\sandbox-sessions\`（可通过 `VIRGO_WINDOWS_SANDBOX_STATE_DIR` 覆盖）。正常关闭和恢复过期会话使用相同的清理顺序。先撤销命令和根目录授权，再恢复受保护路径，最后移除驱动器映射和配置文件。清理失败时保留日志，供后续恢复使用。

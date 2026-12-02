@@ -9,11 +9,13 @@ disagree; trash leaves a cached path that can resurrect the conversation.
 from __future__ import annotations
 
 import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
+from virgo.agent import ToolContext
 from virgo.ai.providers import faux
-from virgo.harness.store import SessionStore
+from virgo.harness.store import SessionSaveError, SessionStore
 
 from tests.support.harness import calls, wait_until
 from tests.support.persistence import fail_session_write
@@ -120,3 +122,77 @@ def test_trash_removes_retained_session_from_recovery(make_session, monkeypatch,
     assert path.name not in s.ui.text
     with pytest.raises(FileNotFoundError):
         s.open_session(path)
+
+
+def test_approval_and_background_save_failure_finish_and_report_once(broker_session, monkeypatch):
+    session = broker_session("background answer", persist=True)
+    origin = session.main.origin
+    writing = threading.Event()
+    auditing = threading.Event()
+    root_lock = origin.root.lock
+    cause = OSError("accounting disk unavailable")
+
+    class BoundedBranchLock:
+        def __enter__(self):
+            if not root_lock.acquire(timeout=3):
+                raise TimeoutError("approval holds session state while waiting for the accounting branch")
+
+        def __exit__(self, *_):
+            root_lock.release()
+
+    write = session.store._write
+
+    def fail_write(entry):
+        if entry.get("kind") != "model_call":
+            return write(entry)
+        writing.set()
+        assert auditing.wait(5)
+        raise cause
+
+    append = origin.root.append
+
+    def observe_audit(*args, **kwargs):
+        if kwargs.get("kind") == "permission_request":
+            auditing.set()
+        return append(*args, **kwargs)
+
+    notices = []
+    monkeypatch.setattr(origin.root, "lock", BoundedBranchLock())
+    monkeypatch.setattr(origin.root, "append", observe_audit)
+    monkeypatch.setattr(session.store, "_write", fail_write)
+    monkeypatch.setattr(session.ui, "save_failed", lambda *args: notices.append(args))
+    session.ui.answers.append("y")
+    context = ToolContext("permission", session.cwd, threading.Event(), origin=origin)
+    target = session.cwd.parent / "outside"
+    execution = session.services["execution"]
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        accounting = workers.submit(session.complete, "background", "", "work",
+                                    model=session.main.model, accounting_store=origin.root)
+        assert writing.wait(5), accounting.exception(timeout=1)
+        approval = workers.submit(execution.resource_tool.execute,
+                                  {"tool": "write", "permissions": {"write_paths": [str(target)]}, "reason": "save"}, context)
+        assert auditing.wait(5)
+        for operation in [approval, accounting]:
+            with pytest.raises(SessionSaveError) as failed:
+                operation.result(timeout=8)
+            assert failed.value.cause is cause
+    assert len(notices) == 1
+    assert str(cause) in notices[0][2]
+    assert session.store.save_error.cause is cause
+    assert not execution.for_context(context).policy.allows(target, "write")
+    assert origin.root.anchor == approval.exception().entry["id"]
+    assert approval.exception().entry["parent_id"] == accounting.exception().entry["id"]
+
+
+@pytest.mark.parametrize("anchored", [False, True])
+def test_direct_store_append_reports_original_failure(project, tmp_path, anchored):
+    # A directory in place of a journal makes the real file open fail on every platform.
+    store = SessionStore(tmp_path, project)
+    failures = []
+    store.register_failure_handler(listener=failures.append)
+    with pytest.raises(SessionSaveError) as raised:
+        if anchored:
+            store.append_on_branch(None, "custom", kind="test")
+        else:
+            store.append("custom", kind="test")
+    assert failures == [raised.value]

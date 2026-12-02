@@ -97,6 +97,8 @@ SessionStore owns the directory containing `session.jsonl`, `outputs/` and `suba
 
 The main agent can use `session_info` to obtain the same session ID and transcript path as `/session`. A memory-only conversation returns a null path. It also reports the model context window and estimated remaining tokens, both null when the window is unknown.
 
+When a branch write fails, its cursor advances to the retained in-memory entry under the branch lock. The store invokes failure listeners after releasing both the branch and store locks, so a background error can be reported while the foreground is recording an approval. A failed audit append stops `request_permissions` before it publishes the grant.
+
 Main model requests append a `custom/request_header` before adapter dispatch on first use (including resume) and whenever the resolved configuration changes. It records provider, model, API, requested/wire/effective reasoning effort and output limits. Usage remains on the assistant message.
 
 On native Windows, AppContainer session lease journals live separately under `%LOCALAPPDATA%\Virgo\sandbox-sessions\` (overrideable via `VIRGO_WINDOWS_SANDBOX_STATE_DIR`). Normal shutdown and stale-session recovery use the same teardown order. They revoke command and root grants before restoring protected paths, then remove the drive mapping and profile. A cleanup failure leaves the journal available for recovery.
