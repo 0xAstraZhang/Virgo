@@ -574,7 +574,7 @@ def setup(api: ExtensionAPI) -> None:
             )
 
         ended, questions = wait_for_children(api, runtime, [job], ctx, all_jobs=True, foreground=True)
-        if job.receipt_ready or job.done.is_set():
+        if ended == "completed":
             if result is None:
                 return ToolResult.error(f"{job.id} failed: {job.result}", {**details, "status": job.status})
             # Preserve child answer blocks so long answers keep their paging and resume ID.

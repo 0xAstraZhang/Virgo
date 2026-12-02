@@ -711,6 +711,10 @@ class JobManager:
             ready = all if all_jobs else any
             try:
                 while True:
+                    # The watcher has already handed this answer to its foreground caller.
+                    # Deliver that reservation even if a sibling or the user interrupted.
+                    if foreground and selected[0].receipt_ready:
+                        return "completed", []
                     if signal.is_set():
                         return "cancelled", []
                     if pending := questions(cohort):

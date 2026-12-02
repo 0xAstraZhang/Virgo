@@ -149,3 +149,80 @@ def test_direct_foreground_cancellation_reaches_the_running_child(make_session):
         finally:
             release.set()
     assert job.done.wait(5) and job.status == "killed"
+
+
+@pytest.mark.parametrize("interrupt", ["user_input", "needs_reply"])
+@pytest.mark.parametrize("completion_first", [False, True], ids=["watcher", "waiter"])
+def test_interrupt_racing_foreground_completion_has_one_recipient(make_session, monkeypatch, interrupt, completion_first):
+    session = make_session()
+    jobs = session.services["jobs"]
+    wait_for_jobs = jobs.wait_for_jobs
+    started, finish = threading.Event(), threading.Event()
+    answer = "the single terminal result"
+    task = {"description": "racing child", "prompt": "wait for release"}
+    delegated = [("agent", task)]
+    if interrupt == "needs_reply":
+        delegated.append(("agent", {"description": "asking sibling", "prompt": "ask a question"}))
+
+    def finish_at_handoff(selected, **kwargs):
+        job = selected[0]
+        racing = kwargs.get("foreground") and job.label.endswith(task["description"])
+        if racing and completion_first:
+            # Completion is already reserved for the foreground tool when it observes the interrupt.
+            if interrupt == "needs_reply":
+                wait_until(lambda: session.services["agent_messages"].questions(job.accounting_store, announced_only=True))
+            else:
+                wait_until(session.main.agent.has_pending_user_input)
+            finish.set()
+            assert job.done.wait(5)
+        ended, questions = wait_for_jobs(selected, **kwargs)
+        if racing and not completion_first and ended == interrupt:
+            # The foreground waiter has relinquished ownership. Force the watcher to
+            # finish delivery before the original tool can render its intermediate receipt.
+            finish.set()
+            assert job.done.wait(5)
+        return ended, questions
+
+    monkeypatch.setattr(jobs, "wait_for_jobs", finish_at_handoff)
+
+    def respond(ctx):
+        if "You are a Virgo sub-agent" in ctx.system:
+            if ctx.messages[0].text() == task["prompt"]:
+                started.set()
+                assert finish.wait(5)
+                return faux.reply(answer)
+            if not any(getattr(msg, "tool_name", None) == "agent_send" for msg in ctx.messages):
+                assert started.wait(5)
+                return faux.reply(tools=[("agent_send", {
+                    "agent_id": "parent", "kind": "question", "message": "Which format?",
+                })])
+            return faux.reply("Sibling done")
+        if not any(getattr(msg, "tool_name", None) == "agent_send" for msg in ctx.messages):
+            for msg in ctx.messages:
+                if getattr(msg, "tool_name", None) == "agent" and msg.text().startswith("{"):
+                    for question in json.loads(msg.text()).get("questions", []):
+                        return faux.reply(tools=[("agent_send", {
+                            "agent_id": question["agent_id"], "reply_to": question["message_id"], "message": "CSV",
+                        })])
+        return faux.reply("acknowledged")
+
+    faux.handler("test", respond)
+    faux.push("test", faux.reply(tools=delegated))
+    with ThreadPoolExecutor() as pool:
+        try:
+            parent = pool.submit(session.prompt, "delegate")
+            assert started.wait(5)
+            if interrupt == "user_input":
+                assert session.steer("Give me a progress update.")
+            parent.result(5)
+        finally:
+            finish.set()
+    assert session.wait_idle(2)
+    receipt = next(result for result in tool_results(session)
+                   if result.tool_name == "agent" and result.details["description"] == task["description"])
+    assert (answer in receipt.text()) == completion_first
+    if not completion_first:
+        live = json.loads(receipt.text())
+        assert live["wait_ended"] == interrupt and live["next"]
+    notes = [msg.text() for msg in session.main.messages if getattr(msg, "kind", None) == "notification"]
+    assert sum(answer in note and receipt.details["job_id"] in note for note in notes) == int(not completion_first)
