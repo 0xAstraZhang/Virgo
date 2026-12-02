@@ -74,4 +74,11 @@ def make_file_tool(tool: AgentTool, execution) -> AgentTool:
         resolve = resolve_read_path if tool.read_only else resolve_write_path
         return resolve(args.get("path") or ".", cwd)
 
-    return replace(tool, execute=execute, execution_scope="file", batch_path=batch_path)
+    def batch_write_target(event, path):
+        # Nonexclusive Host edits follow a final symlink on commit. Restricted mutations reject it.
+        if execution(event).policy.unrestricted and path.is_symlink():
+            return path.resolve()
+        return None
+
+    return replace(tool, execute=execute, execution_scope="file", batch_path=batch_path,
+                   batch_write_target=batch_write_target if mutating else None)

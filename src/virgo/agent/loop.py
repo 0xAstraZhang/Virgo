@@ -12,6 +12,7 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from pathlib import Path
 
 from ..ai.types import AssistantMessage, ImageContent, TextContent, ToolCall, ToolResultMessage, UserMessage
 from ..ai.validate import INVALID_ARGUMENTS, validate
@@ -304,7 +305,7 @@ def _file_dependencies(events, todo) -> tuple[dict[int, list[int]], dict[int, in
     """Order file calls touching the same path or overlapping subtrees when a write is present."""
     if not any(events[i].tool.batch_path and not events[i].tool.read_only for i in todo):
         return {}, {}
-    positioned: list[tuple[int, object, bool]] = []
+    positioned: list[tuple[int, tuple[Path, ...], bool]] = []
     for i in todo:
         event = events[i]
         if event.tool.batch_path is not None:
@@ -313,14 +314,22 @@ def _file_dependencies(events, todo) -> tuple[dict[int, list[int]], dict[int, in
             except (ValueError, OSError, RuntimeError):
                 # Execution and admission report invalid paths through their normal tool results.
                 continue
-            positioned.append((i, path, event.tool.read_only))
+            paths = (path,)
+            if event.tool.batch_write_target is not None:
+                try:
+                    target = event.tool.batch_write_target(event, path)
+                except (ValueError, OSError, RuntimeError):
+                    target = None  # Keep the entry's ordering when the destination is unresolvable.
+                if target is not None and target != path:
+                    paths = (path, target)
+            positioned.append((i, paths, event.tool.read_only))
     successors: dict[int, list[int]] = {}
     in_degree: dict[int, int] = {}
-    for idx, (later, later_path, later_read) in enumerate(positioned):
-        for earlier, earlier_path, earlier_read in positioned[:idx]:
+    for idx, (later, later_paths, later_read) in enumerate(positioned):
+        for earlier, earlier_paths, earlier_read in positioned[:idx]:
             if earlier_read and later_read:
                 continue
-            if _paths_overlap(earlier_path, later_path):
+            if any(_paths_overlap(a, b) for a in earlier_paths for b in later_paths):
                 successors.setdefault(earlier, []).append(later)
                 in_degree[later] = in_degree.get(later, 0) + 1
     return successors, in_degree
