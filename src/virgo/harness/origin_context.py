@@ -32,9 +32,9 @@ class BranchSource:
 
     def append(self, type: str, **data) -> dict:
         """Write task accounting to its task even when another branch is active."""
-        with self.lock:
+        with self.store.branch_writer() as append, self.lock:
             try:
-                self.anchor, entry = self.store.append_on_branch(self.anchor, type, **data)
+                self.anchor, entry = append(self.anchor, type, data)
                 return entry
             except SessionSaveError as error:
                 # Failed writes still allocated a logical entry on this branch.
