@@ -835,6 +835,15 @@ def test_edit_replace_all_and_invalid_utf8(project):
     assert err.is_error and "utf-8" in err.as_text().lower()
 
 
+def test_read_tail_counts_same_text_lines_as_forward_read(project):
+    path = project / "record.txt"
+    path.write_bytes(("value\rnote\u2028" * 7000 + "final\n").encode())
+    tail = READ.execute({"path": path.name, "tail": True, "limit": 1}, ctx(project))
+    assert tail.as_text().startswith("14001|final\n")
+    forward = READ.execute({"path": path.name, "offset": 14001}, ctx(project))
+    assert forward.as_text() == "14001|final\n"
+
+
 @pytest.mark.parametrize("newline", ["\n", "\r\n"])
 def test_read_tail_and_byte_slice_for_long_lines(project, newline):
     from virgo.tools import PRESENT_FILE

@@ -523,6 +523,7 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
     emitted_matches = 0
     emitted_files = 0
     skipped_large = 0
+    skipped_binary = 0
     unreadable = 0
 
     def append_row(row: str, *, separator: bool = False, reserve: int = 0, context_row: bool = False) -> bool:
@@ -575,6 +576,9 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
             else:
                 raw = access.read_bytes(f, max_bytes=MAX_GREP_FILE_BYTES)
             if raw is None or len(raw) > MAX_GREP_FILE_BYTES:
+                if not base_is_dir:
+                    return ToolResult.error(english("tools.fs.grep_file_large", path=args["path"],
+                                                    mib=MAX_GREP_FILE_BYTES // (1024 * 1024)))
                 skipped_large += 1
                 continue
         except FileAccessDenied:
@@ -584,7 +588,12 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
                 return ToolResult.error(str(error))
             unreadable += 1
             continue
-        if not raw or b"\x00" in raw[:8192]:
+        if b"\x00" in raw[:8192]:
+            if not base_is_dir:
+                return ToolResult.error(english("tools.fs.binary", path=args["path"]))
+            skipped_binary += 1
+            continue
+        if not raw:
             continue
         if needle is not None and needle not in raw:
             continue
@@ -654,10 +663,14 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
         out.append(english("tools.fs.no_matches"))
     if context_omitted:
         notices.append(english("tools.fs.grep_context_omitted"))
+    if skipped_binary:
+        notices.append(english("tools.fs.grep_skipped_binary", count=skipped_binary))
+        details["skipped_binary"] = skipped_binary
     if skipped_large:
-        out.append(english("tools.fs.grep_skipped_large", count=skipped_large, mib=MAX_GREP_FILE_BYTES // (1024 * 1024)))
+        notices.append(english("tools.fs.grep_skipped_large", count=skipped_large, mib=MAX_GREP_FILE_BYTES // (1024 * 1024)))
+        details["skipped_large"] = skipped_large
     if unreadable:
-        out.append(english("tools.fs.grep_unreadable", count=unreadable))
+        notices.append(english("tools.fs.grep_unreadable", count=unreadable))
         details["unreadable_files"] = unreadable
     return ToolResult.text("\n".join(notices + out), details=details)
 

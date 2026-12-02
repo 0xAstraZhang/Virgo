@@ -8,6 +8,8 @@ Main and child agents can use `history_search` (optional `ignore_case`, `offset`
 
 When a history search has another page, pass the last hit’s `next_before_id` as `before_id` with the same filters. This continues before the returned entry even as new messages arrive.
 
+Search pages fit as many complete hits as their byte budget and requested limit allow. When a message or receipt excerpt extends beyond the first 8,192 characters, its `read_offset` can be passed directly to `history_read` as `offset`. This offset identifies the excerpt in the original text, including for case-insensitive Unicode searches.
+
 Set `scope="tool_results"` to search stored tool receipt text. A `tool_name` filter defaults to that scope. `history_search` and `history_read` include the tool call ID, original `is_error` value (null for unrecorded outcomes) and any primary `output_id`. To find history lookup calls and their receipts, pass the lookup tool’s name explicitly. If the receipt references more than one saved output, `output_ids` lists the primary ID followed by the remaining IDs in content order. Level 1 compaction keeps the primary ID and the count of additional outputs in its placeholder. Use `read_output` from the owning session to page through each saved record, including after session resume. If a history result itself is truncated, its preview points to a saved copy of the full JSON. To inspect original call arguments, use `scope="tool_calls"` in both history tools.
 The system prompt’s `Platform` line includes the OS name, release, and CPU architecture of the running Virgo process.
 

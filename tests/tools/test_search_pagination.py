@@ -13,6 +13,24 @@ from virgo.tools.output import MAX_BYTES
 from tests.support.harness import calls, run_tool
 
 
+def test_grep_reports_explicit_binary_target_and_skips_in_directory(project):
+    (project / "opaque").write_bytes(b"needle\x00tail")
+    (project / "notes").write_text("needle")
+    ctx = ToolContext("search", project, threading.Event())
+    direct = GREP.execute({"path": "opaque", "pattern": "needle"}, ctx)
+    assert direct.is_error and "binary" in direct.as_text().lower() and "opaque" in direct.as_text()
+    mixed = GREP.execute({"pattern": "needle"}, ctx)
+    assert not mixed.is_error and "notes:1:needle" in mixed.as_text()
+    assert "binary" in mixed.as_text().lower() and mixed.details["skipped_binary"] == 1
+
+
+def test_grep_reports_explicit_oversize_target_as_unsearched(project):
+    with (project / "large.txt").open("wb") as f:
+        f.truncate(5 * 1024 * 1024 + 1)
+    res = GREP.execute({"path": "large.txt", "pattern": "needle"}, ToolContext("grep", project, threading.Event()))
+    assert res.is_error and "large.txt" in res.as_text() and "5 MiB" in res.as_text()
+
+
 @pytest.mark.parametrize("pattern", ["**", "**/**", "./**"])
 def test_recursive_glob_includes_all_levels(project, pattern):
     (project / "sub" / "nested").mkdir(parents=True)

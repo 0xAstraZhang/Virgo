@@ -10,6 +10,26 @@ from virgo.tools import EDIT
 from virgo.tools.file_changes import FILE_CHANGES
 
 
+def test_edit_receipt_identifies_a_missing_final_newline_in_a_tolerant_match(project):
+    target = project / "config"
+    target.write_bytes(b"value  \nvalue  ")
+    args = {"path": target.name, "edits": [{"old_text": "value\n", "new_text": "new\n", "replace_all": True}]}
+    result = EDIT.execute(args, ToolContext("edit", project, threading.Event()))
+    assert not result.is_error and target.read_bytes() == b"new\nnew\n"
+    notes = result.as_text().splitlines()
+    assert any("2-2" in line and "final newline" in line for line in notes)
+    assert all("final newline" not in line for line in notes if "1-1" in line)
+
+
+def test_edit_receipt_identifies_a_missing_requested_blank_line_at_eof(project):
+    path = project / "config"
+    path.write_bytes(b"value  \n")
+    args = {"path": path.name, "edits": [{"old_text": "value\n\n", "new_text": "new\n"}]}
+    result = EDIT.execute(args, ToolContext("edit", project, threading.Event()))
+    assert not result.is_error and path.read_bytes() == b"new\n"
+    assert "final newline" in result.as_text()
+
+
 @pytest.mark.parametrize(("change", "valid"), [
     ({"op": "create", "path": "file"}, False),
     ({"op": "delete", "path": "file", "content": "unused"}, False),

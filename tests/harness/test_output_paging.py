@@ -59,6 +59,11 @@ def test_tail_byte_range_ends_with_actual_model_visible_tail(saved_output_reader
     assert body.endswith("7999界\n")
 
 
+def test_tiny_tail_includes_the_last_complete_character(saved_output_reader):
+    read = saved_output_reader("log🚀".encode())
+    assert byte_page(read(tail=True, limit=1)) == (3, 7, 7, None, "🚀")
+
+
 def test_line_pages_fit_the_cursor_and_preserve_all_rows(saved_output_reader):
     data = "".join(f"row-{i}\n" for i in range(2 * MAX_LINES))
     read = saved_output_reader(data.encode())
@@ -88,6 +93,19 @@ def test_tail_line_range_includes_its_last_advertised_row(saved_output_reader):
     numbers = [int(value) for value in re.findall(r"(?m)^\d+\|row-(\d+)$", text)]
     assert numbers and numbers == list(range(numbers[0], 2 * MAX_LINES))
     assert f"{numbers[0] + 1}-{2 * MAX_LINES}" in text
+
+
+def test_saved_tail_line_numbers_can_be_used_for_forward_reads(saved_output_reader):
+    read = saved_output_reader("start\rprogress\u2028message\nfinal\n".encode())
+    assert read(tail=True, line_limit=1).startswith("2|final\n")
+    assert read(line_offset=2, line_limit=1) == "2|final\n"
+
+
+def test_saved_tail_keeps_end_of_a_log_row_with_many_display_lines(saved_output_reader):
+    data = ("stage\r" * 4000 + "finished\n").encode()
+    tail = saved_output_reader(data)(tail=True, line_limit=1)
+    assert "finished" in tail and "1-1 of 1" in tail
+    assert "Full output ID:" not in tail and len(tail.splitlines()) <= MAX_LINES
 
 
 @pytest.mark.parametrize("tool", ["read", "read_output"])

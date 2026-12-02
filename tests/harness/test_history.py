@@ -1,8 +1,49 @@
 import json
 
+import pytest
+
 from virgo.ai.types import AssistantMessage, TextContent, UserMessage
 
 from tests.support.harness import run_tool
+
+
+@pytest.mark.parametrize("filler", ["📚", "\u2028"])
+def test_history_search_pages_contain_complete_json_and_all_ids(make_session, filler):
+    session = make_session()
+    ids = [session.store.append_message(UserMessage(f"ledger {i} " + filler * 320)) for i in range(50)]
+    args = {"query": "ledger", "limit": 50}
+    seen = []
+    while len(seen) < len(ids):
+        page = json.loads(run_tool(session, "retrieve entries", "history_search", args).text())
+        assert page
+        seen.extend(hit["id"] for hit in page)
+        if "next_before_id" not in page[-1]:
+            break
+        args["before_id"] = page[-1]["next_before_id"]
+    assert seen == ids[::-1]
+
+
+def test_history_casefold_excerpt_and_read_offset_locate_the_original_text(make_session):
+    session = make_session()
+    raw = "ß" * 9000 + "Straße" + "." * 800
+    entry = session.store.append_message(UserMessage(raw))
+    hit, = json.loads(run_tool(session, "find marker", "history_search",
+                               {"query": "STRASSE", "ignore_case": True}).text())
+    assert hit["id"] == entry and "Straße" in hit["excerpt"]
+    page = json.loads(run_tool(session, "inspect", "history_read", {"id": entry, "offset": hit["read_offset"]}).text())
+    assert page["text"].startswith(hit["excerpt"])
+
+
+def test_history_pages_transmit_escaped_unicode_from_recorded_json(make_session):
+    session = make_session()
+    raw = json.loads(r'"legacy marker \ud800"')
+    entry = session.store.append_message(UserMessage(raw))
+    for name, args, field in (("history_search", {"query": "legacy marker"}, "excerpt"),
+                              ("history_read", {"id": entry}, "text")):
+        result = run_tool(session, "inspect", name, args)
+        assert not result.is_error
+        page = json.loads(result.text().encode("utf-8"))
+        assert (page[0] if isinstance(page, list) else page)[field] == raw
 
 
 def test_history_after_compaction_and_reopen(make_session):

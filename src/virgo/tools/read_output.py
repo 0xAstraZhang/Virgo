@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from io import BytesIO
 
 from ..agent import AgentTool, ToolContext, ToolResult
 from ..ai.types import TextContent
@@ -20,6 +21,7 @@ from .output_text import (
     _cut_bytes,
     _encode,
     compile_search,
+    truncate_tail,
     visible_byte_window,
 )
 
@@ -40,62 +42,60 @@ def _limit_label(byte_limit: int) -> str:
     )
 
 
-def _iter_bounded_lines(stream, start_line: int):
+def _iter_bounded_lines(stream, start_line: int, total: int, signal):
     """Yield whole lines or the byte range of a line too wide for regex search."""
     lineno = start_line - 1
     end = stream.tell()
-    while True:
+    while end < total:
         start = end
-        raw = stream.readline(_MAX_SCAN_LINE_BYTES + 1)
+        raw = stream.readline(min(total - end, _MAX_SCAN_LINE_BYTES + 1))
         if not raw:
             break
         lineno += 1
         end += len(raw)
         if len(raw) > _MAX_SCAN_LINE_BYTES:
-            while raw and not raw.endswith(b"\n"):
-                raw = stream.readline(_SCAN_CHUNK_BYTES)
+            while raw and end < total and not raw.endswith(b"\n"):
+                if signal.is_set():
+                    raise _ScanCancelled
+                raw = stream.readline(min(total - end, _SCAN_CHUNK_BYTES))
                 end += len(raw)
             yield lineno, None, start, end
         else:
             yield lineno, raw.decode("utf-8", errors="replace").rstrip("\r\n"), start, end
 
 
-def _scan_chunks(stream, signal, remaining: int | None = None):
+def _scan_chunks(stream, signal, remaining: int):
     """Scan a prefix in bounded reads, checking cancellation even on files with no newlines."""
     chunks = 0
-    while remaining is None or remaining > 0:
+    while remaining > 0:
         chunks += 1
         if chunks % 64 == 0 and signal.is_set():
             raise _ScanCancelled
-        block = stream.read(_SCAN_CHUNK_BYTES if remaining is None else min(_SCAN_CHUNK_BYTES, remaining))
+        block = stream.read(min(_SCAN_CHUNK_BYTES, remaining))
         if not block:
             return
         yield block
-        if remaining is not None:
-            remaining -= len(block)
+        remaining -= len(block)
 
 
-def _skip_to_line(stream, start_line: int, signal) -> tuple[bool, int]:
-    """Seek to the requested line, returning the line count when it lies beyond EOF."""
+def _skip_to_line(stream, start_line: int, signal, total: int) -> int | None:
+    """Seek within the captured extent. Return the line count if the requested line is past EOF."""
     if start_line <= 1:
-        return True, 0
+        return None
     needed = start_line - 1
     seen = 0
     last_byte = b""
-    try:
-        for chunk in _scan_chunks(stream, signal):
-            last_byte = chunk[-1:]
-            reached = min(needed, seen + chunk.count(b"\n"))
-            if reached // 4096 != seen // 4096 and signal.is_set():
-                raise InterruptedError
-            if reached == needed:
-                remaining = chunk.split(b"\n", needed - seen)[-1]
-                stream.seek(-len(remaining), 1)
-                return True, 0
-            seen = reached
-    except InterruptedError as error:
-        raise _ScanCancelled from error
-    return False, seen + int(bool(last_byte) and last_byte != b"\n")
+    for chunk in _scan_chunks(stream, signal, total):
+        last_byte = chunk[-1:]
+        reached = min(needed, seen + chunk.count(b"\n"))
+        if reached // 4096 != seen // 4096 and signal.is_set():
+            raise _ScanCancelled
+        if reached == needed:
+            remaining = chunk.split(b"\n", needed - seen)[-1]
+            stream.seek(-len(remaining), 1)
+            return None if stream.tell() < total else needed
+        seen = reached
+    return seen + int(bool(last_byte) and last_byte != b"\n")
 
 
 @dataclass(frozen=True)
@@ -146,8 +146,10 @@ class _SavedOutput:
             return True
 
         with self.store.open_read(self.record) as (raw_stream, total_bytes):
-            _skip_to_line(raw_stream, start_line, self.ctx.signal)
-            for lineno, line, start, end in _iter_bounded_lines(raw_stream, start_line):
+            eof = _skip_to_line(raw_stream, start_line, self.ctx.signal, total_bytes)
+            if eof is not None:
+                return ToolResult.error(english("tools.fs.offset", offset=start_line, total=eof))
+            for lineno, line, start, end in _iter_bounded_lines(raw_stream, start_line, total_bytes, self.ctx.signal):
                 if lineno % 4096 == 0 and self.ctx.signal.is_set():
                     raise _ScanCancelled
                 if line is None:
@@ -169,6 +171,16 @@ class _SavedOutput:
                 if match is None and not context_lines:
                     continue
                 row_budget = max(0, body_budget - len(str(lineno)) - 1) if match else None
+                if match is not None:
+                    hit_char = line[match.start():min(match.start() + 1, match.end())]
+                    if len(str(lineno)) + 1 + len(_encode(hit_char)) > body_budget:
+                        if out:
+                            next_line = lineno
+                        else:
+                            out.append(english("tools.read_output.small_match_page", line=lineno, offset=start))
+                            matches = 1
+                            next_line = lineno + 1 if end < total_bytes else None
+                        break
                 for number, separator, excerpt in context.rows(lineno, line, match, max_bytes=row_budget):
                     if not try_emit(number, separator, excerpt):
                         next_line = number
@@ -202,19 +214,18 @@ class _SavedOutput:
         with self.store.open_read(self.record) as (stream, total):
             details = {"output_id": self.record.id, "mode": "lines", "lines": [0, 0],
                        "next_line_offset": None, "total_bytes": total}
+            eof = _skip_to_line(stream, start_line, self.ctx.signal, total)
+            if eof is not None:
+                return ToolResult.error(english("tools.fs.offset", offset=start_line, total=eof))
             if not total:
-                return ToolResult.text(english("tools.output.empty"), details=details)
-            reached, eof_total = _skip_to_line(stream, start_line, self.ctx.signal)
+                return ToolResult.text(english("tools.read_output.empty"), details=details)
             position = stream.tell()
-            if not reached or position >= total:
-                total_lines = eof_total if not reached else start_line - 1
-                return ToolResult.error(english("tools.fs.offset", offset=start_line, total=total_lines))
 
             has_more = False
             for number in range(start_line, start_line + max_lines):
                 if (number - start_line) % 4096 == 0 and self.ctx.signal.is_set():
                     raise _ScanCancelled
-                raw = stream.readline(self.byte_limit + 1)
+                raw = stream.readline(min(total - position, self.byte_limit + 1))
                 if not raw:
                     break
                 more = position + len(raw) < total
@@ -265,94 +276,55 @@ class _SavedOutput:
             if skip and skip < len(raw_window):
                 raw_window = raw_window[skip:]
 
-        window_lines = raw_window.decode("utf-8", errors="replace").splitlines(keepends=True)
-        if not exact_lines:
-            if partial_first and len(window_lines) > 1:
-                window_lines = window_lines[1:]
-                partial_first = False
-            start_idx = max(0, len(window_lines) - line_limit)
-            selected: list[str] = []
-            size = 0
-            for idx in range(len(window_lines) - 1, start_idx - 1, -1):
-                raw_line = window_lines[idx]
-                footer = english("tools.read_output.tail_lines_partial", count=len(selected) + 1, total_bytes=total_bytes)
-                footer_bytes = len(_encode(footer))
-                line_bytes = len(_encode(raw_line))
-                if (size + line_bytes + footer_bytes > self.byte_limit
-                        or len(selected) + 1 + len(footer.splitlines()) > MAX_LINES):
-                    if selected:
-                        break
-                    available = self.byte_limit - footer_bytes
-                    if available <= 0:
-                        return self.long_line_error(1, tail_start)
-                    raw_line = "…" + _cut_bytes(raw_line, max(1, available - len("…".encode())), from_end=True)
-                    selected.append(raw_line)
-                    break
-                selected.append(raw_line)
-                size += line_bytes
-            text = "".join(reversed(selected)) or english("tools.output.empty")
-            if selected:
-                text += english("tools.read_output.tail_lines_partial", count=len(selected), total_bytes=total_bytes)
-            return ToolResult.text(
-                text,
-                details={
-                    "output_id": self.record.id,
-                    "mode": "tail_lines",
-                    "lines": None,
-                    "total_lines": None,
-                    "total_bytes": total_bytes,
-                },
-            )
-
-        total_lines = lines_before + len(window_lines)
-        start_idx = max(0, len(window_lines) - line_limit)
+        # Use the same LF-delimited source rows as forward reads and regex searches.
+        window_lines = [line.decode("utf-8", errors="replace") for line in BytesIO(raw_window)]
+        total_lines = lines_before + len(window_lines) if exact_lines else None
         selected: list[str] = []
-        size = 0
-        clipped_single = False
-        for idx in range(len(window_lines) - 1, start_idx - 1, -1):
-            lineno = lines_before + idx + 1
+        size = display_lines = 0
+        notice = ""
+        first = max(0, len(window_lines) - line_limit)
+        for idx in range(len(window_lines) - 1, first - 1, -1):
             raw_line = window_lines[idx]
-            is_partial = partial_first and idx == 0
-            needs_footer = lineno > 1 or is_partial
-            footer = (
-                english("tools.read_output.tail_lines", start=lineno, end=total_lines, total=total_lines)
-                if needs_footer
-                else ""
-            )
-            footer_bytes = len(_encode(footer))
-            formatted = f"{lineno}|{raw_line}"
-            line_bytes = len(_encode(formatted))
-            if (is_partial or size + line_bytes + footer_bytes > self.byte_limit
-                    or len(selected) + 1 + len(footer.splitlines()) > MAX_LINES):
+            partial = partial_first and idx == 0
+            if exact_lines:
+                lineno = lines_before + idx + 1
+                prefix = f"{lineno}|"
+                footer = english("tools.read_output.tail_lines", start=lineno, end=total_lines, total=total_lines)
+                needs_footer = lineno > 1 or partial
+            else:
+                prefix = ""
+                footer = english("tools.read_output.tail_lines_partial", count=len(selected) + 1, total_bytes=total_bytes)
+                needs_footer = True
+            row = prefix + raw_line
+            width, height = len(_encode(row)), len(row.splitlines())
+            available = self.byte_limit - (len(_encode(footer)) if needs_footer else 0)
+            line_budget = MAX_LINES - (len(footer.splitlines()) if needs_footer else 0)
+            if partial or size + width > available or display_lines + height > line_budget:
                 if selected:
                     break
-                available = self.byte_limit - footer_bytes
+                prefix += "…"
+                available = self.byte_limit - len(_encode(footer)) - len(_encode(prefix))
                 if available <= 0:
-                    return self.long_line_error(lineno, tail_start)
-                prefix = f"{lineno}|…"
-                prefix_bytes = len(_encode(prefix))
-                if available > prefix_bytes:
-                    formatted = prefix + _cut_bytes(raw_line, available - prefix_bytes, from_end=True)
-                else:
-                    formatted = _cut_bytes(formatted, available, from_end=True)
-                line_bytes = len(_encode(formatted))
-                clipped_single = True
-            selected.append(formatted)
-            size += line_bytes
-            if clipped_single:
+                    return self.long_line_error(lineno if exact_lines else 1, tail_start)
+                suffix, _ = truncate_tail(raw_line, max_bytes=available, max_lines=MAX_LINES - len(footer.splitlines()))
+                selected.append(prefix + suffix)
+                notice = footer
                 break
+            selected.append(row)
+            size += width
+            display_lines += height
+            notice = footer if needs_footer else ""
 
-        last_no = total_lines if selected else 0
-        first_no = last_no - len(selected) + 1 if selected else 0
-        text = "".join(reversed(selected)) or english("tools.output.empty")
-        if first_no > 1 or clipped_single:
-            text += english("tools.read_output.tail_lines", start=first_no, end=last_no, total=total_lines)
+        text = "".join(reversed(selected)) + notice
+        lines = None
+        if exact_lines:
+            lines = [total_lines - len(selected) + 1, total_lines] if selected else [0, 0]
         return ToolResult.text(
-            text,
+            text or english("tools.read_output.empty"),
             details={
                 "output_id": self.record.id,
                 "mode": "tail_lines",
-                "lines": [first_no, last_no],
+                "lines": lines,
                 "total_lines": total_lines,
                 "total_bytes": total_bytes,
             },
@@ -362,6 +334,8 @@ class _SavedOutput:
         data, total, start = self.store.read(
             self.record, offset=offset, limit=self.byte_limit, tail=tail, align_utf8=True
         )
+        if not tail and offset > total:
+            return ToolResult.error(english("tools.read_output.byte_past_end", offset=offset, total=total))
         visible = visible_byte_window(data, tail=tail)
         if tail:
             start += len(data) - len(visible)
@@ -370,7 +344,12 @@ class _SavedOutput:
         details = {"output_id": self.record.id, "offset": start, "next_offset": next_offset, "total_bytes": total}
         if tail:
             details["tail"] = True
-        result = ToolResult.text(visible.decode("utf-8", errors="replace"), details=details)
+        body = visible.decode("utf-8", errors="replace")
+        if not total:
+            body = english("tools.read_output.empty")
+        elif not body and start == total and not tail:
+            body = english("tools.read_output.eof", total=total)
+        result = ToolResult.text(body, details=details)
         if start or next_offset is not None:
             cursor = "null" if next_offset is None else str(next_offset)
             result.content.insert(0, TextContent(

@@ -47,8 +47,8 @@ def leading_utf8_continuations(data: bytes, limit: int = 3) -> int:
     return _UTF8_CONTINUATIONS.match(data, 0, limit).end()
 
 
-def seek_utf8_boundary(stream, start: int, total: int, *, live: bool = False) -> int:
-    """Seek to start, advancing only when it points inside a UTF-8 character."""
+def seek_utf8_boundary(stream, start: int, total: int, *, live: bool = False, tail: bool = False) -> int:
+    """Seek to a UTF-8 boundary, keeping the last character when it fills a tiny tail."""
     if 0 < start < total:
         previous = min(start, 3)
         stream.seek(start - previous)
@@ -64,7 +64,8 @@ def seek_utf8_boundary(stream, start: int, total: int, *, live: bool = False) ->
             except UnicodeDecodeError:
                 pass  # Stray bytes have their own source positions.
             else:
-                start += len(remaining)
+                # A tiny byte tail may consist solely of the end of one character.
+                start = start - len(pending) if tail and start + len(remaining) == total else start + len(remaining)
     stream.seek(start)
     return start
 
@@ -374,10 +375,10 @@ class OutputStore(SessionArtifacts):
         with self.open_read(record) as (stream, total):
             start = max(0, total - limit) if tail else min(max(0, offset), total)
             if align_utf8:
-                start = seek_utf8_boundary(stream, start, total, live=live)
+                start = seek_utf8_boundary(stream, start, total, live=live, tail=tail)
             else:
                 stream.seek(start)
-            data = stream.read(min(limit, total - start))
+            data = stream.read(total - start if tail else min(limit, total - start))
             if align_utf8 and data and not tail and limit < 4 and not _trim_incomplete_utf8_tail(data):
                 # Allow the first character to exceed a tiny forward page's budget.
                 extra = stream.read(min(4, total - start) - len(data))

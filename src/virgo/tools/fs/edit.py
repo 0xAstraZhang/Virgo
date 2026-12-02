@@ -185,11 +185,17 @@ def _edit(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
                         lines=", ".join(lines),
                     )
                 )
+            previous_start, first = 0, 1
             for start, end in found:
                 if how != "exact":
-                    first = content.count("\n", 0, start) + 1
+                    # Matches arrive in source order. Scan each prefix once per replacement rule.
+                    first += content.count("\n", previous_start, start)
+                    previous_start = start
                     last = first + content.count("\n", start, end - 1)
-                    fallback_notes.append(english("tools.fs.edit_match_" + how, index=n, first=first, last=last))
+                    missing_newline = (how == "whitespace" and end == len(content) and old.endswith("\n")
+                                       and content.count("\n", start, end) < old.count("\n"))
+                    method = "whitespace_eof" if missing_newline else how
+                    fallback_notes.append(english("tools.fs.edit_match_" + method, index=n, first=first, last=last))
                 spans.append((start, end, new))
         spans.sort()
         if any(left[1] > right[0] for left, right in pairwise(spans)):

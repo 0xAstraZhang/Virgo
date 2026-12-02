@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import codecs
 import re
 from functools import partial
 from itertools import chain
@@ -14,7 +15,7 @@ from ...execution import FileAccessDenied, HostContext
 from ...file_access import resolve_read_path, resolve_write_path
 from ...i18n import english
 from ...output_store import seek_utf8_boundary
-from ..output_text import MAX_BYTES, MAX_LINES, file_line_page, visible_byte_window
+from ..output_text import MAX_BYTES, MAX_LINES, _line_window, file_line_page, visible_byte_window
 from ._common import IMAGE_TYPES, display_path, get_file_lock
 
 _TAIL_EXACT_COUNT_MAX_BYTES = 10 * 1024 * 1024
@@ -93,29 +94,16 @@ def _read_tail(stream, file_size: int, p: Path, raw_path: str, limit: int) -> To
 
     tail_start = max(0, file_size - MAX_BYTES)
     exact_numbers = file_size <= _TAIL_EXACT_COUNT_MAX_BYTES
-    lines_before: int | None = 0 if exact_numbers else None
-    prev_byte_is_nl = True
-
-    if exact_numbers:
+    total_lines = None
+    if exact_numbers and tail_start:
+        # Count with the forward reader's Unicode and split-CRLF rules, within the observed extent.
         stream.seek(0)
-        remaining = tail_start
-        while remaining > 0:
-            block = stream.read(min(64 * 1024, remaining))
-            if not block:
-                break
-            lines_before += block.count(b"\n")
-            prev_byte_is_nl = block.endswith(b"\n")
-            remaining -= len(block)
-        raw_window = stream.read(file_size - tail_start)
-    else:
-        if tail_start > 0:
-            stream.seek(tail_start - 1)
-            prev_byte_is_nl = stream.read(1) == b"\n"
-        else:
-            stream.seek(0)
-        raw_window = stream.read(file_size - tail_start)
-
-    partial_first = tail_start > 0 and not prev_byte_is_nl
+        block_size = 64 * 1024
+        blocks = (stream.read(min(block_size, file_size - pos)) for pos in range(0, file_size, block_size))
+        total_lines, _ = _line_window(codecs.iterdecode(blocks, "utf-8", errors="replace"), 1, 0)
+    stream.seek(max(0, tail_start - 1))
+    partial_first = tail_start > 0 and stream.read(1) != b"\n"
+    raw_window = stream.read(file_size - tail_start)
     if partial_first and raw_window:
         skip = _leading_utf8_cont(raw_window)
         if skip and skip < len(raw_window):
@@ -124,11 +112,11 @@ def _read_tail(stream, file_size: int, p: Path, raw_path: str, limit: int) -> To
     window_lines = raw_window.decode("utf-8", errors="replace").splitlines(keepends=True)
     if partial_first and len(window_lines) > 1:
         window_lines = window_lines[1:]
-        if lines_before is not None:
-            lines_before += 1
         partial_first = False
 
-    total_lines = (lines_before + len(window_lines)) if lines_before is not None else None
+    if exact_numbers and not tail_start:
+        total_lines = len(window_lines)
+    lines_before = total_lines - len(window_lines) if total_lines is not None else None
     start_idx = max(0, len(window_lines) - limit)
     selected: list[str] = []
     size = 0

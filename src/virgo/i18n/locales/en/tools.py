@@ -12,24 +12,23 @@ MESSAGES = {
     "Retry only unfinished changes.",
     "tools.agent_list.label": "List sub-agents",
     "tools.agent_list.description": "List reusable sub-agents in this session with their IDs, descriptions, status, read_only mode and the job ID of their most recent execution when available. Use the agent ID to continue a conversation and the job ID to inspect a specific run.",
-    "tools.history_search.parameters.properties.agent_id.description": "Omit for your own history. A lead may select a child ID from agent_list; a child may only read its own history.",
+    "tools.history_search.parameters.properties.agent_id.description": "Omit for own history. A lead may select a child ID from agent_list.",
     "tools.history_search.parameters.properties.query.description": "Nonempty substring of conversation text, a tool receipt, or a recorded tool call.",
     "tools.history_search.parameters.properties.scope.description": "Use conversation for text, tool_results for receipts, or tool_calls for call names and arguments. Defaults to tool_results with tool_name, otherwise conversation.",
     "tools.history_search.parameters.properties.tool_name.description": "Exact tool name to filter tool receipts or calls, e.g. read or edit.",
     "tools.history_search.label": "Search conversation",
-    "tools.history_search.description": "Search branch history, including before compaction. Returns recent IDs and excerpts. "
-    "Tool receipts include is_error and saved output IDs. Specify tool_name to find history lookups themselves. "
-    "Continue with the last hit’s next_before_id.",
+    "tools.history_search.description": "Search branch history across compaction. Hits give IDs and excerpts, plus is_error and output IDs for receipts. "
+    "Pass read_offset to history_read as offset for a distant excerpt. Set tool_name to include history lookups.",
     "tools.history_search.parameters.properties.ignore_case.description": "Perform case-insensitive substring matching (default false).",
-    "tools.history_search.parameters.properties.limit.description": "Maximum matches to return (1-50, default 10).",
+    "tools.history_search.parameters.properties.limit.description": "Maximum matches per page (1-50, default 10). Large excerpts can reduce the page size.",
     "tools.history_search.parameters.properties.offset.description": "Skip N matches in this view (default 0). For stable paging use before_id.",
     "tools.history_search.parameters.properties.before_id.description": "Pass next_before_id with the same query and filters to page through older matches. Omit offset.",
-    "tools.history_read.parameters.properties.agent_id.description": "Omit for your own history. A lead may select a child ID from agent_list; a child may only read its own history.",
+    "tools.history_read.parameters.properties.agent_id.description": "Use the same child ID as history_search. Omit for own history.",
     "tools.history_read.parameters.properties.id.description": "Exact entry ID returned by history_search.",
-    "tools.history_read.parameters.properties.offset.description": "Character offset, initially 0. Use next_offset from the previous page.",
+    "tools.history_read.parameters.properties.offset.description": "Character offset. Start at 0 or at the search hit's read_offset, then use next_offset from each page.",
     "tools.history_read.parameters.properties.scope.description": "Use tool_calls to page through the assistant’s recorded calls as JSON lines including names, IDs and arguments. Omit for message or receipt text.",
     "tools.history_read.label": "Read conversation message",
-    "tools.history_read.description": "Read the original text of a history_search match by ID. Select the same agent_id used in the search. For longer messages pass the returned next_offset to continue. Use read_output for a retained output_id.",
+    "tools.history_read.description": "Read original message or receipt text by history_search ID. Continue with next_offset. For saved output IDs use read_output.",
     "tools.agent_send.label": "Message agent",
     "tools.agent_send.description": (
         "Communicate with your parent or an active child in this conversation. Use inform for progress or guidance, "
@@ -112,7 +111,7 @@ MESSAGES = {
     "tools.diagnostic_get.label": "Diagnostic evidence",
     "tools.edit.description": "Replace unique, non-overlapping spans in one file (or all occurrences of a span when replace_all=true). Matches exact text first, then "
     "normalizes selected punctuation and spaces, then ignores trailing whitespace on whole lines. "
-    "Whitespace-only old_text must match exactly. Fallback matches report the original line range.",
+    "Whitespace-only old_text must match exactly. Fallback matches report original line ranges and any missing final newline matched as end-of-file.",
     "tools.edit.parameters.properties.edits.description": "Non-overlapping replacements for the same original file. Put all replacement fields inside edits. All must match before writing.",
     "tools.edit.parameters.properties.edits.items.properties.old_text.description": "Original text to match. Include enough surrounding context to identify one location unless replacing all.",
     "tools.edit.parameters.properties.path.description": "Existing text file to edit, relative to the working directory or absolute.",
@@ -163,6 +162,7 @@ MESSAGES = {
     "tools.fs.edit_empty": "edit {index}: old_text must not be empty.",
     "tools.fs.edit_match_normalized": "Edit {index} matched normalized characters on original lines {first}-{last}.",
     "tools.fs.edit_match_whitespace": "Edit {index} matched after trimming trailing whitespace on original lines {first}-{last}.",
+    "tools.fs.edit_match_whitespace_eof": "Edit {index} matched after trimming trailing whitespace on original lines {first}-{last}. The source ended before the requested final newline.",
     "tools.fs.edit_missing": "edit {index}: old_text not found in {path}. Read the file again and copy the "
     "exact text.",
     "tools.fs.edit_overlap": "Edits overlap; merge them into a single edit.",
@@ -179,6 +179,8 @@ MESSAGES = {
     "tools.grep.parameters.properties.cursor.description": "Opaque cursor from the previous page. Repeat the query and filters, omitting offset.",
     "tools.fs.grep_row_too_large": "The first matching row exceeds the search output budget.",
     "tools.fs.grep_skipped_large": "[Files skipped for size (over {mib} MiB): {count}]",
+    "tools.fs.grep_file_large": "{path} exceeds the {mib} MiB grep limit. Use read with a line or byte range to inspect it.",
+    "tools.fs.grep_skipped_binary": "[Binary files skipped: {count}]",
     "tools.fs.grep_unreadable": "[Search incomplete. Files that could not be read: {count}]",
     "tools.fs.invalid_mode": "Invalid grep mode: {mode}. Use 'content', 'files', or 'count'.",
     "tools.fs.invalid_utf8": "{path} is not valid UTF-8 and cannot be edited as text.",
@@ -212,14 +214,13 @@ MESSAGES = {
     "tools.glob.parameters.properties.max_depth.description": "Maximum directory traversal depth (1 = base directory only)",
     "tools.glob.parameters.properties.path.description": "Directory to search",
     "tools.glob.parameters.properties.type.description": "Entry types to return: 'files' (default), 'directories', or 'all'",
-    "tools.grep.description": "Search file contents with a Python regular expression (or literal string when "
-    "fixed_strings=true). Skips binary files and files over 5 MiB. Directory searches respect .gitignore by default. Output depends on mode: 'content' "
-    "('path:line:text', default), 'files' (matching paths), or 'count' ('path:count'). Copy the displayed cursor to continue the same search without rereading earlier files.",
+    "tools.grep.description": "Search text files. Directory scans respect .gitignore and report skipped binary or >5 MiB files. Targeting such a file directly fails. "
+    "Returns path:line:text, paths, or path:count. Use the displayed cursor to resume without rereading earlier files.",
     "tools.grep.parameters.properties.pattern.description": "Search expression, interpreted as a Python regular expression unless fixed_strings=true.",
     "tools.grep.parameters.properties.ignore_case.description": "Match without regard to case (default false).",
     "tools.grep.label": "Grep",
     "tools.grep.parameters.properties.limit.description": "Maximum matching lines in content mode or matching files in files/count mode (default 100).",
-    "tools.grep.parameters.properties.context.description": "Lines of context around matches",
+    "tools.grep.parameters.properties.context.description": "Lines of context before and after each match in content mode.",
     "tools.grep.parameters.properties.exclude_glob.description": "Skip files matching this glob, e.g. '*_test.py' or '*.lock'",
     "tools.grep.parameters.properties.fixed_strings.description": "Treat pattern as a literal string instead of "
     "a regular expression",
@@ -227,7 +228,7 @@ MESSAGES = {
     "tools.grep.parameters.properties.include_ignored.description": "Include files ignored by .gitignore and "
     "default skip directories (still skips .git)",
     "tools.grep.parameters.properties.mode.description": "Output mode: 'content' (matching lines, default), "
-    "'files' (matching file paths), or 'count' (match count per file)",
+    "'files' (matching file paths), or 'count' (matching lines per file, or match occurrences with multiline=true).",
     "tools.grep.parameters.properties.multiline.description": "Match pattern across multiple lines (enables MULTILINE and DOTALL)",
     "tools.grep.parameters.properties.offset.description": "Skip the first N distinct matching source lines (content mode, including multiline) or matching files (files/count mode)",
     "tools.grep.parameters.properties.path.description": "File or directory (default: working directory)",
@@ -288,15 +289,16 @@ MESSAGES = {
     "tools.present_file.control": "The path contains a terminal control character and cannot be displayed verbatim.",
     "tools.present_file.failed": "Could not present the file. {error}",
     "tools.read_output.cancelled": "Reading output cancelled.",
+    "tools.read_output.empty": "(empty output, 0 bytes)",
+    "tools.read_output.eof": "End of output at this snapshot ({total} bytes).",
+    "tools.read_output.byte_past_end": "Byte offset {offset} is past the current output size ({total} bytes).",
     "tools.read_output.conflict_offset": "Byte offset cannot be combined with tail, line_offset, or line_limit.",
     "tools.read_output.conflict_pattern": "pattern cannot be combined with offset, tail, or line_limit (use line_offset and max_matches instead).",
     "tools.read_output.conflict_tail": "tail cannot be combined with line_offset.",
-    "tools.read_output.description": "Inspect a saved output_id from this session. Byte pages use offset (0-based) "
-    "and limit. A partial byte page starts with its actual range [offset, end_offset), total_bytes and "
-    "next_offset (null at EOF). Continue from next_offset even if the page was shorter than requested. "
-    "Line pages use line_offset (1-based) and line_limit. "
-    "tail=true returns the last bytes or lines. pattern searches lines and accepts line_offset and max_matches.",
+    "tools.read_output.description": "Inspect an output_id by bytes, numbered lines, tail, or pattern. Partial byte pages give [offset, end_offset), total_bytes and next_offset (null at EOF). "
+    "Continue from next_offset even on a short page. Search with line_offset and max_matches.",
     "tools.read_output.empty_pattern": "pattern must be a nonempty string.",
+    "tools.read_output.small_match_page": "The pattern matched line {line}, but the page is too small to show the match. Read the line's bytes with offset={offset} and a larger limit.",
     "tools.read_output.label": "Read output",
     "tools.read_output.search_gap": "[Search paused at line {line}, exceeding the 1 MiB regex scan limit. Unsearched bytes [{start}, {end}); byte paging starts at offset={start}.]",
     "tools.read_output.lines_more": "\n[Showing lines {start}-{end}. More lines follow; use line_offset={next_line} to continue.]",
@@ -306,9 +308,9 @@ MESSAGES = {
     "tools.read_output.parameters.properties.ignore_case.description": "Perform case-insensitive pattern matching.",
     "tools.read_output.parameters.properties.limit.description": "Byte budget for the body (default 50 KiB). A page can complete one UTF-8 character beyond a tiny limit.",
     "tools.read_output.parameters.properties.line_limit.description": "Maximum number of lines to return.",
-    "tools.read_output.parameters.properties.line_offset.description": "1-based line number to start reading or searching from.",
+    "tools.read_output.parameters.properties.line_offset.description": "First LF-delimited log line to read or search (1-based).",
     "tools.read_output.parameters.properties.max_matches.description": "Maximum number of matches to return when searching with pattern (default 100).",
-    "tools.read_output.parameters.properties.offset.description": "0-based byte offset to start reading from.",
+    "tools.read_output.parameters.properties.offset.description": "0-based byte offset into the current output snapshot. EOF reports its size. A larger offset is an error.",
     "tools.read_output.parameters.properties.output_id.description": "Opaque output_id from a background job or a saved tool result.",
     "tools.read_output.parameters.properties.pattern.description": "Search output lines with a Python regular expression (or literal string with fixed_strings=true).",
     "tools.read_output.parameters.properties.tail.description": "Read from the end of the output (last limit bytes, or last line_limit lines).",

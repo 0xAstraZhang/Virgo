@@ -138,6 +138,49 @@ def test_search_cursor_survives_a_tiny_preview(saved_queries):
     assert "1:hit" in visible and "line_offset=2" in visible
 
 
+def test_small_search_page_locates_a_match_that_cannot_be_displayed(saved_queries):
+    query = saved_queries("first\n界\nlast\n", extensions=False)
+    result, = query({"pattern": "界", "limit": 3})
+    assert not result.is_error and "matched line 2" in result.text() and "offset=6" in result.text()
+    assert result.details["matches"] == 1
+    recovered, = query({"offset": 6, "limit": 3})
+    assert recovered.content[-1].text == "界"
+
+
+def test_saved_output_reports_empty_eof_and_invalid_offsets(saved_queries):
+    query = saved_queries("one\ntwo\n", extensions=False)
+    eof, past, search_past = query({"offset": 8}, {"offset": 90}, {"pattern": "two", "line_offset": 30})
+    assert not eof.is_error and "end of output" in eof.text().lower() and "8" in eof.text()
+    assert past.is_error and "90" in past.text() and "8" in past.text()
+    assert search_past.is_error and "30" in search_past.text() and "2 lines" in search_past.text()
+    empty, = saved_queries("", extensions=False)({})
+    assert not empty.is_error and "empty" in empty.text().lower() and "0 bytes" in empty.text()
+
+
+@pytest.mark.parametrize("args", [{"pattern": "late"}, {"line_offset": 1}, {"line_offset": 2}])
+def test_live_output_line_queries_respect_their_announced_snapshot(make_session, monkeypatch, args):
+    session = make_session(extensions=False)
+    store = session.main.execution_context.outputs
+    record, writer = store._open_spool()
+    open_read = store.open_read
+
+    @contextmanager
+    def growing(record):
+        with open_read(record) as (stream, size):
+            writer.write(b"late row\n")
+            yield stream, size
+
+    with writer:
+        writer.write(b"early row\n")
+        monkeypatch.setattr(store, "open_read", growing)
+        result, = read_outputs(session, {"output_id": record.id, **args})
+    if args.get("line_offset") == 2:
+        assert result.is_error and "1 lines" in result.text()
+    else:
+        assert not result.is_error and "late row" not in result.text()
+        assert result.details["total_bytes"] == len(b"early row\n")
+
+
 @pytest.mark.parametrize("limits", [{}, {"limit": 160}], ids=["default", "small-page"])
 def test_saved_search_keeps_distant_hit_visible(saved_queries, limits):
     query = saved_queries("界" * 900 + "NEEDLE\n")

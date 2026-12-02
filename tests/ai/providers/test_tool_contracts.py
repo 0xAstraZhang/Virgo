@@ -12,8 +12,8 @@ import pytest
 from virgo import ai
 from virgo.agent import AgentTool, ToolResult
 from virgo.ai.providers import faux
-from virgo.ai.types import Context, Model, StreamOptions, TextContent
-from virgo.tools.output import MAX_BYTES
+from virgo.ai.types import Context, Model, StreamOptions, TextContent, UserMessage
+from virgo.tools.output import MAX_BYTES, save_output
 
 from tests.support.harness import run_tool, run_turn, tool_results, wait_until
 
@@ -66,6 +66,34 @@ def wire_receipts(wire, api):
     if api == "openai":
         return [message["content"] for message in wire["messages"] if message["role"] == "tool"]
     return [item["output"] for item in wire["input"] if item.get("type") == "function_call_output"]
+
+
+@pytest.mark.parametrize("api", PROVIDER_APIS)
+def test_evidence_for_counting_and_history_retrieval_on_wire(api, make_session, project, server):
+    session = make_session(refresh_models=False, extensions=False)
+    session.store.append_message(UserMessage("ß" * 9000 + "Straße" + "." * 460 + "release code KITE-731"))
+    (project / "notes").write_bytes(b"tag tag\ntag\n")
+    (project / "opaque").write_bytes(b"tag\x00end")
+    args = {"query": "STRASSE", "ignore_case": True}
+    hit, = json.loads(run_tool(session, "Retrieve the marker", "history_search", args).text())
+    run_tool(session, "Read around it", "history_read", {"id": hit["id"], "offset": hit["read_offset"]})
+    run_tool(session, "Count hits", "grep", {"pattern": "tag", "mode": "count"})
+    run_tool(session, "Inspect this file", "grep", {"path": "opaque", "pattern": "tag"})
+    record = save_output("ready", project, "log", execution_context=session.main.execution_context)
+    run_tool(session, "Check offset", "read_output", {"output_id": record.id, "offset": 100})
+
+    wire = capture_request(server, api, session.main.request_context(session.main.messages[:-1]))
+    specs = {s["name"]: s for item in wire["tools"] for s in [item.get("function", item)]}
+    grep = specs["grep"].get("parameters", specs["grep"].get("input_schema"))
+    assert "matching lines" in grep["properties"]["mode"]["description"]
+    assert "occurrences" in grep["properties"]["mode"]["description"]
+    assert "read_offset" in specs["history_search"]["description"]
+    search, read, count, binary, past_end = wire_receipts(wire, api)
+    assert json.loads(search) == [hit] and "Straße" in hit["excerpt"] and "KITE" not in hit["excerpt"]
+    assert "release code KITE-731" in json.loads(read)["text"]
+    assert "notes:2" in count and "Binary files skipped: 1" in count
+    assert "binary" in binary.lower() and "opaque" in binary and "(no matches)" not in binary
+    assert "100" in past_end and "5 bytes" in past_end
 
 
 @pytest.mark.parametrize("api", PROVIDER_APIS)

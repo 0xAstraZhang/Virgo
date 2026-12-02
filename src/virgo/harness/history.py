@@ -5,10 +5,11 @@ from __future__ import annotations
 import json
 
 from ..agent.types import AgentTool, ToolResult
-from ..tools.output import output_ids
+from ..tools.output import MAX_BYTES, output_ids
 
 _DEFAULT_LIMIT = 10
 _MAX_LIMIT = 50
+_READ_CHARS = 8192
 _ROLES = {
     "conversation": {"user", "assistant"},
     "tool_results": {"toolResult"},
@@ -16,6 +17,24 @@ _ROLES = {
     None: {"user", "assistant", "toolResult"},
 }
 _SCOPES = [scope for scope in _ROLES if scope is not None]
+
+
+def _history_json(value) -> str:
+    text = json.dumps(value, ensure_ascii=False)
+    if text.isascii():
+        return text
+    # Preserve lone surrogates from recorded JSON and avoid raw preview line breaks inside strings.
+    text = text.encode("utf-8", errors="backslashreplace").decode("utf-8")
+    return text.replace("\x85", r"\u0085").replace("\u2028", r"\u2028").replace("\u2029", r"\u2029")
+
+
+def _original_offset(text, folded_position):
+    """Map an index in an expanded casefold (e.g. ß → ss) to its source character."""
+    for index, char in enumerate(text):
+        folded_position -= len(char.casefold())
+        if folded_position < 0:
+            return index
+    return len(text)
 
 
 def install_history_tools(session):
@@ -89,6 +108,7 @@ def install_history_tools(session):
         offset = max(0, int(args.get("offset") or 0))
         limit = max(1, min(int(args.get("limit") or _DEFAULT_LIMIT), _MAX_LIMIT))
         matches = []
+        page_bytes = 2  # JSON array brackets
         skipped = 0
         tool_name = args.get("tool_name")
         scope = args.get("scope", "tool_results" if tool_name else "conversation")
@@ -109,11 +129,24 @@ def install_history_tools(session):
                     skipped += 1
                     continue
                 if len(matches) == limit:
-                    matches[-1]["next_before_id"] = matches[-1]["id"]
                     break
+                if len(haystack) != len(text):
+                    pos = _original_offset(text, pos)
                 start = max(0, pos - 80)
-                matches.append({**fields, "excerpt": text[start : start + 320]})
-        return ToolResult.text(json.dumps(matches, ensure_ascii=False))
+                hit = {**fields, "excerpt": text[start : start + 320]}
+                # A filtered tool-call view can have different offsets from the complete JSONL message.
+                if scope != "tool_calls" and start + len(hit["excerpt"]) > _READ_CHARS:
+                    hit["read_offset"] = start
+                width = len(_history_json(hit).encode()) + (2 if matches else 0)
+                cursor_bytes = len(_history_json({"next_before_id": fields["id"]}).encode())
+                if matches and page_bytes + width + cursor_bytes > MAX_BYTES:
+                    break
+                matches.append(hit)
+                page_bytes += width
+        else:
+            return ToolResult.text(_history_json(matches))
+        matches[-1]["next_before_id"] = matches[-1]["id"]
+        return ToolResult.text(_history_json(matches))
 
     def read(args, ctx):
         entries = conversation(ctx, args.get("agent_id"))
@@ -121,15 +154,14 @@ def install_history_tools(session):
             return entries
         offset = args.get("offset", 0)
         for fields, text in messages(entries, args.get("scope"), entry_id=args["id"]):
-            end = offset + 8192
+            end = offset + _READ_CHARS
             return ToolResult.text(
-                json.dumps(
+                _history_json(
                     {
                         **fields,
                         "text": text[offset:end],
                         "next_offset": end if end < len(text) else None,
                     },
-                    ensure_ascii=False,
                 )
             )
         return ToolResult.error("Message unavailable on this branch.")
