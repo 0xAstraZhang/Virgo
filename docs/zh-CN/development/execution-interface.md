@@ -33,7 +33,7 @@ Windows 后端使用 pywin32 查询系统资源并管理句柄。Virgo 负责授
   - `file_changes` 按顺序编辑、创建、移动和删除普通文件。Broker 在首次写入前检查所有声明路径。移动要求源文件有读写权限、目标有写权限。创建和移动通过硬链接发布尚不存在的目标。移动的两端须在同一文件系统；移除源文件失败时，回执会指出两个文件名。后续操作失败时，回执列出已经生效的操作。包含此工具的调用批次按顺序运行。
   - `edit` 的每项替换都必须提供 `old_text` 和 `new_text`。显式传入空字符串会删除匹配片段。匹配范围外的字节原样保留。替换文本中的新行沿用首个受影响行的换行符。若文件末行没有换行符，则沿用前一个换行符。
   - `glob` 和 `grep` 默认通过受权限策略约束的 Python 匹配器遵守 `.gitignore`，可用 `include_ignored=true` 包含被忽略的文件。目录中符合遍历条件的文件超过 10 万个时，两者都会提示搜索不完整。`grep` 的 `content`、`files` 和 `count` 三种模式默认逐行匹配 Unicode 文本。`multiline=true` 开启跨行匹配，`fixed_strings=true` 按字面量匹配。目录搜索会分别报告超过 5 MiB 的文件数及读取失败的文件数。
-- **命令输出**（`virgo.output_store.OutputStore`）通过管道回传 Broker，按会话持久化在 `<session-dir>/outputs` 下，使用紧凑的 16 字符 ID（`out_<12-hex>`，兼容旧版 48 位十六进制 ID），通过 `read_output` 提供模式搜索、尾部读取、按行分页与 UTF-8 字符边界对齐的字节分页，支持会话回收清理。未截断的前台命令会立即删除临时落盘文件。
+- **命令输出**（`virgo.output_store.OutputStore`）通过管道回传 Broker，按会话持久化在 `<session-dir>/outputs` 下，使用紧凑的 16 字符 ID（`out_<12-hex>`，兼容旧版 48 位十六进制 ID），通过 `read_output` 提供模式搜索、尾部读取、按行分页与 UTF-8 字符边界对齐的字节分页，支持会话回收清理。较短的前台输出保留在内存中。前台输出转存或关闭落盘文件失败时，Shell 会在清理进程后报告捕获错误，并丢弃不完整的记录。
 - **MCP 服务器**在主会话与子 Agent 间共享连接。Virgo 通过 `HostContext.unrestricted` 和 `SandboxExecutor` 启动 stdio 服务器；URL 端点由 Host 客户端连接。两类端点均执行项目信任校验与配置指纹绑定的工具授权（见 [MCP 配置](../guides/extensions.md#mcpmcp)）。
 - 每个 POSIX Host 命令拥有独立的进程组（`HostProcess`）；Windows Host 命令运行在关闭即终止的 Job Object（`WindowsProcess`）中。
 

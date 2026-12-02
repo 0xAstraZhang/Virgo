@@ -19,7 +19,7 @@ from io import FileIO
 from pathlib import Path
 from weakref import ref
 
-from .execution_types import ExecutionUnavailable, FileAccessDenied
+from .execution_types import ExecutionFailed, ExecutionUnavailable, FileAccessDenied
 from .paths import SessionArtifacts, atomic_text_writer
 
 _REGISTRY_FILE = "registry.json"
@@ -138,7 +138,7 @@ class DeferredOutputPipe:
         self._buffer = bytearray()
         self.record: OutputRecord | None = None
         self.total_bytes = 0
-        self._error: OSError | None = None
+        self._error: Exception | None = None
         self.closed = False
         self._reader = threading.Thread(target=self._drain, name="virgo-output", daemon=True)
         self._reader.start()
@@ -170,14 +170,17 @@ class DeferredOutputPipe:
                                 self._write_all(target, self._buffer)
                                 self._buffer.clear()
                         self._write_all(target, chunk)
-                    except OSError as error:
-                        # Continue draining so the child cannot block forever after a disk error.
+                    except Exception as error:
+                        # Spool creation can fail after the child starts. Drain to EOF even then.
                         self._error = error
+        except Exception as error:
+            if self._error is None:
+                self._error = error
         finally:
             if target is not None:
                 try:
                     target.close()
-                except OSError as error:
+                except Exception as error:
                     if self._error is None:
                         self._error = error
 
@@ -196,7 +199,14 @@ class DeferredOutputPipe:
         if self._reader.is_alive():
             raise RuntimeError("Output capture did not close after process cleanup")
         if self._error is not None:
-            raise self._error
+            if self.record is not None:
+                try:
+                    self.record.unlink(missing_ok=True)
+                except OSError as error:
+                    raise ExecutionFailed(f"Output capture failed: {self._error}. "
+                                          f"Could not remove incomplete output: {error}") from error
+                self.record = None
+            raise ExecutionFailed(f"Output capture failed: {self._error}") from self._error
 
     def __enter__(self) -> DeferredOutputPipe:
         return self
