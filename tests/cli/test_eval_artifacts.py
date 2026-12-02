@@ -7,6 +7,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -88,9 +89,13 @@ def server(monkeypatch):
     from tests.support.http import bypass_proxies, fake_api
 
     bypass_proxies(monkeypatch)
+    catalog_started = threading.Event()
+
     def reply(request):
         if request["json"] is None:
-            return {"stall": False, "body": b'{"data":[]}', "content_type": "application/json"}
+            # Catalog discovery must not signal that the generation stream has started.
+            return {"stall": False, "body": b'{"data":[]}', "content_type": "application/json",
+                    "started": catalog_started}
         return {}
 
     with fake_api(replies=reply) as state:
