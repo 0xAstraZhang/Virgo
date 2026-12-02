@@ -74,12 +74,6 @@ def setup(api: ExtensionAPI) -> None:
         state["unattended"] = False
         api.ui.cancel_input_timeouts()
 
-    def clarification_guidance(runtime):
-        if (runtime.role == "main" and getattr(api.ui, "interactive", False)
-                and any(tool.name == "ask_user" for tool in runtime.tools)):
-            return ("When requirements are genuinely ambiguous or a decision carries high cost, "
-                    "clarify with the user instead of making silent assumptions.")
-
     def execute(args: dict, ctx: ToolContext) -> ToolResult:
         question = args["question"].strip()
         options = [
@@ -205,7 +199,6 @@ def setup(api: ExtensionAPI) -> None:
         ),
         roles=("main",),
     )
-    api.add_request_system_section("ask_user", clarification_guidance)
     api.on("before_agent_start", run_started)
     api.on("user_steer", user_present)
     api.register_command("answer", answer, concurrent=True, description_key="features.ask_user.reply_command",

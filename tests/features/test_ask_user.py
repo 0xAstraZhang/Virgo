@@ -137,12 +137,19 @@ def test_clarification_availability_tracks_the_attached_ui(make_session):
     session.prompt("Continue unattended")
     detached = calls()[-1]
 
-    for request in (headless, detached):
-        assert "ask_user" not in request["tools"]
-        assert "clarify with the user" not in request["system"]
+    assert headless["system"] == attached["system"] == detached["system"]
     assert "ask_user" in attached["tools"]
-    assert "clarify with the user" in attached["system"]
+    other_tools = [name for name in attached["tools"] if name != "ask_user"]
+    assert headless["tools"] == other_tools == detached["tools"]
     assert ask_results(session)[0].details["answer"] == "PostgreSQL"
+
+
+def test_clarification_criteria_are_in_the_model_visible_tool_description(make_session):
+    request = make_session(ui=AskingUI()).main.request_context([])
+    description = next(tool.description for tool in request.tools if tool.name == "ask_user")
+    for condition in ("requirements are genuinely ambiguous", "a decision carries high cost"):
+        assert condition in description
+        assert condition not in request.system
 
 
 def test_context_estimate_tracks_the_clarification_capability(make_session):

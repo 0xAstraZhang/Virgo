@@ -49,7 +49,8 @@ MESSAGES = {
     "tools.agent.parameters.properties.read_only.description": "Restrict the sub-agent to read-only tools "
     "(no file writes, edits, shell commands, or mutating external tools). Locked at creation when reusing an "
     "agent_id.",
-    "tools.ask_user.description": "Ask one question and wait for the user. Offer up to 3 options (the first is "
+    "tools.ask_user.description": "Ask one question when requirements are genuinely ambiguous or a decision carries high cost. "
+    "By default, wait for the answer. Offer up to 3 options (the first is "
     "shown as recommended), or omit options for free text. A custom-answer choice "
     "is always available. Answers are saved in the conversation; do not request "
     "secrets. If the user does not answer, the result explains why.",
