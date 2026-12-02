@@ -1,6 +1,7 @@
 """Tests for session-persisted Broker OutputStore, piped shell capture, and read_output."""
 from __future__ import annotations
 
+import os
 import re
 from contextlib import contextmanager
 from io import BytesIO
@@ -10,6 +11,7 @@ import pytest
 from virgo.ai.providers import faux
 from virgo.ai.providers.openai import convert_messages
 from virgo.execution import FileAccessDenied, HostContext
+from virgo.execution_types import ExecutionFailed
 from virgo.i18n import english
 from virgo.output_store import OutputStore
 from virgo.tools import output
@@ -198,6 +200,58 @@ def test_read_output_survives_session_resume(make_session, project):
             break
         offset = next_offset
     assert "".join(collected) == payload
+
+
+def test_deferred_spill_to_detached_store_fails_on_close(tmp_path):
+    store = OutputStore(tmp_path / "records")
+    capture = store.create_deferred(spill_after=0)
+    store.detach()
+    with pytest.raises(ExecutionFailed, match="Output capture failed.*deleted session"):
+        with capture:
+            os.write(capture.fileno(), b"hello")
+    assert capture.closed and not capture._reader.is_alive()
+    assert not list(store.directory.glob("*.log"))
+
+
+@pytest.mark.parametrize("failure", ["detach", "write", "close"])
+def test_failed_spill_drains_child_and_removes_incomplete_record(make_session, project, monkeypatch, failure):
+    session = make_session(session="new", settings={"execution": {"mode": "no-limit"}},
+                           extensions=False, refresh_models=False)
+    store = session.main.execution_context.outputs
+    open_spool = store._open_spool
+    targets = []
+
+    def fail_spool(prefix):
+        if failure == "detach":
+            store.detach()
+        record, target = open_spool(prefix)
+        targets.append(target)
+
+        class FaultyFile:
+            def write(self, chunk):
+                if failure == "write":
+                    raise OSError("simulated write failure")
+                return target.write(chunk)
+
+            def close(self):
+                target.close()
+                if failure == "close":
+                    raise OSError("simulated close failure")
+
+        return record, FaultyFile()
+
+    monkeypatch.setattr(store, "_open_spool", fail_spool)
+    command = python_command(session, "import sys; sys.stdout.buffer.write(b'x' * (2 << 20)); "
+                             "open('finished', 'ab').write(b'1')")
+    result = run(session, command, timeout=10)
+    assert (project / "finished").read_bytes() == b"1"
+    assert result.is_error and result.details.get("status") == "execution_failed", result
+    reason = "deleted session" if failure == "detach" else f"simulated {failure} failure"
+    assert "Output capture failed" in result.text() and reason in result.text()
+    assert not result.details.get("output_id")
+    assert len(targets) == (0 if failure == "detach" else 1)
+    assert all(target.closed for target in targets)
+    assert not list(store.directory.glob("*.log")) and not store._records
 
 
 def test_untruncated_command_leaves_no_log_files(make_session, project):
