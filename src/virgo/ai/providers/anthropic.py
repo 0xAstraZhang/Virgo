@@ -58,7 +58,12 @@ _STOP = {
     "model_context_window_exceeded": "length",
     "refusal": "refusal",
 }
-_OVERFLOW = re.compile(r"prompt is too long|too many tokens|context (window|length)|exceed\w* the", re.I)
+_OVERFLOW = re.compile(
+    r"\b(?:(?:prompt|input) is too long|too many (?:input|prompt) tokens"
+    r"|(?:input|prompt) (?:length )?exceeds? (?:the )?(?:maximum )?context (?:window|length|limit)"
+    r"|(?:input|prompt) (?:has|contains) too many tokens|context (?:window|length) (?:is )?exceeded)\b",
+    re.I,
+)
 
 def _api_key(model: Model) -> str | None:
     env = model.api_key_env or ("ANTHROPIC_API_KEY" if model.provider == "anthropic" else None)
