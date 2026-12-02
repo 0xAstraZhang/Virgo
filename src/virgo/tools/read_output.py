@@ -20,6 +20,7 @@ from .output_text import (
     _cut_bytes,
     _encode,
     compile_search,
+    visible_byte_window,
 )
 
 _SCAN_CHUNK_BYTES = 64 * 1024
@@ -104,8 +105,8 @@ class _SavedOutput:
     ctx: ToolContext
     byte_limit: int
 
-    def long_line_error(self, number):
-        return ToolResult.error(english("tools.read_output.long_line", line=number, limit=_limit_label(self.byte_limit)))
+    def long_line_error(self, number, offset):
+        return ToolResult.error(english("tools.read_output.long_line", line=number, limit=_limit_label(self.byte_limit), offset=offset))
 
     def search(self, pattern, *, fixed_strings, ignore_case, context_lines, max_matches, start_line):
         try:
@@ -197,7 +198,7 @@ class _SavedOutput:
             return english("tools.read_output.lines_more", start=start_line, end=end, next_line=end + 1)
 
         chunk: list[str] = []
-        size = 0
+        size = shown_lines = 0
         with self.store.open_read(self.record) as (stream, total):
             details = {"output_id": self.record.id, "mode": "lines", "lines": [0, 0],
                        "next_line_offset": None, "total_bytes": total}
@@ -219,15 +220,19 @@ class _SavedOutput:
                 more = position + len(raw) < total
                 row = f"{number}|{raw.decode('utf-8', errors='replace')}"
                 width = len(_encode(row))
-                reserve = len(_encode(footer(number))) if more else 0
+                notice = footer(number) if more else ""
+                row_lines = len(row.splitlines())
+                fits = (size + width + len(_encode(notice)) <= self.byte_limit
+                        and shown_lines + row_lines + len(notice.splitlines()) <= MAX_LINES)
                 partial_line = more and not raw.endswith(b"\n")
-                if partial_line or len(raw) > self.byte_limit or size + width + reserve > self.byte_limit:
+                if partial_line or not fits:
                     if chunk:
                         has_more = True
                         break
-                    return self.long_line_error(number)
+                    return self.long_line_error(number, position)
                 chunk.append(row)
                 size += width
+                shown_lines += row_lines
                 position += len(raw)
             else:
                 has_more = position < total
@@ -273,12 +278,13 @@ class _SavedOutput:
                 footer = english("tools.read_output.tail_lines_partial", count=len(selected) + 1, total_bytes=total_bytes)
                 footer_bytes = len(_encode(footer))
                 line_bytes = len(_encode(raw_line))
-                if size + line_bytes + footer_bytes > self.byte_limit:
+                if (size + line_bytes + footer_bytes > self.byte_limit
+                        or len(selected) + 1 + len(footer.splitlines()) > MAX_LINES):
                     if selected:
                         break
                     available = self.byte_limit - footer_bytes
                     if available <= 0:
-                        return self.long_line_error(1)
+                        return self.long_line_error(1, tail_start)
                     raw_line = "…" + _cut_bytes(raw_line, max(1, available - len("…".encode())), from_end=True)
                     selected.append(raw_line)
                     break
@@ -316,12 +322,13 @@ class _SavedOutput:
             footer_bytes = len(_encode(footer))
             formatted = f"{lineno}|{raw_line}"
             line_bytes = len(_encode(formatted))
-            if is_partial or size + line_bytes + footer_bytes > self.byte_limit:
+            if (is_partial or size + line_bytes + footer_bytes > self.byte_limit
+                    or len(selected) + 1 + len(footer.splitlines()) > MAX_LINES):
                 if selected:
                     break
                 available = self.byte_limit - footer_bytes
                 if available <= 0:
-                    return self.long_line_error(lineno)
+                    return self.long_line_error(lineno, tail_start)
                 prefix = f"{lineno}|…"
                 prefix_bytes = len(_encode(prefix))
                 if available > prefix_bytes:
@@ -355,12 +362,15 @@ class _SavedOutput:
         data, total, start = self.store.read(
             self.record, offset=offset, limit=self.byte_limit, tail=tail, align_utf8=True
         )
-        end = start + len(data)
+        visible = visible_byte_window(data, tail=tail)
+        if tail:
+            start += len(data) - len(visible)
+        end = start + len(visible)
         next_offset = end if end < total else None
         details = {"output_id": self.record.id, "offset": start, "next_offset": next_offset, "total_bytes": total}
         if tail:
             details["tail"] = True
-        result = ToolResult.text(data.decode("utf-8", errors="replace"), details=details)
+        result = ToolResult.text(visible.decode("utf-8", errors="replace"), details=details)
         if start or next_offset is not None:
             cursor = "null" if next_offset is None else str(next_offset)
             result.content.insert(0, TextContent(

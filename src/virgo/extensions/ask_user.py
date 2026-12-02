@@ -195,6 +195,7 @@ def setup(api: ExtensionAPI) -> None:
             execution_scope="broker",
             side_effect="read",
             sequential=True,
+            requires_interactive_ui=True,
         ),
         roles=("main",),
     )

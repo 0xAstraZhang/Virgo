@@ -9,7 +9,7 @@
 | [CLI](../../../tests/cli/test_main.py)：`test_cli_loads_features_and_streams_json`；[控制台](../../../tests/cli/test_console.py)：`test_print_mode_json_lines_stay_whole_across_threads` | CLI 输出契约与完整并发 JSON 记录；TUI 行为由呈现专用套件覆盖 |
 | [REPL](../../../tests/cli/test_repl.py)：`test_double_slash_input_is_steered_as_prompt_not_queued_as_command`；[权限模式](../../../tests/harness/test_permission_modes_e2e.py)：`test_direct_file_approval_persists_in_session_and_preserves_the_mode` | 输入路由，以及固定回答下的审批适配器替换 |
 | [审批呈现](../../../tests/cli/test_approval_prompts.py)：`test_grants_precede_details_with_distinct_project`；[提示组装](../../../tests/harness/test_prompt.py)：`test_switching_ui_language_preserves_main_and_child_model_requests`、`test_response_language_follows_user_message_in_each_ui_locale` | 本地化审批提示、固定的英文工具声明，以及遵循用户输入的回答语言指引 |
-| [澄清](../../../tests/features/test_ask_user.py)：`test_noninteractive_sessions_report_no_answer_without_a_prompt`、`test_aborted_question_has_no_answer` | 显式未回答/取消行为，不虚构决定 |
+| [澄清](../../../tests/features/test_ask_user.py)：`test_clarification_availability_tracks_the_attached_ui`、`test_aborted_question_has_no_answer` | 接入或断开交互界面时，工具可见性随之切换，系统提示词保持一致。取消提问时不记录回答 |
 | [提供商流](../../../tests/ai/providers/test_streaming.py)：`test_anthropic_streaming_roundtrip`、`test_openai_streaming_roundtrip`；[提供商错误](../../../tests/ai/providers/test_error_diagnostics.py)：`test_network_failure_retains_original_cause` | 本地协议夹具下的流规范化与传输失败分类 |
 | [偏好设置](../../../tests/harness/test_preferences.py)：`test_remote_custom_provider_cannot_borrow_openai_credentials`、`test_effort_choice_only_changes_effort` | 凭据身份边界与模型/强度选择行为 |
 | [test_fs.py](../../../tests/tools/test_fs.py)：`test_file_tools_enforce_read_scope`、`test_glob_and_grep` | 实际读取/检索与显式作用域失败 |

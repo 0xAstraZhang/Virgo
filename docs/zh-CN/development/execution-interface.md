@@ -14,6 +14,8 @@ Windows 后端使用 pywin32 查询系统资源并管理句柄。Virgo 负责授
 
 两类回执会顺序返回同一任务的输出。`output_id` 标识完整日志，`output_bytes` 是本次快照捕获的总字节数，左闭右开区间 `[output_start, output_end)` 对应本次返回的字节，每页最多 8 KiB。`truncated` 为真时，可用 `read_output(output_id, offset=output_end)` 继续读取，或在下次交互中获取后续内容。实时日志末尾不完整的 UTF-8 字符会保留到写入完整后再返回。`job_output` 可独立查看日志末尾。
 
+在 POSIX 系统上，`yes sample | head -n 1` 即使已经打印所需的一行，也可能返回退出码 141。Bash 回执会保留失败状态，并提示上游进程可能因为管道提前关闭而收到了 SIGPIPE。
+
 ## 策略与进程启动
 
 - `virgo.execution_policy.PermissionPolicy` 是 Broker 文件工具与原生 Shell 沙箱共用的单一 deny-first 策略数据模型。核心策略定义（`ExecutionMode`、`DEFAULT_MODES`、`HOST_MODE`、`PermissionSnapshot`、`PROTECTED_NAMES = (".virgo",)`、`PRIVATE_HOME_RELATIVES`、`default_private_paths`、`default_deny_rules`、`filter_sandbox_environment`）作为纯叶子模块不导入 `virgo.sandbox`、`virgo.execution` 或 `virgo.harness`；平台默认模式探测（`is_windows_sandbox_supported()`、`default_execution_mode()`）与 `HostContext`/`SandboxContext`/`SandboxExecutor` 装配位于 `virgo.execution`。针对私有凭据路径的硬性读拒绝不可覆盖（`hard_denied`），而针对项目 `.virgo` 的可确认写拒绝可在用户明确授权后通过 `policy.grant(...)` 放行。
@@ -29,10 +31,10 @@ Windows 后端使用 pywin32 查询系统资源并管理句柄。Virgo 负责授
 
 - **文件工具**（`virgo.tools.fs` + `virgo.file_access`）直接在 Broker 进程内执行 `PermissionPolicy`。读取已校验父目录下的条目时，Broker 可使用 `O_NOFOLLOW` 打开文件。如果条目是符号链接或平台缺少该标志，Broker 会先解析目标并校验目标的读取权限。写入通过临时文件原子替换（见[决策 002](../decisions/002-execution-boundaries-and-broker-tools.md)）。
   - 同一批模型工具调用中，两个 Broker 文件操作访问同一路径或有包含关系的目录树时，只要其中之一写入，就按提交顺序执行。No-Limit 模式下，`write` 或 `edit` 通过文件符号链接写入时，链接所在的路径和解析后的目标路径都参与排序。受限模式会拒绝写入末级符号链接。相互独立的路径操作和纯读取批次可以并行。
-  - `read` 按块读取文本页，每行以从 1 开始的 `<行号>|` 为前缀。还有内容时会给出下一页的偏移量，扫描到文件末尾时才能得到总行数。按字节分页时会保留完整的 UTF-8 字符。如果首个字符超过 `byte_limit`，本页会返回该字符，还有内容时，`next_byte_offset` 指向该字符之后的字节。
-  - `file_changes` 按顺序编辑、创建、移动和删除普通文件。Broker 在首次写入前检查所有声明路径。移动要求源文件有读写权限、目标有写权限。创建和移动通过硬链接发布尚不存在的目标。移动的两端须在同一文件系统；移除源文件失败时，回执会指出两个文件名。后续操作失败时，回执列出已经生效的操作。包含此工具的调用批次按顺序运行。
-  - `edit` 的每项替换都必须提供 `old_text` 和 `new_text`。显式传入空字符串会删除匹配片段。匹配范围外的字节原样保留。替换文本中的新行沿用首个受影响行的换行符。若文件末行没有换行符，则沿用前一个换行符。
-  - `glob` 和 `grep` 默认通过受权限策略约束的 Python 匹配器遵守 `.gitignore`，可用 `include_ignored=true` 包含被忽略的文件。目录中符合遍历条件的文件超过 10 万个时，两者都会提示搜索不完整。`grep` 的 `content`、`files` 和 `count` 三种模式默认逐行匹配 Unicode 文本。`multiline=true` 开启跨行匹配，`fixed_strings=true` 按字面量匹配。目录搜索会分别报告超过 5 MiB 的文件数及读取失败的文件数。
+  - `read` 按块读取文本页，每行以从 1 开始的 `<行号>|` 为前缀。还有内容时会给出下一页的偏移量，扫描到文件末尾时才能得到总行数。若一行过长，按提示的 `byte_offset` 和 `byte_limit` 再次调用 `read`。按字节分页时会保留完整的 UTF-8 字符。如果首个字符超过 `byte_limit`，本页会返回该字符，还有内容时，`next_byte_offset` 指向该字符之后的字节。
+  - `file_changes` 按顺序编辑、创建、移动和删除普通文件。Broker 在首次写入前检查所有声明路径。移动要求源文件有读写权限、目标有写权限。创建和移动通过硬链接发布尚不存在的目标。移动的两端须在同一文件系统；移除源文件失败时，回执会指出两个文件名。后续操作失败时，回执列出已经生效的操作。若已完成的编辑使用了归一化匹配，回执还会给出匹配方式和原文件的行号范围。包含此工具的调用批次按顺序运行。
+  - `edit` 的每项替换都必须提供 `old_text` 和 `new_text`。全为空白字符的 `old_text` 必须按原文精确匹配。匹配有歧义时，回执最多列出五个候选起始行。使用归一化匹配时，回执会给出匹配方式和原文件的行号范围。将 `new_text` 设为空字符串会删除匹配片段。匹配范围外的字节原样保留。替换文本中的新行沿用首个受影响行的换行符。若文件末行没有换行符，则沿用前一个换行符。
+  - `glob` 和 `grep` 默认通过受权限策略约束的 Python 匹配器遵守 `.gitignore`，可用 `include_ignored=true` 包含被忽略的文件。`glob` 模式中的 `**` 匹配各层级的条目，包括搜索目录的直属条目。目录中符合遍历条件的文件超过 10 万个时，两者都会提示搜索不完整。`grep` 的 `content`、`files` 和 `count` 三种模式默认逐行匹配 Unicode 文本。`multiline=true` 开启跨行匹配，`fixed_strings=true` 按字面量匹配。目录搜索会分别报告超过 5 MiB 的文件数及读取失败的文件数。
 - **命令输出**（`virgo.output_store.OutputStore`）通过管道回传 Broker，按会话持久化在 `<session-dir>/outputs` 下，使用紧凑的 16 字符 ID（`out_<12-hex>`，兼容旧版 48 位十六进制 ID），通过 `read_output` 提供模式搜索、尾部读取、按行分页与 UTF-8 字符边界对齐的字节分页，支持会话回收清理。较短的前台输出保留在内存中。前台输出转存或关闭落盘文件失败时，Shell 会在清理进程后报告捕获错误，并丢弃不完整的记录。
 - **MCP 服务器**在主会话与子 Agent 间共享连接。Virgo 通过 `HostContext.unrestricted` 和 `SandboxExecutor` 启动 stdio 服务器；URL 端点由 Host 客户端连接。两类端点均执行项目信任校验与配置指纹绑定的工具授权（见 [MCP 配置](../guides/extensions.md#mcpmcp)）。
 - 每个 POSIX Host 命令拥有独立的进程组（`HostProcess`）；Windows Host 命令运行在关闭即终止的 Job Object（`WindowsProcess`）中。
@@ -50,9 +52,11 @@ Windows 后端使用 pywin32 查询系统资源并管理句柄。Virgo 负责授
 | 最后十行 | `tail=true, line_limit=10` |
 | 指定字节范围 | `offset=0, limit=4096` |
 
-部分字节页的首行给出从 0 开始的实际范围 `[offset, end_offset)`、总字节数和 `next_offset`。下一页的 `offset` 取返回的游标，以匹配实际的 UTF-8 边界。例如，从 `AB界CD` 的开头读四个字节，返回正文 `AB` 和 `next_offset=2`。游标为 null 表示已到末尾。从头读完的完整输出只有正文。
+部分字节页的首行给出从 0 开始的实际范围 `[offset, end_offset)`、总字节数和 `next_offset`。下一页的 `offset` 取返回的游标。即使受显示上限影响，游标也只跨过本页实际展示的源字节。例如，从 `AB界CD` 的开头读四个字节，返回正文 `AB` 和 `next_offset=2`。游标为 null 表示已到末尾。从头读完的完整输出只有正文。
 
-文件搜索和已保存输出的搜索会展示长行中首次命中位置附近的文本。`grep.limit` 在 content 模式按匹配行计数，在 files/count 模式按匹配文件计数，默认 100。目标路径不存在时返回错误。编辑目标有多处匹配时，回执最多列出前五处候选起始行。编辑文件时，若使用了字符归一化或忽略行尾空白，回执会给出匹配方式和原文件的行号范围。
+按行分页时用返回的 `line_offset` 续读。单行超出按行读取上限时，用提示中该行的字节 `offset` 切换为字节分页。
+
+文件搜索和已保存输出的搜索会展示长行中首次命中位置附近的文本。`grep.limit` 在 content 模式按匹配行计数，在 files/count 模式按匹配文件计数，默认 100。使用 `multiline=true` 时，content 模式对命中的每个源文件行只计一次，跨行匹配覆盖的每一行都计入。结果分多页时，用提示中的 `offset` 续查。目标路径不存在时返回错误。
 
 已保存输出的模式搜索在遇到超过 1 MiB 的行时暂停。回执给出尚未搜索的字节范围，可按字节读取；若后面还有内容，同时给出下一行的偏移量。
 

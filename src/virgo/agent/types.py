@@ -64,6 +64,7 @@ class AgentTool:
     sequential: bool = False  # force the whole batch to run sequentially
     prepare_arguments: Callable[[dict], dict] | None = None
     config_fingerprint: str | None = field(default=None, kw_only=True)
+    requires_interactive_ui: bool = field(default=False, kw_only=True)
 
     # Structural match order predates the keyword-only execution scope.
     __match_args__ = ("name", "description", "parameters", "execute", "label", "side_effect",

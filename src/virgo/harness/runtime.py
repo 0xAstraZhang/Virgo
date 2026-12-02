@@ -509,7 +509,8 @@ class Runtime:
         execution_provider = s.services["execution"]
         filter_tools = getattr(execution_provider, "filter_tools", None)
         visible_tools = filter_tools(self, self.tools) if callable(filter_tools) else self.tools
-        tools = [tool.spec() for tool in visible_tools]
+        interactive = getattr(s.ui, "interactive", False)
+        tools = [tool.spec() for tool in visible_tools if interactive or not tool.requires_interactive_ui]
         if instructions := execution_provider.instructions(self):
             system += "\n\n" + instructions
         for _order, _name, section in sorted(s.request_sections, key=lambda item: item[0]):

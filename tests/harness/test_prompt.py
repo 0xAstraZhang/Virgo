@@ -20,7 +20,7 @@ from tests.support.harness import RecordingUI
 MAIN_TOOLS = {
     "present_file", "file_changes",
     "read", "write", "edit", "glob", "grep", "read_output", "web_search", "web_fetch",
-    "ask_user", "agent_list", "agent_send", "agent_wait", "agent", "bash", "job_output", "job_kill", "job_input", "job_list", "diagnostic_get", "todo_write",
+    "agent_list", "agent_send", "agent_wait", "agent", "bash", "job_output", "job_kill", "job_input", "job_list", "diagnostic_get", "todo_write",
     "history_search", "history_read", "session_info", "current_time", "compact_context",
 }
 

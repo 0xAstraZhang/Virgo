@@ -22,6 +22,8 @@ A subagent has an independent conversation identified by `agent_id`. Use `agent`
 | Ask and answer | A child sends `kind="question"` to `"parent"`. The parent receives the question and its `message_id`, including during a foreground delegation. Answer with `kind="reply"` and `reply_to=message_id` to let the original execution continue. The parent can also send a question to an active child and receive its reply. A stale question ID produces a delivery error. |
 | Find earlier evidence | `history_search` and `history_read` access the caller’s original messages and tool receipts across compaction. The parent can pass the child’s `agent_id`. A child can access its own conversation. |
 
+A positive `wait` in `job_output` or a positive `yield_time` in `job_input` can return early for a child question. A `wait_ended="needs_reply"` receipt identifies the question. For `job_input`, the receipt also reports the write already performed. Reply to the question and inspect the job before sending further input.
+
 Pass `read_only: true` on `agent` to restrict the child to read-only tools across all permission modes (removing file writes, edits, `file_changes`, shell commands, mutating external/MCP tools, and `request_permissions`, while keeping read-only file, broker, read-only MCP, and web tools consistent with Virgo's Read-Only mode). In a sandbox, the child can read paths covered by the parent’s active read or write grants without another prompt. The `read_only` mode is locked at creation and survives reuse and session resume.
 
 Use `job_kill` with a background child's job ID to interrupt its current run. The receipt includes its `agent_id`. Wait for the run to finish and release the child before resuming its history with `agent`. A terminal receipt reports whether the history is available or another run already holds it. Cancellation and cleanup failures return an error.
@@ -30,7 +32,7 @@ After reopening, a run with a recorded start but no terminal status appears as `
 
 ## Questions for the user
 
-In interactive sessions, `ask_user` accepts `async: true` to display a question and continue independent work. Reply with `/answer <id> <text or option letter>`. Only one question may be pending. Interrupting or switching the conversation clears it. Print mode immediately returns unanswered.
+In interactive sessions, `ask_user` accepts `async: true` to display a question and continue independent work. Reply with `/answer <id> <text or option letter>`. Only one question may be pending. Interrupting or switching the conversation clears it. The lead agent sees `ask_user` only when the interface can accept answers. The tool description explains when to ask for clarification.
 
 ## Choose which extensions load
 

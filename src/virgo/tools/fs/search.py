@@ -92,6 +92,8 @@ def _compile_glob(pattern: str) -> tuple[tuple[str, ...], ...]:
 
 
 def _match_segments(path: str, segments: tuple[str, ...]) -> bool:
+    if segments == ("**",):
+        return bool(path)
     if len(segments) == 1:
         return "/" not in path and fnmatch.fnmatchcase(path, segments[0])
     if len(segments) == 2 and segments[0] == "**":
@@ -298,13 +300,81 @@ def _literal_search_bytes(
         return None
 
 
-def _line_offsets(text: str) -> list[int]:
-    starts = [0]
-    pos = text.find("\n")
-    while pos >= 0:
-        starts.append(pos + 1)
-        pos = text.find("\n", pos + 1)
-    return starts
+def _matching_line_spans(lines, hits, signal):
+    """Yield the first matched span of each distinct source line in order."""
+    starts = []
+    position = 0
+    for line in lines:
+        starts.append(position)
+        position += len(line)
+    last = 0
+    for hit in hits:
+        if signal.is_set():
+            return
+        first = bisect.bisect_right(starts, hit.start())
+        # Only real line starts are indexed: even a zero-width hit at EOF belongs to the last line.
+        end = bisect.bisect_right(starts, max(hit.start(), hit.end() - 1))
+        for number in range(max(first, last + 1), end + 1):
+            start = starts[number - 1]
+            yield number, (max(0, hit.start() - start), min(len(lines[number - 1]), hit.end() - start))
+        last = end
+        if last == len(lines):
+            break
+
+
+def _append_multiline_page(text, hits, path, context, offset, limit, append_row, signal):
+    """Append one file's page and return (matching lines seen, shown, stopped early)."""
+    lines = text.splitlines(keepends=True)
+    # Keep their original lengths for regex offsets; only strip terminators for display.
+    line_ends = "\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+    seen = shown = 0
+    last_hit = last_shown = 0
+
+    def show_context(first, end, reserve=0):
+        nonlocal last_shown
+        first = max(last_shown + 1, first, 1)
+        end = min(end, len(lines))
+        if first > end:
+            return True
+        if last_shown and first > last_shown + 1 and not append_row("--", reserve=reserve):
+            return False
+        for n in range(first, end + 1):
+            excerpt = search_excerpt(lines[n - 1].rstrip(line_ends))
+            if not append_row(f"{path}-{n}-{excerpt}", reserve=reserve):
+                return False
+            last_shown = n
+        return True
+
+    for number, span in _matching_line_spans(lines, hits, signal):
+        if signal.is_set():
+            return seen, shown, True
+        seen += 1
+        if seen <= offset:
+            last_shown = number
+            continue
+        if shown >= limit:
+            if last_hit and context:
+                show_context(last_hit + 1, min(last_hit + context, number - 1))
+            return seen, shown, True
+        line = lines[number - 1].rstrip(line_ends)
+        excerpt = search_excerpt(line, span=(min(len(line), span[0]), min(len(line), span[1])))
+        row = f"{path}:{number}:{excerpt}"
+        if context:
+            reserve = len(row.encode("utf-8")) + 1
+            # Defer after-context until we know which following rows are real hits.
+            if last_hit and not show_context(last_hit + 1, min(number - 1, last_hit + context), reserve):
+                return seen, shown, True
+            if not show_context(number - context, number - 1, reserve):
+                # A very large before-context must not prevent the first matching line from being seen.
+                if not shown and append_row(row):
+                    shown += 1
+                return seen, shown, True
+        if not append_row(row):
+            return seen, shown, True
+        shown += 1
+        last_hit = last_shown = number
+    complete = not (last_hit and context) or show_context(last_hit + 1, last_hit + context)
+    return seen, shown, not complete
 
 
 def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
@@ -374,10 +444,10 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
     skipped_large = 0
     unreadable = 0
 
-    def append_row(row: str) -> bool:
+    def append_row(row: str, *, reserve: int = 0) -> bool:
         nonlocal out_bytes, budget_hit
         row_bytes = len(row.encode("utf-8")) + bool(out)
-        if out and out_bytes + row_bytes > budget_limit:
+        if out_bytes + row_bytes + reserve > budget_limit:
             budget_hit = True
             return False
         out.append(row)
@@ -408,7 +478,7 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
                 return ToolResult.error(str(error))
             unreadable += 1
             continue
-        if b"\x00" in raw[:8192]:
+        if not raw or b"\x00" in raw[:8192]:
             continue
         if needle is not None and needle not in raw:
             continue
@@ -444,34 +514,13 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
                 else:
                     out.append(path)
                 continue
-            starts = _line_offsets(text)
-            text_lines = text.splitlines()
-            last_emitted_line = 0
-            for m in chain((first_hit,), found_iter):
-                if ctx.signal.is_set():
-                    return ToolResult.error(english("tools.fs.cancelled"), details={"cancelled": True})
-                matches += 1
-                if matches <= offset:
-                    continue
-                emitted_matches += 1
-                if emitted_matches > limit:
-                    break
-                start_line = bisect.bisect_right(starts, m.start())
-                end_line = bisect.bisect_right(starts, max(m.start(), m.end() - 1))
-                lo = max(1, start_line - ctxn)
-                hi = min(len(text_lines), end_line + ctxn)
-                if last_emitted_line and ctxn and lo > last_emitted_line + 1:
-                    if not append_row("--"):
-                        break
-                for ln in range(max(lo, last_emitted_line + 1), hi + 1):
-                    sep = ":" if start_line <= ln <= end_line else "-"
-                    excerpt = search_excerpt(text_lines[ln - 1])
-                    if not append_row(f"{path}{sep}{ln}{sep}{excerpt}"):
-                        break
-                    last_emitted_line = ln
-                if budget_hit:
-                    break
-            if emitted_matches > limit or budget_hit:
+            seen, shown, stopped = _append_multiline_page(
+                text, chain((first_hit,), found_iter), path, ctxn,
+                max(0, offset - matches), limit - emitted_matches, append_row, ctx.signal,
+            )
+            matches += seen
+            emitted_matches += shown
+            if stopped:
                 break
             continue
 
@@ -536,7 +585,10 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
         if mode == "count":
             details["matches"] = matches
     else:
-        if budget_hit:
+        if multiline and (budget_hit or matches > offset + emitted_matches):
+            # Keep the continuation ahead of the outer harness's head-only inline preview.
+            notices.insert(0, english("tools.fs.grep_page", next_offset=offset + emitted_matches))
+        elif budget_hit:
             out.append(english("tools.fs.grep_budget", max_kb=_MAX_GREP_OUTPUT_BYTES // 1024))
         elif emitted_matches > limit:
             out.append(english("tools.fs.match_limit", limit=limit))

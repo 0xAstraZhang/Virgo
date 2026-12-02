@@ -5,7 +5,7 @@ from __future__ import annotations
 import codecs
 import re
 from collections import deque
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 
 MAX_OUTPUT_CONTEXT = 20
 MAX_OUTPUT_MATCHES = 500
@@ -17,6 +17,32 @@ MAX_BYTES = 50 * 1024
 
 def _encode(text: str) -> bytes:
     return text.encode("utf-8", errors="replace")
+
+
+def visible_byte_window(data: bytes, *, tail: bool = False, max_lines: int = MAX_LINES,
+                        max_bytes: int = MAX_BYTES) -> bytes:
+    """Keep a contiguous source range whose decoded text will fit the model-visible block."""
+    if max_lines <= 0 or max_bytes <= 0:
+        return b""
+    # Surrogate escapes preserve source offsets even for raw command output that isn't valid UTF-8.
+    text = data.decode("utf-8", errors="surrogateescape")
+    lines = text.splitlines(keepends=True)
+    if len(lines) > max_lines:
+        text = "".join(lines[-max_lines:] if tail else lines[:max_lines])
+        data = text.encode("utf-8", errors="surrogateescape")
+    if len(data.decode("utf-8", errors="replace").encode("utf-8")) <= max_bytes:
+        return data
+
+    # An invalid byte can expand to a three-byte replacement character when shown to the model.
+    used = kept = 0
+    for char in reversed(text) if tail else text:
+        width = len(char.encode("utf-8", errors="surrogateescape"))
+        display_width = 3 if 0xDC80 <= ord(char) <= 0xDCFF else width
+        if used + display_width > max_bytes:
+            break
+        used += display_width
+        kept += width
+    return data[len(data) - kept:] if tail else data[:kept]
 
 
 def _cut_bytes(text: str, max_bytes: int, from_end: bool) -> str:
@@ -65,7 +91,8 @@ def _blocks(data):
         yield data[start:start + _BLOCK_SIZE]
 
 
-def _line_window(blocks, start_line: int, width: int, *, limit: int | None = None) -> tuple[int | None, str]:
+def _line_window(blocks, start_line: int, width: int, *, limit: int | None = None,
+                 skip_prefix: Callable[[str], None] | None = None) -> tuple[int | None, str]:
     """Collect a bounded window. A partial scan returns an unknown total."""
     total = 0
     previous = ""
@@ -84,25 +111,56 @@ def _line_window(blocks, start_line: int, width: int, *, limit: int | None = Non
                 count += block.count("\r") - block.count("\r\n")
         total = first + count - 1
         if width and start_line <= total:
-            section = block if start_line <= first else "".join(block.splitlines(keepends=True)[start_line - first:])
+            section = block
+            if start_line > first:
+                parts = block.splitlines(keepends=True)
+                index = start_line - first
+                if skip_prefix is not None:
+                    skip_prefix("".join(parts[:index]))
+                section = "".join(parts[index:])
             window.append(section[:width])
             width -= len(window[-1])
+        elif start_line > total and skip_prefix is not None:
+            skip_prefix(block)
         previous = block[-1]
         if limit is not None and (total >= start_line + limit or not width):
             return None, "".join(window)
     return total, "".join(window)
 
 
-def file_line_window(raw: bytes | Iterable[bytes], offset: int, limit: int | None = None) -> tuple[int | None, list[str]]:
-    """Read a line page from a snapshot or a stream of UTF-8 blocks."""
+def file_line_page(
+    raw: bytes | Iterable[bytes], offset: int, limit: int | None = None,
+) -> tuple[int | None, list[str], int]:
+    """Read a line page and locate its first byte in the original stream."""
+    byte_start = 0
+
+    def skip_prefix(text: str) -> None:
+        nonlocal byte_start
+        byte_start += len(text) if text.isascii() else len(text.encode("utf-8", errors="surrogateescape"))
+
+    # Keep raw byte lengths of skipped malformed UTF-8, but use replacement characters for the visible page.
+    errors = "surrogateescape" if offset > 1 else "replace"
     if isinstance(raw, bytes):
         if len(raw) <= _BLOCK_SIZE:
-            lines = raw.decode("utf-8", errors="replace").splitlines(keepends=True)
-            return len(lines), lines[offset - 1:]
+            lines = raw.decode("utf-8", errors=errors).splitlines(keepends=True)
+            if offset == 1:
+                return len(lines), lines, 0
+            skip_prefix("".join(lines[:offset - 1]))
+            page = raw[byte_start:].decode("utf-8", errors="replace")
+            return len(lines), page.splitlines(keepends=True), byte_start
         raw = _blocks(raw)
-    blocks = codecs.iterdecode(raw, "utf-8", errors="replace")
-    total, page = _line_window(blocks, offset, MAX_BYTES + 1, limit=limit)
-    return total, page.splitlines(keepends=True)
+    blocks = codecs.iterdecode(raw, "utf-8", errors=errors)
+    total, page = _line_window(blocks, offset, MAX_BYTES + 1, limit=limit,
+                               skip_prefix=skip_prefix if offset > 1 else None)
+    if offset > 1 and not page.isascii():
+        page = page.encode("utf-8", errors="surrogateescape").decode("utf-8", errors="replace")
+    return total, page.splitlines(keepends=True), byte_start
+
+
+def file_line_window(raw: bytes | Iterable[bytes], offset: int, limit: int | None = None) -> tuple[int | None, list[str]]:
+    """Return the line-count and rows exposed by the output module."""
+    total, lines, _ = file_line_page(raw, offset, limit)
+    return total, lines
 
 
 def exceeds_budget(text: str) -> bool:
@@ -112,12 +170,15 @@ def exceeds_budget(text: str) -> bool:
 _SEARCH_LINE_CHARS = 500
 
 
-def search_excerpt(line: str, match: re.Match | None = None, *, max_bytes: int | None = None) -> str:
+def search_excerpt(line: str, match: re.Match | None = None, *, span: tuple[int, int] | None = None,
+                   max_bytes: int | None = None) -> str:
     """Keep the first hit and nearby text visible within a bounded line excerpt."""
-    if match is None and max_bytes is None:
+    if match is not None:
+        span = match.span()
+    if span is None and max_bytes is None:
         return line if len(line) <= _SEARCH_LINE_CHARS else line[:_SEARCH_LINE_CHARS] + "…"
     width = min(len(line), _SEARCH_LINE_CHARS)
-    hit_start, hit_end = match.span() if match is not None else (0, 0)
+    hit_start, hit_end = span or (0, 0)
     hit_width = min(hit_end - hit_start, width)
     while True:
         padding = (width - hit_width) // 2

@@ -9,7 +9,8 @@ MESSAGES = {
     "tools.file_changes.label": "File changes",
     "tools.file_changes.description": "Apply ordered regular-file changes. Each takes op and path: edit requires edits "
     "(old_text/new_text pairs), create requires content, move requires an unused destination with an existing parent, "
-    "delete removes the file. Permissions are checked upfront. On failure completed operations remain applied.",
+    "delete removes the file. Permissions are checked upfront. Edit receipts give replacement counts and original "
+    "line ranges for fallback matches. On failure completed operations remain applied; retry only the unfinished changes.",
     "tools.agent_list.label": "List sub-agents",
     "tools.agent_list.description": "List reusable sub-agents in this session with their IDs, descriptions, status, read_only mode and the job ID of their most recent execution when available. Use the agent ID to continue a conversation and the job ID to inspect a specific run.",
     "tools.history_search.parameters.properties.agent_id.description": "Omit for your own history. A lead may select a child ID from agent_list; a child may only read its own history.",
@@ -81,7 +82,8 @@ MESSAGES = {
     "tools.agent.parameters.properties.read_only.description": "Restrict the sub-agent to read-only tools "
     "(no file writes, edits, shell commands, or mutating external tools). Locked at creation when reusing an "
     "agent_id.",
-    "tools.ask_user.description": "Ask one question and wait for the user. Offer up to 3 options (the first is "
+    "tools.ask_user.description": "Ask one question when requirements are genuinely ambiguous or a decision carries high cost. "
+    "By default, wait for the answer. Offer up to 3 options (the first is "
     "shown as recommended), or omit options for free text. A custom-answer choice "
     "is always available. Answers are saved in the conversation; do not request "
     "secrets. If the user does not answer, the result explains why.",
@@ -108,7 +110,7 @@ MESSAGES = {
     "tools.diagnostic_get.label": "Diagnostic evidence",
     "tools.edit.description": "Replace unique, non-overlapping spans in one file (or all occurrences of a span when replace_all=true). Matches exact text first, then "
     "normalizes selected punctuation and spaces, then ignores trailing whitespace on whole lines. "
-    "Fallback matches report the original line range.",
+    "Whitespace-only old_text must match exactly. Fallback matches report the original line range.",
     "tools.edit.parameters.properties.edits.description": "Non-overlapping replacements for the same original file; all must match before writing.",
     "tools.edit.parameters.properties.edits.items.properties.old_text.description": "Original text to match. Include enough surrounding context to identify one location unless replacing all.",
     "tools.edit.parameters.properties.path.description": "Existing text file to edit, relative to the working directory or absolute.",
@@ -166,14 +168,15 @@ MESSAGES = {
     "tools.fs.file_missing": "File not found: {path}",
     "tools.fs.image": "Image: {name}",
     "tools.fs.grep_budget": "... stopped at {max_kb}KB output limit; refine pattern, narrow path, or use offset",
+    "tools.fs.grep_page": "[Partial multiline search results. If this page is shortened, read it with the provided output_id. Then continue grep with offset={next_offset} for the next matching lines.]",
     "tools.fs.grep_skipped_large": "[Files skipped for size (over {mib} MiB): {count}]",
     "tools.fs.grep_unreadable": "[Search incomplete. Files that could not be read: {count}]",
     "tools.fs.invalid_mode": "Invalid grep mode: {mode}. Use 'content', 'files', or 'count'.",
     "tools.fs.invalid_utf8": "{path} is not valid UTF-8 and cannot be edited as text.",
     "tools.fs.is_directory": "{path} is a directory. Use glob to list files.",
     "tools.fs.large_image": "Image is larger than 5MB.",
-    "tools.fs.long_line": "Line {line} exceeds {max_kb}KB. Inspect a slice of {path} with your shell tool "
-    "(for example, printing the first 20000 bytes of line {line}).",
+    "tools.fs.long_line": "Line {line} exceeds {max_kb} KiB. Page through the file with "
+    "read(path={path!r}, byte_offset={start}, byte_limit=4096). Byte offsets count from the start of the file.",
     "tools.fs.match_limit": "... stopped after {limit} matches; refine the pattern or raise limit",
     "tools.fs.more_matches": "... {count} more; narrow the pattern",
     "tools.fs.no_matches": "(no matches)",
@@ -189,7 +192,8 @@ MESSAGES = {
     "tools.fs.replacement": "replacement",
     "tools.fs.replacements": "replacements",
     "tools.fs.written": "{verb} {path} ({size} bytes).",
-    "tools.glob.description": "Find files or directories by glob pattern (supports ** and brace expansion; prefix with './' to match only the base directory), newest first. "
+    "tools.glob.description": "Find files or directories by glob, newest first. ** matches recursively. "
+    "Anchor a pattern with './' (e.g. './*.py' for top-level Python files). Supports brace expansion. "
     "Returns up to limit paths (default 200). Respects .gitignore by default and always skips .git.",
     "tools.glob.parameters.properties.pattern.description": "Path glob. A bare file name matches at any depth, e.g. *.py; prefix ./ for the search root.",
     "tools.glob.label": "Glob",
@@ -216,7 +220,7 @@ MESSAGES = {
     "tools.grep.parameters.properties.mode.description": "Output mode: 'content' (matching lines, default), "
     "'files' (matching file paths), or 'count' (match count per file)",
     "tools.grep.parameters.properties.multiline.description": "Match pattern across multiple lines (enables MULTILINE and DOTALL)",
-    "tools.grep.parameters.properties.offset.description": "Skip the first N matching lines (content mode) or matching files (files/count mode)",
+    "tools.grep.parameters.properties.offset.description": "Skip the first N distinct matching source lines (content mode, including multiline) or matching files (files/count mode)",
     "tools.grep.parameters.properties.path.description": "File or directory (default: working directory)",
     "tools.job_kill.description": "Request that a background job stop. For a sub-agent, the receipt identifies its retained history and reports when it can resume.",
     "tools.job_kill.parameters.properties.id.description": "job_id of the particular execution to stop. Use job_list to locate it.",
@@ -235,6 +239,8 @@ MESSAGES = {
     "or byte offset/limit) to inspect it.]",
     "tools.output.empty": "(no output)",
     "tools.output.exit": "{text}\n\n[Exit code {code}]",
+    "tools.output.pipe_reader": "[head may have closed the pipe early, causing SIGPIPE in a writer. "
+    "If you need the producer's exit status, capture its output before sampling it.]",
     "tools.output.first": "first",
     "tools.output.last": "last",
     "tools.output.sandbox_readonly_hint": "[Sandbox hint: This sandbox is read-only (no write_paths). Only $TMPDIR "
@@ -277,13 +283,14 @@ MESSAGES = {
     "tools.read_output.conflict_tail": "tail cannot be combined with line_offset.",
     "tools.read_output.description": "Inspect a saved output_id from this session. Byte pages use offset (0-based) "
     "and limit. A partial byte page starts with its actual range [offset, end_offset), total_bytes and "
-    "next_offset (null at EOF). Line pages use line_offset (1-based) and line_limit. "
+    "next_offset (null at EOF). Continue from next_offset even if the page was shorter than requested. "
+    "Line pages use line_offset (1-based) and line_limit. "
     "tail=true returns the last bytes or lines. pattern searches lines and accepts line_offset and max_matches.",
     "tools.read_output.empty_pattern": "pattern must be a nonempty string.",
     "tools.read_output.label": "Read output",
     "tools.read_output.search_gap": "[Search paused at line {line}, exceeding the 1 MiB regex scan limit. Unsearched bytes [{start}, {end}); byte paging starts at offset={start}.]",
     "tools.read_output.lines_more": "\n[Showing lines {start}-{end}. More lines follow; use line_offset={next_line} to continue.]",
-    "tools.read_output.long_line": "Line {line} exceeds {limit}. Inspect this output with byte offset/limit or pattern search.",
+    "tools.read_output.long_line": "Line {line} exceeds the {limit} page budget. Read its bytes with offset={offset} and limit.",
     "tools.read_output.parameters.properties.context.description": "Lines of context before and after each match.",
     "tools.read_output.parameters.properties.fixed_strings.description": "Treat pattern as a literal string instead of a regular expression.",
     "tools.read_output.parameters.properties.ignore_case.description": "Perform case-insensitive pattern matching.",

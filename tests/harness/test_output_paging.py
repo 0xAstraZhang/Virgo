@@ -1,0 +1,110 @@
+"""Model-visible continuation and recovery for large saved outputs."""
+
+import re
+
+import pytest
+
+from virgo.ai.providers.openai import convert_messages
+from virgo.tools.output import MAX_LINES, save_output_bytes
+
+from tests.support.harness import run_tool
+
+
+@pytest.fixture
+def saved_output_reader(make_session, project):
+    session = make_session(extensions=False, refresh_models=False)
+
+    def save(data):
+        record = save_output_bytes(data, project, "fixture", execution_context=session.main.execution_context)
+
+        def read(**arguments):
+            result = run_tool(session, "read saved output", "read_output", {"output_id": record.id, **arguments})
+            return convert_messages("", [result])[0]["content"]
+
+        return read
+
+    return save
+
+
+def byte_page(text):
+    header, body = text.split("\n", 1)
+    offsets = re.search(r" offset=(\d+) end_offset=(\d+) total_bytes=(\d+) next_offset=(\d+|null)\]", header)
+    assert offsets, header
+    start, end, total, cursor = offsets.groups()
+    return int(start), int(end), int(total), None if cursor == "null" else int(cursor), body
+
+
+@pytest.mark.parametrize("data", [
+    "".join(f"{i:04}界\r\n" for i in range(6_000)).encode(),
+    ("項\u2028" * 4_001).encode(),
+    b"\xff" * 55_000,
+    b"\x80" * 55_000,
+], ids=["numbered-crlf", "unicode-line-breaks", "replacement-characters", "stray-continuation-bytes"])
+def test_forward_byte_cursor_covers_only_model_visible_source_bytes(saved_output_reader, data):
+    read = saved_output_reader(data)
+    pos = 0
+    while pos < len(data):
+        start, end, total, cursor, body = byte_page(read(offset=pos, limit=30_000))
+        assert start == pos < end <= total == len(data)
+        assert body == data[start:end].decode("utf-8", errors="replace")
+        assert cursor == (end if end < total else None)
+        pos = end
+
+
+def test_tail_byte_range_ends_with_actual_model_visible_tail(saved_output_reader):
+    data = "".join(f"{i:04}界\n" for i in range(8_000)).encode()
+    start, end, total, cursor, body = byte_page(saved_output_reader(data)(tail=True, limit=30_000))
+    assert end == total == len(data) and cursor is None
+    assert body == data[start:end].decode("utf-8")
+    assert body.endswith("7999界\n")
+
+
+def test_line_pages_fit_the_cursor_and_preserve_all_rows(saved_output_reader):
+    data = "".join(f"row-{i}\n" for i in range(2 * MAX_LINES))
+    read = saved_output_reader(data.encode())
+    rows = []
+    while len(rows) < 2 * MAX_LINES:
+        text = read(line_offset=len(rows) + 1, line_limit=MAX_LINES)
+        page = re.findall(r"(?m)^\d+\|(row-\d+)$", text)
+        assert page
+        rows.extend(page)
+        if len(rows) < 2 * MAX_LINES:
+            assert f"line_offset={len(rows) + 1}" in text
+    assert rows == data.splitlines()
+
+
+def test_long_line_message_points_to_a_working_byte_page(saved_output_reader):
+    read = saved_output_reader("界\n".encode() + b"needle" + b"x" * (1024 * 1024) + b"\n")
+    error = read(line_offset=2, line_limit=1)
+    recovery = re.search(r"\boffset=(\d+)\b", error)
+    assert recovery and "pattern search" not in error
+    _, _, _, _, body = byte_page(read(offset=int(recovery[1]), limit=6))
+    assert body == "needle"
+
+
+def test_tail_line_range_includes_its_last_advertised_row(saved_output_reader):
+    data = "".join(f"row-{i}\n" for i in range(2 * MAX_LINES))
+    text = saved_output_reader(data.encode())(tail=True, line_limit=MAX_LINES)
+    numbers = [int(value) for value in re.findall(r"(?m)^\d+\|row-(\d+)$", text)]
+    assert numbers and numbers == list(range(numbers[0], 2 * MAX_LINES))
+    assert f"{numbers[0] + 1}-{2 * MAX_LINES}" in text
+
+
+@pytest.mark.parametrize("tool", ["read", "read_output"])
+def test_finished_incomplete_utf8_bytes_stay_addressable(make_session, project, tool):
+    session = make_session(extensions=False, refresh_models=False)
+    payload = b"AAA\xe2\x80"
+    (project / "fixture.txt").write_bytes(payload)
+    record = save_output_bytes(payload, project, "fixture", execution_context=session.main.execution_context)
+    for offset in (3, 4):
+        if tool == "read":
+            args = {"path": "fixture.txt", "byte_offset": offset, "byte_limit": 1}
+            result = run_tool(session, "inspect final bytes", tool, args)
+            start, end = result.details["byte_range"]
+            body = result.content[0].text
+        else:
+            args = {"output_id": record.id, "offset": offset, "limit": 1}
+            result = run_tool(session, "inspect final bytes", tool, args)
+            start, end, _, _, body = byte_page(convert_messages("", [result])[0]["content"])
+        assert start == offset < end <= len(payload)
+        assert body == payload[start:end].decode("utf-8", errors="replace")

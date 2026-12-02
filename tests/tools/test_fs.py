@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import stat
 import threading
 import time
@@ -859,6 +860,72 @@ def test_read_tail_and_byte_slice_for_long_lines(project, newline):
     assert not second.is_error
     assert first.details["byte_range"][1] == second.details["byte_range"][0]
     assert READ.execute({"path": wide.name, "byte_offset": 0, "offset": 1}, ctx(project)).is_error
+
+
+@pytest.mark.parametrize("mode", [{}, {"tail": True}])
+def test_long_line_error_gives_a_usable_native_read(project, mode):
+    path = project / "wide log.txt"
+    data = b"x" * 60_000 + b"END"
+    path.write_bytes(data)
+    failed = READ.execute({"path": path.name, **mode}, ctx(project))
+    assert failed.is_error
+    hint = failed.as_text()
+    assert "read" in hint and path.name in hint
+    page = re.search(r"byte_offset=(\d+).*?byte_limit=(\d+)", hint)
+    assert page, hint
+    start, size = map(int, page.groups())
+    recovered = READ.execute({"path": path.name, "byte_offset": start, "byte_limit": size}, ctx(project))
+    assert not recovered.is_error and recovered.as_text().startswith(data[start:start + size].decode())
+    if mode:
+        assert "END" in recovered.as_text()
+
+
+@pytest.mark.parametrize("prefix", [
+    b"A" * 30_000 + b"\n",
+    "界".encode() * 30_000 + b"\r\n",
+    b"a" * 8191 + b"\r\n",
+    b"bad\xe2\x80" + "\u2028".encode(),
+], ids=["lf", "utf8-crlf", "split-crlf", "malformed-prefix-unicode-break"])
+def test_long_line_recovery_starts_at_requested_line(project, prefix):
+    import re
+
+    path = project / "wide.txt"
+    path.write_bytes(prefix + b"line two:" + b"B" * 66_000)
+    failed = READ.execute({"path": path.name, "offset": 2}, ctx(project))
+    assert failed.is_error
+    page = re.search(r"byte_offset=(\d+).*?byte_limit=(\d+)", failed.as_text())
+    assert page, failed.as_text()
+    start, limit = map(int, page.groups())
+    assert start == len(prefix)
+    recovered = READ.execute({"path": path.name, "byte_offset": start, "byte_limit": limit}, ctx(project))
+    assert recovered.as_text().startswith("line two:")
+
+
+@pytest.mark.parametrize("mode", ["lines", "bytes"])
+def test_native_read_pages_reconstruct_model_visible_rows(make_session, project, mode):
+    from virgo.ai.providers.openai import convert_messages
+
+    from tests.support.harness import run_tool
+
+    path = project / "rows.txt"
+    source = "".join(f"row-{i}界\n" for i in range(5000))
+    path.write_bytes(source.encode())
+    session = make_session(extensions=False, refresh_models=False)
+    args = {"path": path.name}
+    if mode == "bytes":
+        args["byte_offset"] = 0
+    pages = []
+    for _ in range(8):
+        result = run_tool(session, "read file page", "read", args)
+        text = convert_messages("", [result])[0]["content"]
+        body, _, footer = text.partition("\n[Showing ")
+        pages.append(body if mode == "bytes" else "".join(row.split("|", 1)[1] for row in body.splitlines(keepends=True)))
+        if not footer:
+            break
+        match = re.search(r"Use (byte_offset|offset)=(\d+)", footer)
+        assert match, footer
+        args[match[1]] = int(match[2])
+    assert "".join(pages) == source
 
 
 @pytest.mark.parametrize("byte_limit", [1, 2, 3])

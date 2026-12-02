@@ -410,7 +410,7 @@ def test_output_and_permission_guidance_in_chinese_ui(broker_session):
     assert "output_id" in specs["read_output"].description
     assert "network access" in specs["request_permissions"].description
     assert "read_output" in specs[session.services["shell"].current.tool_name].description
-    assert "sed -n" not in english("tools.fs.long_line", line=1, max_kb=50, path="a.txt")
+    assert "byte_offset=0" in english("tools.fs.long_line", line=1, max_kb=50, path="a.txt", start=0)
 
 
 def test_status_shows_session_and_granted_write_path(broker_session, tmp_path):

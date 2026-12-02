@@ -12,6 +12,7 @@ from virgo.ai.providers import faux
 from virgo.ai.types import ToolResultMessage
 from virgo.cli.tui.app import VirgoApp
 from virgo.cli.tui.bridge import FullscreenUI
+from virgo.harness.compaction import estimate_tokens
 from virgo.harness.ui import TIMED_OUT
 
 from tests.support.harness import RecordingUI, calls, wait_until
@@ -123,6 +124,45 @@ def test_noninteractive_sessions_report_no_answer_without_a_prompt(make_session)
     assert not result.is_error and "not interactive" in result.text()
     assert result.details["answered"] is False
     assert "choice" not in result.details and "answer" not in result.details
+
+
+def test_clarification_availability_tracks_the_attached_ui(make_session):
+    session = make_session("done", ("ask_user", ASK), "done", "done")
+    session.prompt("Start unattended")
+    headless = calls()[-1]
+    session.attach_ui(AskingUI(picks=[0]))
+    session.prompt("Continue interactively")
+    attached = calls()[-1]
+    session.detach_ui()
+    session.prompt("Continue unattended")
+    detached = calls()[-1]
+
+    assert headless["system"] == attached["system"] == detached["system"]
+    assert "ask_user" in attached["tools"]
+    other_tools = [name for name in attached["tools"] if name != "ask_user"]
+    assert headless["tools"] == other_tools == detached["tools"]
+    assert ask_results(session)[0].details["answer"] == "PostgreSQL"
+
+
+def test_clarification_criteria_are_in_the_model_visible_tool_description(make_session):
+    request = make_session(ui=AskingUI()).main.request_context([])
+    description = next(tool.description for tool in request.tools if tool.name == "ask_user")
+    for condition in ("requirements are genuinely ambiguous", "a decision carries high cost"):
+        assert condition in description
+        assert condition not in request.system
+
+
+def test_context_estimate_tracks_the_clarification_capability(make_session):
+    session = make_session()
+
+    def prefix_costs():
+        sent = session.main.request_context([])
+        return session.context_tokens(), estimate_tokens([], system=sent.system, tools=sent.tools)
+
+    headless_estimate, headless_request = prefix_costs()
+    session.attach_ui(AskingUI())
+    active_estimate, active_request = prefix_costs()
+    assert active_estimate - headless_estimate == active_request - headless_request > 0
 
 
 def test_only_the_lead_agent_gets_the_tool(make_session):
