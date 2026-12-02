@@ -78,7 +78,7 @@ def test_alias_write_orders_searches_of_both_directories(make_session, monkeypat
     for directory in ("views", "store"):
         (session.cwd / directory).mkdir()
     (session.cwd / "store" / "target").write_text("old")
-    _symlink(session.cwd / "views" / "alias", "../store/target")
+    _symlink(session.cwd / "views" / "alias", Path("..") / "store" / "target")
     results = _run_with_held_write(session, monkeypatch, [
         ("write", {"path": "views/alias", "content": "updated"}),
         ("grep", {"path": "views", "pattern": "updated"}),
