@@ -91,6 +91,8 @@ Codex 账号适配器的请求共享会话 HTTP 连接池。只有在账号、�
 | `logs/diagnostics.sqlite3` | WAL 模式持久化诊断错误库（与会话存储故障隔离；通过 `diagnostic_get` 向模型暴露当前运行时范围的诊断证据） |
 | `permission-grants.sqlite3` | 持久化的**始终允许**资源授权（`resource_grants` 表，按 `(project, mode, resource, target)` 索引） |
 
+保存用户默认值后，已加载的项目配置、环境变量与启动参数仍按原有优先级生效。通过 `/language`、`/model` 或 `/effort` 显式选择的值也会应用到当前会话。
+
 SessionStore 统一分配会话目录，包含 `session.jsonl`、`outputs/` 和 `subagents/`。目录列表跳过旧版平铺日志。恢复沿用原目录，回收移动整个目录。摘要取自解析后工作区路径在文件系统中的实际拼写。按当前工作区查找的入口（`--continue`、纯文本 REPL 的 `/sessions` 以及不带路径参数的纯文本 `--resume`）仅读取新格式目录；全屏 TUI 全局会话选择器（`SessionStore.list_all`）仍会按各份日志记录的 `cwd` 枚举并打开旧格式目录中的会话，显式 `--resume <FILE>` 仍可直接恢复符合目录布局的旧会话。
 
 主代理可通过 `session_info` 获取与 `/session` 相同的会话 ID 和轨迹文件路径。仅保存在内存中的会话返回空路径（`null`）。 同时返回模型上下文窗口和估算的剩余 token 数，窗口未知时两项均为 null。

@@ -63,7 +63,7 @@ class UserSettingsPatch:
     remove_provider_keys: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
 
-def _remove_provider_keys(data: dict, provider: str, keys: tuple[str, ...], *, prune_root: bool = True) -> None:
+def _remove_provider_keys(data: dict, provider: str, keys: tuple[str, ...]) -> None:
     providers = data.get("providers")
     config = providers.get(provider) if isinstance(providers, dict) else None
     if not isinstance(config, dict) or config.keys().isdisjoint(keys):
@@ -72,7 +72,7 @@ def _remove_provider_keys(data: dict, provider: str, keys: tuple[str, ...], *, p
         config.pop(key, None)
     if not config:
         del providers[provider]
-        if prune_root and not providers:
+        if not providers:
             del data["providers"]
 
 
@@ -203,10 +203,23 @@ def _trusted_projects(user: dict) -> set[Path]:
     return resolved
 
 
+def _set_path(data: dict, dotted: str, value: Any) -> None:
+    parts = dotted.split(".")
+    for part in parts[:-1]:
+        if not isinstance(data.get(part), dict):
+            data[part] = {}
+        data = data[part]
+    data[parts[-1]] = value
+
+
 class Settings:
     def __init__(self, data: dict, paths: Paths):
         self.data = data
         self.paths = paths
+        self._defaults = data
+        self._project: dict = {}
+        self._environment: dict = {}
+        self._session_values: dict[str, Any] = {}
         self.overrides: dict = {}
         self.sources: dict[str, str] = {}
         self.migration_warnings: list[str] = []
@@ -258,26 +271,37 @@ class Settings:
                             for layer in (user, normalized_overrides))
         platform_defaults = {} if explicit_mode else {"execution": {"mode": default_execution_mode()}}
         env_model = os.environ.get("VIRGO_MODEL")
-        data = deep_merge(DEFAULTS, platform_defaults, user, project,
-                          {"model": env_model} if env_model else {}, normalized_overrides)
-        _validate(data)
-        settings = cls(data, paths)
+        settings = cls(deep_merge(DEFAULTS, platform_defaults), paths)
+        settings._project = project
+        settings._environment = {"model": env_model} if env_model else {}
+        settings.overrides = normalized_overrides
+        settings.data, settings.sources = settings._resolve(user)
+        settings.migration_warnings = list(dict.fromkeys(notices))
+        settings.project_extensions_trusted = project_trusted
+        return settings
+
+    def _resolve(self, user: dict) -> tuple[dict, dict[str, str]]:
+        layers = (
+            ("default", self._defaults), ("user", user), ("project", self._project),
+            ("environment", self._environment), ("startup", self.overrides),
+        )
+        data = deep_merge(*(layer for _, layer in layers))
+        sources = {}
 
         def record_sources(layer, source, prefix=""):
             for key, value in layer.items():
                 dotted = f"{prefix}.{key}" if prefix else key
-                settings.sources[dotted] = source
+                sources[dotted] = source
                 if isinstance(value, dict):
                     record_sources(value, source, dotted)
 
-        record_sources(DEFAULTS, "default")
-        record_sources(user, "user")
-        record_sources(project, "project")
-        record_sources(normalized_overrides, "startup")
-        settings.overrides = normalized_overrides
-        settings.migration_warnings = list(dict.fromkeys(notices))
-        settings.project_extensions_trusted = project_trusted
-        return settings
+        for source, layer in layers:
+            record_sources(layer, source)
+        for dotted, value in self._session_values.items():
+            _set_path(data, dotted, copy.deepcopy(value))
+            sources[dotted] = "session"
+        _validate(data)
+        return data, sources
 
     def get(self, dotted: str, default: Any = None) -> Any:
         cur: Any = self.data
@@ -291,13 +315,15 @@ class Settings:
         parts = dotted.split(".")
         checked = parts[0] in {"permissions", "execution", "sandbox", "extensions", "subagents", "tui"}
         data = copy.deepcopy(self.data) if checked else self.data
-        cur = data
-        for part in parts[:-1]:
-            cur = cur.setdefault(part, {})
-        cur[parts[-1]] = value
+        _set_path(data, dotted, value)
         if checked:
             _validate(data)
         self.data = data
+        for key in tuple(self._session_values):
+            if key.startswith(dotted + "."):
+                del self._session_values[key]
+        self._session_values[dotted] = copy.deepcopy(value)
+        self.sources[dotted] = "session"
 
     def extension_enabled(self, name: str) -> bool:
         # A filename stem can itself contain dots. Look it up as one extension ID.
@@ -317,24 +343,20 @@ class Settings:
             patch = UserSettingsPatch(patch)
         notices: list[str] = []
         normalized = _normalize_layer(patch.values, notices)
-        candidate = deep_merge(self.data, normalized)
+        _validate(deep_merge(self.data, normalized))
         saved = read_settings(path)
         if saved is None:
             saved = {"execution": {"mode": default_execution_mode()}}
         data = deep_merge(saved, patch.values)
         for provider, keys in patch.remove_provider_keys.items():
             _remove_provider_keys(data, provider, keys)
-            _remove_provider_keys(candidate, provider, keys, prune_root=False)
-            # Removing a user key reveals the trusted project or startup value.
-            higher = self._provider_overrides(provider)
-            inherited = {key: higher[key] for key in keys if key in higher}
-            if inherited:
-                candidate.setdefault("providers", {}).setdefault(provider, {}).update(inherited)
-        _validate(candidate)
+        user = _normalize_layer(data, notices)
+        candidate, sources = self._resolve(user)
         with atomic_text_writer(path, prefix=".settings-") as handle:
             json.dump(data, handle, ensure_ascii=False, indent=2)
             handle.write("\n")
         self.data = candidate
+        self.sources = sources
         self.migration_warnings = list(dict.fromkeys([*self.migration_warnings, *notices]))
 
     def _provider_overrides(self, provider: str) -> dict:

@@ -467,3 +467,11 @@ def test_explicitly_empty_effort_map_allows_model_selection_only(make_picker_ses
     session.ui.requests.clear()
     configure_preference(session, "effort")
     assert not session.ui.requests and session.effort is None
+
+
+def test_persisted_effort_choice_changes_session_despite_startup_default(make_picker_session):
+    session = make_picker_session(PreferenceChoice("faux/test", "high", True), settings={"effort": "low"})
+    session.prompt("/effort")
+    assert session.effort == "high"
+    assert session.settings.get("effort") == "low"
+    assert Settings.load(session.paths).get("effort") == "high"
