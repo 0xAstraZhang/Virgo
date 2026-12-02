@@ -99,6 +99,16 @@ _CODEX = Model("openai-codex", "gpt-5", "openai-codex")
 _ANTHROPIC = Model("anthropic", "claude", "anthropic")
 
 
+@pytest.mark.parametrize("payload", ['{"items":[]}', '{"error":null}', '{invalid}'])
+def test_web_fetch_error_without_a_reason_reaches_model(payload):
+    history = [
+        AssistantMessage([ToolCall("call", "web_fetch", {})]),
+        ToolResultMessage("call", "web_fetch", [TextContent(payload)], is_error=True, details={"result_format": "json"}),
+    ]
+    wire = openai.convert_messages("", normalize(history, _DEEPSEEK))
+    assert wire[-1]["content"] == payload + "\n[Tool result: failed]"
+
+
 @pytest.mark.parametrize("source,target,send_reasoning", [
     pytest.param(_DEEPSEEK, _DEEPSEEK, True, id="chat-with-reasoning"),
     pytest.param(_DEEPSEEK, _DEEPSEEK, False, id="chat-without-reasoning"),

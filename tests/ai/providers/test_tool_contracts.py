@@ -63,12 +63,19 @@ def wire_receipts(wire, api):
 
 
 @pytest.mark.parametrize("api", PROVIDER_APIS)
-@pytest.mark.parametrize(("failed", "payload"), [(True, ""), (False, ""), (True, "partial result")])
+@pytest.mark.parametrize(("failed", "payload"), [
+    (True, ""), (False, ""), (True, "partial result"),
+    pytest.param(True, '{"items":[]}', id="json-error"),
+    pytest.param(False, '{"items":[]}', id="json-success"),
+])
 def test_extension_receipt_reaches_provider_without_opaque_metadata(make_session, server, api, failed, payload):
     session = make_session(refresh_models=False)
+    details = {"private": "ui-only-fixture"}
+    if payload.startswith("{"):
+        details["result_format"] = "json"
     tool = AgentTool("operation", "", {"type": "object"},
                      lambda *_: ToolResult([TextContent(payload)] if payload else [],
-                                            details={"private": "ui-only-fixture"}, is_error=failed))
+                                            details=details, is_error=failed))
     session.register_tool(tool)
     run_tool(session, "Run the fixture", "operation", {})
     history = session.main.messages[:-1]
@@ -82,8 +89,8 @@ def test_extension_receipt_reaches_provider_without_opaque_metadata(make_session
     if api == "anthropic":
         assert wire["messages"][-1]["content"][0]["is_error"] is failed
     receipt, = wire_receipts(wire, api)
-    if failed and api != "anthropic":
-        assert "failed" in receipt.lower()
+    if api != "anthropic":
+        assert ("[Tool result: failed]" in receipt) is failed
     if payload:
         assert payload in receipt
     else:

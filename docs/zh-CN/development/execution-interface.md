@@ -43,6 +43,8 @@ Windows 后端使用 pywin32 查询系统资源并管理句柄。Virgo 负责授
 
 客户端 `web_fetch` 的 HTTP 和 DeepSeek 成功结果均为完整的 JSON 对象，最多占 51,200 个 UTF-8 字节和 2,000 行。提取的正文预览最多 32 KiB，并可根据序列化后回执的大小进一步缩短。预览缩短时，`output_id` 指向完整的提取正文，`next_offset` 是预览结束处的 UTF-8 字节偏移。将其作为 `read_output` 的 `offset` 即可续读。标题因回执预算缩短时会设置 `title_truncated`。耗时较长时，回执可在同一个 JSON 对象中包含 `duration_seconds`。URL 字段无法放入最小回执时，工具会返回有界的 JSON 错误，内含正文 ID 和 `next_offset=0`。
 
+网页已取回但完整正文保存失败时，`web_fetch` 返回说明本地存储失败的 JSON 错误，省略输出 ID 和续读偏移，也不会再次抓取该页。
+
 客户端 `web_search` 接受非空白查询，DuckDuckGo 最多 2,000 个字符，DeepSeek 最多 128 个字符。结果条数 `limit` 可设为 1 至 10。
 
 前台 Shell 调用可用 `preview_kib`（1–50 KiB）选择首屏大小。预览缩短时会附上完整输出的 `output_id`。在同一个 ID 上，`read_output` 支持以下读取方式。

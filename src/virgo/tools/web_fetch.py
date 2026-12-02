@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import ipaddress
 import json
 import math
@@ -358,6 +359,12 @@ def _fetch_receipt(metadata, body, save_body):
     details = {"backend": result["backend"], "characters": len(body), "truncated": cut, "result_format": "json"}
     escape_lines = False
 
+    def error_receipt(message, **fields):
+        error = {"error": message, **fields}
+        if "duration_seconds" in metadata:
+            error["duration_seconds"] = metadata["duration_seconds"]
+        return ToolResult.error(json.dumps(error, ensure_ascii=False), details=details)
+
     def render(preview):
         payload = {**result, "content": preview}
         if "output_id" in result:
@@ -401,9 +408,14 @@ def _fetch_receipt(metadata, body, save_body):
         if result.get("title_truncated") and (receipt := fitting_preview()):
             return ToolResult.text(receipt, details=details)
 
-    output_id = save_body()
+    details["truncated"] = True
+    try:
+        output_id = save_body()
+    except (OSError, ValueError, RuntimeError) as error:
+        reason = errno.errorcode.get(getattr(error, "errno", None), type(error).__name__)
+        return error_receipt(english("tools.fetch.store_failed", reason=reason))
     result.update(output_id=output_id, truncated=True)
-    details.update(output_id=output_id, truncated=True)
+    details["output_id"] = output_id
     # This branch has already committed the full body for paging. The preview
     # must leave at least one source character to read after it.
     if not cut:
@@ -414,12 +426,7 @@ def _fetch_receipt(metadata, body, save_body):
     fit_title()
     receipt = render("")
     if exceeds_budget(receipt):
-        error = {
-            "error": english("tools.fetch.receipt_url_size"), "output_id": output_id, "next_offset": 0,
-        }
-        if "duration_seconds" in metadata:
-            error["duration_seconds"] = metadata["duration_seconds"]
-        return ToolResult.error(json.dumps(error, ensure_ascii=False), details=details)
+        return error_receipt(english("tools.fetch.receipt_url_size"), output_id=output_id, next_offset=0)
 
     # JSON width, line count and the UTF-8 cursor grow monotonically with the
     # prefix length. Search only the original bounded preview, on character boundaries.

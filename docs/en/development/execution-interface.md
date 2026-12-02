@@ -43,6 +43,8 @@ On POSIX, `yes sample | head -n 1` can print the requested line and still return
 
 Successful client-side HTTP and DeepSeek `web_fetch` results are complete JSON objects within 51,200 UTF-8 bytes and 2,000 lines. The extracted text preview targets up to 32 KiB and can be shortened to fit the serialized receipt. When the preview is shortened, `output_id` identifies the full extracted text and `next_offset` gives the UTF-8 byte offset immediately after the preview. Pass it as the `offset` of `read_output` to continue. The receipt sets `title_truncated` if the title is shortened to fit. Slow retrievals can include `duration_seconds` in the same JSON object. When the URL fields cannot fit in a minimal receipt, the tool returns a bounded JSON error with the body ID and `next_offset=0`.
 
+If saving the full text fails after retrieval, `web_fetch` returns a JSON error identifying the local storage failure. It omits the output ID and cursor and does not fetch the page again.
+
 Client-side `web_search` accepts a nonblank query of up to 2,000 characters with DuckDuckGo or 128 with DeepSeek, and a result `limit` from 1 to 10 inclusive.
 
 Foreground shell calls take an optional `preview_kib` (1–50 KiB). A shortened preview includes an `output_id` for the full capture. On the same ID, any of these `read_output` arguments can be used:

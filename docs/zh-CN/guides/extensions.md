@@ -82,6 +82,8 @@ Virgo 在会话启动时通过 `setup(api)` 加载可选 Python 扩展。随包�
 
 逐项说明工具参数，包括嵌套字段、可接受的值以及省略时的行为。将调用结果、影响后续操作的状态、输出 ID 和续读方式放在 `ToolResult.content`，模型才能收到。仅供界面展示的数据可放入 `ToolResult.details`。若工具返回空内容，Virgo 会报告调用已返回或失败，并说明工具未提供内容。
 
+扩展工具执行失败时应设置 `ToolResult.is_error`，返回 JSON 时也一样。Anthropic 直接接收该标志。使用 OpenAI 兼容接口时，Virgo 会在发给模型的工具输出末尾附上失败标记。
+
 整数参数在工具回调中为 Python `int`，包括 `1.0` 这样的 JSON 整数值。枚举校验区分布尔值和数值。可选字段允许 `null` 时，显式传入 `null` 会得到 `None`，省略字段则不会产生该键。
 
 ## Todos（`todo`）

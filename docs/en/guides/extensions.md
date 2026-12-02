@@ -83,6 +83,8 @@ Supply model-facing descriptions and parameter schemas directly on `AgentTool`. 
 
 Document each tool parameter, including nested fields, the accepted values and the effect of omitting it. Put the outcome and any actionable state, output IDs or continuation instructions in `ToolResult.content`, which reaches the model. Keep presentation-only data in `ToolResult.details`. If a tool returns no content, Virgo reports whether the tool returned or failed and that it supplied no content.
 
+Set `ToolResult.is_error` when an extension tool fails, including when it returns JSON. Anthropic receives the flag directly. For OpenAI-compatible APIs, Virgo appends a failure marker to the tool output sent to the model.
+
 Tool callbacks receive a Python `int` for integer parameters, including integral JSON values such as `1.0`. Enumeration matching distinguishes booleans from numbers. An optional field that accepts `null` receives `None` when the caller supplies it. Omitting the field leaves the key absent.
 
 ## Todos (`todo`)

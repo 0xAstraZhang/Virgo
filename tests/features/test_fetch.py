@@ -1,5 +1,6 @@
 """Fetch tool boundaries and Session permissions, model continuation and storage."""
 
+import errno
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -15,6 +16,7 @@ from virgo.ai.providers import openai
 from virgo.ai.transform import normalize
 from virgo.ai.types import AssistantMessage, Model, TextContent, ToolCall
 from virgo.i18n import english
+from virgo.output_store import OutputPipe
 from virgo.tools import web_fetch
 
 from tests.support.harness import calls, install_responses, run_turn, tool_reply, tool_results
@@ -291,6 +293,31 @@ def test_large_text_is_saved_with_explicit_truncation(make_session, monkeypatch,
     run_turn(s, "continue reading", tool_reply("read_output", {"output_id": data["output_id"], "offset": offset}), "done")
     remaining = tool_results(s)[-1].content[-1].text
     assert remaining and http["body"].startswith(data["content"] + remaining)
+
+
+@pytest.mark.parametrize("backend", ["http", "deepseek"])
+def test_fetch_reports_storage_failure_after_one_retrieval(make_session, monkeypatch, http, backend):
+    session = make_session(settings={"compaction": {"enabled": False}})
+    body = "retrieved text " * 4000
+    if backend == "deepseek":
+        session.main.model = Model("deepseek", "deepseek-flash", "openai", "https://api.deepseek.com")
+        session.auth.set("deepseek", {"type": "api_key", "key": "official-test-key"})
+        payload = json.dumps({"title": "Page", "content": body}).encode()
+        http["deepseek_handler"] = lambda _: httpx.Response(200, stream=httpx.ByteStream(payload))
+    else:
+        http.update(body=body, headers={"content-type": "text/plain"})
+
+    monkeypatch.setattr(OutputPipe, "write", Mock(side_effect=OSError(errno.ENOSPC, "disk full")))
+    data, result, create = _bounded_fetch(session, monkeypatch)
+
+    assert result.is_error and result.details["backend"] == backend
+    assert "retrieved" in data["error"].lower() and "save the full" in data["error"].lower()
+    assert "ENOSPC" in data["error"]
+    assert "output_id" not in data and "next_offset" not in data and "output_id" not in result.details
+    create.assert_called_once_with("web-fetch")
+    assert not list(session.main.execution_context.outputs.directory.glob("*.log"))
+    request, = http["requests"]
+    assert request.method == ("POST" if backend == "deepseek" else "GET")
 
 
 @pytest.mark.parametrize(("body", "truncated"), [

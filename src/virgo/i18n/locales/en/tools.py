@@ -144,6 +144,7 @@ MESSAGES = {
     "Read the saved page with read_output.",
     "tools.fetch.redirects": "Web fetch exceeded the 5 redirect limit.",
     "tools.fetch.size_config": "fetch.maxBytes must be an integer from 1 to 16777216.",
+    "tools.fetch.store_failed": "The page was retrieved. Virgo could not save the full page text to local storage ({reason}).",
     "tools.fetch.timeout": "Web fetch timed out before a complete page was received.",
     "tools.fetch.timeout_config": "fetch.timeout must be positive and at most 60 seconds.",
     "tools.fetch.unknown": "unknown",

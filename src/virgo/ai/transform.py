@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import json
 import re
 import sys
 from functools import lru_cache
@@ -48,12 +49,19 @@ def _observed_result(
     content = message.content
     details = message.details
     if (
-        isinstance(details, dict) and details.get("result_format") == "json"
+        call.name == "web_fetch" and isinstance(details, dict) and details.get("result_format") == "json"
         and len(content) == 1 and isinstance(content[0], TextContent)
         and content[0].text.startswith("{") and content[0].text.endswith("}")
     ):
-        # The tool already included status and timing in a bounded JSON receipt.
-        return message
+        if not message.is_error:
+            return message
+        # Keep a bounded fetch error intact only when the model can see the failure inside it.
+        try:
+            reason = json.loads(content[0].text).get("error")
+        except (ValueError, RecursionError):
+            reason = None
+        if isinstance(reason, str) and reason.strip():
+            return message
     if not message.is_error and len(content) == 1 and isinstance(block := content[0], TextContent):
         if len(block.text) >= 512 and not block.native and not block.citations:
             key = (call.name, block.text)
