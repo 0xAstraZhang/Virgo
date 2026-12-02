@@ -92,3 +92,31 @@ def test_validate_enforces_anyof_bounds_length_pattern_and_finite_numbers():
     for bad_step in ("Step1", "StepA\n", "stepA"):
         _, errs = validate({"step": bad_step}, schema)
         assert errs, f"expected error for step={bad_step!r}"
+
+
+def test_integer_schema_produces_python_int():
+    for schema in ({"type": "integer"}, {"type": ["integer", "null"]}, {"anyOf": [{"type": "integer"}]}):
+        result, errors = validate(1.0, schema)
+        assert not errors and type(result) is int and result == 1
+        for invalid in (True, 1.5):
+            assert validate(invalid, schema)[1]
+    result, errors = validate(1.5, {"type": "number"})
+    assert not errors and type(result) is float and result == 1.5
+
+
+def test_enum_distinguishes_json_booleans_and_numbers():
+    for boolean, number in ((False, 0), (True, 1)):
+        assert validate(boolean, {"enum": [number]})[1]
+        assert validate(number, {"enum": [boolean]})[1]
+        assert validate(boolean, {"enum": [boolean]}) == (boolean, [])
+        assert validate(float(number), {"enum": [number]}) == (float(number), [])
+        assert validate({"n": [boolean]}, {"enum": [{"n": [number]}]})[1]
+
+
+def test_explicit_nullable_optional_property_is_retained():
+    for prop in ({"type": ["string", "null"]}, {"anyOf": [{"type": "string"}, {"type": "null"}]}):
+        schema = {"type": "object", "properties": {"optional": prop}}
+        assert validate({"optional": None}, schema) == ({"optional": None}, [])
+        assert validate({}, schema) == ({}, [])
+    nonnullable = {"anyOf": [{"anyOf": [{"type": "string"}]}, {"type": "integer"}]}
+    assert validate({"optional": None}, {"properties": {"optional": nonnullable}}) == ({}, [])
