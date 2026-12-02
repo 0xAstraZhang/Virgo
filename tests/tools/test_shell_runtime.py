@@ -242,13 +242,20 @@ def test_short_job_result_keeps_text_without_spilling(make_session):
     assert model in preview.text()
 
 
-@pytest.mark.parametrize("preview_kib", [4, 4.0])
-def test_foreground_preview_can_be_sized_without_rerunning_the_command(make_session, preview_kib):
+@pytest.mark.parametrize(("preview_kib", "ending"), [(4, os.linesep), (4.0, "\r\n")])
+def test_foreground_preview_can_be_sized_without_rerunning_the_command(make_session, preview_kib, ending):
     session = make_session()
-    command = python_command(selected(session), "print('KEY=42'); print('x' * 8192); print('DONE')")
+    command = python_command(selected(session), "import sys; sys.stdout.buffer.write("
+                             f"{ending.encode()!r}.join([b'KEY=42', b'x' * 8192, b'DONE', b'']))")
     preview = invoke(session, command, preview_kib=preview_kib)
     assert not preview.is_error, preview.text()
-    assert len(preview.text().encode()) <= 4096 and preview.text().endswith("DONE\n")
+    header, body = preview.text().split("\n", 1)
+    assert len(preview.text().encode()) <= 4096 and body.endswith("DONE" + ending)
+    page = poll_tool(session, "read_output", output_id=preview.details["output_id"], byte_offset=0)
+    saved = page.content[-1].text.encode()
+    assert saved == ending.join(["KEY=42", "x" * 8192, "DONE", ""]).encode()
+    assert saved.endswith(body.encode())
+    assert f"bytes [{len(saved) - len(body.encode())}, {len(saved)})" in header
     assert "KEY=42" not in preview.text()
     match = poll_tool(session, "read_output", output_id=preview.details["output_id"], pattern="^KEY")
     assert match.text() == "1:KEY=42"
