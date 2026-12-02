@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import threading
 
 import pytest
 
@@ -48,7 +49,15 @@ def _exercise_console():
                 records.append(event)
             keys.WriteConsoleInput(records)
 
-        broker = ConsoleBroker()
+        steering_started = threading.Event()
+
+        class SteeringBroker(ConsoleBroker):
+            def _read_terminal_answer(self, waiting, ready, password, idle_prompt=None):
+                if idle_prompt is not None:
+                    steering_started.set()
+                return super()._read_terminal_answer(waiting, ready, password, idle_prompt)
+
+        broker = SteeringBroker()
 
         def abandon(_prompt):
             type_text("abandoned-secret")
@@ -68,6 +77,12 @@ def _exercise_console():
             broker.resume_reading()
             type_text("next line\r")
             assert broker.events.get(timeout=5) == ("line", "next line")
+            steering_started.clear()
+            broker.resume_reading()
+            assert steering_started.wait(5)
+            assert broker.read_value("Borrowed form", lambda _: broker.cancel_pending()) is None
+            type_text("fresh command\r")
+            assert broker.events.get(timeout=5) == ("line", "fresh command")
             size = screen.GetConsoleScreenBufferInfo()["Size"]
             output = screen.ReadConsoleOutputCharacter(size.X * 8, win32console.PyCOORDType(0, 0))
             assert "可見字" in output, ascii(output.rstrip())

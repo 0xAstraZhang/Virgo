@@ -69,7 +69,7 @@ class ScriptedBroker:
     def start_reader(self):
         pass
 
-    resume_reading = cancel_pending = close = start_reader
+    resume_prompt = resume_reading = cancel_pending = close = start_reader
 
 
 class PickerUI(UI):

@@ -88,6 +88,7 @@ MESSAGES = {
     "ui.command.exit": "退出 Virgo",
     "ui.console.aborted": "[已中断]",
     "ui.console.choose": "\n请选择编号（留空取消）",
+    "ui.console.discard_pending": "请按 Enter 放弃尚未提交的输入行并继续。",
     "ui.console.invalid_choice": "请从列出的选项中选择。",
     "ui.console.more_lines": "  （另有 {count} 行）",
     "ui.console.timeout": "（未在规定时间内回答）",
