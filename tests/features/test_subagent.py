@@ -204,10 +204,12 @@ def test_failed_child_does_not_claim_move_whose_source_could_not_be_removed(
     assert source.read_text(encoding="utf-8") == "moved"
     assert (project / "new.txt").read_text(encoding="utf-8") == "moved"
     assert completed == 0 and item["outcome"] == "returned_error"
+    reason = item["reason"]
+    assert len(reason.encode("utf-8")) <= 320
     if long_error:
-        assert len(item["reason"].encode("utf-8")) <= 320 and item["reason"].startswith("…")
-    else:
-        assert "created; source" in item["reason"]
+        assert reason.startswith("…")
+    assert "Inspect both paths and reconcile their contents" in reason
+    assert reason in visible
     assert "fixture refuses to remove source [redacted]" in visible and secret not in visible
     assert item["applied"] == []
     assert "move old.txt → new.txt" not in visible

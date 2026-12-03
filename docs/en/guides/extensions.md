@@ -36,6 +36,8 @@ After reopening, a run with a recorded start but no terminal status appears as `
 
 When a child fails or is cancelled, the parent receives recent tool outcomes, including up to five completed operations per `file_changes` call and the number omitted. A reported move includes its source and destination. The receipt also retains the stopping reason and reports when side effects are unknown.
 
+If a child publishes the move destination but cannot remove the source, the completed list omits that move. The parent sees the end of the redacted stopping reason (up to 320 UTF-8 bytes), including the instruction to inspect both paths and reconcile their contents before continuing.
+
 ## Skills
 
 In an interactive session, enter `/skills` to choose an available skill, or `/skills check totals` to send a task with that selection. The menu checks that the selected skill is still available when you confirm. Cancelling leaves the conversation as it was. In print mode, `/skills` lists the available names and descriptions.
