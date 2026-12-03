@@ -309,10 +309,13 @@ def parse_events(events: Iterable, model: Model, out: AssistantMessage, opts: St
                 out.content[ci].data["status"] = status
                 yield StreamEvent("native_tool_delta", out, ci)
         elif kind in ("response.output_text.delta", "response.refusal.delta"):
-            yield from start(index, {"type": "message"})
+            if index not in slots:
+                yield from start(index, {"type": "message"})
             ci = slots[index]
             delta = event.get("delta", "")
-            text_offsets.setdefault((index, event.get("content_index", 0)), out.content[ci].text_length())
+            part = (index, event.get("content_index", 0))
+            if part not in text_offsets:
+                text_offsets[part] = out.content[ci].text_length()
             out.content[ci].append_text(delta)
             refusal = refusal or kind == "response.refusal.delta"
             yield StreamEvent("text_delta", out, ci, delta)
@@ -323,7 +326,8 @@ def parse_events(events: Iterable, model: Model, out: AssistantMessage, opts: St
                 offset = text_offsets.get((index, event.get("content_index", 0)), 0)
                 out.content[slots[index]].citations.append(_offset_citation(annotation, offset))
         elif kind in ("response.reasoning_summary_text.delta", "response.reasoning_text.delta"):
-            yield from start(index, {"type": "reasoning"})
+            if index not in slots:
+                yield from start(index, {"type": "reasoning"})
             ci = slots[index]
             delta = event.get("delta", "")
             out.content[ci].append_thinking(delta)
