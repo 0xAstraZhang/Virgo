@@ -179,6 +179,7 @@ def _agent_tool(api, connection: _Connection, spec, name: str) -> AgentTool:
         name, f"[MCP {connection.name}] {description}",
         deepcopy(spec.input_schema or {"type": "object", "properties": {}}), execute,
         side_effect="read" if read_only else "write", config_fingerprint=connection.fingerprint,
+        batch_group=lambda args: connection.name,
     )
 
 
@@ -228,7 +229,8 @@ def _resource_tools(api, connections):
             "required": ["server", "uri"] if field == "uri" else ["server"],
             "additionalProperties": False,
         }
-        return AgentTool(name, description, schema, execute, side_effect="read", execution_scope="broker")
+        return AgentTool(name, description, schema, execute, side_effect="read", execution_scope="broker",
+                         batch_group=lambda args: args["server"])
 
     return [build("list_mcp_resources", "Return resources with URI and metadata, plus nextCursor when another page exists.", "cursor"),
             build("list_mcp_resource_templates", "Return resourceTemplates with uriTemplate and metadata, plus nextCursor when another page exists.", "cursor"),

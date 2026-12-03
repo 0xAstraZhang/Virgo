@@ -15,7 +15,7 @@
 - **仅 Shell 进入 OS 沙箱**：模型派生的任意命令统一经 `SandboxExecutor.run_process(ProcessRequest, context, cancellation)`（`virgo.execution`）执行，在 **Read-Only** 与 **Workspace-Edit** 下编译到平台原生沙箱。
 - **可信集成运行在 Host**：受信任的 Python 扩展、命令 hooks 及 MCP 客户端/stdio 服务器（`HostContext.unrestricted`）运行在 Host 上，信任边界在安装或显式信任项目时建立。
 - **任务级不可变上下文捕获**：每次任务启动时捕获原始 `HostContext` 或 `SandboxContext` 以及 `ExecutionOrigin`；子 Agent 与后台任务始终沿用该快照，不受后续切换模式、分支或 UI 会话的影响。
-- **失败关闭、不静默降级、不自动重放**：原生沙箱在载荷启动前无法建立时直接失败关闭（交互式 Shell 会话允许用户显式选择一次性 **No-Limit**，且不改变会话模式）；载荷释放后的任何失败（`ExecutionFailed`）绝不自动重放。同一批次内，权限请求失败会阻止后续 Shell 调用启动。这样，命令在访问授权目标之前执行的工作区写入也不会发生。
+- **失败关闭、不静默降级、不自动重放**：原生沙箱在载荷启动前无法建立时直接失败关闭（交互式 Shell 会话允许用户显式选择一次性 **No-Limit**，且不改变会话模式）；载荷释放后的任何失败（`ExecutionFailed`）绝不自动重放。同一批次内，权限请求单独运行。请求失败会阻止所有后续进程调用启动，包括后续并发段中的进程调用。这样，命令在访问授权目标之前执行的工作区写入也不会发生。
 
 ## 取舍与约束
 

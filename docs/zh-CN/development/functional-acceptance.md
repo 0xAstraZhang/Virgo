@@ -23,7 +23,7 @@
 | [Shell 信任](../../../tests/harness/test_sandbox_e2e.py)：`test_untrusted_project_shell_is_stripped_in_no_limit_mode`；[网页工具信任](../../../tests/harness/test_guardrails.py)：`test_untrusted_project_cannot_hijack_web_api_key_env_or_backend` | 项目信任保护所选 Shell 可执行文件、网页工具后端和 API 密钥来源 |
 | [test_guardrails.py](../../../tests/harness/test_guardrails.py)：`test_high_risk_approved_once_executes_and_second_call_prompts_again` | 单次高危操作确认及分派前拒绝 |
 | [test_guardrails.py](../../../tests/harness/test_guardrails.py)：`test_sandbox_unavailable_offers_one_shot_no_limit_and_preserves_session_mode`、`test_execution_failed_never_offers_no_limit_fallback` | 显式单次回退、会话模式不变及执行失败后禁止回退；不证明原生隔离 |
-| [test_loop.py](../../../tests/agent/test_loop.py)：`test_parallel_results_are_emitted_as_completed_but_history_keeps_call_order` | 调度与逻辑结果顺序 |
+| [test_loop.py](../../../tests/agent/test_loop.py)：`test_parallel_results_are_emitted_as_completed_but_history_keeps_call_order` · [文件与 Shell 的混合批次](../../../tests/features/test_file_call_order.py) · [MCP 调用排序](../../../tests/features/test_mcp_extension.py) | 前台 Shell 前后各八路并发读取、文件冲突、同服务读写顺序、完成事件与模型收到的结果顺序 |
 | [test_loop.py](../../../tests/agent/test_loop.py)：`test_steering_is_delivered_before_next_model_call`、`test_follow_up_and_stop_hook_continue` | 请求边界上的转向及跟进 |
 | [test_loop.py](../../../tests/agent/test_loop.py)：`test_abort_stops_streaming`、`test_parallel_interrupt_signals_workers_cancels_queue_and_joins` | 流及排队/活动并发调用的取消 |
 | [test_loop.py](../../../tests/agent/test_loop.py) · `test_max_turns` | 助手轮次上限 |
