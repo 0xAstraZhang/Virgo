@@ -147,15 +147,15 @@ def run_command(
         raw = deferred.data
         text = raw.decode("utf-8", errors="replace")
         shown, cut = truncate_tail(text, max_bytes=preview_bytes, max_lines=MAX_LINES)
-        needs_record = (
-            status == "execution_failed" or cut
+        truncated = (
+            cut
             or len(raw) > preview_bytes
             or len(shown.rstrip().encode("utf-8", errors="replace")) > preview_bytes - _STATUS_RESERVE
         )
-        if needs_record:
+        record = None
+        if truncated or status == "execution_failed":
             record = save_output_bytes(raw, cwd, prefix, execution_context=execution_context)
-            return CommandOutput(shown, record, True, len(raw), boundary=boundary, source_tail=raw), proc.returncode, status
-        return CommandOutput(shown, None, False, len(raw), boundary=boundary), proc.returncode, status
+        return CommandOutput(shown, record, truncated, len(raw), boundary=boundary, source_tail=raw), proc.returncode, status
 
     record, output_file = open_output(cwd, prefix, execution_context=execution_context)
     with output_file:
@@ -171,15 +171,15 @@ def run_command(
         status, boundary = _finish_foreground(proc, signal, timeout, execution_context)
     captured = read_output(record, max_bytes=preview_bytes, execution_context=execution_context)
     # Normal un-truncated foreground commands must not leak spool files on disk.
-    needs_record = (
-        status == "execution_failed" or captured.truncated
+    truncated = (
+        captured.truncated
         or captured.total_bytes > preview_bytes
         or len(captured.text.rstrip().encode("utf-8", errors="replace")) > preview_bytes - _STATUS_RESERVE
     )
-    if not needs_record:
+    if not truncated and status != "execution_failed":
         record.unlink(missing_ok=True)
         captured = replace(captured, path=None)
-    return replace(captured, truncated=needs_record, boundary=boundary), proc.returncode, status
+    return replace(captured, truncated=truncated, boundary=boundary), proc.returncode, status
 
 
 def _ends_in_head_pipeline(command: str) -> bool:

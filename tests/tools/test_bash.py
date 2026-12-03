@@ -634,3 +634,94 @@ def test_foreground_cleanup_timeout_preserves_output(project, monkeypatch):
     result = run(project, "fixture", timeout=0.001)
     assert result.is_error and "captured before cleanup" in result.as_text()
     assert result.details["boundary"]["cleanup"] == "failed" and result.details["output_id"]
+
+
+def test_unknown_powershell_version_describes_both_native_exit_behaviors():
+    description = make_shell_tool(Shell("pwsh", "pwsh", "unknown")).spec().description
+    assert "7.4" in description and "$LASTEXITCODE" in description
+
+
+@pytest.mark.parametrize("job_args", [{"background": True}, {"yield_time": 0}])
+def test_jobs_accept_the_schema_preview_default(project, job_args):
+    from types import SimpleNamespace
+
+    from virgo.agent import ToolResult
+
+    starts = []
+    job = SimpleNamespace(id="job", log="log", boundary={})
+    jobs = SimpleNamespace(start_command=lambda *a, **kw: starts.append(1) or job,
+                           await_receipt=lambda *_: ("completed", []),
+                           process_receipt=lambda *a, **kw: ToolResult.text("completed"))
+    tool = make_shell_tool(Shell("bash", "bash", "unknown"), jobs)
+    default = tool.spec().parameters["properties"]["preview_kib"]["default"]
+    assert default == 50
+    for preview in ({}, {"preview_kib": default}):
+        assert not tool.execute({"command": "echo ready", **job_args, **preview}, ctx(project)).is_error
+    assert tool.execute({"command": "echo ready", **job_args, "preview_kib": 1}, ctx(project)).is_error
+    assert starts == [1, 1]
+
+
+@pytest.mark.parametrize(("command", "diagnostic"), [
+    ("""python3 -c "open('/private-input/report').read()" """,
+     "PermissionError: [Errno 13] Permission denied: '/private-input/report'"),
+    ("node report.js", "Error: EACCES: permission denied, open '/private-input/report'\n"
+                       "    at Object.readFileSync (node:fs:442:20)"),
+])
+def test_interpreter_read_hint_requires_matching_policy(workspace_boundary, command, diagnostic):
+    native = workspace_boundary["effective"]["native_process"]
+    assert sandbox_failure_hint(command, diagnostic, workspace_boundary) is None
+    native["read_deny_paths"] = ["/private-input"]
+    assert sandbox_failure_hint(command, diagnostic, workspace_boundary) == english("tools.output.sandbox_private_read_hint")
+    assert sandbox_failure_hint(command, diagnostic.replace("/private-input/report", "/elsewhere"), workspace_boundary) is None
+
+
+@pytest.mark.parametrize("deferred", [True, False])
+def test_empty_cleanup_failure_keeps_correct_receipt(project, monkeypatch, deferred):
+    import virgo.tools.bash as bash
+    from virgo.execution_types import ExecutionFailed
+
+    class Completed:
+        returncode = 0
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout):
+            return 0
+
+        def cleanup_tree(self):
+            raise ExecutionFailed("could not confirm cleanup")
+
+    if not deferred:
+        monkeypatch.setattr(bash, "open_deferred_output", lambda *a, **kw: None)
+    monkeypatch.setattr(bash, "spawn", lambda *a, **kw: Completed())
+    policy = HostContext(project)
+    tool = make_shell_tool(Shell("bash", "bash", "unknown"), execution=lambda _: policy)
+    result = tool.execute({"command": "fixture"}, ctx(project))
+    assert result.is_error and result.details["boundary"]["cleanup"] == "failed"
+    assert result.details["status"] == "execution_failed" and "could not confirm cleanup" in result.as_text()
+    assert result.details["output_bytes"] == 0 and result.details["truncated"] is False
+    record = policy.outputs.lookup(result.details["output_id"])
+    assert policy.outputs.read(record) == (b"", 0, 0)
+    assert "truncated" not in result.as_text().lower()
+
+
+@pytest.mark.parametrize(("command", "diagnostic"), [
+    ("node report.js", "Error: EACCES: permission denied, open '/private-input/report'\n"
+                       "    at Object.writeFileSync (node:fs:442:20)"),
+    ("python report.py", "PermissionError: [Errno 13] Permission denied: '/private-input/report'"),
+    ("node report.js", "Error: EPERM: operation not permitted, open '/private-input/../public/report'\n"
+                       "    at Object.readFileSync (node:fs:442:20)"),
+])
+def test_ambiguous_interpreter_permission_errors_omit_read_hint(workspace_boundary, command, diagnostic):
+    workspace_boundary["effective"]["native_process"]["read_deny_paths"] = ["/private-input"]
+    assert sandbox_failure_hint(command, diagnostic, workspace_boundary) is None
+
+
+def test_python_traceback_names_the_protected_path_read_by_a_script(workspace_boundary):
+    native = workspace_boundary["effective"]["native_process"]
+    native["read_deny_paths"] = ["/private-input"]
+    output = ('  File "report.py", line 3, in main\n    with open(filename) as stream:\n'
+              "PermissionError: [Errno 13] Permission denied: '/private-input/report'")
+    assert sandbox_failure_hint("python report.py", output, workspace_boundary) == english("tools.output.sandbox_private_read_hint")
+    assert sandbox_failure_hint("python report.py", output.replace("open(filename)", "load(filename)"), workspace_boundary) is None

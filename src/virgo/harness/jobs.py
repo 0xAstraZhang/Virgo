@@ -27,6 +27,7 @@ from ..agent.types import AgentEvent, ToolResult
 from ..ai.types import TextContent
 from ..diagnostics import capture_error, error_summary, safe_text
 from ..execution import ExecutionCancelled, ExecutionFailed, ExecutionUnavailable, cleanup_process
+from ..execution_types import InvalidWorkingDirectory
 from ..i18n import english
 from ..output_store import OutputPipe
 from ..tools.bash import kill_tree, spawn, wait_for_command
@@ -285,7 +286,7 @@ class JobManager:
         cancelled = isinstance(error, (KeyboardInterrupt, ExecutionCancelled))
         job.status = "killed" if cancelled else "failed"
         job.ended = time.time()
-        if isinstance(error, Exception):
+        if isinstance(error, Exception) and not isinstance(error, InvalidWorkingDirectory):
             self._report(job, error, phase="background.start", kind="aborted" if cancelled else "fatal",
                          code="EXECUTION_UNAVAILABLE" if isinstance(error, ExecutionUnavailable) else (
                              "EXECUTION_FAILED" if isinstance(error, ExecutionFailed) else None))

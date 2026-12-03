@@ -28,9 +28,11 @@ class Shell:
         return "powershell" if self.kind in {"pwsh", "powershell"} else "bash"
 
     @property
-    def native_errors(self) -> bool:
+    def native_errors(self) -> bool | None:
+        if self.tool_name != "powershell":
+            return False
         match = re.match(r"(\d+)\.(\d+)", self.version)
-        return self.tool_name == "powershell" and bool(match and tuple(map(int, match.groups())) >= (7, 4))
+        return tuple(map(int, match.groups())) >= (7, 4) if match else None
 
     @property
     def syntax(self) -> str:

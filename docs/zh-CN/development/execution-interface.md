@@ -8,9 +8,9 @@ Windows 后端使用 pywin32 查询系统资源并管理句柄。Virgo 负责授
 
 后台或设置了 `yield_time` 的 Shell 调用可用 `interactive: true` 打开 UTF-8 输入管道。`job_input` 每次最多写入 4096 个 Unicode 码点，并以 UTF-8 编码。接收程序要求整行时请显式传入 `\n`，设置 `close_stdin: true` 可在写入后发送 EOF。工具检查来源运行时和本次输入的字符，包括发给数据库客户端的破坏性语句。在同一模式下新增沙箱授权后可以继续输入，运行中的进程仍使用启动时的权限。切换模式或撤销进程启动时具备的权限后，后续写入和 EOF 都会被拒绝。管道已满、写入失败或部分写入时立即返回错误。部分写入会报告已写入的字节数，并保持管道打开。该管道适用于接受重定向标准输入的程序。需要控制终端的全屏程序依赖 PTY。
 
-前台和后台 Shell 均支持 `workdir`。相对目录按当前任务目录解析，仅对本次调用生效。命令检查和启动使用同一解析目录，仍沿用原工作区权限。目录不可用时不会启动命令。
+前台和后台 Shell 均支持 `workdir`。相对目录按当前任务目录解析，仅对本次调用生效。命令检查和启动使用同一解析目录，仍沿用原工作区权限。显式指定的目录无效时，Shell 在进程启动前返回可修正的 `workdir` 错误。执行边界建立失败时，调度仍会停止并报告诊断。对于 Python 或 Node 的读取失败，只有诊断提供了读取该路径的证据，且实际进程策略明确禁止读取该路径时，才会给出受保护路径提示。
 
-在 POSIX 上，Shell 按 `bash`、`zsh`、`sh`、`dash`、`pwsh` 的优先顺序，从已发现的解释器中自动选择。启用 Host 版本探测时，Virgo 通过 `pwsh -Version` 查询 PowerShell 7 的版本，通过 `$PSVersionTable.PSVersion` 查询 Windows PowerShell 的版本。Shell 合并标准输出与标准错误。非交互命令的标准输入直接返回 EOF。Bash 和 Zsh 以 `set -e -o pipefail` 执行。
+在 POSIX 上，Shell 按 `bash`、`zsh`、`sh`、`dash`、`pwsh` 的优先顺序，从已发现的解释器中自动选择。启用 Host 版本探测时，Virgo 通过 `pwsh -Version` 查询 PowerShell 7 的版本，通过 `$PSVersionTable.PSVersion` 查询 Windows PowerShell 的版本。关闭版本探测时，PowerShell 工具说明给出两种原生命令退出行为。支持 `$PSNativeCommandUseErrorActionPreference` 的引擎（7.4 起默认具备此能力）遇到原生命令失败会停止执行。其余引擎传递最后一次原生命令的退出码。Shell 合并标准输出与标准错误。非交互命令的标准输入直接返回 EOF。Bash 和 Zsh 以 `set -e -o pipefail` 执行。
 
 启用后台任务时，Shell 可用 `yield_time` 指定启动后的等待秒数（0–60）。`yield_time` 与 `background=true` 只能选其一。等待期间结束的命令通过回执返回完成结果和退出状态。若等待先到期，原进程继续运行，Virgo 会在命令完成后发送一次通知。用户插话或子代理提问可提前结束启动等待。
 
@@ -76,7 +76,7 @@ HTTP 直连取得 HTML 后，生成的 Markdown 保留 `main` 或 `article` 内�
 
 客户端 `web_search` 接受非空白查询，DuckDuckGo 最多 2,000 个字符，DeepSeek 最多 128 个字符。结果条数 `limit` 可设为 1 至 10。成功回执是完整的 JSON 对象，最多占 51,200 个 UTF-8 字节和 2,000 行。结果超出预算时，`results` 按原顺序展示完整条目，`shown_count` 是实际展示条数，`total_count` 是本次检索取得的条数，`truncated` 为 true。要读取全部条目及其搜索元数据，将顶层 `output_id` 传给 `read_output`，从 `byte_offset=0` 开始，之后按每页的 `next_offset` 续读。
 
-前台 Shell 调用可用 `preview_kib`（1–50 KiB）选择首屏大小。预览缩短时会附上完整输出的 `output_id`。在同一个 ID 上，`read_output` 支持以下读取方式。
+前台 Shell 调用可用 `preview_kib`（1–50 KiB，默认 50）选择首屏大小。后台和设置 `yield_time` 的调用接受显式默认值，并使用各自的回执大小限制。前台进程清理失败时会保留输出记录，包括零字节记录。回执分别报告清理失败与预览截断状态。预览缩短时会附上完整输出的 `output_id`。在同一个 ID 上，`read_output` 支持以下读取方式。
 
 | 想查看的内容 | 除 `output_id` 之外的参数 |
 |---|---|

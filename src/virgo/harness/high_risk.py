@@ -23,6 +23,13 @@ _PIPE_TO_SHELL = re.compile(
     re.IGNORECASE,
 )
 
+# Recognize literal arguments only for commands that display, search, or record text.
+_LITERAL_ARGUMENT = r"""(?:'[^']*'|"[^"\\$`]*"|[\w./%=-]+)"""
+_LITERAL_TEXT_COMMAND = re.compile(
+    r"(?:git[ \t]+commit[ \t]+(?:-m|--message)|echo|printf|write-output|rg|grep)"
+    rf"(?:[ \t]+{_LITERAL_ARGUMENT})+[ \t]*", re.IGNORECASE,
+)
+
 _SQL_DESTRUCTIVE = re.compile(
     r"\b(?:DROP\s+(?:DATABASE|TABLE|SCHEMA|CLUSTER)|TRUNCATE\s+TABLE|"
     r"FLUSHALL|FLUSHDB)\b",
@@ -49,9 +56,8 @@ class HighRiskMatch:
     snippet: str
 
 
-def _split_segments(command: str, *, split_pipes: bool = True) -> list[str]:
-    """Split a shell command on top-level control operators without crashing on shell syntax."""
-    segments = []
+def _segment_spans(command: str, *, split_pipes: bool):
+    """Locate top-level command spans, preserving operator and quote positions."""
     quote = None
     start = i = 0
     while i < len(command):
@@ -67,15 +73,34 @@ def _split_segments(command: str, *, split_pipes: bool = True) -> list[str]:
         else:
             paired = ch in "&|" and command[i + 1:i + 2] == ch
             if paired or ch in ";\n" or (split_pipes and ch == "|"):
-                if segment := command[start:i].strip():
-                    segments.append(segment)
+                yield start, i
                 i += 2 if paired else 1
                 start = i
                 continue
         i += 1
-    if tail := command[start:].strip():
-        segments.append(tail)
-    return segments
+    yield start, len(command)
+
+
+def _split_segments(command: str, *, split_pipes: bool = True) -> list[str]:
+    return [segment for start, end in _segment_spans(command, split_pipes=split_pipes)
+            if (segment := command[start:end].strip())]
+
+
+def _has_remote_script_pipe(command: str) -> bool:
+    if not _PIPE_TO_SHELL.search(command):
+        return False
+    # With nested or dialect-specific syntax, only exempt an entire literal invocation.
+    # Splitting a more complex command in that case could misidentify its arguments.
+    if any(marker in command for marker in ("\\", "`", "$(", "<<", "@'", '@"')):
+        return _LITERAL_TEXT_COMMAND.fullmatch(command.strip()) is None
+    parts = []
+    previous = 0
+    for start, end in _segment_spans(command, split_pipes=False):
+        segment = command[start:end]
+        if _LITERAL_TEXT_COMMAND.fullmatch(segment.strip()):
+            parts.extend((command[previous:start], " "))
+            previous = end
+    return _PIPE_TO_SHELL.search("".join(parts) + command[previous:]) is not None
 
 
 def _strip_outer_quotes(token: str) -> str:
@@ -293,7 +318,7 @@ def detect_high_risk_command(command: str, cwd: Path, workspace: Path, *,
     ):
         if match := _database_risk(command):
             return match
-    if _PIPE_TO_SHELL.search(command):
+    if _has_remote_script_pipe(command):
         return HighRiskMatch(
             "remote_script_pipe",
             "Piping remote downloaded content directly into a shell/interpreter.",

@@ -425,6 +425,47 @@ class SandboxHint:
         }
 
 
+_PYTHON_PATH_ERROR = re.compile(
+    r"""(?:PermissionError|OSError): \[(?:Errno (?:1|13)|WinError 5)\] [^:]+: ('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")"""
+)
+
+
+def _interpreter_read_targets(commands, output):
+    """Attribute a denied read to Python source or a Node filesystem stack frame."""
+    python = [cmd for cmd in commands if re.fullmatch(r"python(?:\d+(?:\.\d+)*)?", cmd.program)]
+    node = any(cmd.program == "node" for cmd in commands)
+    if not python and not node:
+        return
+    lines = output.splitlines()
+    for i, line in enumerate(lines):
+        if not _PERMISSION_RE.search(line):
+            continue
+        if python and (error := _PYTHON_PATH_ERROR.fullmatch(line)):
+            # Python displays the filename with repr(), including escaped Windows separators.
+            try:
+                reported = ast.literal_eval(error[1])
+            except (SyntaxError, ValueError):
+                continue
+            frame = next(_traceback_frames(lines, i, python), None)
+            tree = frame
+            if tree is None and len(python) == 1 and (source := _python_source(python[0])):
+                tree = _parse_python(source)
+            accesses = list(_python_file_accesses(tree)) if tree is not None else []
+            if len(accesses) == 1:
+                target, writes = accesses[0]
+                matches = target.value == reported if isinstance(target, ast.Constant) else frame is not None
+                if not writes and matches:
+                    yield reported
+        if node and (error := re.fullmatch(r"Error: (?:EACCES|EPERM): [^,]+, open '(.+)'", line)):
+            for j in range(i + 1, len(lines)):
+                stack = lines[j].strip()
+                if not stack.startswith("at "):
+                    break
+                if re.match(r"at (?:Object\.)?readFile(?:Sync)? \(node:fs", stack):
+                    yield error[1]
+                    break
+
+
 def _other_boundary_hint(command, output, boundary, effective):
     from pathlib import PurePosixPath, PureWindowsPath
 
@@ -445,6 +486,12 @@ def _other_boundary_hint(command, output, boundary, effective):
     path_type = PureWindowsPath if boundary.get("backend") == "windows-appcontainer" else PurePosixPath
     roots = [path_type(p) for p in effective.get("read_paths", [])]
     denied = [path_type(p) for p in effective.get("read_deny_paths", [])]
+    if denied and (boundary.get("effective") or {}).get("native_process"):
+        for target in _interpreter_read_targets(commands, output):
+            path = path_type(target)
+            if path.is_absolute() and ".." not in path.parts and any(path.is_relative_to(root) for root in denied):
+                key = "tools.output.sandbox_private_read_hint"
+                return SandboxHint("read_protected_path", "read_paths", key, english(key))
     for cmd in commands:
         if cmd.program not in {"cat", "ls", "head", "tail", "get-content", "rg", "grep", "wc", "stat", "find", "less",
                                "get-childitem", "select-string"}:

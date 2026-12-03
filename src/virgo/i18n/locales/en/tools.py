@@ -327,14 +327,15 @@ MESSAGES = {
     "tools.read_output.tail_lines": "\n[Showing last lines {start}-{end} of {total}.]",
     "tools.read_output.tail_lines_partial": "\n[Showing last {count} lines (byte tail of {total_bytes}-byte output).]",
     "tools.request_permissions.description": "Request session or persistent read/write path or network access "
-    "for a managed file or Shell operation. File tools also prompt on demand. Hard-denied paths cannot be granted.",
+    "for a managed file or Shell operation. This requests a grant only. Issue a separate Shell call after this request, "
+    "including in the same turn. File tools also prompt on demand. Hard-denied paths cannot be granted.",
     "tools.request_permissions.label": "Request resources",
     "tools.request_permissions.parameters.properties.arguments.description": "Optional target tool arguments "
     "for approval display. Schema-checked only when tool is specified.",
     "tools.request_permissions.parameters.properties.permissions.description": "Additional path prefixes or "
     "Shell network access to request.",
     "tools.request_permissions.parameters.properties.permissions.properties.network_allowed.description": "Request "
-    "Shell/task network access.",
+    "Shell/task network access with true. False or omission requests no network change.",
     "tools.request_permissions.parameters.properties.permissions.properties.read_paths.description": "Additional "
     "file or directory paths to read.",
     "tools.request_permissions.parameters.properties.permissions.properties.write_paths.description": "Additional "
@@ -380,6 +381,9 @@ MESSAGES = {
     "tools.shell.errors.compatibility": "Cmdlet errors stop execution. Compatibility mode: check $LASTEXITCODE "
     "after EACH native command; only the last native exit is propagated "
     "automatically.",
+    "tools.shell.errors.powershell_unknown": "Cmdlet errors stop execution. On engines supporting "
+    "$PSNativeCommandUseErrorActionPreference (standard in PowerShell 7.4+), native failures also stop execution. "
+    "On older engines without that support, check $LASTEXITCODE after each native command.",
     "tools.shell.errors.posix": "Bash/Zsh use set -e -o pipefail. Handle expected grep/diff status 1 and upstream SIGPIPE (141) with head.",
     "tools.shell.errors.powershell": "Cmdlet errors stop execution. Native command failures also stop "
     "execution; handle expected nonzero statuses explicitly.",

@@ -5,6 +5,7 @@ import copy
 import json
 from dataclasses import replace
 from pathlib import Path
+from stat import S_ISDIR
 
 from .. import execution_policy
 from ..agent import AgentTool, Block, ToolResult
@@ -58,19 +59,22 @@ class HostExecutionProvider:
         return None
 
 
-def _resolve_grant_root(value: str | Path, cwd: Path, *, access: str, workspace: Path | None = None,
-                        for_process: bool = False) -> Path:
-    """Resolve a requested grant path so approval dialogs and native rules use real paths."""
-    if access == "read":
-        return resolve_read_path(value, cwd)
-    target = resolve_write_path(value, cwd)
-    if for_process and not target.exists():
-        existing = target
-        while not existing.exists() and existing.parent != existing:
-            existing = existing.parent
-        existing = existing.resolve()
-        if workspace is None or not workspace.is_relative_to(existing):
-            return existing
+def _grant_root(target: Path, workspace: Path, *, read: bool, for_process: bool) -> Path:
+    """Only a missing process write target can require a grant on its existing parent."""
+    candidate = target
+    while True:
+        try:
+            mode = candidate.stat(follow_symlinks=read).st_mode
+        except FileNotFoundError:
+            if candidate == candidate.parent:
+                raise
+            candidate = candidate.parent
+            continue
+        break
+    if candidate != target and not S_ISDIR(mode):
+        raise NotADirectoryError(f"Expected a directory at {candidate}")
+    if for_process and not read and candidate != target and not workspace.is_relative_to(candidate):
+        return candidate.resolve(strict=True)
     return target
 
 
@@ -351,17 +355,25 @@ class ResourceApprovals:
         for_process = tool is None or tool.execution_scope == "process"
         delta = args["permissions"]
         requested: list[tuple[str, str]] = []
+        for kind in ("read_paths", "write_paths"):
+            resolve = resolve_read_path if kind == "read_paths" else resolve_write_path
+            for value in delta.get(kind, []):
+                try:
+                    target = resolve(value, context.cwd)
+                except (ValueError, OSError, RuntimeError) as error:
+                    return ToolResult.error(f"Invalid {kind} path: {error}")
+                if base.policy.hard_denied(target):
+                    return self._denial(base, english("features.permission.protected_path", path=target),
+                                        "protected_path", target, reason="protected_path")
+                try:
+                    root = _grant_root(target, base.workspace, read=kind == "read_paths", for_process=for_process)
+                except (OSError, RuntimeError) as error:
+                    return ToolResult.error(f"Invalid {kind} path: {error}")
+                if root != target and base.policy.hard_denied(root):
+                    return self._denial(base, english("features.permission.protected_path", path=root),
+                                        "protected_path", root, reason="protected_path")
+                requested.append((kind, str(root)))
         try:
-            for kind in ("read_paths", "write_paths"):
-                access = "read" if kind == "read_paths" else "write"
-                for value in delta.get(kind, []):
-                    real = _resolve_grant_root(
-                        value, context.cwd, access=access, workspace=base.workspace, for_process=for_process,
-                    )
-                    if base.policy.hard_denied(real):
-                        return self._denial(base, english("features.permission.protected_path", path=real),
-                                            "protected_path", real, reason="protected_path")
-                    requested.append((kind, str(real)))
             if parse_network(delta.get("network_allowed", False)):
                 requested.append(("network_allowed", "true"))
         except ValueError as error:
@@ -592,7 +604,7 @@ def install_resource_tool(api, provider):
                 "properties": {
                     "read_paths": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
                     "write_paths": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
-                    "network_allowed": {"type": "boolean", "const": True},
+                    "network_allowed": {"type": "boolean"},
                 },
                 "additionalProperties": False,
             },

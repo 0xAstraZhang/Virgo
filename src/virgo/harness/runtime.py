@@ -57,6 +57,8 @@ def _classify_tool_error(res, default_kind: str | None) -> str | None:
         kind = "blocked"
     elif details.get("related_errors") and kind is None:
         kind = "fatal"
+    if kind == "blocked" and status == "invalid_workdir":
+        return None
     if kind == "blocked" and res.as_text().strip().lower() == "sub-agent was aborted.":
         return None
     return kind
