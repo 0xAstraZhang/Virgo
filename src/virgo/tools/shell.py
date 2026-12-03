@@ -175,7 +175,7 @@ def make_shell_tool(shell: Shell, jobs=None, *, execution=None, on_unavailable=N
             job = jobs.start_command(
                 args["command"],
                 ctx.cwd,
-                timeout if args.get("timeout") else None,
+                None if args.get("background") and "timeout" not in args else timeout,
                 shell=shell,
                 store=ctx.origin.root if ctx.origin is not None else None,
                 agent=ctx.agent,

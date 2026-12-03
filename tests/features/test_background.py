@@ -808,6 +808,34 @@ def test_yield_time_delivers_once(make_session, python_command, seconds):
     assert (session.cwd / "runs").read_text() == "x"
 
 
+@pytest.mark.parametrize(("launch", "expected_timeout"), [
+    ({"yield_time": 0}, 0.5),
+    ({"background": True}, None),
+    ({"yield_time": 0.05, "timeout": 1}, 1),
+    ({"background": True, "timeout": 1}, 1),
+])
+def test_shell_job_runtime_deadline(make_session, python_command, monkeypatch, launch, expected_timeout):
+    # Shorten the foreground default so expiry is observable on a real process in CI.
+    monkeypatch.setattr("virgo.tools.bash.DEFAULT_TIMEOUT", 0.5)
+    session = make_session()
+    shell = selected(session)
+    command = python_command("import time; time.sleep(60)", shell=shell)
+    receipt = run_tool(session, "launch", shell.tool_name, {"command": command, **launch})
+    assert not receipt.is_error, receipt.text()
+    assert receipt.details["boundary"]["payload_started"] is True
+    job_id = receipt.details["job_id"]
+    result = run_tool(session, "observe deadline", "job_output", {"id": job_id, "wait": 3})
+    if expected_timeout is None:
+        assert result.details["status"] == "running"
+        stopped = run_tool(session, "stop", "job_kill", {"id": job_id})
+        assert not stopped.is_error, stopped.text()
+    else:
+        assert result.details["status"] == "failed", result.text()
+        error = result.details["error"]
+        assert error["code"] == "BACKGROUND_TIMEOUT"
+        assert error["context"]["timeout_seconds"] == expected_timeout
+
+
 def test_job_list_scopes_to_current_task_and_job_input_supports_close_stdin(make_session, python_command):
     session = make_session()
     shell = selected(session)

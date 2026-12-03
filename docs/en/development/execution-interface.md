@@ -10,9 +10,13 @@ Set `interactive: true` on a background or yielded Shell call to open a UTF-8 in
 
 Foreground and background Shell calls accept `workdir`. Relative directories resolve against the task directory for that call. Command review and launch use the resolved directory under the original workspace permissions. An unavailable directory prevents startup.
 
-Shell merges stdout and stderr. Noninteractive commands receive EOF on stdin. Bash and Zsh run with `set -e -o pipefail`.
+On POSIX, automatic Shell selection prefers `bash`, then `zsh`, `sh`, `dash`, and finally `pwsh`. Shell merges stdout and stderr. Noninteractive commands receive EOF on stdin. Bash and Zsh run with `set -e -o pipefail`.
 
-Shell accepts `yield_time` in seconds (0–60) when background jobs are available. Choose either `yield_time` or `background=true`. If the process finishes during the launch wait, the receipt delivers completion and exit status. Otherwise the same job continues and delivers one completion notification. `job_input` accepts the same wait after a successful write (default 0). Queued user input, cancellation, or a pending question from a child launched or waited on in the same tool batch can end the input wait early. The receipt reports the bytes already sent and the process can continue reading from an open pipe. Omitting `timeout` on a yielded or background command leaves its runtime unlimited. User steering or a child question can interrupt the launch wait.
+Shell accepts `yield_time` in seconds (0–60) when background jobs are available. Choose either `yield_time` or `background=true`. If the process finishes during the launch wait, the receipt delivers completion and exit status. If the wait expires first, the same process continues and Virgo sends one notification on completion. User steering or a child question can interrupt the launch wait.
+
+`timeout` sets the command’s runtime limit in every mode. When omitted, foreground and `yield_time` calls have a 300-second limit. Only explicit `background=true` has no default deadline.
+
+After a successful write, `job_input` can wait 0–60 seconds for a receipt (default 0). Queued user input, cancellation, or a pending question from a child launched or waited on in the same tool batch can end the input wait early. The receipt reports the bytes already sent and the process can continue reading from an open pipe.
 
 Both receipts return the next page of output from the same job. `output_id` identifies the full log, `output_bytes` counts all bytes captured at the snapshot, and `[output_start, output_end)` covers the source bytes shown. The heading and continuation hint take space from the preview’s 8 KiB and 2,000 display lines. Even a completed job can have unread output. When `truncated` is true, pass the same `output_id` and `byte_offset=output_end` to `read_output`. The next `job_input` receipt also starts at `output_end`. A partial UTF-8 character at a live log’s end stays pending until its remaining bytes arrive. `job_output` independently shows the latest complete tail that fits with its heading. A shortened tail gives its source byte range and the full log ID.
 

@@ -385,8 +385,8 @@ MESSAGES = {
     "tools.shell.param_preview_kib": "Foreground output preview size in KiB. Longer output is available through read_output.",
     "tools.shell.param_timeout": "Command time limit in seconds (foreground default {default}, maximum {maximum}).",
     "tools.shell.param_workdir": "Directory for this command only. Relative paths start at the task working directory.",
-    "tools.shell.param_yield_time": "Wait this many seconds after launch. Returns incremental output, byte offsets, status and the job_id. "
-    "Without timeout the job has no runtime limit. Reads up to 8 KiB from the forward cursor shared with job_input. job_output inspects the tail independently.",
+    "tools.shell.param_yield_time": "Seconds to wait for the first receipt. The command keeps the foreground timeout. "
+    "Returns incremental output, byte offsets, status and the job_id. Reads up to 8 KiB from the forward cursor shared with job_input. job_output inspects the tail independently.",
     "tools.shell.powershell_version": "PowerShell requires Windows PowerShell 5.1 or PowerShell 7+.",
     "tools.shell.probe_failed_details": "Shell unavailable: {executable} ({reason}; exit_code={code}; "
     "stdout={stdout}; stderr={stderr})",

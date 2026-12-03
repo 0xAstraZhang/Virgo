@@ -234,7 +234,7 @@ def discover_shells(extra: str | None = None, *, execute: bool = True) -> list[S
 def default_shell(found: list[Shell] | tuple[Shell, ...], *, t=None) -> Shell:
     """Choose from an existing catalog without probing the machine again."""
     t = t or Translator()
-    preferred = ("pwsh", "powershell", "bash", "sh") if os.name == "nt" else ("bash", "zsh", "sh")
+    preferred = ("pwsh", "powershell", "bash", "sh") if os.name == "nt" else ("bash", "zsh", "sh", "dash", "pwsh")
     for name in preferred:
         if shell := next((s for s in found if s.kind == name), None):
             return shell

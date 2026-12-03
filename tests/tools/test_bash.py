@@ -27,6 +27,15 @@ from virgo.tools.shell import (
 from tests.support.http import FixtureHandler, serve
 
 
+def test_auto_selection_uses_platform_preference_over_discovery_order():
+    order = ("pwsh", "powershell", "bash", "sh") if os.name == "nt" else ("bash", "zsh", "sh", "dash", "pwsh")
+    catalog = [Shell(kind, kind, "") for kind in reversed(order)]
+    for kind in order:
+        selected = default_shell(catalog)
+        assert selected.kind == kind
+        catalog.remove(selected)
+
+
 @pytest.mark.parametrize("kind", ["bash", "zsh", "powershell"])
 def test_shell_description_exposes_capabilities_and_result_boundary(kind):
     tool = make_shell_tool(Shell(kind, kind, ""))
