@@ -352,12 +352,13 @@ def test_grep_cursor_checks_query_and_boundary_and_keeps_skip_local(project):
     assert "restart" in GREP.execute({**args, "cursor": cursor}, ctx).as_text().lower()
 
 
-def test_single_line_grep_stops_reading_after_page_lookahead(project):
+@pytest.mark.parametrize("tail_row", [b"irrelevant\n", b"xxxxxxxxxx"], ids=["short-rows", "long-row"])
+def test_single_line_grep_stops_reading_after_page_lookahead(project, tail_row):
     from contextlib import contextmanager
 
     from virgo.execution import HostContext
 
-    data = b"prefix\nhit one\nhit two\n" + b"irrelevant\n" * 200000
+    data = b"prefix\nhit one\nhit two\n" + tail_row * 200_000
     (project / "rows").write_bytes(data)
     host = HostContext(project)
     positions = []
@@ -376,3 +377,60 @@ def test_single_line_grep_stops_reading_after_page_lookahead(project):
                           ToolContext("grep", project, threading.Event()), access=Access())
     assert "hit one" in result.as_text() and result.details["next_cursor"]
     assert max(positions) < len(data) // 2
+
+
+@pytest.mark.parametrize("mode", ["content", "count", "files"])
+def test_sparse_grep_reads_blocks_and_keeps_unicode_line_numbers(project, mode):
+    from contextlib import contextmanager
+    from io import BytesIO
+
+    from virgo.execution import HostContext
+
+    # Both CRLF and Unicode separators occur before a Unicode case-folded match.
+    data = ("ok\r\nok\u2028" * 32_000 + "before\nKey\nafter").encode()
+    (project / "rows").touch()
+    reads = 0
+
+    class ObservedFile(BytesIO):
+        def read(self, size=-1):
+            nonlocal reads
+            reads += 1
+            return super().read(size)
+
+        def readline(self, size=-1):
+            nonlocal reads
+            reads += 1
+            return super().readline(size)
+
+    class Access(HostContext):
+        @contextmanager
+        def open_read(self, *args, **kwargs):
+            with ObservedFile(data) as stream:
+                yield stream, len(data)
+
+    args = {"path": "rows", "pattern": "key", "ignore_case": True, "mode": mode}
+    if mode == "content":
+        args["context"] = 1
+    result = GREP.execute(args, ToolContext("grep", project, threading.Event()), access=Access(project))
+    assert result.as_text().splitlines() == {
+        "files": ["rows"],
+        "count": ["rows:1"],
+        "content": ["rows-64001-before", "rows:64002:Key", "rows-64003-after"],
+    }[mode]
+    assert reads < 100, f"{reads} reads for {len(data)} bytes"
+
+
+def test_sparse_grep_keeps_context_and_cursors_across_unmatched_blocks(project):
+    mixed = b"plain\r\nsecond\xe2\x80\xa8" * 20_000
+    (project / "rows").write_bytes(b"hit 1\n" + mixed + b"hit 2\nlast")
+    ctx = ToolContext("grep", project, threading.Event())
+    args = {"path": "rows", "pattern": "hit", "context": 2}
+    expected = [
+        "rows:1:hit 1", "rows-2-plain", "rows-3-second", "--", "rows-40000-plain",
+        "rows-40001-second", "rows:40002:hit 2", "rows-40003-last",
+    ]
+    assert GREP.execute(args, ctx).as_text().splitlines() == expected
+    page = GREP.execute({**args, "limit": 1}, ctx)
+    assert page.as_text().splitlines()[1:] == expected[:3]
+    resumed = GREP.execute({**args, "limit": 1, "cursor": page.details["next_cursor"]}, ctx)
+    assert resumed.as_text().splitlines() == expected[4:]
