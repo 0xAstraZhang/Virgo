@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
+from io import StringIO
 from pathlib import Path
 from typing import Any, Literal
 
@@ -24,29 +25,31 @@ class _StreamedString:
             # Dataclasses query the descriptor on the class to discover a default.
             raise AttributeError("required field")
         state = vars(block)
-        value = state[block._stream_field]
-        if isinstance(value, list):
-            state[block._stream_field] = value = "".join(value)
-        return value
+        prefix = state[block._stream_field]
+        if block._pending is not None:
+            prefix += block._pending.getvalue()
+            state[block._stream_field] = prefix
+            block._pending = None
+        return prefix
 
     def __set__(self, block, value):
         vars(block)[block._stream_field] = value
+        block._pending = None
 
 
 class _StreamedContent:
     _stream_field: str
+    # Buffer only the deltas received since the public field was last read or assigned.
+    _pending: StringIO | None = None
 
     def _append(self, delta: str) -> None:
-        state = vars(self)
-        pieces = state[self._stream_field]
-        if isinstance(pieces, str):
-            self._length = len(pieces)
-            state[self._stream_field] = pieces = [pieces]
-        pieces.append(delta)
-        self._length += len(delta)
+        pending = self._pending
+        if pending is None:
+            self._pending = pending = StringIO()
+        pending.write(delta)
 
     def __getstate__(self):
-        # Copies keep the prefix at capture time and never share mutable pieces.
+        # A copied block owns its prefix even if the original stream continues.
         getattr(self, self._stream_field)
         return vars(self)
 
@@ -58,12 +61,11 @@ class TextContent(_StreamedContent):
     citations: list[dict] = field(default_factory=list)
     native: dict | None = None  # original annotated message for same-provider replay
 
-    def append_text(self, delta: str) -> None:
-        self._append(delta)
+    append_text = _StreamedContent._append
 
     def text_length(self) -> int:
-        value = vars(self)["text"]
-        return len(value) if isinstance(value, str) else self._length
+        pending = self._pending
+        return len(vars(self)["text"]) + (pending.tell() if pending is not None else 0)
 
 
 @dataclass
@@ -73,8 +75,7 @@ class ThinkingContent(_StreamedContent):
     redacted: bool = False  # Anthropic redacted_thinking: payload lives in `signature`
     type: Literal["thinking"] = "thinking"
 
-    def append_thinking(self, delta: str) -> None:
-        self._append(delta)
+    append_thinking = _StreamedContent._append
 
 
 @dataclass
