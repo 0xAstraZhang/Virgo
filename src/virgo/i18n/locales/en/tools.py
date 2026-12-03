@@ -191,6 +191,8 @@ MESSAGES = {
     "tools.fs.invalid_utf8": "{path} is not valid UTF-8 and cannot be edited as text.",
     "tools.fs.is_directory": "{path} is a directory. Use glob to list files.",
     "tools.fs.large_image": "Image is larger than 5MB.",
+    "tools.fs.last_line_tail": "The last line does not fit on this page. Read its final bytes with "
+    "read(path={path!r}, byte_offset={start}, byte_limit={max_bytes}).",
     "tools.fs.long_line": "Line {line} exceeds {max_kb} KiB. Page through the file with "
     "read(path={path!r}, byte_offset={start}, byte_limit={max_bytes}). Byte offsets count from the start of the file.",
     "tools.fs.more_matches": "... {count} more; narrow the pattern",
@@ -305,6 +307,8 @@ MESSAGES = {
     "tools.read_output.label": "Read output",
     "tools.read_output.search_gap": "[Search paused at line {line}, exceeding the 1 MiB regex scan limit. Unsearched bytes [{start}, {end}); byte paging starts at byte_offset={start}.]",
     "tools.read_output.lines_more": "\n[Showing lines {start}-{end}. More lines follow; use line_offset={next_line} to continue.]",
+    "tools.read_output.line_past_end": "line_offset {offset} is past the end of the saved output ({total} lines).",
+    "tools.read_output.last_line_tail": "The last line does not fit on this page. Read its final bytes with the same output_id and tail=true alone.",
     "tools.read_output.long_line": "Line {line} exceeds the {limit} page budget. Read its bytes with byte_offset={offset} and byte_limit.",
     "tools.read_output.parameters.properties.context.description": "Lines of context before and after each match.",
     "tools.read_output.parameters.properties.fixed_strings.description": "Treat pattern as a literal string instead of a regular expression.",
@@ -317,7 +321,8 @@ MESSAGES = {
     "tools.read_output.parameters.properties.output_id.description": "Opaque output_id from a tool receipt.",
     "tools.read_output.parameters.properties.pattern.description": "Search output lines with a Python regular expression (or literal string with fixed_strings=true).",
     "tools.read_output.parameters.properties.tail.description": "Read from the end of the output (last byte_limit bytes, or last line_limit lines).",
-    "tools.read_output.pattern_required": "fixed_strings, ignore_case, context, and max_matches require pattern.",
+    "tools.read_output.partial_last_line": "\n[Partial last line, {total_bytes}B total. Use tail=true alone.]",
+    "tools.read_output.pattern_required": "Non-default fixed_strings, ignore_case, context, and max_matches require pattern.",
     "tools.read_output.search_more": "[matches={count} line_offset={next_line}]",
     "tools.read_output.tail_lines": "\n[Showing last lines {start}-{end} of {total}.]",
     "tools.read_output.tail_lines_partial": "\n[Showing last {count} lines (byte tail of {total_bytes}-byte output).]",

@@ -166,11 +166,11 @@ def _read_tail(stream, file_size: int, p: Path, raw_path: str, limit: int, signa
                 break
             return ToolResult.error(
                 english(
-                    "tools.fs.long_line",
-                    line=total_lines if total_lines is not None else 1,
+                    "tools.fs.last_line_tail" if total_lines is None else "tools.fs.long_line",
+                    line=total_lines,
                     max_kb=MAX_BYTES // 1024, max_bytes=MAX_BYTES,
                     path=raw_path,
-                    start=max(0, file_size - MAX_BYTES),
+                    start=file_size - len(source),
                 )
             )
         selected.append(formatted)

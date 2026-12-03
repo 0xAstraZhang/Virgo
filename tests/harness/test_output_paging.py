@@ -150,3 +150,45 @@ def test_direct_reader_rejects_ambiguous_offsets(make_session):
     reader = session.tool("read_output")
     result = reader.execute({"output_id": "unused", "offset": 2}, ctx)
     assert result.is_error and "line_offset/line_limit" in result.as_text()
+
+
+@pytest.mark.parametrize("tool", ["read", "read_output"])
+def test_unknown_final_line_hint_recovers_actual_tail(make_session, project, monkeypatch, tool):
+    from virgo.tools import read_output
+    from virgo.tools.fs import read as file_read
+
+    module = file_read if tool == "read" else read_output
+    monkeypatch.setattr(module, "_TAIL_EXACT_COUNT_MAX_BYTES", 100)
+    session = make_session(extensions=False, refresh_models=False)
+    data = b"before\n" * 50 + b"x" * 60_000 + "END🚀".encode()
+    if tool == "read":
+        (project / "wide.txt").write_bytes(data)
+        args = {"path": "wide.txt"}
+        options = {"limit": 1}
+    else:
+        record = save_output_bytes(data, project, "fixture", execution_context=session.main.execution_context)
+        args = {"output_id": record.id}
+        options = {"line_limit": 1, "byte_limit": 1}
+    failed = run_tool(session, "inspect last row", tool, {**args, **options, "tail": True})
+    hint = failed.text()
+    assert failed.is_error and "last line" in hint.lower(), hint
+    if tool == "read":
+        match = re.search(r"byte_offset=(\d+), byte_limit=(\d+)", hint)
+        assert match, hint
+        recovery = {"byte_offset": int(match[1]), "byte_limit": int(match[2])}
+    else:
+        assert "tail=true" in hint
+        recovery = {"tail": True}
+    page = run_tool(session, "recover final bytes", tool, {**args, **recovery})
+    assert not page.is_error and page.content[-1].text.endswith("END🚀")
+
+
+def test_clipped_unnumbered_tail_recovers_more_final_bytes(saved_output_reader, monkeypatch):
+    from virgo.tools import read_output
+
+    monkeypatch.setattr(read_output, "_TAIL_EXACT_COUNT_MAX_BYTES", 100)
+    read = saved_output_reader(b"row\n" * 30 + b"last: " + b"x" * 600 + b"END")
+    text = read(tail=True, line_limit=1, byte_limit=128)
+    assert "END" in text and len(text.encode()) <= 128
+    assert "last line" in text.lower() and "tail=true" in text
+    assert "last: " in byte_page(read(tail=True))[-1]

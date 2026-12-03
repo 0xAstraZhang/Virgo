@@ -585,3 +585,31 @@ def test_read_output_tail_lines_seeks_directly_above_large_threshold(make_sessio
     assert not res.is_error
     assert "row-499" in res.text() and "row-498" in res.text()
     assert res.details["total_lines"] is None
+
+
+@pytest.mark.parametrize("mode", [{}, {"tail": True}, {"line_limit": 1}])
+def test_read_output_accepts_explicit_search_defaults(saved_queries, mode):
+    query = saved_queries("first\nlast\n", extensions=False, refresh_models=False)
+    implicit, explicit = query(mode, {**mode, "fixed_strings": False, "ignore_case": False,
+                                      "context": 0, "max_matches": 100})
+    assert not explicit.is_error, explicit.text()
+    assert explicit.text() == implicit.text()
+    for key in ("total_bytes", "next_offset", "next_line_offset", "lines"):
+        assert explicit.details.get(key) == implicit.details.get(key)
+
+
+@pytest.mark.parametrize("options", [
+    {"fixed_strings": True}, {"ignore_case": True}, {"context": 1}, {"max_matches": 1},
+])
+def test_read_output_still_requires_pattern_for_search_options(saved_queries, options):
+    result, = saved_queries("row\n", extensions=False, refresh_models=False)(options)
+    assert result.is_error and "pattern" in result.text()
+
+
+@pytest.mark.parametrize("options", [{}, {"pattern": "^last$"}])
+def test_saved_output_past_last_line_names_usable_parameter(saved_queries, options):
+    query = saved_queries("first\nlast", extensions=False, refresh_models=False)
+    past, last = query({**options, "line_offset": 3}, {**options, "line_offset": 2})
+    assert past.is_error
+    assert "line_offset" in past.text() and "3" in past.text() and "(2 lines)" in past.text()
+    assert not last.is_error and "last" in last.text()

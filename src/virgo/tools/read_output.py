@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from contextlib import ExitStack
 from dataclasses import dataclass
 from io import BytesIO
 
@@ -11,6 +12,7 @@ from ..ai.types import TextContent
 from ..execution import FileAccessDenied
 from ..i18n import english
 from ..output_store import OutputRecord, OutputStore, leading_utf8_continuations
+from ._regex_scan import RegexStopped, needs_regex_worker, regex_worker
 from .output_text import (
     DEFAULT_OUTPUT_MATCHES,
     MAX_BYTES,
@@ -41,15 +43,37 @@ def _limit_label(byte_limit: int) -> str:
     )
 
 
-def _iter_bounded_lines(stream, start_line: int, total: int, signal):
-    """Yield whole lines or the byte range of a line too wide for regex search."""
+def _matched_batch(worker, rows):
+    # Ask for one hit at a time so a full page never waits for a later match.
+    hits = worker.hits("log_lines", [line for _, line, _, _ in rows], batch=1)
+    hit = next(hits, None)
+    for index, row in enumerate(rows):
+        if hit is not None and index == hit[0]:
+            yield (*row, hit[1])
+            hit = next(hits, None)
+        else:
+            yield (*row, None)
+
+
+def _matched_lines(stream, start_line: int, total: int, signal, rx, worker):
+    """Search complete LF rows, keeping at most one bounded batch of source text."""
+    batch = []
     lineno = start_line - 1
     end = stream.tell()
     while end < total:
         start = end
-        raw = stream.readline(min(total - end, _MAX_SCAN_LINE_BYTES + 1))
+        line_limit = min(total - start, _MAX_SCAN_LINE_BYTES + 1)
+        limit = min(line_limit, _SCAN_CHUNK_BYTES - (start - batch[0][2])) if batch else line_limit
+        raw = stream.readline(limit)
         if not raw:
             break
+        if signal.is_set():
+            raise _ScanCancelled
+        if limit < line_limit and len(raw) == limit and not raw.endswith(b"\n"):
+            # The next row crosses the batch boundary. Finish the current page before reading further.
+            yield from _matched_batch(worker, batch)
+            batch.clear()
+            raw += stream.readline(line_limit - len(raw))
         lineno += 1
         end += len(raw)
         if len(raw) > _MAX_SCAN_LINE_BYTES:
@@ -58,9 +82,19 @@ def _iter_bounded_lines(stream, start_line: int, total: int, signal):
                     raise _ScanCancelled
                 raw = stream.readline(min(total - end, _SCAN_CHUNK_BYTES))
                 end += len(raw)
-            yield lineno, None, start, end
+            yield lineno, None, start, end, None
+            return
+        line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+        if worker is None:
+            match = rx.search(line)
+            yield lineno, line, start, end, match.span() if match else None
         else:
-            yield lineno, raw.decode("utf-8", errors="replace").rstrip("\r\n"), start, end
+            batch.append((lineno, line, start, end))
+            if len(batch) >= 256 or end - batch[0][2] >= _SCAN_CHUNK_BYTES:
+                yield from _matched_batch(worker, batch)
+                batch.clear()
+    if batch:
+        yield from _matched_batch(worker, batch)
 
 
 def _scan_chunks(stream, signal, remaining: int):
@@ -143,7 +177,7 @@ class _SavedOutput:
             last_emitted = lineno
             return True
 
-        with self.store.open_read(self.record) as (raw_stream, total_bytes):
+        with self.store.open_read(self.record) as (raw_stream, total_bytes), ExitStack() as cleanup:
             # At most one source row per byte. Reserve space for both possible notices.
             last_line = total_bytes + 1
             # Even tiny pages keep their recovery cursor. Allow a row label and one UTF-8 scalar.
@@ -156,10 +190,13 @@ class _SavedOutput:
             line_budget = MAX_LINES - 1 - bool(context_lines)
             eof = _skip_to_line(raw_stream, start_line, self.ctx.signal, total_bytes)
             if eof is not None:
-                return ToolResult.error(english("tools.fs.offset", offset=start_line, total=eof))
-            for lineno, line, start, end in _iter_bounded_lines(raw_stream, start_line, total_bytes, self.ctx.signal):
-                if lineno % 4096 == 0 and self.ctx.signal.is_set():
-                    raise _ScanCancelled
+                return ToolResult.error(english("tools.read_output.line_past_end", offset=start_line, total=eof))
+            worker = None
+            if total_bytes and needs_regex_worker(pattern, fixed_strings, ignore_case):
+                worker = cleanup.enter_context(regex_worker(rx, self.ctx.signal))
+            for lineno, line, start, end, span in _matched_lines(
+                raw_stream, start_line, total_bytes, self.ctx.signal, rx, worker
+            ):
                 if line is None:
                     more = lineno + 1 if end < total_bytes else None
                     notice = english("tools.read_output.search_gap", line=lineno, start=start, end=end)
@@ -175,15 +212,14 @@ class _SavedOutput:
                     gap = [start, end]
                     next_line = more
                     break
-                match = rx.search(line)
-                if match is not None and matches >= max_matches:
+                if span is not None and matches >= max_matches:
                     next_line = lineno
                     break
-                if match is None and not context_lines:
+                if span is None and not context_lines:
                     continue
-                row_budget = max(0, body_budget - len(str(lineno)) - 1) if match else None
-                if match is not None:
-                    hit_char = line[match.start():min(match.start() + 1, match.end())]
+                row_budget = max(0, body_budget - len(str(lineno)) - 1) if span is not None else None
+                if span is not None:
+                    hit_char = line[span[0]:min(span[0] + 1, span[1])]
                     if len(str(lineno)) + 1 + len(_encode(hit_char)) > body_budget:
                         if out:
                             next_line = lineno
@@ -192,12 +228,12 @@ class _SavedOutput:
                             matches = 1
                             next_line = lineno + 1 if end < total_bytes else None
                         break
-                rows = list(context.rows(lineno, line, match, max_bytes=row_budget))
+                rows = list(context.rows(lineno, line, span, max_bytes=row_budget))
                 checkpoint = len(out), out_bytes, out_lines, last_emitted
                 for row in rows:
                     if try_emit(*row):
                         continue
-                    if match is None:
+                    if span is None:
                         context_omitted = True
                     else:
                         length, out_bytes, out_lines, last_emitted = checkpoint
@@ -209,7 +245,7 @@ class _SavedOutput:
                     break
                 if next_line is not None:
                     break
-                if match is not None:
+                if span is not None:
                     matches += 1
 
         if context_omitted:
@@ -241,7 +277,7 @@ class _SavedOutput:
                        "next_line_offset": None, "total_bytes": total}
             eof = _skip_to_line(stream, start_line, self.ctx.signal, total)
             if eof is not None:
-                return ToolResult.error(english("tools.fs.offset", offset=start_line, total=eof))
+                return ToolResult.error(english("tools.read_output.line_past_end", offset=start_line, total=eof))
             if not total:
                 return ToolResult.text(english("tools.read_output.empty"), details=details)
             position = stream.tell()
@@ -327,10 +363,14 @@ class _SavedOutput:
             if partial or size + width > available or display_lines + height > line_budget:
                 if selected:
                     break
+                if not exact_lines:
+                    footer = english("tools.read_output.partial_last_line", total_bytes=total_bytes)
                 prefix += "…"
                 available = self.byte_limit - len(_encode(footer)) - len(_encode(prefix))
                 if available <= 0:
-                    return self.long_line_error(lineno if exact_lines else 1, tail_start)
+                    if exact_lines:
+                        return self.long_line_error(lineno, tail_start)
+                    return ToolResult.error(english("tools.read_output.last_line_tail"))
                 suffix, _ = truncate_tail(raw_line, max_bytes=available, max_lines=MAX_LINES - len(footer.splitlines()))
                 selected.append(prefix + suffix)
                 notice = footer
@@ -411,7 +451,7 @@ class _SavedOutput:
                 context_lines=_bounded(context, 0, MAX_OUTPUT_CONTEXT, default=0),
                 max_matches=_bounded(max_matches, 1, MAX_OUTPUT_MATCHES, default=DEFAULT_OUTPUT_MATCHES),
             )
-        if any(key in args for key in ("fixed_strings", "ignore_case", "context", "max_matches")):
+        if fixed or ignore_case or context or max_matches not in (None, DEFAULT_OUTPUT_MATCHES):
             return error("pattern_required")
         if offset is not None and (tail or line_offset is not None or line_limit is not None):
             return error("conflict_offset")
@@ -437,15 +477,23 @@ def make_reader(resolve_context):
 
     def execute(args, ctx):
         try:
+            if ctx.signal.is_set():
+                raise _ScanCancelled
             prepare(args)
             access = resolve_context(ctx)
             record = access.outputs.lookup(args["output_id"])
             limit = _bounded(args.get("byte_limit"), 1, MAX_BYTES, default=MAX_BYTES)
-            return _SavedOutput(access.outputs, record, ctx, limit).read(args)
+            result = _SavedOutput(access.outputs, record, ctx, limit).read(args)
+            if not ctx.signal.is_set():
+                return result
         except _ScanCancelled:
-            return ToolResult.error(english("tools.read_output.cancelled"), details={"cancelled": True})
+            pass
+        except RegexStopped as error:
+            if not ctx.signal.is_set():
+                return ToolResult.error(str(error))
         except (FileAccessDenied, OSError, ValueError, TypeError) as error:
             return ToolResult.error(str(error))
+        return ToolResult.error(english("tools.read_output.cancelled"), details={"cancelled": True})
 
     return AgentTool.builtin(
         "read_output", execute,

@@ -204,11 +204,11 @@ class SearchContext:
         self.before = deque(maxlen=count)
         self.after = 0
 
-    def rows(self, number: int, line: str, match: re.Match | None, *, max_bytes: int | None = None):
-        if match is not None:
+    def rows(self, number: int, line: str, span: tuple[int, int] | None, *, max_bytes: int | None = None):
+        if span is not None:
             yield from self.before
             self.before.clear()
-            yield number, ":", search_excerpt(line, match, max_bytes=max_bytes)
+            yield number, ":", search_excerpt(line, span=span, max_bytes=max_bytes)
             self.after = self.before.maxlen
         elif self.after:
             yield number, "-", search_excerpt(line)
