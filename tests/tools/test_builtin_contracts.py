@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import threading
 
+import pytest
+
 from virgo import paths as paths_mod
 from virgo.agent import AgentTool, ToolContext, ToolResult
 from virgo.ai.providers import faux
@@ -225,7 +227,8 @@ def test_byte_read_distinguishes_empty_eof_and_out_of_range(make_session, projec
         assert str(offset) in result.text()
 
 
-def test_process_order_and_failed_permission_prerequisite(broker_session, monkeypatch):
+@pytest.mark.parametrize("invalid", [False, True], ids=["denied", "invalid-preflight"])
+def test_process_order_and_failed_permission_prerequisite(broker_session, monkeypatch, invalid):
     from tests.support.harness import RecordingUI
     from tests.support.shell import selected
 
@@ -236,13 +239,17 @@ def test_process_order_and_failed_permission_prerequisite(broker_session, monkey
     started = []
     monkeypatch.setattr(shell, "execute", lambda *_: started.append(True) or "ran")
     faux.script("test", faux.reply(tools=[
-        ("request_permissions", {"permissions": {"write_paths": [str(target)]}, "reason": "Write outside workspace"}),
+        ("request_permissions", {} if invalid else {
+            "permissions": {"write_paths": [str(target)]}, "reason": "Write outside workspace"}),
+        ("file_changes", {"changes": [{"op": "create", "path": "note", "content": "done"}]}),
+        ("read", {"path": "note"}),
         (shell.name, {"command": "echo marker"}),
     ]), faux.reply("done"))
     session.prompt("run approved command")
-    request, command = tool_results(session)
-    assert session.ui.questions and request.is_error
-    assert command.is_error and not started
+    request, create, read, command = tool_results(session)
+    assert bool(session.ui.questions) == (not invalid)
+    assert request.is_error and not create.is_error and "done" in read.text()
+    assert command.is_error and "request_permissions failed" in command.text() and not started
     assert shell.sequential and session.tool("job_input").sequential
 
 

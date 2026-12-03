@@ -815,13 +815,13 @@ def test_job_list_scopes_to_current_task_and_job_input_supports_close_stdin(make
     run_turn(
         session,
         "start interactive",
-        tool_reply(shell.tool_name, {"command": cmd, "background": True, "interactive": True}),
+        faux.reply(tools=[(shell.tool_name, {"command": cmd, "background": True, "interactive": True, "timeout": 10}),
+                          ("job_list", {})]),
         "started",
     )
-    job_id = tool_results(session)[-1].details["job_id"]
-
-    listed = json.loads(run_tool(session, "list", "job_list", {}).text())
-    assert any(item["job_id"] == job_id for item in listed)
+    launch, snapshot = tool_results(session)
+    job_id = launch.details["job_id"]
+    assert any(item["job_id"] == job_id and item["status"] == "running" for item in json.loads(snapshot.text()))
 
     sent = run_tool(session, "send eof", "job_input", {"id": job_id, "chars": "hello", "close_stdin": True})
     assert not sent.is_error, sent.text()

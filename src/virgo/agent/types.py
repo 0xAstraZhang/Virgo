@@ -61,9 +61,11 @@ class AgentTool:
     execution_scope: str = field(default="external", kw_only=True)  # trusted adapter contract, never inferred from command text
     batch_path: Callable[[dict, Path], Path] | None = field(default=None, kw_only=True)
     batch_write_target: Callable[[ToolCallEvent, Path], Path | None] | None = field(default=None, kw_only=True)
+    # Calls sharing this key are ordered when either writes (e.g. tools on one MCP server).
+    batch_group: Callable[[dict], str] | None = field(default=None, kw_only=True)
     risk_input: Callable[[dict, Any], tuple[str, str, Path | None]] | None = field(default=None, kw_only=True)
     prerequisite_for: str | None = field(default=None, kw_only=True)
-    sequential: bool = False  # force the whole batch to run sequentially
+    sequential: bool = False  # run alone between the preceding and following calls
     prepare_arguments: Callable[[dict], dict] | None = None
     config_fingerprint: str | None = field(default=None, kw_only=True)
     requires_interactive_ui: bool = field(default=False, kw_only=True)

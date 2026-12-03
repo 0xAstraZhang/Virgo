@@ -707,6 +707,7 @@ class _MCPPeer(LoopbackHTTPServer):
         self.stopping = threading.Event()
         self.mode = "ok"
         self.error_message = ""
+        self.capabilities = {"tools": {}}
         self.tools = [{"name": "update", "inputSchema": {"type": "object", "properties": {}}}]
 
     def config(self, transport):
@@ -803,10 +804,12 @@ class _MCPHandler(FixtureHandler):
                 self.stalled()
                 return
             headers["Mcp-Session-Id"] = "stateful-test-session"
-            result = {"protocolVersion": req["params"]["protocolVersion"], "capabilities": {"tools": {}},
+            result = {"protocolVersion": req["params"]["protocolVersion"], "capabilities": self.server.capabilities,
                       "serverInfo": {"name": "peer", "version": "1"}}
         elif method == "tools/list":
             result = {"tools": self.server.tools}
+        elif method == "resources/list":
+            result = {"resources": []}
         else:
             assert method == "tools/call"
             self.server.call_started.set()
@@ -1183,6 +1186,54 @@ def test_mcp_delivers_structured_fields_alongside_summary_once(report_session):
     assert json.loads(result.content[1].text) == fields
     duplicate = query("Five matches", json.dumps(fields, indent=2, sort_keys=True))
     assert len(duplicate.content) == 2
+
+
+def test_mcp_batch_orders_writes_per_server_and_refills_free_slots(mcp_peer, make_session, monkeypatch):
+    mcp_peer.capabilities["resources"] = {}
+    mcp_peer.tools.extend([
+        {"name": "lookup", "inputSchema": {"type": "object"}, "annotations": {"readOnlyHint": True}},
+        {"name": "store", "inputSchema": {"type": "object"}, "annotations": {"readOnlyHint": False}},
+    ])
+    config = mcp_peer.config("http")
+    session = make_session(settings={"mcpServers": {"first": config, "second": config}})
+    session.main.agent.cfg.max_parallel = 2
+    batch = [
+        ("mcp__first__lookup", {}, "held-read"),
+        ("list_mcp_resources", {"server": "first"}, "resource"),
+        ("mcp__first__update", {}, "unannotated"),
+        ("mcp__first__store", {}, "write"),
+        ("list_mcp_resources", {"server": "first"}, "later-read"),
+        ("mcp__second__update", {}, "other-server"),
+    ]
+    wait_until(lambda: all(session.tool(name) for name, _, _ in batch))
+    readers = threading.Barrier(2, timeout=5)
+    other_done = threading.Event()
+    trace = []
+
+    def observe(execute):
+        def run(args, ctx):
+            tag = ctx.call_id
+            trace.append((tag, "start"))
+            if tag in ("held-read", "resource"):
+                readers.wait()
+            if tag == "held-read":
+                assert other_done.wait(5)
+            result = execute(args, ctx)
+            trace.append((tag, "end"))
+            if tag == "other-server":
+                other_done.set()
+            return result
+        return run
+
+    for name in {name for name, _, _ in batch}:
+        tool = session.tool(name)
+        monkeypatch.setattr(tool, "execute", observe(tool.execute))
+    run_turn(session, "run both servers", faux.reply(tools=batch), "done")
+    assert not [result.text() for result in tool_results(session) if result.is_error]
+    assert trace.index(("resource", "end")) < trace.index(("other-server", "start"))
+    assert trace.index(("other-server", "end")) < trace.index(("held-read", "end"))
+    assert trace[-6:] == [(tag, phase) for tag in ("unannotated", "write", "later-read")
+                          for phase in ("start", "end")]
 
 
 def test_resource_only_servers_route_overlapping_uris_and_paginate(make_session, project):
