@@ -60,6 +60,24 @@ def test_auto_selects_only_available_posix_shell(make_session, name, tool, comma
 
 
 @pytest.mark.skipif(os.name == "nt", reason="uses a POSIX executable fixture")
+def test_auto_selects_pwsh_when_command_startup_exceeds_probe_timeout(make_session, tmp_path):
+    candidate = tmp_path / "pwsh"
+    candidate.write_text(
+        "#!/bin/sh\n"
+        "case \"$1\" in\n"
+        "  -Version|--version|-v) echo 'PowerShell 7.5.0-preview.1' ;;\n"
+        "  *) exec sleep 10 ;;\n"
+        "esac\n",
+        encoding="utf-8",
+    )
+    candidate.chmod(0o755)
+    session = make_session(shell_catalog=(probe_shell(str(candidate), execute=False),))
+    shell = selected(session)
+    assert shell is not None, session.ui.text
+    assert shell.executable == str(candidate) and shell.version == "7.5.0-preview.1"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="uses a POSIX executable fixture")
 @pytest.mark.parametrize("provider", ["host", "sandbox"])
 def test_shell_probe_uses_startup_provider_and_cannot_gain_authority(make_session, broker_session, project, provider):
     candidate, sentinel = project / "bash", project / "probe.txt"

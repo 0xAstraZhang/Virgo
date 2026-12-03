@@ -10,7 +10,7 @@ Windows 后端使用 pywin32 查询系统资源并管理句柄。Virgo 负责授
 
 前台和后台 Shell 均支持 `workdir`。相对目录按当前任务目录解析，仅对本次调用生效。命令检查和启动使用同一解析目录，仍沿用原工作区权限。目录不可用时不会启动命令。
 
-在 POSIX 上，Shell 按 `bash`、`zsh`、`sh`、`dash`、`pwsh` 的优先顺序，从已发现的解释器中自动选择。Shell 合并标准输出与标准错误。非交互命令的标准输入直接返回 EOF。Bash 和 Zsh 以 `set -e -o pipefail` 执行。
+在 POSIX 上，Shell 按 `bash`、`zsh`、`sh`、`dash`、`pwsh` 的优先顺序，从已发现的解释器中自动选择。启用 Host 版本探测时，Virgo 通过 `pwsh -Version` 查询 PowerShell 7 的版本，通过 `$PSVersionTable.PSVersion` 查询 Windows PowerShell 的版本。Shell 合并标准输出与标准错误。非交互命令的标准输入直接返回 EOF。Bash 和 Zsh 以 `set -e -o pipefail` 执行。
 
 启用后台任务时，Shell 可用 `yield_time` 指定启动后的等待秒数（0–60）。`yield_time` 与 `background=true` 只能选其一。等待期间结束的命令通过回执返回完成结果和退出状态。若等待先到期，原进程继续运行，Virgo 会在命令完成后发送一次通知。用户插话或子代理提问可提前结束启动等待。
 

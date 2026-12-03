@@ -123,7 +123,9 @@ def probe_shell(value: str, *, t=None, execute: bool = True) -> Shell:
         # Discovery is broker work. An active sandbox must not execute a
         # project/PATH candidate merely to learn its version before isolation.
         return Shell(kind, executable, "unknown")
-    if kind in {"pwsh", "powershell"}:
+    if kind == "pwsh":
+        args = ["-Version"]
+    elif kind == "powershell":
         args = [
             "-NoLogo",
             "-NoProfile",
@@ -152,6 +154,8 @@ def probe_shell(value: str, *, t=None, execute: bool = True) -> Shell:
             t("tools.shell.probe_failed_error", executable=executable, type=type(error).__name__)
         ) from error
     version = result.stdout.decode("utf-8", errors="replace").strip()
+    if kind == "pwsh":
+        version = version.removeprefix("PowerShell ")
     reason = ""
     if result.returncode or not version or len(version) > 120 or "\n" in version:
         reason = t("tools.shell.version_probe_failed")

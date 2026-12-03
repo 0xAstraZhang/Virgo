@@ -10,7 +10,7 @@ Set `interactive: true` on a background or yielded Shell call to open a UTF-8 in
 
 Foreground and background Shell calls accept `workdir`. Relative directories resolve against the task directory for that call. Command review and launch use the resolved directory under the original workspace permissions. An unavailable directory prevents startup.
 
-On POSIX, automatic Shell selection prefers `bash`, then `zsh`, `sh`, `dash`, and finally `pwsh`. Shell merges stdout and stderr. Noninteractive commands receive EOF on stdin. Bash and Zsh run with `set -e -o pipefail`.
+On POSIX, automatic Shell selection prefers `bash`, then `zsh`, `sh`, `dash`, and finally `pwsh`. When Host version probing is enabled, Virgo queries PowerShell 7 with `pwsh -Version` and Windows PowerShell with `$PSVersionTable.PSVersion`. Shell merges stdout and stderr. Noninteractive commands receive EOF on stdin. Bash and Zsh run with `set -e -o pipefail`.
 
 Shell accepts `yield_time` in seconds (0–60) when background jobs are available. Choose either `yield_time` or `background=true`. If the process finishes during the launch wait, the receipt delivers completion and exit status. If the wait expires first, the same process continues and Virgo sends one notification on completion. User steering or a child question can interrupt the launch wait.
 
