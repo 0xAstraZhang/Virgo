@@ -317,15 +317,50 @@ def _grep_lines(raw: bytes):
         start = stop
 
 
-def _stream_lines(stream, size):
-    """Read complete physical rows within the captured extent, including Unicode line separators."""
-    remaining = size
-    while remaining:
-        raw = stream.readline(remaining)
-        if not raw:
-            break
-        remaining -= len(raw)
-        yield from raw.decode("utf-8", errors="replace").splitlines()
+def _contains_literal(raw: bytes, needle: bytes | None, insensitive: re.Pattern[bytes] | None) -> bool | None:
+    """None requires decoded regex matching (including Unicode case folding)."""
+    if needle is None or (insensitive is not None and not raw.isascii()):
+        return None
+    if insensitive is not None:
+        return insensitive.search(raw) is not None
+    return needle in raw
+
+
+def _line_blocks(stream, size, header):
+    """Yield LF-aligned blocks up to the observed extent without rereading the binary probe."""
+    block = header
+    remaining = size - len(header)
+    while block:
+        if remaining and not block.endswith(b"\n"):
+            # A full page can end here, before a very long trailing line.
+            end = block.rfind(b"\n") + 1
+            if end:
+                yield block[:end]
+                block = block[end:]
+            tail = stream.readline(remaining)
+            block += tail
+            remaining -= len(tail)
+        yield block
+        block = stream.read(min(64 * 1024, remaining))
+        remaining -= len(block)
+
+
+def _stream_rows(blocks, needle, insensitive, *, numbered, context, signal):
+    number = 0
+    for block in blocks:
+        if signal.is_set():
+            return
+        # A match cannot cross LF in a single-line search. For a block with no
+        # hits only its line count and its edges can affect a content page.
+        miss = _contains_literal(block, needle, insensitive) is False
+        if numbered or not miss:
+            lines = block.decode("utf-8", errors="replace").splitlines()
+            if not miss or len(lines) <= 2 * context:
+                yield from enumerate(lines, number + 1)
+            elif context:
+                yield from enumerate(lines[:context], number + 1)
+                yield from enumerate(lines[-context:], number + len(lines) - context + 1)
+            number += len(lines)
 
 
 def _literal_search_bytes(
@@ -420,12 +455,12 @@ def _append_multiline_page(text, hits, path, context, offset, limit, append_row,
     return seen, shown, False
 
 
-def _append_singleline_page(lines, rx, path, context, offset, limit, append_row, signal):
+def _append_singleline_page(rows, rx, path, context, offset, limit, append_row, signal):
     """Stream one file's rows, reserving space for the match ahead of its before-context."""
     before = deque(maxlen=context)
     seen = shown = after = last_shown = 0
     context_cut = False
-    for number, line in enumerate(lines, 1):
+    for number, line in rows:
         if signal.is_set():
             return seen, shown, True
         match = rx.search(line)
@@ -624,18 +659,19 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
                     raw = header + stream.read(size - len(header))
                 else:
                     raw = None
-                    stream.seek(0)
                 if raw == b"":
                     continue
-                fast_literal = raw is not None and needle is not None and (not ignore_case or raw.isascii())
-                if fast_literal:
-                    found = insensitive_needle.search(raw) if insensitive_needle else needle in raw
-                    if not found:
-                        continue
+                literal_match = _contains_literal(raw, needle, insensitive_needle) if raw is not None else None
+                if literal_match is False:
+                    continue
 
                 path = display_path(f, cwd)
-                lines = _grep_lines(raw) if raw is not None else _stream_lines(stream, size)
-                if mode == "files" and fast_literal:
+                if raw is None:
+                    rows = _stream_rows(_line_blocks(stream, size, header), needle, insensitive_needle,
+                                        numbered=mode == "content", context=ctxn, signal=ctx.signal)
+                else:
+                    rows = enumerate(_grep_lines(raw), 1)
+                if mode == "files" and literal_match:
                     if not append_file(path):
                         more_matches = True
                         break
@@ -657,14 +693,14 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
                         append_row, ctx.signal,
                     )
                 elif mode != "content":
-                    matching = (line for line in lines if rx.search(line))
+                    matching = (line for _, line in rows if rx.search(line))
                     if next(matching, None) is not None and not append_file(path, matching):
                         more_matches = True
                         break
                     continue
                 else:
                     seen, shown, more_matches = _append_singleline_page(
-                        lines, rx, path, ctxn, skip_in_file, limit - emitted_matches,
+                        rows, rx, path, ctxn, skip_in_file, limit - emitted_matches,
                         append_row, ctx.signal,
                     )
 
