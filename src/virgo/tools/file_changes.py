@@ -12,6 +12,7 @@ from contextlib import ExitStack
 from ..agent.types import AgentTool, ToolResult
 from ..diagnostics import safe_text
 from ..execution import FileAccessDenied, HostContext
+from ..execution_policy import is_native_windows
 from ..file_access import current_file_version, file_version, resolve_write_path
 from ..paths import file_lock
 from .fs import EDIT, _edit, _write
@@ -50,6 +51,9 @@ def _move(path, destination, access):
     try:
         with ExitStack() as staging:
             try:
+                if is_native_windows():
+                    os.rename(path, destination)
+                    return
                 os.link(path, destination)
             except OSError as error:
                 if error.errno != errno.EXDEV:
