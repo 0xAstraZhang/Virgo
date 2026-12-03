@@ -202,16 +202,18 @@ def test_preflight_rejects_implicit_targets_before_tool_execution(draft):
         return replace(tool, parameters=schema, execute=lambda args, ctx: called.append(args) or "accepted")
 
     change = {"op": "create", "path": "notes.txt", "content": "draft"}
+    array_only = replace(FILE_CHANGES, name="array_only", prepare_arguments=None)
     agent, _ = run_agent(
-        [inert(READ), inert(FILE_CHANGES)],
-        faux.reply(tools=[("read", {"path": 23}), ("file_changes", {"changes": change}),
+        [inert(READ), inert(array_only), inert(FILE_CHANGES)],
+        faux.reply(tools=[("read", {"path": 23}), ("array_only", {"changes": change}),
+                          ("file_changes", {"changes": change}),
                           ("read", {"path": "23", "byte_offset": "0"})]),
         faux.reply("done"),
     )
     results = [m for m in agent.messages if isinstance(m, ToolResultMessage)]
-    assert called == [{"path": "23", "byte_offset": 0}]
+    assert called == [{"changes": [change]}, {"path": "23", "byte_offset": 0}]
     assert [(r.is_error, r.details["execution"]["started"]) for r in results] == [
-        (True, False), (True, False), (False, True),
+        (True, False), (True, False), (False, True), (False, True),
     ]
 
 
