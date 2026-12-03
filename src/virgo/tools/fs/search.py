@@ -518,14 +518,21 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
     mode = args.get("mode") or "content"
     if mode not in {"content", "files", "count"}:
         return ToolResult.error(english("tools.fs.invalid_mode", mode=mode))
+    target = args.get("path") or "."
     try:
-        base = resolve_read_path(args.get("path") or ".", ctx.cwd)
+        base = resolve_read_path(target, ctx.cwd)
     except ValueError as error:
         return ToolResult.error(str(error))
     access.check_read(base)
-    base_is_dir = base.is_dir()
-    if not base_is_dir and not base.exists():
-        return ToolResult.error(english("tools.fs.file_missing", path=args.get("path") or "."))
+    try:
+        base_mode = base.stat().st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return ToolResult.error(english("tools.fs.file_missing", path=target))
+    except OSError as error:
+        return ToolResult.error(str(error))
+    base_is_dir = stat.S_ISDIR(base_mode)
+    if not base_is_dir and not stat.S_ISREG(base_mode):
+        return ToolResult.error(english("tools.fs.grep_unsupported_target", path=target))
 
     if args.get("context") and mode != "content":
         return ToolResult.error("context requires mode=content.")
@@ -540,7 +547,7 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
     scan = _Scan()
     files = (
         [base]
-        if base.is_file()
+        if not base_is_dir
         else (
             path
             for path, _ in _walk(
@@ -641,7 +648,7 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
             with access.open_read(f, resolved_parent=base_is_dir) as (stream, size):
                 if size > MAX_GREP_FILE_BYTES:
                     if not base_is_dir:
-                        return ToolResult.error(english("tools.fs.grep_file_large", path=args["path"],
+                        return ToolResult.error(english("tools.fs.grep_file_large", path=target,
                                                         mib=MAX_GREP_FILE_BYTES // (1024 * 1024)))
                     skipped_large += 1
                     if len(skipped_examples["large"]) < 3:
@@ -650,7 +657,7 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
                 header = stream.read(min(size, 8192))
                 if b"\x00" in header:
                     if not base_is_dir:
-                        return ToolResult.error(english("tools.fs.binary", path=args["path"]))
+                        return ToolResult.error(english("tools.fs.binary", path=target))
                     skipped_binary += 1
                     if len(skipped_examples["binary"]) < 3:
                         skipped_examples["binary"].append(display_path(f, cwd))
@@ -704,10 +711,10 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
                         append_row, ctx.signal,
                     )
 
-        except FileAccessDenied:
-            raise
         except OSError as error:
             if not base_is_dir:
+                if isinstance(error, FileAccessDenied):
+                    raise
                 return ToolResult.error(str(error))
             unreadable += 1
             if len(skipped_examples["unreadable"]) < 3:

@@ -365,6 +365,9 @@ def walk_files(path: Path, policy: PermissionPolicy, ignore: set[str], *,
         has_local_gitignore = False
         for entry in entries:
             name = entry.name
+            # A linked worktree's .git is a file. Other ignored names apply only to directories.
+            if name == ".git" and name in ignore:
+                continue
             try:
                 is_symlink = entry.is_symlink() or (hasattr(entry, "is_junction") and entry.is_junction())
                 if is_symlink:

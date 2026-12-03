@@ -179,6 +179,7 @@ MESSAGES = {
     "tools.fs.grep_row_too_large": "The first matching row exceeds the search output budget.",
     "tools.fs.grep_skipped_large": "[Files skipped for size (over {mib} MiB): {count}]",
     "tools.fs.grep_file_large": "{path} exceeds the {mib} MiB grep limit. Use read with a line or byte range to inspect it.",
+    "tools.fs.grep_unsupported_target": "grep requires a regular file or directory: {path}",
     "tools.fs.grep_skipped_binary": "[Binary files skipped: {count}]",
     "tools.fs.grep_unreadable": "[Search incomplete. Files that could not be read: {count}]",
     "tools.fs.invalid_mode": "Invalid grep mode: {mode}. Use 'content', 'files', or 'count'.",
@@ -211,7 +212,7 @@ MESSAGES = {
     "tools.glob.parameters.properties.max_depth.description": "Maximum directory traversal depth (1 = base directory only)",
     "tools.glob.parameters.properties.path.description": "Directory to search",
     "tools.glob.parameters.properties.type.description": "Entry types to return: 'files' (default), 'directories', or 'all'",
-    "tools.grep.description": "Search text files. Match and context excerpts show about 500 characters per line. Directory scans respect .gitignore and report skipped binary or >5 MiB files. Targeting such a file directly fails. "
+    "tools.grep.description": "Search text files. Match and context excerpts show about 500 characters per line. Directory scans skip .git, respect .gitignore by default and report skipped unreadable, binary or >5 MiB files. Direct file targets must be regular, readable text files within the size limit. "
     "Returns path:line:text, paths, or path:count. Use the displayed cursor to resume without rereading earlier files.",
     "tools.grep.parameters.properties.pattern.description": "Search expression, interpreted as a Python regular expression unless fixed_strings=true.",
     "tools.grep.parameters.properties.ignore_case.description": "Match without regard to case (default false).",
