@@ -597,3 +597,31 @@ def test_network_and_service_hints_require_matching_boundary_and_failure(workspa
     assert "protects" in sandbox_failure_hint("cat /private-input/key", "cat: /private-input/key: permission denied", workspace_boundary)
     workspace_boundary["backend"] = "windows-appcontainer"
     assert "read_paths" in sandbox_failure_hint(r"Get-Content C:\outside", r"Access to the path 'C:\outside' is denied.", workspace_boundary)
+
+
+def test_foreground_cleanup_timeout_preserves_output(project, monkeypatch):
+    import subprocess
+
+    import virgo.tools.bash as bash
+
+    class Stuck:
+        returncode = None
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout):
+            raise subprocess.TimeoutExpired("fixture", timeout)
+
+        def kill_tree(self):
+            pass
+
+    def spawn(*args, stdout, **kwargs):
+        os.write(stdout.fileno(), b"captured before cleanup\n")
+        return Stuck()
+
+    monkeypatch.setattr(bash, "open_deferred_output", lambda *a, **kw: None)
+    monkeypatch.setattr(bash, "spawn", spawn)
+    result = run(project, "fixture", timeout=0.001)
+    assert result.is_error and "captured before cleanup" in result.as_text()
+    assert result.details["boundary"]["cleanup"] == "failed" and result.details["output_id"]

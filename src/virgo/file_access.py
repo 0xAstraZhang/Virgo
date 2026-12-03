@@ -17,6 +17,7 @@ import stat
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Literal
 
 from ._gitignore import (
     MAX_GITIGNORE_BYTES,
@@ -291,9 +292,9 @@ def open_mutation(path: Path, policy: PermissionPolicy, *, create: bool,
 def walk_files(path: Path, policy: PermissionPolicy, ignore: set[str], *,
                max_depth: int | None = None, max_files: int = MAX_WALK_FILES,
                respect_gitignore: bool = False, gitignore_root: Path | None = None,
-               include_directories: bool = False, need_stat: bool = True,
+               include_directories: bool = False, need_stat: bool | Literal["entry"] = True,
                dir_filter=None, signal=None, on_directory_error=None):
-    """Yield (Path, stat_result | None) within read policy and entry budget.
+    """Yield a path and its stat, deferred directory entry, or None within read policy and entry budget.
 
     Uses ``os.scandir`` to avoid redundant ``lstat``/``realpath`` syscalls on
     regular files. Directory candidates are opt-in; existing Broker callers
@@ -399,7 +400,9 @@ def walk_files(path: Path, policy: PermissionPolicy, ignore: set[str], *,
                 if yielded >= max_files:
                     return
                 try:
-                    info = entry.stat(follow_symlinks=False) if need_stat else None
+                    info = entry if need_stat == "entry" else None
+                    if need_stat is True:
+                        info = entry.stat(follow_symlinks=False)
                 except OSError:
                     continue
                 yielded += 1
@@ -427,7 +430,9 @@ def walk_files(path: Path, policy: PermissionPolicy, ignore: set[str], *,
                         continue
                 elif check_denies and policy.denied(file, "read"):
                     continue
-            if need_stat:
+            if need_stat == "entry":
+                info = entry
+            elif need_stat:
                 try:
                     info = entry.stat(follow_symlinks=unrestricted)
                 except OSError:

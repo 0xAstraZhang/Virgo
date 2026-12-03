@@ -217,3 +217,13 @@ def test_many_attempts_page_from_index_and_cursors_are_runtime_bound():
     assert access.get("attempt-0") is not None
     access.close()
     other.close()
+
+
+def test_paging_one_trace_survives_an_unrelated_failure():
+    access = DiagnosticAccess(page_bytes=512)
+    item = record("first")
+    item["traceback"] = "example trace\n" * 300
+    access.remember(item)
+    cursor = access.read("first", "trace")["next_cursor"]
+    access.remember(record("second"))
+    assert access.read("first", "trace", cursor)["status"] == "ok"

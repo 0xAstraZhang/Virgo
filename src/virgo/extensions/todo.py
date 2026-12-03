@@ -81,14 +81,14 @@ def setup(api):
             "todo_write",
             execute,
             {
-                "explanation": {"type": "string"},
+                "explanation": {"type": "string", "maxLength": 2048},
                 "todos": {
-                    "type": "array",
+                    "type": "array", "maxItems": 64,
                     "items": {
                         "type": "object",
                         "properties": {
                             "step": {"type": "string", "pattern": "^" + STEP + "$"},
-                            "content": {"type": "string", "minLength": 1},
+                            "content": {"type": "string", "minLength": 1, "maxLength": 2048},
                             "status": {"type": "string", "enum": list(STATUSES)},
                         },
                         "required": ["content", "status"],

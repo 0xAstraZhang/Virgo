@@ -29,7 +29,14 @@ def test_session_info_matches_current_transcript_after_switch(make_session):
     second = lookup(session)
     assert second == {"session_id": session.store.id, "transcript_path": str(session.store.path)}
     assert first != second
-    assert session.tool("session_info", role="subagent") is None
+    child = session.create_runtime("worker", "subagent", parent=session.main)
+    try:
+        ctx = ToolContext("info", child.cwd, threading.Event(), agent=child.name, origin=child.origin)
+        info = json.loads(session.tool("session_info", role="subagent").execute({}, ctx).as_text())
+        assert set(info) == {"context_window", "estimated_remaining_tokens"}
+        assert info["context_window"] == child.model.context_window
+    finally:
+        session.release_runtime(child)
 
 
 def test_memory_only_session_has_no_transcript_path(make_session):

@@ -134,3 +134,45 @@ def test_standard_schema_references_composition_and_boolean_items():
     assert validate([1], {"items": True}) == ([1], [])
     assert validate([1], {"items": False})[1]
     assert validate("x", {"$ref": "https://example.invalid/unavailable"})[1]
+
+
+def test_extended_schema_normalizes_declared_fields_before_strict_checks():
+    schema = {"$schema": "https://json-schema.org/draft/2020-12/schema", "$defs": {
+        "count": {"oneOf": [{"type": "integer", "maximum": 10}, {"type": "boolean"}]}},
+        "type": "object", "properties": {"count": {"$ref": "#/$defs/count"}, "note": {"type": "string"}},
+        "required": ["count"]}
+    assert validate({"count": "10.0", "note": None}, schema) == ({"count": 10}, [])
+    assert validate({"count": "10.5"}, schema)[1]
+    assert validate({"count": "11"}, schema)[1]
+
+
+def test_union_errors_identify_the_wrong_field_or_size():
+    from virgo.tools.file_changes import FILE_CHANGES
+
+    assert "op" in str(validate({"changes": [{"path": "x"}]}, FILE_CHANGES.parameters)[1])
+    assert "at least" in str(validate([], {"anyOf": [{"type": "string"}, {"type": "array", "minItems": 1}]})[1])
+
+
+def test_extended_union_preserves_the_ambiguity_rules_of_the_simple_union():
+    union = {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]}
+    for schema in (union, {"$schema": "https://json-schema.org/draft/2020-12/schema", **union}):
+        assert validate(123, schema)[1]
+        assert validate(["123"], schema) == (["123"], [])
+
+
+def test_draft_object_normalizes_integer_maps_and_keeps_valid_union_values():
+    schema = {"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object",
+              "properties": {"counts": {"type": "object", "additionalProperties": {"type": "integer"}},
+                             "value": {"anyOf": [{"type": "integer"}, {"type": "string"}]}},
+              "required": ["counts", "value"]}
+    result, errors = validate({"counts": {"a": "5", "b": 6.0}, "value": "7"}, schema)
+    assert not errors and result == {"counts": {"a": 5, "b": 6}, "value": "7"}
+    assert type(result["counts"]["b"]) is int
+
+
+def test_extended_union_reports_the_invalid_array_item():
+    schema = {"$schema": "https://json-schema.org/draft/2020-12/schema", "anyOf": [
+        {"type": "string"}, {"type": "array", "items": {"type": "string", "minLength": 1}},
+    ]}
+    _, errors = validate([""], schema)
+    assert any("$[0]" in error and "empty" in error for error in errors)

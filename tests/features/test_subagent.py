@@ -41,7 +41,9 @@ def test_subagent_fresh_context_and_no_recursion(make_session):
     faux.handler("test", lambda ctx: respond(ctx) or faux.reply("main done"))
     s.prompt("delegate")
     r = tool_results(s)
-    assert r[0].text() == f"sub result: found files\n\n[agent_id: subagent-1]\n[job_id: {r[0].details['job_id']}]"
+    receipt = json.loads(r[0].text())
+    assert receipt["result"] == "sub result: found files"
+    assert receipt["agent_id"] == "subagent-1" and receipt["job_id"] == r[0].details["job_id"]
     assert r[0].details["agent_id"] == "subagent-1"
     assert s.main.agent.last_text == "main done"
 
@@ -56,7 +58,9 @@ def test_subagent_returns_complete_answer_after_length_continuation(make_session
     )
     (result,) = tool_results(session)
     assert not result.is_error
-    assert result.text() == f"Report{tail}\n\n[agent_id: subagent-1]\n[job_id: {result.details['job_id']}]"
+    receipt = json.loads(result.text())
+    assert receipt["result"] == f"Report{tail}"
+    assert receipt["agent_id"] == "subagent-1" and receipt["job_id"] == result.details["job_id"]
 
 
 def test_subagent_returns_complete_answer_after_overflow_compaction(make_session):
@@ -75,7 +79,9 @@ def test_subagent_returns_complete_answer_after_overflow_compaction(make_session
     assert not any(message["role"] == "assistant" for message in continuation)
     (result,) = tool_results(session)
     assert not result.is_error
-    assert result.text() == f"First finding\n\n[agent_id: subagent-1]\n[job_id: {result.details['job_id']}]"
+    receipt = json.loads(result.text())
+    assert receipt["result"] == "First finding"
+    assert receipt["agent_id"] == "subagent-1" and receipt["job_id"] == result.details["job_id"]
     assert result.details["turns"] == 2
 
 
@@ -243,7 +249,8 @@ def test_long_foreground_answer_keeps_resume_id_visible(make_session, answer):
     session = make_session(("agent", {"description": "read", "prompt": "inspect"}),
                            faux.reply(answer), "done", first_prompt="delegate")
     body = convert_messages("", tool_results(session)[-1:])[0]["content"]
-    assert "subagent-1" in body and "read_output" in body and "fixture" in body
+    assert json.loads(body)["truncated"] and json.loads(body)["output_id"] and "fixture" in body
+    assert json.loads(body)["agent_id"] == "subagent-1"
     assert tool_results(session)[-1].details["job_id"] in body
     assert "END" not in body
 
@@ -288,7 +295,9 @@ def test_subagent_inherits_parent_readonly_file_boundary(broker_session, project
     assert not target.exists()
     assert {"write", "edit", "bash", "read"}.issubset(child_tools)
     result = tool_results(session)[0]
-    assert result.text() == f"Read-only inspection complete.\n\n[agent_id: subagent-1]\n[job_id: {result.details['job_id']}]"
+    receipt = json.loads(result.text())
+    assert receipt["result"] == "Read-only inspection complete."
+    assert receipt["agent_id"] == "subagent-1" and receipt["job_id"] == result.details["job_id"]
 
 
 def test_subagent_reuse_preserves_context_within_session(make_session):
@@ -949,7 +958,9 @@ def test_read_only_subagent_exposes_only_read_only_non_shell_tools_even_in_no_li
     result = tool_results(session)[0]
     assert not result.is_error
     assert result.details["read_only"] is True
-    assert result.text() == f"audited safely\n\n[agent_id: subagent-1]\n[job_id: {result.details['job_id']}]"
+    receipt = json.loads(result.text())
+    assert receipt["result"] == "audited safely"
+    assert receipt["agent_id"] == "subagent-1" and receipt["job_id"] == result.details["job_id"]
 
 
 def test_read_only_subagent_narrows_sandbox_boundary_and_hides_request_permissions(broker_session, project):
@@ -1162,3 +1173,19 @@ def test_permission_policy_as_read_only_strips_writes_and_network_while_preservi
     assert not narrowed.unrestricted
 
 
+def test_parent_delegation_tool_refuses_a_child_origin(make_session, monkeypatch):
+    from virgo.agent.types import ToolContext, ToolResult
+
+    session = make_session()
+    child = session.create_runtime("worker", "subagent", parent=session.main)
+    try:
+        monkeypatch.setattr(session.services["subagents"], "_acquire",
+                            lambda *args, **kwargs: ToolResult.text("unexpected acquisition"))
+        ctx = ToolContext("delegate", child.cwd, child.agent.signal, child.name, origin=child.origin)
+        denied = session.services["subagents"].run("work", "nested", ctx.signal, origin_parent=child.origin)
+        assert denied.is_error and "parent" in denied.as_text()
+        for extra in ({}, {"agent_id": "existing"}, {"background": True}):
+            result = session.tool("agent").execute({"prompt": "work", "description": "nested", **extra}, ctx)
+            assert result.is_error and "parent" in result.as_text()
+    finally:
+        session.release_runtime(child)

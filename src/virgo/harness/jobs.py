@@ -17,6 +17,7 @@ import subprocess
 import threading
 import time
 import uuid
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -110,6 +111,7 @@ class JobManager:
         self._default_shell = default_shell
         self._on_background_changed = on_background_changed
         self.jobs: dict[str, Job] = {}
+        self._finished_ids = deque()
         self._lock = threading.Lock()
         self._completed = threading.Condition(self._lock)
         # Core supervision outlives capability extensions: it is registered first,
@@ -168,6 +170,10 @@ class JobManager:
             )
             self.jobs[job.id] = job
             return job
+
+    def snapshot(self) -> list[Job]:
+        with self._lock:
+            return list(self.jobs.values())
 
     def active(self) -> list[Job]:
         with self._lock:
@@ -616,20 +622,22 @@ class JobManager:
 
     def _signal_done(self, job: Job) -> None:
         with self._completed:
+            if not job.done.is_set() and job.id in self.jobs:
+                self._finished_ids.append(job.id)
+                if len(self._finished_ids) > 256:
+                    self.jobs.pop(self._finished_ids.popleft(), None)
             job.done.set()
             self._completed.notify_all()
 
-    def await_receipt(self, job: Job, seconds: float, cancellation: threading.Event) -> bool:
-        """Claim the completion synchronously or hand delivery to the watcher, once."""
-        deadline = time.monotonic() + seconds
-        with self._completed:
-            while not job.receipt_ready and not job.done.is_set():
-                remaining = deadline - time.monotonic()
-                if remaining <= 0 or cancellation.is_set():
-                    break
-                self._completed.wait(min(remaining, 0.2))
-            job.awaiting_receipt = False
-            return job.receipt_ready
+    def await_receipt(self, job: Job, seconds: float, ctx):
+        runtime = ctx.origin.runtime if ctx.origin else None
+        messages = self.session.services.get("agent_messages")
+        return self.wait_for_jobs(
+            [job], all_jobs=True, signal=ctx.signal, batch=ctx.batch, timeout=seconds, foreground=True,
+            pending_input=runtime.agent.has_pending_user_input if runtime else lambda: False,
+            questions=lambda _ids: messages.questions(ctx.origin.root, announced_only=True)
+            if messages and runtime else [],
+        )
 
     @staticmethod
     def process_receipt(job: Job, message: str, *, wait_ended: str | None = None) -> ToolResult:
@@ -662,6 +670,8 @@ class JobManager:
         details = {**facts, "exit_code": job.exit_code, "boundary": dict(job.boundary or {})}
         lines = [message] if message else []
         lines.append(f"[{header}]")
+        if end < total:
+            lines.append(f"Continue with read_output(output_id={str(record)!r}, byte_offset={end}).")
         hint = details["boundary"].get("hint")
         if isinstance(hint, dict) and hint.get("message"):
             lines.append(hint["message"])
@@ -691,9 +701,9 @@ class JobManager:
 
     def wait_for_jobs(self, selected: list[Job], *, all_jobs: bool, signal: threading.Event,
                       pending_input: Callable[[], bool], questions: Callable[[set[str]], list],
-                      batch: dict | None, foreground: bool = False, timeout: float | None = None) -> tuple[str, list]:
+                      batch: dict | None, foreground: bool = False, timeout: float | None = None, claim: bool = False) -> tuple[str, list]:
         """Join child runs, or observe jobs for a bounded time while retaining their asynchronous notifications."""
-        if timeout == 0:
+        if timeout == 0 and not claim and not foreground:
             return ("cancelled" if signal.is_set() else "snapshot"), []
         deadline = None if timeout is None else time.monotonic() + timeout
         children = [job for job in selected if job.kind == "agent"]
@@ -704,9 +714,9 @@ class JobManager:
             cohort.update(job.id for job in children)
             for job in children:
                 job.question_waiters += 1
-                if deadline is None:
+                if claim:
                     job.agent_waiters += 1
-                    if all_jobs:
+                    if all_jobs and timeout is None:
                         job.required_for_completion = True
             ready = all if all_jobs else any
             try:
@@ -721,7 +731,7 @@ class JobManager:
                         # Any open question in this parent batch must release its other
                         # foreground calls too, even when those children are still busy.
                         return "needs_reply", pending
-                    if ready(job.done.is_set() or (deadline is None and job.receipt_ready) for job in selected):
+                    if ready(job.done.is_set() or (claim and job.receipt_ready) for job in selected):
                         return "completed", []
                     if pending_input():
                         return "user_input", []
@@ -735,10 +745,10 @@ class JobManager:
             finally:
                 for job in children:
                     job.question_waiters -= 1
-                    if deadline is None:
+                    if claim:
                         job.agent_waiters -= 1
-                    if foreground:
-                        job.awaiting_receipt = False
+                if foreground:
+                    selected[0].awaiting_receipt = False
 
     def shutdown(self) -> None:
         """Stop every owned job and bound the wait for its notification."""

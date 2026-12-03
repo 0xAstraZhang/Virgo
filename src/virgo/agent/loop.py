@@ -348,6 +348,12 @@ def _execute(
         _execution_facts(results[i])
         _end(cfg, emit, calls[i], results[i])
 
+    def validate_call(args, tool):
+        args, errors = validate(args, tool.parameters)
+        if not errors and tool.name in cfg.request_schemas:
+            args, errors = validate(args, cfg.request_schemas[tool.name])
+        return args, errors
+
     # 1. preflight, in source order
     for i, call in enumerate(calls):
         emit(
@@ -379,7 +385,7 @@ def _execute(
         try:
             if tool.prepare_arguments:
                 args = tool.prepare_arguments(args)
-            args, errs = validate(args, tool.parameters)
+            args, errs = validate_call(args, tool)
         except Exception as e:  # noqa: BLE001
             reject(i, english("core.agent.invalid_args", errors=f"- {type(e).__name__}: {safe_text(e)}"), phase="tool.prepare", error=e)
             continue
@@ -391,7 +397,7 @@ def _execute(
             try:
                 block = cfg.before_tool_call(ev)
                 if block is None:
-                    ev.args, errors = validate(ev.args, tool.parameters)
+                    ev.args, errors = validate_call(ev.args, tool)
             except Exception as e:  # noqa: BLE001
                 reject(i, english("core.agent.hook_failed", error=safe_text(e)), error=e)
                 continue
@@ -467,18 +473,21 @@ def _execute(
             res.details.setdefault("duration", round(time.monotonic() - start, 3))
         results[i] = res
 
-    todo = [i for i, ev in enumerate(events) if ev is not None]
-    sequential = len(todo) <= 1 or any(
-        tool.sequential or tool.prerequisite_for for call in calls if (tool := tools.get(call.name))
-    )
-    if sequential:
-        blocked_scopes = {}
-        for i, call in enumerate(calls):
-            tool = tools.get(call.name)
-            if events[i] is None:
-                if tool and tool.prerequisite_for:
-                    blocked_scopes[tool.prerequisite_for] = tool.name
-                continue
+    todo = []
+    blocked_scopes = {}
+    for i, call in enumerate(calls):
+        tool = tools.get(call.name)
+        if events[i] is None:
+            if tool and tool.prerequisite_for:
+                blocked_scopes[tool.prerequisite_for] = tool.name
+        elif prerequisite := blocked_scopes.get(tool.execution_scope):
+            reject(i, f"Skipped {call.name} because {prerequisite} failed in this batch.", kind="blocked")
+        else:
+            todo.append(i)
+    if len(todo) <= 1 or any(events[i].tool.sequential or events[i].tool.prerequisite_for for i in todo):
+        blocked_scopes.clear()
+        for i in todo:
+            call, tool = calls[i], events[i].tool
             if prerequisite := blocked_scopes.get(tool.execution_scope):
                 reject(i, f"Skipped {call.name} because {prerequisite} failed in this batch.", kind="blocked")
                 continue

@@ -320,3 +320,48 @@ def test_large_tail_and_image_metadata_are_visible(make_session, project):
     (project / "fixture.png").write_bytes(png)
     image = run_tool(session, "read", "read", {"path": "fixture.png"})
     assert "201x102" in image.text() and "image/png" in image.text() and "24 bytes" in image.text()
+
+
+def test_child_contract_is_local_to_its_own_conversation(make_session):
+    from virgo.ai.validate import validate
+
+    tools = {tool.name: tool for tool in make_session().tools_for("subagent")}
+    assert {"agent", "agent_list", "agent_wait", "job_output", "job_input", "job_kill"}.isdisjoint(tools)
+    send = tools["agent_send"]
+    assert validate({"agent_id": "sibling", "message": "work"}, send.parameters)[1]
+    assert "agent_list" not in str(send.spec())
+    for name in ("history_read", "history_search"):
+        assert "agent_id" not in tools[name].parameters["properties"]
+    assert "session_info" in tools
+    for name in {"bash", "powershell"} & tools.keys():
+        assert "yield_time" not in str(tools[name].spec())
+
+
+def test_invalid_image_and_malformed_byte_page(project):
+    from virgo.tools import READ
+
+    ctx = ToolContext("read", project, threading.Event())
+    (project / "broken.png").write_bytes(b"not an image")
+    assert READ.execute({"path": "broken.png"}, ctx).is_error
+    (project / "text").write_bytes(b"\xff" * 20)
+    page = READ.execute({"path": "text", "byte_limit": 10}, ctx)
+    assert len(page.content[0].text.encode()) <= 10
+    assert page.details["next_byte_offset"] == 3
+
+
+def test_large_line_page_displays_known_file_size(project):
+    from virgo.tools import READ
+
+    (project / "rows").write_bytes(b"hello\n" * 2000)
+    result = READ.execute({"path": "rows", "limit": 2}, ToolContext("page", project, threading.Event()))
+    assert "12000" in result.as_text()
+
+
+def test_new_bounds_and_job_receipt_schema(make_session):
+    from virgo.ai.validate import validate
+
+    tools = {tool.name: tool for tool in make_session().tools_for("main")}
+    for name, args in (("job_input", {"id": "some", "chars": ""}), ("grep", {"pattern": "q", "context": 999999}),
+                       ("glob", {"pattern": "*", "path": ""}), ("todo_write", {"todos": [], "explanation": "x"*8000})):
+        assert validate(args, tools[name].parameters)[1]
+    assert not validate({"job_ids": ["job"], "timeout": 0.01}, tools["agent_wait"].parameters)[1]

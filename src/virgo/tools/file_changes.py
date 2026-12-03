@@ -93,7 +93,7 @@ def _changes(args, ctx, *, access=None):
                     raise ValueError(f"Expected a regular file path: {target}")
         for _index, change in enumerate(args["changes"]):
             if ctx.signal.is_set():
-                raise ValueError("Cancelled")
+                raise InterruptedError("Cancelled")
             op, raw = change["op"], change["path"]
             path = resolve_write_path(raw, ctx.cwd)
             if op == "edit":
@@ -118,9 +118,10 @@ def _changes(args, ctx, *, access=None):
         if isinstance(error, FileAccessDenied) and not completed:
             raise
         failure = {"failed_index": _index, "failed_op": change["op"], "failed_path": change["path"],
-                   "unexecuted": len(args["changes"]) - len(completed) - 1}
+                   "retry_from_index": len(completed), "unexecuted": len(args["changes"]) - len(completed),
+                   **({"cancelled": True} if isinstance(error, InterruptedError) else {})}
         return ToolResult.error(
-            f"Applied: {json.dumps(completed, ensure_ascii=False)}. Stopped: {error}. {json.dumps(failure, ensure_ascii=False)}",
+            f"{json.dumps(failure, ensure_ascii=False)}. Stopped: {error}. Applied: {json.dumps(completed, ensure_ascii=False)}",
             details={**failure, "applied": completed, "stopped_reason": safe_text(error)},
         )
     summary = [f"Applied all {len(completed)} changes."]

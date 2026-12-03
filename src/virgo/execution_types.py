@@ -11,7 +11,7 @@ import re
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from .execution_policy import PermissionPolicy
 
@@ -79,7 +79,7 @@ class ExecutionContext(Protocol):
     def open_mutation(self, path: Path, *, create: bool, max_read_bytes: int | None = None): ...
     def walk_files(self, path: Path, ignore: set[str], *, max_depth: int | None = None,
                    max_files: int | None = None, respect_gitignore: bool = False,
-                   include_directories: bool = False, need_stat: bool = True,
+                   include_directories: bool = False, need_stat: bool | Literal["entry"] = True,
                    dir_filter=None, signal=None, on_directory_error=None): ...
     def open_output(self, cwd: Path, prefix: str): ...
     def run_process(self, request: ProcessRequest, cancellation=None) -> ProcessHandle: ...

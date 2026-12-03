@@ -136,3 +136,48 @@ def test_cross_device_move_preserves_a_source_changed_during_copy(project, monke
     result = FILE_CHANGES.execute({"changes": [{"op": "move", "path": "source", "destination": "destination"}]},
                                   ToolContext("move", project, threading.Event()))
     assert result.is_error and source.read_bytes() == b"new content" and not destination.exists()
+
+
+def test_edit_receipt_shows_changed_part_and_read_line_number(project):
+    p = project / "rows"
+    old = "a" * 100 + "OLD"
+    new = "a" * 100 + "NEW"
+    p.write_text("first\fsecond\n" + old, encoding="utf-8")
+    result = EDIT.execute({"path": p.name, "edits": [{"old_text": old, "new_text": new}]},
+                          ToolContext("edit", project, threading.Event()))
+    assert "Line 3:" in result.as_text()
+    assert "OLD" in result.as_text() and "NEW" in result.as_text()
+
+
+def test_batch_preflight_identifies_first_unapplied_change(project):
+    try:
+        (project / "link").symlink_to(project / "missing")
+    except OSError as error:
+        if getattr(error, "winerror", None) != 1314:
+            raise
+        pytest.skip("Creating a file symlink requires Windows symlink privileges")
+    changes = [{"op": "create", "path": path, "content": "x"} for path in ("first", "link")]
+    result = FILE_CHANGES.execute({"changes": changes}, ToolContext("batch", project, threading.Event()))
+    assert result.details["failed_index"] == 1 and result.details["retry_from_index"] == 0
+    assert not (project / "first").exists()
+
+
+def test_large_file_changes_failure_keeps_recovery_in_first_model_page(make_session):
+    from tests.support.harness import run_tool
+
+    session = make_session()
+    rows = ["💡" * 55 + str(i) for i in range(3)]
+    before = "\n".join(rows)
+    path = session.cwd / "bulk"
+    path.write_text(before, encoding="utf-8")
+    changes = []
+    for i in range(60):
+        a, b = ("💡", "🌙") if i % 2 == 0 else ("🌙", "💡")
+        edits = [{"old_text": row.replace("💡", a), "new_text": row.replace("💡", b)} for row in rows]
+        changes.append({"op": "edit", "path": path.name, "edits": edits})
+    changes.append({"op": "create", "path": path.name, "content": "duplicate"})
+    result = run_tool(session, "apply", "file_changes", {"changes": changes})
+    assert result.is_error and result.details["applied"]
+    assert result.details.get("output_id") or "read_output" in result.text()
+    assert '"failed_index": 60' in result.text() and '"retry_from_index": 60' in result.text()
+    assert "Stopped:" in result.text() and path.read_text(encoding="utf-8") == before

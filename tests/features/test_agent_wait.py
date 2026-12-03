@@ -240,3 +240,68 @@ def test_interrupt_racing_foreground_completion_has_one_recipient(make_session, 
         assert live["wait_ended"] == interrupt and live["next"]
     notes = [msg.text() for msg in session.main.messages if getattr(msg, "kind", None) == "notification"]
     assert sum(answer in note and receipt.details["job_id"] in note for note in notes) == int(not completion_first)
+
+
+def test_timed_child_wait_releases_without_consuming_later_notification(make_session):
+    session = make_session()
+    jobs = session.services["jobs"]
+    release = threading.Event()
+    job = jobs.start_callable("slow", lambda _: (release.wait(5), "finished")[1], store=session.main.origin.root,
+                              on_created=lambda job: setattr(job, "child_agent_id", "slow-child"))
+    try:
+        result = run_tool(session, "wait briefly", "agent_wait", {"job_ids": [job.id], "timeout": 0.02})
+        assert json.loads(result.text())["wait_ended"] == "timeout"
+        assert not job.done.is_set()
+    finally:
+        release.set()
+    assert job.done.wait(5) and not job.receipt_ready
+
+
+def test_foreground_agent_receipt_and_wait_return_the_same_answer(make_session):
+    session = make_session(("agent", {"prompt": "read", "description": "read"}), "answer", "done", first_prompt="delegate")
+    completed = json.loads(tool_results(session)[-1].text())
+    waited = run_tool(session, "inspect", "agent_wait", {"job_ids": [completed["job_id"]]})
+    item, = json.loads(waited.text())["jobs"]
+    for key in ("agent_id", "job_id", "result", "status"):
+        assert completed[key] == item[key]
+    assert item["result"] == "answer"
+
+
+def test_shared_child_answer_budget_preserves_each_short_answer(make_session):
+    from virgo.agent.types import ToolContext
+
+    session = make_session()
+    ctx = ToolContext("wait", session.cwd, threading.Event(), origin=session.main.origin)
+    manager = session.services["jobs"]
+    answer = "界" * 1000
+    jobs = [manager.start_callable(f"child {i}", lambda _: answer, store=ctx.origin.root,
+                                   on_created=lambda job: setattr(job, "child_agent_id", job.id))
+            for i in range(20)]
+    assert all(job.done.wait(5) for job in jobs)
+    result = session.tool("agent_wait").execute({"job_ids": [j.id for j in jobs]}, ctx)
+    assert len(result.as_text().encode()) <= 51200
+    items = json.loads(result.as_text())["jobs"]
+    assert len(items) == len(jobs) and any(item.get("truncated") for item in items)
+    for item in items:
+        text = item["result"]
+        if item.get("truncated"):
+            page = session.tool("read_output").execute({"output_id": item["output_id"],
+                                                       "byte_offset": item["next_byte_offset"]}, ctx)
+            assert not page.is_error
+            text += page.content[-1].text
+        assert text == answer
+
+
+def test_fitting_answers_are_complete_even_when_json_sizes_differ(make_session):
+    from virgo.agent.types import ToolContext
+
+    session = make_session()
+    ctx = ToolContext("wait", session.cwd, threading.Event(), origin=session.main.origin)
+    manager = session.services["jobs"]
+    answers = ["\x01" * 900, "a" * 901] + ["b" * 2800] * 13
+    jobs = [manager.start_callable("answer", lambda _, text=answer: text, store=ctx.origin.root,
+                                   on_created=lambda job: setattr(job, "child_agent_id", job.id))
+            for answer in answers]
+    assert all(job.done.wait(5) for job in jobs)
+    result = session.tool("agent_wait").execute({"job_ids": [j.id for j in jobs]}, ctx)
+    assert [item["result"] for item in json.loads(result.as_text())["jobs"]] == answers

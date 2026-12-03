@@ -500,7 +500,11 @@ def test_loop_notices_are_not_recorded_as_model_calls(make_session):
 
 
 def test_post_tool_hook_feedback_keeps_image_results(make_session, project, python_command):
-    (project / "pixel.png").write_bytes(b"\x89PNG fake")
+    import base64
+
+    (project / "pixel.png").write_bytes(base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aD1sAAAAASUVORK5CYII="
+    ))
     command = python_command("import sys; print('checked', file=sys.stderr); sys.exit(2)")
     hook = {"matcher": "read", "command": command}
     session = make_session(

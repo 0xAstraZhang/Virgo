@@ -405,7 +405,8 @@ def test_disabled_background_capability_runs_an_agent_synchronously(make_session
     )
     assert not result.is_error
     job = session.services["jobs"].get(result.details["job_id"])
-    assert result.as_text() == f"foreground result\n\n[agent_id: subagent-1]\n[job_id: {job.id}]"
+    receipt = json.loads(result.as_text())
+    assert receipt["result"] == "foreground result" and receipt["job_id"] == job.id and receipt["agent_id"] == "subagent-1"
     assert job.status == "completed" and not session.services["jobs"].active()
 
 
@@ -929,3 +930,44 @@ def test_input_wait_returns_early_and_leaves_process_running(make_session, pytho
     finally:
         session.services["jobs"].kill(job)
         runner.join(5)
+
+
+@pytest.mark.parametrize("interrupt", ["steering", "question"])
+def test_shell_launch_wait_releases_for_parent_input(make_session, python_command, interrupt):
+    session = make_session()
+    shell = selected(session)
+    marker = session.cwd / "waiting"
+    release = session.cwd / "release"
+
+    def answer(ctx):
+        if "You are a Virgo sub-agent" in ctx.system and not any(m.role == "toolResult" for m in ctx.messages):
+            wait_until(marker.exists)
+            return tool_reply("agent_send", {"agent_id": "parent", "kind": "question", "message": "Which file?"})
+        return faux.reply("done")
+
+    faux.handler("test", answer)
+    if interrupt == "question":
+        run_turn(session, "delegate", ("agent", {"prompt": "ask", "description": "ask", "background": True}))
+    command = python_command("from pathlib import Path; import time; Path('waiting').touch(); "
+                             "exec(\"while not Path('release').exists(): time.sleep(0.02)\")", shell=shell)
+    runner = threading.Thread(target=run_turn, args=(session, "launch", (shell.tool_name,
+                             {"command": command, "yield_time": 8})))
+    runner.start()
+    try:
+        wait_until(marker.exists)
+        if interrupt == "steering":
+            assert session.steer("Please report progress")
+        runner.join(3)
+        assert not runner.is_alive()
+        receipt = next(r for r in tool_results(session) if r.tool_name == shell.tool_name)
+        assert receipt.details["wait_ended"] == ("user_input" if interrupt == "steering" else "needs_reply")
+        assert not session.services["jobs"].get(receipt.details["job_id"]).done.is_set()
+        if interrupt == "question":
+            question, = receipt.details["questions"]
+            run_turn(session, "reply", ("agent_send", {"agent_id": question["agent_id"], "message": "README",
+                                                       "reply_to": question["message_id"]}))
+    finally:
+        release.touch()
+        runner.join(6)
+        for job in session.services["jobs"].active():
+            session.services["jobs"].kill(job)

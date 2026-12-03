@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from functools import cache
 from itertools import chain, islice
 from pathlib import Path
+from typing import Literal
 
 from ...agent.types import AgentTool, ToolContext, ToolResult
 from ...execution import FileAccessDenied, HostContext
@@ -187,7 +188,7 @@ def _walk(
     *,
     max_depth: int | None = None,
     include_directories: bool = False,
-    need_stat: bool = False,
+    need_stat: bool | Literal["entry"] = False,
     dir_filter=None,
     signal=None,
 ):
@@ -222,9 +223,9 @@ def _glob(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
         return ToolResult.error(str(error))
     access.check_read(base)
     if not base.exists():
-        return ToolResult.error(english("tools.fs.file_missing", path=args.get("path")))
+        return ToolResult.error(english("tools.fs.file_missing", path=args.get("path") or "."))
     if not base.is_dir():
-        return ToolResult.error(english("tools.fs.not_directory", path=args.get("path")))
+        return ToolResult.error(english("tools.fs.not_directory", path=args.get("path") or "."))
 
     entry_type = args.get("type") or "files"
     include_dirs = entry_type in {"directories", "all"}
@@ -240,15 +241,14 @@ def _glob(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
     scan = _Scan()
     hits = []
     count = 0
-    unrestricted = access.policy.unrestricted
-    for path, _info in _walk(
+    for path, entry in _walk(
         access,
         base,
         args,
         scan,
         max_depth=max_depth,
         include_directories=include_dirs,
-        need_stat=False,
+        need_stat="entry",
         dir_filter=pruner,
         signal=ctx.signal,
     ):
@@ -258,7 +258,7 @@ def _glob(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
         if not _match_variants(rel, variants):
             continue
         try:
-            st = path.stat() if unrestricted else path.lstat()
+            st = entry.stat(follow_symlinks=access.policy.unrestricted)
         except OSError:
             st = None
         is_dir = bool(st is not None and stat.S_ISDIR(st.st_mode)) if include_dirs else False
@@ -293,7 +293,7 @@ GLOB = AgentTool.builtin(
     _glob,
     {
         "pattern": {"type": "string", "minLength": 1},
-        "path": {"type": "string"},
+        "path": {"type": "string", "minLength": 1},
         "include_ignored": {"type": "boolean"},
         "limit": {"type": "integer", "minimum": 1, "maximum": _MAX_GLOB_LIMIT},
         "max_depth": {"type": "integer", "minimum": 1},
@@ -315,6 +315,17 @@ def _grep_lines(raw: bytes):
         stop = len(raw) if newline < 0 else newline + 1
         yield from raw[start:stop].decode("utf-8", errors="replace").splitlines()
         start = stop
+
+
+def _stream_lines(stream, size):
+    """Read complete physical rows within the captured extent, including Unicode line separators."""
+    remaining = size
+    while remaining:
+        raw = stream.readline(remaining)
+        if not raw:
+            break
+        remaining -= len(raw)
+        yield from raw.decode("utf-8", errors="replace").splitlines()
 
 
 def _literal_search_bytes(
@@ -509,7 +520,7 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
         )
     )
     cwd = Path(ctx.cwd).resolve()
-    ctxn = max(0, int(args.get("context") or 0))
+    ctxn = max(0, min(100, int(args.get("context") or 0)))
     limit = int(args.get("limit") or 100)
     needle = _literal_search_bytes(
         args["pattern"], fixed_strings=fixed_strings, ignore_case=ignore_case, multiline=multiline
@@ -539,6 +550,8 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
         check = hashlib.blake2s(json.dumps(identity).encode(), digest_size=8).hexdigest()
         return f"{entry}:{skip}:{delivered}:{check}"
 
+    insensitive_needle = re.compile(re.escape(needle), re.I) if ignore_case and needle else None
+    skipped_examples = {"large": [], "binary": [], "unreadable": []}
     emitted_matches = 0
     emitted_files = 0
     skipped_large = 0
@@ -591,72 +604,79 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
                 continue
         try:
             with access.open_read(f, resolved_parent=base_is_dir) as (stream, size):
-                raw = None
-                if size <= MAX_GREP_FILE_BYTES:
-                    header = stream.read(8192)
-                    raw = header
-                    if len(header) == 8192 and b"\x00" not in header:
-                        raw += stream.read(MAX_GREP_FILE_BYTES + 1 - len(header))
-            if raw is None or len(raw) > MAX_GREP_FILE_BYTES:
-                if not base_is_dir:
-                    return ToolResult.error(english("tools.fs.grep_file_large", path=args["path"],
-                                                    mib=MAX_GREP_FILE_BYTES // (1024 * 1024)))
-                skipped_large += 1
-                continue
+                if size > MAX_GREP_FILE_BYTES:
+                    if not base_is_dir:
+                        return ToolResult.error(english("tools.fs.grep_file_large", path=args["path"],
+                                                        mib=MAX_GREP_FILE_BYTES // (1024 * 1024)))
+                    skipped_large += 1
+                    if len(skipped_examples["large"]) < 3:
+                        skipped_examples["large"].append(display_path(f, cwd))
+                    continue
+                header = stream.read(min(size, 8192))
+                if b"\x00" in header:
+                    if not base_is_dir:
+                        return ToolResult.error(english("tools.fs.binary", path=args["path"]))
+                    skipped_binary += 1
+                    if len(skipped_examples["binary"]) < 3:
+                        skipped_examples["binary"].append(display_path(f, cwd))
+                    continue
+                if multiline or size <= 64 * 1024:
+                    raw = header + stream.read(size - len(header))
+                else:
+                    raw = None
+                    stream.seek(0)
+                if raw == b"":
+                    continue
+                fast_literal = raw is not None and needle is not None and (not ignore_case or raw.isascii())
+                if fast_literal:
+                    found = insensitive_needle.search(raw) if insensitive_needle else needle in raw
+                    if not found:
+                        continue
+
+                path = display_path(f, cwd)
+                lines = _grep_lines(raw) if raw is not None else _stream_lines(stream, size)
+                if mode == "files" and fast_literal:
+                    if not append_file(path):
+                        more_matches = True
+                        break
+                    continue
+
+                if multiline:
+                    text = raw.decode("utf-8", errors="replace")
+                    found_iter = rx.finditer(text)
+                    first_hit = next(found_iter, None)
+                    if first_hit is None:
+                        continue
+                    if mode != "content":
+                        if not append_file(path, found_iter):
+                            more_matches = True
+                            break
+                        continue
+                    seen, shown, more_matches = _append_multiline_page(
+                        text, chain((first_hit,), found_iter), path, ctxn, skip_in_file, limit - emitted_matches,
+                        append_row, ctx.signal,
+                    )
+                elif mode != "content":
+                    matching = (line for line in lines if rx.search(line))
+                    if next(matching, None) is not None and not append_file(path, matching):
+                        more_matches = True
+                        break
+                    continue
+                else:
+                    seen, shown, more_matches = _append_singleline_page(
+                        lines, rx, path, ctxn, skip_in_file, limit - emitted_matches,
+                        append_row, ctx.signal,
+                    )
+
         except FileAccessDenied:
             raise
         except OSError as error:
             if not base_is_dir:
                 return ToolResult.error(str(error))
             unreadable += 1
+            if len(skipped_examples["unreadable"]) < 3:
+                skipped_examples["unreadable"].append(display_path(f, cwd))
             continue
-        if b"\x00" in raw[:8192]:
-            if not base_is_dir:
-                return ToolResult.error(english("tools.fs.binary", path=args["path"]))
-            skipped_binary += 1
-            continue
-        if not raw:
-            continue
-        fast_literal = needle is not None and (not ignore_case or raw.isascii())
-        if fast_literal:
-            found = needle.lower() in raw.lower() if ignore_case else needle in raw
-            if not found:
-                continue
-
-        path = display_path(f, cwd)
-        if mode == "files" and fast_literal:
-            if not append_file(path):
-                more_matches = True
-                break
-            continue
-
-        if multiline:
-            text = raw.decode("utf-8", errors="replace")
-            found_iter = rx.finditer(text)
-            first_hit = next(found_iter, None)
-            if first_hit is None:
-                continue
-            if mode != "content":
-                if not append_file(path, found_iter):
-                    more_matches = True
-                    break
-                continue
-            seen, shown, more_matches = _append_multiline_page(
-                text, chain((first_hit,), found_iter), path, ctxn, skip_in_file, limit - emitted_matches,
-                append_row, ctx.signal,
-            )
-        elif mode != "content":
-            matching = (line for line in _grep_lines(raw) if rx.search(line))
-            if next(matching, None) is not None and not append_file(path, matching):
-                more_matches = True
-                break
-            continue
-        else:
-            seen, shown, more_matches = _append_singleline_page(
-                _grep_lines(raw), rx, path, min(ctxn, len(raw)), skip_in_file, limit - emitted_matches,
-                append_row, ctx.signal,
-            )
-
         file_skip = skip_in_file + shown
         remaining_offset = max(0, remaining_offset - seen)
         emitted_matches += shown
@@ -697,6 +717,9 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
     if unreadable:
         notices.append(english("tools.fs.grep_unreadable", count=unreadable))
         details["unreadable_files"] = unreadable
+    for reason, examples in skipped_examples.items():
+        if examples:
+            notices.append(f"Skipped ({reason}): " + ", ".join(examples))
     return ToolResult.text("\n".join(notices + out), details=details)
 
 
@@ -705,17 +728,17 @@ GREP = AgentTool.builtin(
     _grep,
     {
         "pattern": {"type": "string", "minLength": 1},
-        "path": {"type": "string"},
+        "path": {"type": "string", "minLength": 1},
         "glob": {"type": "string"},
         "exclude_glob": {"type": "string"},
         "mode": {"type": "string", "enum": ["content", "files", "count"]},
         "fixed_strings": {"type": "boolean"},
         "ignore_case": {"type": "boolean"},
         "multiline": {"type": "boolean"},
-        "context": {"type": "integer", "minimum": 0},
+        "context": {"type": "integer", "minimum": 0, "maximum": 100},
         "cursor": {"type": "string", "minLength": 1, "maxLength": 96},
         "offset": {"type": "integer", "minimum": 0},
-        "limit": {"type": "integer", "minimum": 1},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 10000},
         "include_ignored": {"type": "boolean"},
     },
     required=["pattern"],

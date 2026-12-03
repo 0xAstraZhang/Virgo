@@ -12,6 +12,7 @@ import sys
 from dataclasses import dataclass, field
 from functools import cached_property, lru_cache
 from pathlib import Path
+from typing import Literal
 
 from . import execution_policy
 from .execution_policy import (
@@ -142,7 +143,7 @@ class _BrokerFiles:
 
     def walk_files(self, path: Path, ignore: set[str], *, max_depth: int | None = None,
                    max_files: int | None = None, respect_gitignore: bool = False,
-                   include_directories: bool = False, need_stat: bool = True,
+                   include_directories: bool = False, need_stat: bool | Literal["entry"] = True,
                    dir_filter=None, signal=None, on_directory_error=None):
         return walk_files(
             path, self.policy, ignore, max_depth=max_depth,

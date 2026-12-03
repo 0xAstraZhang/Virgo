@@ -1,6 +1,6 @@
 """Validate tool inputs and coerce common scalar and container placeholders.
 
-Simple tool schemas use the coercing path. Extended schemas use JSON Schema
+Extended schemas also normalize declared fields before authoritative JSON Schema
 2020-12 validation with a local reference registry.
 """
 
@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from decimal import Decimal, InvalidOperation
 from functools import lru_cache
 from itertools import chain, repeat
 from typing import Any
@@ -81,8 +82,13 @@ def _coerce(value: Any, t: str, *, allow_ambiguous: bool = True) -> Any:
                 if t == "number" and any(c in s for c in ".eE"):
                     parsed = float(s)
                     return parsed if math.isfinite(parsed) else value
+                if t == "integer" and any(c in s for c in ".eE"):
+                    parsed = Decimal(s)
+                    if parsed.is_finite() and parsed.adjusted() < 4300 and parsed == parsed.to_integral_value():
+                        return int(parsed)
+                    return value
                 return int(s)
-            except ValueError:
+            except (ValueError, InvalidOperation):
                 return value
         if t == "boolean" and s.lower() in ("true", "false"):
             return s.lower() == "true"
@@ -135,6 +141,12 @@ def _validate(value: Any, schema: dict, path: str, *, allow_coercion: bool, allo
                             for branch in branches]
                     if all(isinstance(tag, dict) and len(tag.get("enum", [])) == 1 for tag in tags):
                         return value, [f"{path}.{key}: must be one of {[tag['enum'][0] for tag in tags]}"]
+            matching = [branch for branch in branches if isinstance(branch, dict)
+                        and isinstance(branch.get("type"), str) and _is(value, branch["type"])]
+            if matching:
+                errors_by_branch = [_validate(value, branch, path, allow_coercion=allow_coercion,
+                                              allow_ambiguous=False)[1] for branch in matching]
+                return value, min(errors_by_branch, key=len)
             return value, [f"{path}: value does not match any allowed schema"]
 
     types = schema.get("type")
@@ -168,7 +180,7 @@ def _validate(value: Any, schema: dict, path: str, *, allow_coercion: bool, allo
         if "pattern" in schema and _compile_pattern(schema["pattern"]).search(value) is None:
             errors.append(f"{path}: does not match pattern {schema['pattern']!r}")
     elif isinstance(value, (int, float)) and not isinstance(value, bool):
-        if not math.isfinite(value):
+        if isinstance(value, float) and not math.isfinite(value):
             errors.append(f"{path}: must be a finite number")
         else:
             if "minimum" in schema and value < schema["minimum"]:
@@ -228,14 +240,76 @@ def _validate(value: Any, schema: dict, path: str, *, allow_coercion: bool, allo
     return value, errors
 
 
+def _standard_candidate(value, validator, depth=0, *, ambiguous=True):
+    """Normalize declared fields, then let the full validator decide the result."""
+    schema = validator.schema
+    if depth > 64 or not isinstance(schema, dict):
+        return value
+
+    def child(item, subschema, *, allow_ambiguous=ambiguous):
+        return _standard_candidate(item, validator.evolve(schema=subschema), depth + 1, ambiguous=allow_ambiguous)
+
+    if "$ref" in schema:
+        resolved = validator._resolver.lookup(schema["$ref"])
+        value = _standard_candidate(value, validator.evolve(schema=resolved.contents, _resolver=resolved.resolver),
+                                    depth + 1, ambiguous=ambiguous)
+    for branch in schema.get("allOf", []):
+        value = child(value, branch)
+    branches = schema.get("anyOf", schema.get("oneOf", []))
+    # Prefer a branch which already accepts the input before trying alternative conversions.
+    exact = next((b for b in branches if validator.evolve(schema=b).is_valid(value)), None)
+    for branch in [exact] if exact is not None else branches:
+        candidate = child(value, branch, allow_ambiguous=False)
+        if validator.evolve(schema=branch).is_valid(candidate):
+            value = candidate
+            break
+    types = schema.get("type", [])
+    types = [types] if isinstance(types, str) else types
+    if "integer" in types and isinstance(value, float) and value.is_integer():
+        value = int(value)
+    if types and not any(_is(value, t) for t in types):
+        for t in types:
+            candidate = _coerce(value, t, allow_ambiguous=ambiguous)
+            if _is(candidate, t):
+                value = candidate
+                break
+    if isinstance(value, dict):
+        out = dict(value)
+        for key, item in value.items():
+            prop = schema.get("properties", {}).get(key)
+            if prop is None:
+                patterns = [sub for pattern, sub in schema.get("patternProperties", {}).items()
+                            if _compile_pattern(pattern).search(key)]
+                for sub in patterns or [schema.get("additionalProperties", True)]:
+                    out[key] = child(out[key], sub)
+                continue
+            if item is None and key not in schema.get("required", ()) and not validator.evolve(schema=prop).is_valid(None):
+                del out[key]
+            else:
+                out[key] = child(item, prop)
+        return out
+    if isinstance(value, list):
+        prefix = schema.get("prefixItems", [])
+        return [child(item, prefix[i] if i < len(prefix) else schema.get("items", True)) for i, item in enumerate(value)]
+    return value
+
+
 def validate(value: Any, schema: dict, path: str = "$") -> tuple[Any, list[str]]:
     """Return (coerced_value, errors)."""
     if _needs_standard_validator(schema):
+        from jsonschema.exceptions import best_match
         from referencing.exceptions import Unresolvable
 
         try:
             validator = _standard_validator(json.dumps(schema))
-            return value, [f"{error.json_path}: {error.message}" for error in validator.iter_errors(value)]
+            candidate = _standard_candidate(value, validator)
+            errors = []
+            for error in validator.iter_errors(candidate):
+                detail = best_match([error]) if error.context else error
+                errors.append(f"{detail.json_path}: {detail.message}")
+            if errors and validator.is_valid(value):
+                return value, []
+            return candidate, errors
         except (Unresolvable, RecursionError) as error:
             return value, [f"{path}: cannot resolve schema: {error}"]
     return _validate(value, schema, path, allow_coercion=True, allow_ambiguous=True)

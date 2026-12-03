@@ -26,7 +26,6 @@ from ...harness.subagents import (
     SubagentModeConflictError,
 )
 from ...i18n import english
-from ...tools.output import MAX_BYTES
 
 _UNSET = object()
 _MAX_ORIGINATING_USER_TOKENS = 2000
@@ -337,6 +336,8 @@ class Subagents:
         origin_parent = origin_parent or api.current_runtime().origin
         owner = origin_parent.root
         parent = origin_parent.runtime
+        if parent.role != "main":
+            return ToolResult.error("Only the parent conversation can start or resume a child.")
         if user_instructions is _UNSET:
             user_instructions = _originating_user_instructions(owner.entries())
         registry = api.subagent_store_for(owner)
@@ -513,12 +514,8 @@ class Subagents:
                 details["status"] = "empty_answer"
                 return failed(english("features.agent.no_answer"))
             final_status = "done"
-            tag = f"[agent_id: {name}]{receipt}"
             details["turns"] = turns
-            if len(answer.encode("utf-8")) + 2 + len(tag) > MAX_BYTES:
-                # Budget the answer independently so a long first line still has a useful preview.
-                return ToolResult([TextContent(tag), TextContent(answer)], details=details)
-            return ToolResult.text(f"{answer}\n\n{tag}", details=details)
+            return ToolResult.text(answer + receipt, details=details)
         finally:
             registry.release(handle, status=final_status)
 
@@ -529,7 +526,7 @@ def setup(api: ExtensionAPI) -> None:
     api.services["subagents"] = subs
 
     from .messages import AgentMessages
-    from .wait import register_wait, wait_for_children
+    from .wait import answer_receipt, register_wait, wait_for_children
 
     messages = AgentMessages(api, subs.send)
     api.services["agent_messages"] = messages
@@ -562,6 +559,8 @@ def setup(api: ExtensionAPI) -> None:
             runtime = api.current_runtime()
         if runtime is None:
             return ToolResult.error("Subagent requires the originating runtime context.")
+        if runtime.role != "main":
+            return ToolResult.error("Only the parent conversation can start or resume a child.")
         origin_parent = runtime.origin
         origin_parent.root.capture()
         execution_context = runtime.execution_context
@@ -615,16 +614,17 @@ def setup(api: ExtensionAPI) -> None:
             "resumed": resumed, "read_only": handle.read_only, "description": desc,
         }
         if background:
-            return ToolResult.text(
-                english("features.agent.background", id=job.id, agent_id=handle.id, description=desc), details,
-            )
+            receipt = {**details, "status": job.status}
+            return ToolResult.text(json.dumps(receipt, ensure_ascii=False), receipt)
 
         ended, questions = wait_for_children(api, runtime, [job], ctx, all_jobs=True, foreground=True)
         if ended == "completed":
             if result is None:
                 return ToolResult.error(f"{job.id} failed: {job.result}", {**details, "status": job.status})
-            # Preserve child answer blocks so long answers keep their paging and resume ID.
-            result.content.append(TextContent(f"[job_id: {job.id}]"))
+            receipt = {"job_id": job.id, "agent_id": handle.id, "status": job.status, "wait_ended": ended}
+            result.content = [TextContent(answer_receipt(receipt, [(receipt, job)]))]
+            if receipt.get("output_id"):
+                result.details["output_id"] = receipt["output_id"]
             return result
         if ended == "cancelled":
             jobs.kill(job)

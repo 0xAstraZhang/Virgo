@@ -127,6 +127,8 @@ class DiagnosticAccess:
         self._lock = threading.RLock()
         self._closed = False
         self._version = 0
+        self._record_versions = {}
+        self._call_versions = {}
         self._instance_id = uuid.uuid4().hex[:8]
         # error_id -> (seq, call_key, payload_json)
         self._by_id: dict[str, tuple[int, str, str]] = {}
@@ -143,6 +145,8 @@ class DiagnosticAccess:
 
     def _clear(self) -> None:
         self._by_id.clear()
+        self._record_versions.clear()
+        self._call_versions.clear()
         self._ids.clear()
         self._by_call_key.clear()
         self._recorded.clear()
@@ -183,6 +187,10 @@ class DiagnosticAccess:
                     bisect.insort(self._by_call_key.setdefault(call_key, []), seq)
             self._by_id[error_id] = (seq, call_key, payload)
             self._version += 1
+            self._record_versions[error_id] = self._version
+            self._call_versions[call_key] = self._version
+            if existing:
+                self._call_versions[existing[1]] = self._version
         return view
 
     def get(self, error_id: str) -> dict | None:
@@ -272,10 +280,16 @@ class DiagnosticAccess:
                     seen = True
         yield _END, "]}"
 
-    def _token(self, error_id: str, section: str, position: int, offset: int) -> str:
-        scope = f"{self._instance_id}\0{self._version}\0{error_id}\0{section}".encode()
+    def _cursor_tag(self, error_id: str, section: str, record: dict) -> str:
+        version = self._record_versions[error_id]
+        if section == "attempts":
+            version = max(version, self._call_versions[self._by_id[error_id][1]])
+        elif section == "related":
+            refs = record.get("related_error_ids", [])
+            version = max([version, *(self._record_versions.get(ref, 0) for ref in refs)])
+        scope = f"{self._instance_id}\0{version}\0{error_id}\0{section}".encode()
         tag = zlib.crc32(scope) & 0xFFFFFFFF
-        return f"{tag:08x}:{position}:{offset}"
+        return f"{tag:08x}"
 
     def read(self, error_id: str, section: str = "summary", cursor: str | None = None) -> dict:
         """Return an 8 KiB envelope; concatenate text pages to reconstruct a section."""
@@ -288,13 +302,14 @@ class DiagnosticAccess:
             if record is None:
                 return {"status": "not_found", "message": "No diagnostic with that ID is available to this runtime."}
             invalid = {"status": "invalid_cursor", "message": "Restart this error ID and section without a cursor."}
+            tag = self._cursor_tag(error_id, section, record)
             position, offset = 0, 0
             if cursor is not None:
                 match = _CURSOR.fullmatch(cursor) if isinstance(cursor, str) else None
                 if match is None:
                     return invalid
                 position, offset = int(match[2]), int(match[3])
-                if cursor != self._token(error_id, section, position, offset):
+                if match[1] != tag:
                     return invalid
             segments = iter(self._segments(record, section, position))
             segment = next(segments, None)
@@ -315,7 +330,7 @@ class DiagnosticAccess:
                 low, high = offset, min(len(body), offset + self.page_bytes)
                 end = high  # Most records fit in the remaining page in one piece.
                 while low < high:
-                    token = self._token(error_id, section, position, end)
+                    token = f"{tag}:{position}:{end}"
                     if len(_json(page(text + body[offset:end], token)).encode("utf-8")) <= self.page_bytes:
                         low = end
                     else:
@@ -323,6 +338,6 @@ class DiagnosticAccess:
                     end = (low + high + 1) // 2
                 text += body[offset:low]
                 if low < len(body):
-                    return page(text, self._token(error_id, section, position, low))
+                    return page(text, f"{tag}:{position}:{low}")
                 segment, offset = next(segments, None), 0
             return page(text, None)

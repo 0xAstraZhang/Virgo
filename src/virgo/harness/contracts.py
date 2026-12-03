@@ -32,7 +32,7 @@ class BackgroundLauncher(Protocol):
         await_receipt: bool = False,
     ) -> Any: ...
 
-    def await_receipt(self, job: Any, seconds: float, cancellation: threading.Event) -> bool: ...
+    def await_receipt(self, job: Any, seconds: float, ctx: Any) -> tuple[str, list]: ...
 
     def process_receipt(self, job: Any, message: str, *, wait_ended: str | None = None) -> Any: ...
 
@@ -91,6 +91,7 @@ class RuntimeHost(Protocol):
 class JobHost(Protocol):
     """Narrow session contract consumed by ``virgo.harness.jobs``."""
 
+    services: dict
     state_lock: threading.RLock
     store: Any
     bus: Any

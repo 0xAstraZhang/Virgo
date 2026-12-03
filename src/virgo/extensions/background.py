@@ -39,7 +39,7 @@ def setup(api: ExtensionAPI) -> None:
                 english(
                     "features.jobs.missing",
                     id=args["id"],
-                    known=", ".join(j.id for j in jobs.jobs.values() if j.accounting_store is ctx.origin.root)
+                    known=", ".join(j.id for j in jobs.snapshot() if j.accounting_store is ctx.origin.root)
                     or english("features.jobs.none"),
                 )
             )
@@ -66,7 +66,15 @@ def setup(api: ExtensionAPI) -> None:
         runtime = api.runtime_for_context(ctx)
         wait = min(float(args.get("wait") or 0), 600)
         ended, questions = observe(selected, wait, ctx)
-        completed = [{"job_id": job.id, "status": job.status} for job in selected if job.done.is_set()]
+        completed, pending = [], []
+        for job in selected:
+            destination = completed if job.done.is_set() else pending
+            item = {"job_id": job.id, "status": job.status}
+            if job.exit_code is not None:
+                item["exit_code"] = job.exit_code
+            if job.log:
+                item["output_id"] = str(job.log)
+            destination.append(item)
         if ended in ("user_input", "needs_reply", "cancelled"):
             notice = {"wait_ended": ended, "completed": completed}
             if questions:
@@ -76,8 +84,8 @@ def setup(api: ExtensionAPI) -> None:
             return ToolResult.text(json.dumps(notice, ensure_ascii=False), notice, is_error=ended == "cancelled")
         if grouped:
             notice = {"completed": completed, "wait_ended": ended,
-                      "pending": [{"job_id": j.id, "status": j.status} for j in selected if not j.done.is_set()]}
-            return ToolResult.text(json.dumps(notice), notice)
+                      "pending": pending}
+            return ToolResult.text(json.dumps(notice, ensure_ascii=False), notice)
         job = selected[0]
         status = job.status
         label = job.label if len(job.label) <= 300 else job.label[:300] + "…"
@@ -195,7 +203,7 @@ def setup(api: ExtensionAPI) -> None:
             return ToolResult.error("The process was launched with different permissions.")
         chars = args.get("chars")
         close_stdin = bool(args.get("close_stdin"))
-        if chars is None and not close_stdin:
+        if not chars and not close_stdin:
             return ToolResult.error("Provide chars and/or close_stdin=true.")
         payload = (chars or "").encode("utf-8")
         with job.input_lock:
@@ -237,7 +245,7 @@ def setup(api: ExtensionAPI) -> None:
         write_input,
         {
             "id": {"type": "string", "minLength": 1},
-            "chars": {"type": "string", "maxLength": 4096},
+            "chars": {"type": "string", "minLength": 1, "maxLength": 4096},
             "yield_time": {"type": "number", "minimum": 0, "maximum": 60},
             "close_stdin": {"type": "boolean"},
         },
@@ -256,13 +264,15 @@ def setup(api: ExtensionAPI) -> None:
             {
                 "job_id": j.id,
                 "kind": j.kind,
+                "interactive": j.input_fd is not None and not j.signal.is_set(),
+                "agent_id": j.child_agent_id,
                 "status": j.status,
                 "label": j.label if len(j.label) <= 200 else j.label[:200] + "…",
                 "elapsed": j.elapsed(),
                 "exit_code": j.exit_code,
                 "output_id": str(j.log) if j.log is not None else None,
             }
-            for j in jobs.jobs.values()
+            for j in jobs.snapshot()
             if j.accounting_store is root
         ]
         return ToolResult.text(json.dumps(rows, ensure_ascii=False))
@@ -281,23 +291,21 @@ def setup(api: ExtensionAPI) -> None:
         if isinstance(job, ToolResult):
             return job
         agent_id = job.child_agent_id
-        if agent_id is None:
+        try:
             jobs.kill(job)
+        except Exception as exc:
+            error = api.report_error(exc, phase="background.cancel", store=job.accounting_store)
+            name = f"{job.id} (agent_id={agent_id})" if agent_id else job.id
+            return ToolResult.error(f"Stop request failed for {name}. " + error_summary(error),
+                                    {"job_id": job.id, "agent_id": agent_id, "status": job.status,
+                                     "resumable": False, "error": error})
+        if agent_id is None:
             if job.status != "running":
                 return ToolResult.text(english("features.jobs.terminal", id=job.id,
                                              state=english("features.jobs.state." + job.status)))
             return ToolResult.text(english("features.jobs.stopping", id=job.id))
 
         details = {"job_id": job.id, "agent_id": agent_id, "resumable": False}
-        try:
-            jobs.kill(job)
-        except Exception as exc:
-            error = api.report_error(exc, phase="background.cancel", store=job.accounting_store)
-            return ToolResult.error(
-                f"Stop request failed for {job.id} (agent_id={agent_id}). " + error_summary(error),
-                {**details, "status": job.status, "error": error},
-            )
-
         status = job.status
         details["status"] = status
         if status == "running":
@@ -344,7 +352,7 @@ def setup(api: ExtensionAPI) -> None:
         api.ui.print(
             "\n".join(
                 f"  {j.id} [{api.t('features.jobs.state.' + j.status)}] {api.t('features.jobs.kind.' + j.kind)}: {j.label[:70]} ({j.elapsed()})"
-                for j in jobs.jobs.values()
+                for j in jobs.snapshot()
             )
         )
 

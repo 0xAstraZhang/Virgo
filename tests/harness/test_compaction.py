@@ -1291,8 +1291,11 @@ def test_request_skipped_without_an_eligible_prefix_or_when_disabled(make_sessio
     session.prompt("Request a checkpoint.")
     assert len(seen) == 2 and session.store.last_compaction() is None
     notice = seen[-1][1].messages[-1]
-    assert notice.kind == "notification" and "skipped" in notice.text()
-    assert ("disabled" if disabled else "eligible") in notice.text()
+    if disabled:
+        assert all(tool.name != "compact_context" for tool in seen[0][1].tools)
+        assert notice.is_error and "disabled" in notice.text()
+    else:
+        assert notice.kind == "notification" and "skipped" in notice.text() and "eligible" in notice.text()
 
 
 def test_requested_summarizer_exception_reports_failure_and_continues(make_session, monkeypatch):

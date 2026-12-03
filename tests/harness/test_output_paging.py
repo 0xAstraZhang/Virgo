@@ -118,6 +118,9 @@ def test_finished_incomplete_utf8_bytes_stay_addressable(make_session, project, 
         if tool == "read":
             args = {"path": "fixture.txt", "byte_offset": offset, "byte_limit": 1}
             result = run_tool(session, "inspect final bytes", tool, args)
+            assert result.is_error and "at least 3" in result.text()
+            args["byte_limit"] = 3
+            result = run_tool(session, "inspect malformed bytes", tool, args)
             start, end = result.details["byte_range"]
             body = result.content[0].text
         else:
@@ -129,3 +132,21 @@ def test_finished_incomplete_utf8_bytes_stay_addressable(make_session, project, 
             start, end, _, _, body = byte_page(convert_messages("", [result])[0]["content"])
         assert start == offset < end <= len(payload)
         assert body == payload[start:end].decode("utf-8", errors="replace")
+
+
+def test_search_reports_omitted_after_context(saved_output_reader):
+    read = saved_output_reader(b"hit\n" + b"x"*500 + b"\n")
+    result = read(pattern="hit", context=1, byte_limit=150)
+    assert "1:hit" in result and "context" in result.lower()
+
+
+def test_direct_reader_rejects_ambiguous_offsets(make_session):
+    import threading
+
+    from virgo.agent.types import ToolContext
+
+    session = make_session()
+    ctx = ToolContext("read", session.cwd, threading.Event(), origin=session.main.origin)
+    reader = session.tool("read_output")
+    result = reader.execute({"output_id": "unused", "offset": 2}, ctx)
+    assert result.is_error and "line_offset/line_limit" in result.as_text()

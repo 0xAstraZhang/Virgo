@@ -590,7 +590,7 @@ def install_resource_tool(api, provider):
                 "properties": {
                     "read_paths": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
                     "write_paths": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
-                    "network_allowed": {"type": "boolean"},
+                    "network_allowed": {"type": "boolean", "const": True},
                 },
                 "additionalProperties": False,
             },

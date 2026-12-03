@@ -11,7 +11,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from ..agent.types import ToolResult
-from ..execution_types import ProcessRequest, cleanup_process
+from ..execution_types import ExecutionFailed, ProcessRequest, cleanup_process
 from ..i18n import english
 from .output import (
     MAX_BYTES,
@@ -34,7 +34,7 @@ _STATUS_RESERVE = 256
 BASH_PARAMS = {
     "type": "object",
     "properties": {
-        "command": {"type": "string", "description": english("tools.shell.param_command")},
+        "command": {"type": "string", "minLength": 1, "description": english("tools.shell.param_command")},
         "workdir": {"type": "string", "minLength": 1, "description": english("tools.shell.param_workdir")},
         "preview_kib": {
             "type": "integer",
@@ -94,6 +94,31 @@ def wait_for_command(proc, signal: threading.Event, timeout: float | None) -> st
     return status
 
 
+def _finish_foreground(proc, signal, timeout, execution_context):
+    status = "ok"
+    failure = None
+    try:
+        try:
+            status = wait_for_command(proc, signal, timeout)
+        finally:
+            try:
+                if proc.poll() is None:
+                    kill_tree(proc)
+                    proc.wait(timeout=5)
+            finally:
+                cleanup_process(proc)
+    except (subprocess.TimeoutExpired, ExecutionFailed) as error:
+        failure = str(error)
+        status = "execution_failed"
+    boundary = getattr(proc, "_virgo_boundary", None) or {
+        **execution_context.describe(), "payload_started": True, "side_effects": "possible",
+        "cleanup": "process_group_best_effort" if os.name != "nt" else "job_object",
+    }
+    if failure is not None:
+        boundary = {**boundary, "cleanup": "failed", "cleanup_error": failure}
+    return status, boundary
+
+
 def run_command(
     command: str, cwd: Path, timeout: float, signal: threading.Event, *, interpreter, execution_context,
     preview_bytes: int = MAX_BYTES,
@@ -115,23 +140,7 @@ def run_command(
                 if deferred.record is not None:
                     deferred.record.unlink(missing_ok=True)
                 raise
-            try:
-                status = wait_for_command(proc, signal, timeout)
-            finally:
-                try:
-                    if proc.poll() is None:
-                        kill_tree(proc)
-                        proc.wait(timeout=5)
-                finally:
-                    cleanup_process(proc)
-        boundary = getattr(proc, "_virgo_boundary", None)
-        if boundary is None:
-            boundary = {
-                **execution_context.describe(),
-                "payload_started": True,
-                "side_effects": "possible",
-                "cleanup": "process_group_best_effort" if os.name != "nt" else "job_object",
-            }
+            status, boundary = _finish_foreground(proc, signal, timeout, execution_context)
         if deferred.record is not None:
             captured = read_output(deferred.record, max_bytes=preview_bytes, execution_context=execution_context)
             return replace(captured, truncated=True, boundary=boundary), proc.returncode, status
@@ -139,7 +148,7 @@ def run_command(
         text = raw.decode("utf-8", errors="replace")
         shown, cut = truncate_tail(text, max_bytes=preview_bytes, max_lines=MAX_LINES)
         needs_record = (
-            cut
+            status == "execution_failed" or cut
             or len(raw) > preview_bytes
             or len(shown.rstrip().encode("utf-8", errors="replace")) > preview_bytes - _STATUS_RESERVE
         )
@@ -159,27 +168,11 @@ def run_command(
             output_file.close()
             record.unlink(missing_ok=True)
             raise
-        try:
-            status = wait_for_command(proc, signal, timeout)
-        finally:
-            try:
-                if proc.poll() is None:
-                    kill_tree(proc)
-                    proc.wait(timeout=5)
-            finally:
-                cleanup_process(proc)
-    boundary = getattr(proc, "_virgo_boundary", None)
-    if boundary is None:
-        boundary = {
-            **execution_context.describe(),
-            "payload_started": True,
-            "side_effects": "possible",
-            "cleanup": "process_group_best_effort" if os.name != "nt" else "job_object",
-        }
-    captured = read_output(record, execution_context=execution_context)
+        status, boundary = _finish_foreground(proc, signal, timeout, execution_context)
+    captured = read_output(record, max_bytes=preview_bytes, execution_context=execution_context)
     # Normal un-truncated foreground commands must not leak spool files on disk.
     needs_record = (
-        captured.truncated
+        status == "execution_failed" or captured.truncated
         or captured.total_bytes > preview_bytes
         or len(captured.text.rstrip().encode("utf-8", errors="replace")) > preview_bytes - _STATUS_RESERVE
     )
@@ -224,6 +217,8 @@ def format_output(
         "output_bytes": output.total_bytes,
         "output_id": str(output.path) if output.path else None,
     }
+    if status == "execution_failed":
+        return ToolResult.error(f"{text}\n[Process cleanup failed: {output.boundary['cleanup_error']}]", details)
     if status == "timeout":
         return ToolResult.error(english("tools.output.timeout", text=text, timeout=timeout), details)
     if status == "aborted":

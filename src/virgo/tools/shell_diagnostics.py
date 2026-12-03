@@ -429,7 +429,8 @@ def _other_boundary_hint(command, output, boundary, effective):
     from pathlib import PurePosixPath, PureWindowsPath
 
     commands = list(_invocations(command))
-    network_clients = {"curl", "wget", "uv", "pip", "pip3", "npm", "git", "ssh", "invoke-webrequest"}
+    network_clients = {"curl", "wget", "uv", "pip", "pip3", "npm", "git", "ssh", "invoke-webrequest",
+                       "python", "python3", "node", "cargo", "go", "pnpm", "yarn", "pytest", "gh", "docker"}
     if effective.get("network_allowed") is False and any(c.program in network_clients for c in commands):
         if re.search(r"could not resolve|failed to resolve|name resolution|getaddrinfo|couldn.t connect|"
                      r"connection refused|network is unreachable|connect[^\n]*(?:operation not permitted|permission denied)",
@@ -445,7 +446,8 @@ def _other_boundary_hint(command, output, boundary, effective):
     roots = [path_type(p) for p in effective.get("read_paths", [])]
     denied = [path_type(p) for p in effective.get("read_deny_paths", [])]
     for cmd in commands:
-        if cmd.program not in {"cat", "ls", "head", "tail", "get-content"}:
+        if cmd.program not in {"cat", "ls", "head", "tail", "get-content", "rg", "grep", "wc", "stat", "find", "less",
+                               "get-childitem", "select-string"}:
             continue
         for arg in cmd.args:
             path = path_type(arg)
