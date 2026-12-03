@@ -25,7 +25,8 @@ def execute_durable_write(connection: sqlite3.Connection, sql: str, parameters=(
                 remaining = deadline - time.monotonic()
                 if (error.sqlite_errorcode & 0xFF) != sqlite3.SQLITE_BUSY or remaining <= 0:
                     raise
-                time.sleep(min(0.025, remaining))
+                # A writer can reclaim the lock for its next record within milliseconds.
+                time.sleep(min(0.001, remaining))
     finally:
         connection.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_SECONDS * 1000}")
 
