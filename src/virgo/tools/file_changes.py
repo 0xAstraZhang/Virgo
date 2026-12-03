@@ -12,7 +12,7 @@ from contextlib import ExitStack
 from ..agent.types import AgentTool, ToolResult
 from ..diagnostics import safe_text
 from ..execution import FileAccessDenied, HostContext
-from ..file_access import file_version, resolve_write_path
+from ..file_access import current_file_version, file_version, resolve_write_path
 from ..paths import file_lock
 from .fs import EDIT, _edit, _write
 
@@ -60,7 +60,7 @@ def _move(path, destination, access):
                     copied_version = file_version(os.fstat(source.fileno()))
                     shutil.copyfileobj(source, out)
                 shutil.copystat(path, temporary)
-                if file_version(path.lstat()) != copied_version:
+                if current_file_version(path) != copied_version:
                     raise ValueError(f"Source changed during move: {path}") from None
                 os.link(temporary, destination)
             published = True
@@ -68,7 +68,7 @@ def _move(path, destination, access):
             # Creating the hard link can change ctime. Both names must still refer to one file.
             matches = os.path.samestat(destination.lstat(), path.lstat())
         else:
-            matches = file_version(path.lstat()) == copied_version
+            matches = current_file_version(path) == copied_version
         if not matches:
             raise ValueError("File changed during move")
         path.unlink()

@@ -15,7 +15,7 @@ import io
 import os
 import stat
 import tempfile
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Literal
 
@@ -25,7 +25,7 @@ from ._gitignore import (
     matches_scopes,
     read_gitignore_rules,
 )
-from .execution_policy import PermissionPolicy, lexical_path
+from .execution_policy import PermissionPolicy, is_native_windows, lexical_path
 from .execution_types import FileAccessDenied
 
 MAX_WALK_FILES = 100_000
@@ -174,6 +174,33 @@ def file_version(info: os.stat_result) -> tuple[int, ...]:
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
+def current_file_version(path: Path) -> tuple[int, ...]:
+    """Sample the final entry without following it, for comparison with the source fd."""
+    if not is_native_windows():
+        return file_version(path.lstat())
+
+    import msvcrt
+
+    import ntsecuritycon
+    import win32file
+
+    from ._win32 import win32_call
+
+    # Windows path stat and fstat can report different ctimes for the same file.
+    # Use fstat at both ends, opening only for metadata and allowing other users to save.
+    share = win32file.FILE_SHARE_READ | win32file.FILE_SHARE_WRITE | win32file.FILE_SHARE_DELETE
+    flags = win32file.FILE_FLAG_OPEN_REPARSE_POINT | win32file.FILE_FLAG_BACKUP_SEMANTICS
+    handle = win32_call(win32file.CreateFile, str(path), ntsecuritycon.FILE_READ_ATTRIBUTES,
+                        share, None, win32file.OPEN_EXISTING, flags, None)
+    with closing(handle):
+        fd = msvcrt.open_osfhandle(int(handle), os.O_RDONLY)
+        handle.Detach()  # The descriptor now owns the handle.
+    try:
+        return file_version(os.fstat(fd))
+    finally:
+        os.close(fd)
+
+
 def _new_file_mode(staged: Path) -> int:
     if os.name != "posix":
         return 0o600  # Windows chmod only controls the read-only attribute.
@@ -290,7 +317,7 @@ def open_mutation(path: Path, policy: PermissionPolicy, *, create: bool,
             else:
                 if edit_version is not None:
                     try:
-                        current = file_version(destination.lstat())
+                        current = current_file_version(destination)
                     except FileNotFoundError:
                         current = None
                     if current != edit_version:
