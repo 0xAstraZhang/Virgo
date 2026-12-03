@@ -96,6 +96,9 @@ def register_wait(api):
 
         ended, questions = wait_for_children(api, runtime, selected, ctx, all_jobs=mode == "all",
                                             timeout=args.get("timeout", 600))
+        if mode == "all" and "timeout" not in args and ended != "cancelled":
+            for job in selected:
+                job.required_for_completion = True
         states, answers = [], []
         for job in selected:
             item = {"job_id": job.id, "agent_id": job.child_agent_id, "status": job.status}

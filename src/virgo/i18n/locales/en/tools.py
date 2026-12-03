@@ -54,7 +54,7 @@ MESSAGES = {
     "wait again as needed. Use agent_list to find known runs.",
     "tools.agent_wait.parameters.properties.job_ids.description": "List of 1–64 job_id values "
     "from agent receipts. Each job_id identifies one run of a reusable agent_id.",
-    "tools.agent_wait.parameters.properties.timeout.description": "Optional wait in seconds (0–600). Defaults to 600. Jobs continue after timeout.",
+    "tools.agent_wait.parameters.properties.timeout.description": "Seconds for this call (0–600, default 600). With mode all, omit timeout to require the selected results for print-mode completion. An explicit timeout checks progress. Jobs continue after timeout.",
     "tools.agent_wait.parameters.properties.mode.description": "all (default) waits for every listed run; any returns "
     "when at least one listed run ends. Failure or cancellation also counts as a terminal result.",
     "tools.agent.background": " background=true immediately returns job_id for this run and agent_id for follow-up. "

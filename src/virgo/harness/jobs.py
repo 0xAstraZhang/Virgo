@@ -450,6 +450,7 @@ class JobManager:
         tool_call_id=None,
         cwd=None,
         on_created: Callable[[Job], None] | None = None,
+        batch: dict | None = None,
     ) -> Job:
         owner = store if store is not None else self.current_store()
         release = self.session.reserve_child_work(owner)
@@ -499,6 +500,9 @@ class JobManager:
         try:
             if on_created is not None:
                 on_created(job)
+            if batch is not None:
+                with self._completed:
+                    self._batch_children(batch).add(job.id)
             threading.Thread(target=run, daemon=True, name=f"virgo-{job.id}").start()
         except BaseException as error:
             release()
@@ -727,6 +731,11 @@ class JobManager:
             self._completed.notify_all()
             return False
 
+    @staticmethod
+    def _batch_children(batch: dict | None) -> set[str]:
+        # Sibling tools in this response can observe questions even after a launch or wait returns.
+        return batch.setdefault("core.jobs.children", set()) if batch is not None else set()
+
     def wait_for_jobs(self, selected: list[Job], *, all_jobs: bool, signal: threading.Event,
                       pending_input: Callable[[], bool], questions: Callable[[set[str]], list],
                       batch: dict | None, foreground: bool = False, timeout: float | None = None, claim: bool = False) -> tuple[str, list]:
@@ -736,16 +745,12 @@ class JobManager:
         deadline = None if timeout is None else time.monotonic() + timeout
         children = [job for job in selected if job.kind == "agent"]
         with self._completed:
-            # Keep the cohort until this model response's whole tool batch returns.
-            # A sibling may start waiting after the tool that reported a question already returned.
-            cohort = batch.setdefault("core.jobs.waited_children", set()) if batch is not None else set()
+            cohort = self._batch_children(batch)
             cohort.update(job.id for job in children)
             for job in children:
                 job.question_waiters += 1
                 if claim:
                     job.agent_waiters += 1
-                    if all_jobs and timeout is None:
-                        job.required_for_completion = True
             ready = all if all_jobs else any
             try:
                 while True:

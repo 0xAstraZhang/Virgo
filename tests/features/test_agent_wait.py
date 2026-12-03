@@ -2,10 +2,12 @@
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import pytest
 
 from virgo.ai.providers import faux
+from virgo.harness import jobs as jobs_module
 
 from tests.support.harness import run_tool, run_turn, tool_results, wait_until
 
@@ -255,6 +257,44 @@ def test_timed_child_wait_releases_without_consuming_later_notification(make_ses
     finally:
         release.set()
     assert job.done.wait(5) and not job.receipt_ready
+
+
+@pytest.mark.parametrize("cancel", [False, True], ids=["deadline", "cancel-wait"])
+def test_default_child_wait_is_bounded_and_interruptible(make_session, monkeypatch, cancel):
+    from virgo.agent.types import ToolContext
+
+    session = make_session()
+    ctx = ToolContext("wait", session.cwd, threading.Event(), origin=session.main.origin)
+    release = threading.Event()
+    jobs = session.services["jobs"]
+    job = jobs.start_callable("slow", lambda _: release.wait(5) and "finished", store=ctx.origin.root,
+                              on_created=lambda j: setattr(j, "child_agent_id", "slow-child"))
+    elapsed = 0.0
+
+    def advance(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+        assert elapsed <= 600
+        if cancel:
+            ctx.signal.set()
+
+    monkeypatch.setattr(jobs_module, "time", SimpleNamespace(time=jobs_module.time.time, monotonic=lambda: elapsed))
+    monkeypatch.setattr(jobs._completed, "wait", advance)
+    try:
+        result = session.tool("agent_wait").execute({"job_ids": [job.id]}, ctx)
+        assert result.details["wait_ended"] == ("cancelled" if cancel else "timeout")
+        assert result.is_error is cancel and not job.signal.is_set()
+        assert job.required_for_completion is (not cancel)
+        if cancel:
+            assert elapsed < 600
+        else:
+            assert elapsed == 600
+    finally:
+        release.set()
+        assert job.done.wait(5)
+    assert session.wait_idle(2)
+    notes = [m.text() for m in session.main.messages if getattr(m, "kind", None) == "notification"]
+    assert len(notes) == 1 and job.id in notes[0]
 
 
 def test_foreground_agent_receipt_and_wait_return_the_same_answer(make_session):

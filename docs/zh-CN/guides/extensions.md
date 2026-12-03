@@ -19,14 +19,14 @@ Virgo 在会话启动时通过 `setup(api)` 加载可选 Python 扩展。随包�
 | 操作 | 工具与回执 |
 | --- | --- |
 | 委派 | `agent(description, prompt)` 默认在前台等待。设置 `background=true` 可在收到启动回执后处理其他工作。`job_id` 标识这次执行，子代理空闲后可用原 `agent_id` 续派。 |
-| 等待 | `agent_wait(job_ids=[…])` 等待所有指定的子任务完成，设置 `mode="any"` 可在其中一个完成时返回。运行时负责等待，期间无需轮询父模型。回执列出任务 ID、观察到的状态和返回的原因。子代理提问或新用户输入都可提前结束等待。 |
+| 等待 | `agent_wait(job_ids=[…])` 等待所有指定的子任务，并将它们的结果列为打印模式交付所需。可显式指定 `timeout` 做限时检查，或设置 `mode="any"` 在首个任务结束时返回。这两种用法均沿用各子任务原有的交付要求。运行时负责等待，期间无需轮询父模型。回执列出任务 ID、观察到的状态和返回原因。子代理提问或用户插话均可提前结束等待。 |
 | 发送消息 | `agent_send(agent_id, message)` 可向运行中的子代理发送消息。子代理指定 `agent_id="parent"` 可向父代理发送消息。入队回执表示已接受投递，进度消息在主代理的下一轮模型调用中可见。 |
 | 提问与答复 | 子代理向 `"parent"` 发送 `kind="question"` 的问题。父代理会收到问题和对应的 `message_id`，前台委派期间也能处理。父代理以 `kind="reply"` 和 `reply_to=message_id` 答复后，原执行继续。父代理向运行中的子代理提问后，答复会在父代理下一次常规模型调用时送达。若问题 ID 已失效，回执会说明无法投递。 |
 | 回查历史 | `history_search` 和 `history_read` 可在压缩后检索、读取调用者的原始消息与工具回执。父代理可传入子代理的 `agent_id`，子代理可以查看自己的对话。 |
 
 `agent` 返回 JSON 执行回执。`agent_wait` 的等待时间为 0–600 秒，默认 600 秒。已完成的答案共用 50 KiB 预算，截短的答案可用 `output_id` 和 `next_byte_offset` 续读。由等待调用交付的完成结果会消费对应通知。批量 `job_output` 可查看 Shell 和子代理执行状态、已有的退出码和输出 ID，并保留异步完成通知。`job_list` 保留活动任务及监督器最近完成的 256 个任务。`agent_list` 的状态描述可续用的对话，任务状态描述一次执行。
 
-使用 `job_output` 的正数 `wait` 或 `job_input` 的正数 `yield_time` 等待时，子代理提问可使等待提前结束。`wait_ended="needs_reply"` 的回执会列出问题。对于 `job_input`，回执还会说明已执行的输入写入。答复后先查看任务状态，再决定是否需要发送新输入。
+使用 `job_output` 的正数 `wait` 或 `job_input` 的正数 `yield_time` 等待时，同一模型回复中启动或等待的子代理若有待答问题，等待可提前结束。这也包括后台子代理在 `job_input` 开始前已经提出的问题。`wait_ended="needs_reply"` 回执会列出问题，`job_input` 还会报告已经写入的字节数。可用问题的 `message_id` 答复，再次发送输入前先查看任务状态。
 
 调用 `agent` 时可传入 `read_only: true`，在所有权限模式下都将子代理限制为纯只读工具集（移除文件写入、编辑、`file_changes`、Shell 命令、变更类外部/MCP 工具及 `request_permissions`，保留只读文件、Broker、只读 MCP 以及与 Virgo Read-Only 模式一致的网页读取工具）。在沙箱中，父代理已有读取或写入授权的路径，子代理可以直接读取，无需再次确认。`read_only` 模式在创建时锁定，跨复用和会话恢复持续生效。
 

@@ -31,7 +31,7 @@
 | [扩展加载](../../../tests/harness/test_extensions_e2e.py)：`test_request_fallback_cannot_replay_started_hosted_work` | 扩展请求回退不能重放已经启动的失败托管工作；启动前仍可正常回退 |
 | [子代理](../../../tests/features/test_subagent.py)：`test_subagent_reuse_survives_session_resume`；[后台工作](../../../tests/features/test_background.py)：`test_job_tools_cannot_borrow_another_conversations_resources`；[核心契约](../../../tests/harness/test_extensions_e2e.py)：`test_children_share_budget_permission_ceiling_and_cancellation` | 可隔离复用的子状态、任务归属及继承上限 |
 | [等待子任务](../../../tests/features/test_agent_wait.py) · [子代理通信](../../../tests/features/test_agent_messages.py) | 前台回执、等待任一或全部子任务、消息交付给所属主代理 |
-| [委派对话](../../../tests/features/test_delegated_dialogues.py) · [打印模式收尾](../../../tests/cli/test_delegated_completion.py) | 并行前台委派中的提问与答复、取消后迟到的答复、必需任务超出空闲期限时的 CLI 行为 |
+| [委派对话](../../../tests/features/test_delegated_dialogues.py) · [打印模式收尾](../../../tests/cli/test_delegated_completion.py) | 前台委派和交互进程输入期间的提问、取消后迟到的答复、子任务等待被打断或问题未获回答时的打印模式收尾 |
 | [子代理历史](../../../tests/harness/test_subagent_history.py) | 压缩和会话恢复后找回原文和保留的工具输出，只读子代理也能查阅自身历史 |
 | [工具契约](../../../tests/ai/providers/test_tool_contracts.py) | 内置工具参数说明及模型请求中的实际回执 |
 | [Todos](../../../tests/features/test_todo.py)：`test_incomplete_todos_survive_compaction_and_resume`、`test_invalid_todos_leave_previous_state_intact` | 跨压缩/恢复的有效清单状态及被拒更新 |
