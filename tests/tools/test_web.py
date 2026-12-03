@@ -212,7 +212,7 @@ def test_deepseek_post_credentials_and_source_results(context, transport, monkey
     assert request.headers["Authorization"] == "Bearer private-token"
     assert request.headers["Content-Type"] == "application/json"
     assert json.loads(request.content) == {"query": "Python 中文 docs", "count": 2, "need_content": False}
-    assert result.details == {"count": 2, "backend": "deepseek", "result_format": "json"}
+    assert result.details == {"count": 2, "backend": "deepseek"}
     assert "private-token" not in result.as_text()
 
 

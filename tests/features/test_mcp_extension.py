@@ -575,8 +575,7 @@ def test_mcp_windows_host_path_and_cmd_bat_resolution():
     assert exe_argv == (r"C:\Python313\python.exe", "-V")
 
 
-def test_mcp_tool_crash_stderr_is_retained_in_diagnostic_get(make_session, project):
-    """Real MCP tool failure stderr is forwarded through Runtime into DiagnosticAccess section='stderr'."""
+def test_mcp_tool_crash_stderr_is_retained_in_diagnostic_log(make_session, project):
     write_servers(Path(os.environ["VIRGO_HOME"]) / "mcp.json", echo=stdio(*peer_args("crash")))
     session = make_session(
         ("mcp__echo__boom", {}),
@@ -586,12 +585,9 @@ def test_mcp_tool_crash_stderr_is_retained_in_diagnostic_get(make_session, proje
     failed = tool_results(session)[-1]
     assert failed.is_error
     error_id = failed.details["error"]["error_id"]
-    stderr_page = session.main.diagnostic_access.read(error_id, "stderr")
-    assert stderr_page["status"] == "ok"
-    assert "mcp-real-stderr-sentinel" in stderr_page["text"]
-    summary_page = json.loads(session.main.diagnostic_access.read(error_id, "summary")["text"])
-    assert summary_page["context"]["server"] == "echo"
-    assert "stderr" not in summary_page["context"]
+    context = session.diagnostics.lookup(error_id)["context"]
+    assert "mcp-real-stderr-sentinel" in context["stderr"]
+    assert context["server"] == "echo"
 
 
 def test_mcp_bounded_startup_does_not_block_cold_start_and_cancels_cleanly(make_session, project, tmp_path):
@@ -1620,9 +1616,9 @@ def test_mcp_resource_disconnect_retains_redacted_stderr(make_session):
     assert failed.details["boundary"]["provider"] == "host"
     error = failed.details["error"]
     assert error["cause_chain"] and error["context"]["server"] == "resources"
-    stderr = session.main.diagnostic_access.read(error["error_id"], "stderr")
-    assert stderr["status"] == "ok" and "resource peer closed" in stderr["text"]
-    assert "fixture-local-value" not in failed.text() + json.dumps(failed.details) + stderr["text"]
+    stderr = session.diagnostics.lookup(error["error_id"])["context"]["stderr"]
+    assert "resource peer closed" in stderr
+    assert "fixture-local-value" not in failed.text() + json.dumps(failed.details) + stderr
 
 
 def test_mcp_resource_rpc_error_redacts_cause_and_keeps_session(mcp_peer, make_session):

@@ -151,9 +151,8 @@ def test_extended_schema_normalizes_declared_fields_before_strict_checks():
 
 
 def test_union_errors_identify_the_wrong_field_or_size():
-    from virgo.tools.file_changes import FILE_CHANGES
-
-    assert "op" in str(validate({"changes": [{"path": "x"}]}, FILE_CHANGES.parameters)[1])
+    schema = {"anyOf": [{"type": "string"}, {"type": "object", "required": ["name"]}]}
+    assert "name" in str(validate({}, schema)[1])
     assert "at least" in str(validate([], {"anyOf": [{"type": "string"}, {"type": "array", "minItems": 1}]})[1])
 
 
@@ -191,11 +190,13 @@ def test_union_error_lists_expected_types(draft):
 
 @pytest.mark.parametrize("draft", [{}, {"$schema": "https://json-schema.org/draft/2020-12/schema"}])
 def test_missing_operation_lists_choices(draft):
-    from virgo.tools.file_changes import FILE_CHANGES
+    operations = [{"type": "object", "properties": {"op": {"enum": [op]}}, "required": ["op", *required]}
+                  for op, required in (("edit", []), ("create", []), ("move", ["destination"]), ("delete", []))]
+    schema = {**draft, "properties": {"changes": {"type": "array", "items": {"anyOf": operations}}}}
 
     _, errors = validate({"changes": [{"path": "sample.txt", "destination": "new.txt"}]},
-                         {**draft, **FILE_CHANGES.parameters})
+                         schema)
     assert len(errors) == 1 and all(term in errors[0] for term in
                                     ("$.changes[0].op", "required", "edit", "create", "move", "delete"))
-    _, errors = validate({"changes": [{"op": "move", "path": "sample.txt"}]}, {**draft, **FILE_CHANGES.parameters})
+    _, errors = validate({"changes": [{"op": "move", "path": "sample.txt"}]}, schema)
     assert len(errors) == 1 and "destination" in errors[0] and "required" in errors[0]

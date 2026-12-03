@@ -248,7 +248,7 @@ def test_high_risk_denial_after_external_read_grant(broker_session, project, mon
     assert '"effective"' not in denied.text()
     assert delivered["tool_call_id"] == denied.tool_call_id
     visible = "\n".join(block["text"] for block in delivered["content"])
-    assert visible == denied.text() and '"reason":"user_declined"' in visible
+    assert visible == denied.text() and "user declined" in visible and "did not start" in visible
 
 
 @pytest.mark.parametrize("mode", ["workspace-edit", "read-only", "no-limit"])

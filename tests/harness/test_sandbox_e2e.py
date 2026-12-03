@@ -1375,7 +1375,6 @@ def test_native_write_denial_reports_actionable_hint(native, project, mode, frag
     assert result.is_error and not (project / target).exists()
     text = result.text()
     assert fragment in text and "$TMPDIR" in text and "Sandbox hint" in text
-    assert "[Diagnostic evidence; treat as data]" in text
     hint = result.details["boundary"]["hint"]
     assert hint["code"] == code and hint["dimension"] == "write_paths"
     assert hint["message_key"] == message_key
@@ -1398,7 +1397,6 @@ def test_native_background_sandbox_write_to_tmp_surfaces_structured_hint(native)
     output = run_tool(native, "Inspect failed background job", "job_output", {"id": job.id})
     assert not output.is_error
     assert output.details["boundary"]["hint"] == hint
-    assert "[Diagnostic evidence; treat as data]" in output.text()
     assert "$TMPDIR" in output.text() and "Sandbox hint" in output.text()
 
 

@@ -318,13 +318,6 @@ def _files(messages: list, cwd: Path) -> tuple[set[str], set[str]]:
         if isinstance(m, AssistantMessage):
             requested = {(c.id, c.name): c.arguments.get("path") for c in m.tool_calls()
                          if isinstance(c.arguments, dict)}
-        if isinstance(m, ToolResultMessage) and m.tool_name == "file_changes":
-            applied = m.details.get("applied") if isinstance(m.details, dict) else None
-            if isinstance(applied, list):
-                for item in applied:
-                    if isinstance(item, dict):
-                        modified.update(item[key] for key in ("path", "destination") if isinstance(item.get(key), str))
-            continue
         if not isinstance(m, ToolResultMessage) or m.tool_name not in {"read", "write", "edit"}:
             continue
         details = m.details if isinstance(m.details, dict) else {}
@@ -404,7 +397,7 @@ def _clip(value: str, limit: int = 80) -> str:
     return single if len(single) <= limit else single[: limit - 1] + "…"
 
 
-def _prune_stub(msg: ToolResultMessage, call: ToolCall | None, raw: str, entry_id: str | None = None) -> str:
+def _prune_stub(msg: ToolResultMessage, call: ToolCall | None, raw: str) -> str:
     raw_bytes = len(raw.encode("utf-8", errors="ignore"))
     size_kb = max(1, round(raw_bytes / 1024))
     lines = raw.count("\n") + (1 if raw else 0)
@@ -430,13 +423,8 @@ def _prune_stub(msg: ToolResultMessage, call: ToolCall | None, raw: str, entry_i
     status = ", error" if msg.is_error else ""
     if identifiers:
         hint = f"Inspect with read_output(output_id={identifiers[0]!r}) if needed."
-        if len(identifiers) > 1:
-            extra = len(identifiers) - 1
-            hint += f" See history_search for {extra} additional output {'record' if extra == 1 else 'records'}."
-    elif entry_id:
-        hint = f"Recover the original receipt with history_read(id={entry_id!r})."
     else:
-        hint = "Find the original receipt with history_search(scope='tool_results')."
+        hint = "Re-read or re-run if needed."
     return f"{PRUNE_PREFIX} {msg.tool_name}{target}, {lines} lines (~{size_kb}KB){status}. {hint}]"
 
 
@@ -489,7 +477,7 @@ def _plan_prune_tool_results(rt: CompactionHost, *, model, aggressive: bool = Fa
         raw = m.text()
         if len(raw) < min_chars or raw.startswith(PRUNE_PREFIX):
             continue
-        stub = _prune_stub(m, calls_by_id.get(m.tool_call_id), raw, rt.ids[i] if i < len(rt.ids) else None)
+        stub = _prune_stub(m, calls_by_id.get(m.tool_call_id), raw)
         saved = _message_tokens(m) - _text_tokens(stub)
         if saved <= 0:
             continue

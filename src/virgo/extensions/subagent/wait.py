@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 
 from ...agent.types import AgentTool, ToolResult
-from ...harness.diagnostic_view import failed_job_capsules
 from ...tools.output import MAX_BYTES, add_output_records, save_output
 
 
@@ -103,9 +102,6 @@ def register_wait(api):
         for job in selected:
             item = {"job_id": job.id, "agent_id": job.child_agent_id, "status": job.status}
             if job.status != "running":
-                if capsules := failed_job_capsules(job, item, query_tool=runtime.diagnostic_query_tool_name(),
-                                                   budget=min(2048, MAX_BYTES // (4 * len(selected)))):
-                    item["diagnostics"] = capsules
                 answers.append((item, job))
             states.append(item)
         receipt = {"wait_ended": ended, "jobs": states}

@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 import pytest
 
 from virgo.ai.providers import faux
-from virgo.ai.types import ToolResultMessage, message_from_dict
+from virgo.ai.types import ToolResultMessage
 
 from tests.support.harness import run_turn, tool_reply, tool_results
 
@@ -104,120 +103,6 @@ def test_failed_child_reports_completed_write_after_compaction(make_session, pro
     progress = result.details["child_progress"]
     assert progress["completed_calls"] == 10 and len(progress["recent_tools"]) == 8
     assert progress["recent_tools"][-1]["path"] == str(project / "marker.txt")
-
-
-def _run_failed_child_file_changes(make_session, changes):
-    session = make_session(
-        ("agent", {"description": "modify files", "prompt": "Apply the requested changes."}),
-        ("file_changes", {"changes": changes}, "file-batch"),
-        faux.error("provider unavailable", kind="fatal"),
-        "main handled the failure",
-        first_prompt="delegate",
-    )
-    (result,) = tool_results(session)
-    assert result.is_error
-    (received,) = [message_from_dict(message) for message in faux.CALLS["test"][-1]["messages"]
-                   if message.get("tool_name") == "agent"]
-    assert "provider unavailable" in received.text()
-    progress = result.details["child_progress"]
-    assert progress["side_effects"] == "unknown"
-    (item,) = progress["recent_tools"]
-    assert item["tool"] == "file_changes" and item["call_id"] == "file-batch"
-    return received, progress["completed_calls"], item
-
-
-@pytest.mark.parametrize("batch_fails", [False, True], ids=["successful-batch", "partial-batch"])
-def test_failed_child_reports_bounded_batch_with_move_and_paths(make_session, project, batch_fails):
-    (project / "old.txt").write_text("moved", encoding="utf-8")
-    secret = "sk-fakereceipt0000"
-    destination = f"new  {secret}.txt"
-    long_path = ("路" * 30) + "/" + ("径" * 58) + "-tail.txt"
-    (project / long_path).parent.mkdir()
-    names = ["created-1.txt", "created-2.txt", "created-3.txt", long_path, "created-5.txt", "created-6.txt"]
-    changes = [{"op": "move", "path": "old.txt", "destination": destination}]
-    changes.extend({"op": "create", "path": name, "content": name} for name in names)
-    if batch_fails:
-        changes.append({"op": "delete", "path": "missing.txt"})
-    received, completed, item = _run_failed_child_file_changes(make_session, changes)
-    visible = received.text()
-
-    assert not (project / "old.txt").exists()
-    assert (project / destination).read_text(encoding="utf-8") == "moved"
-    assert all((project / name).read_text(encoding="utf-8") == name for name in names)
-    if batch_fails:
-        assert completed == 0 and item["outcome"] == "returned_error"
-        assert "Stopped:" in item["reason"] and "missing.txt" in visible
-    else:
-        assert completed == 1 and item["outcome"] == "returned_success"
-    assert item["applied"][:4] == [
-        {"op": "move", "path": "old.txt", "destination": "new  [redacted].txt"},
-        *({"op": "create", "path": name} for name in names[:3]),
-    ]
-    assert len(item["applied"]) == 5 and item["applied_omitted"] == 2
-    shown_path = item["applied"][-1]["path"]
-    assert len(shown_path.encode("utf-8")) <= 240 and shown_path.endswith("-tail.txt")
-    assert "move old.txt → new  [redacted].txt" in visible
-    assert f"create {shown_path}" in visible
-    assert "2 more applied changes omitted" in visible
-    assert all(value not in visible for value in (secret, long_path, *names[-2:]))
-
-
-@pytest.mark.parametrize("prior_commit", [True, False], ids=["partial-commit", "first-operation-fails"])
-def test_failed_child_reports_only_applied_operations_in_failed_batch(make_session, project, prior_commit):
-    create = {"op": "create", "path": "written.txt", "content": "committed"}
-    delete = {"op": "delete", "path": "missing.txt"}
-    skipped = {"op": "create", "path": "skipped.txt", "content": "unexpected"}
-    changes = [create, delete, skipped] if prior_commit else [delete, create, skipped]
-    received, completed, item = _run_failed_child_file_changes(make_session, changes)
-    visible = received.text()
-
-    if prior_commit:
-        assert (project / "written.txt").read_text(encoding="utf-8") == "committed"
-        assert "create written.txt" in visible
-    else:
-        assert not (project / "written.txt").exists()
-        assert "create written.txt" not in visible
-    assert not (project / "skipped.txt").exists()
-    assert completed == 0 and item["outcome"] == "returned_error"
-    assert "Stopped:" in item["reason"] and "missing.txt" in visible
-    assert item["applied"] == ([{"op": "create", "path": "written.txt"}] if prior_commit else [])
-    assert "skipped.txt" not in visible and "applied_omitted" not in item
-
-
-@pytest.mark.parametrize("long_error", [False, True], ids=["short-error", "long-error"])
-def test_failed_child_does_not_claim_move_whose_source_could_not_be_removed(
-    make_session, project, monkeypatch, force_cross_device_move, long_error,
-):
-    source = project / "old.txt"
-    source.write_text("moved", encoding="utf-8")
-    force_cross_device_move(source)
-    unlink = Path.unlink
-    secret = "sk-fakefailure0000"
-
-    def unlink_path(path, *args, **kwargs):
-        if path == source:
-            padding = "错误" * 100 if long_error else ""
-            raise PermissionError(f'{padding}fixture refuses to remove source "{path.name}": {secret}')
-        return unlink(path, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "unlink", unlink_path)
-    changes = [{"op": "move", "path": "old.txt", "destination": "new.txt"}]
-    received, completed, item = _run_failed_child_file_changes(make_session, changes)
-    result_text = json.loads(received.content[0].text)["result"]
-
-    assert source.read_text(encoding="utf-8") == "moved"
-    assert (project / "new.txt").read_text(encoding="utf-8") == "moved"
-    assert completed == 0 and item["outcome"] == "returned_error"
-    reason = item["reason"]
-    assert len(reason.encode("utf-8")) <= 320
-    if long_error:
-        assert reason.startswith("…")
-    assert "Inspect both paths and reconcile their contents" in reason
-    assert reason in result_text
-    assert 'fixture refuses to remove source "old.txt": [redacted]' in reason
-    assert secret not in received.text()
-    assert item["applied"] == []
-    assert "move old.txt → new.txt" not in received.text()
 
 
 def test_subagent_request_exposes_only_its_own_tools(make_session):
@@ -966,8 +851,8 @@ def test_read_only_subagent_exposes_only_read_only_non_shell_tools_even_in_no_li
     _, _, instructions = seen["system"].partition("<originating_user_instructions>")
     assert user_constraint in instructions.partition("</originating_user_instructions>")[0]
     assert not target.exists()
-    assert {"read", "glob", "grep", "read_output", "current_time", "diagnostic_get", "ext_read"}.issubset(seen["tools"])
-    assert not ({"write", "edit", "file_changes", "bash", "powershell", "request_permissions", "ext_write"} & seen["tools"])
+    assert {"read", "glob", "grep", "read_output", "ext_read"}.issubset(seen["tools"])
+    assert not ({"write", "edit", "bash", "powershell", "request_permissions", "ext_write"} & seen["tools"])
     assert "Command shell: not available in this runtime." in seen["system"]
     assert "No-Limit: Host tools run with the current account's rights." not in seen["system"]
     assert "read-only" in seen["system"].lower()
@@ -1003,7 +888,7 @@ def test_read_only_subagent_narrows_sandbox_boundary_and_hides_request_permissio
     session.prompt("inspect workspace")
 
     assert {"read", "glob", "grep"}.issubset(seen["tools"])
-    assert not ({"write", "edit", "file_changes", "bash", "powershell", "request_permissions"} & seen["tools"])
+    assert not ({"write", "edit", "bash", "powershell", "request_permissions"} & seen["tools"])
     assert '"write_paths": []' in seen["system"]
     assert '"network_allowed": false' in seen["system"]
     assert "Use request_permissions" not in seen["system"]

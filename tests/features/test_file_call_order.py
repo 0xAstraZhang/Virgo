@@ -85,8 +85,8 @@ def _run_with_held_write(session, monkeypatch, calls):
         return result
 
     session.bus.on("tool_result", on_result)
-    create = ("file_changes", {"changes": [{"op": "create", "path": "other", "content": "independent"}]})
-    faux.script("test", faux.reply(tools=[create, *calls, ("read", {"path": "other"})]), faux.reply("done"))
+    (session.cwd / "other").write_text("independent")
+    faux.script("test", faux.reply(tools=[*calls, ("read", {"path": "other"})]), faux.reply("done"))
     runner = threading.Thread(target=session.prompt, args=("run the batch",))
     runner.start()
     try:
@@ -95,9 +95,9 @@ def _run_with_held_write(session, monkeypatch, calls):
         release.set()
         runner.join(6)
     results = tool_results(session)
-    assert len(results) == len(calls) + 2
+    assert len(results) == len(calls) + 1
     assert all(not result.is_error for result in results), [result.text() for result in results]
-    return results[1:]
+    return results[:-1]
 
 
 @pytest.mark.parametrize(("write_path", "edit_path", "read_path"), [
@@ -159,18 +159,3 @@ def test_restricted_write_batch_keeps_final_alias_unresolved(broker_session, mon
     assert write.is_error and "symbolic link" in write.text()
     assert not read.is_error and "old" in read.text()
     assert not resolved_aliases
-
-
-def test_exclusive_create_preserves_an_existing_alias(make_session):
-    session = make_session()
-    (session.cwd / "target").write_text("old")
-    alias = session.cwd / "alias"
-    _symlink(alias, "target")
-    faux.script("test", faux.reply(tools=[
-        ("file_changes", {"changes": [{"op": "create", "path": "alias", "content": "new"}]}),
-        ("read", {"path": "target"}),
-    ]), faux.reply("done"))
-    session.prompt("run the batch")
-    create, read = tool_results(session)
-    assert create.is_error and alias.is_symlink()
-    assert not read.is_error and "old" in read.text()

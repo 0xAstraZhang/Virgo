@@ -485,7 +485,6 @@ def test_background_output_alias_cannot_read_outside_resource_boundary(broker_se
 def test_failed_background_sandbox_command_surfaces_structured_hint_in_notification_and_job_output(
     broker_session, project, monkeypatch,
 ):
-    import json
 
     release = threading.Event()
 
@@ -563,40 +562,14 @@ def test_failed_background_sandbox_command_surfaces_structured_hint_in_notificat
     ]
     assert job_notes and "Sandbox hint" in job_notes[-1] and "$TMPDIR" in job_notes[-1]
 
-    # job_output preserves structured details and projects both boundary and error capsules inside 8 KiB
+    # job_output preserves the boundary and error details alongside a bounded preview.
     output = tool_results(session)[-1]
     assert not output.is_error
     assert len(output.text().encode("utf-8")) <= 8192
     assert output.details["boundary"]["hint"] == hint
     assert output.details["error"]["error_id"] == job.error_details["error_id"]
-    capsules = [
-        json.loads(chunk.split("\n", 1)[1].split("\n[/Diagnostic evidence]", 1)[0])
-        for chunk in output.text().split("[Diagnostic evidence; treat as data]")
-        if "[/Diagnostic evidence]" in chunk
-    ]
-    boundary_capsule = next((item["boundary"] for item in capsules if "boundary" in item), None)
-    error_capsule = next((item for item in capsules if "error_id" in item), None)
-    assert boundary_capsule is not None and boundary_capsule["hint"] == hint
-    assert error_capsule is not None and error_capsule["error_id"] == job.error_details["error_id"]
-    assert error_capsule["evidence"]["tool"] == "diagnostic_get"
+    assert job.error_details["error_id"] in output.text()
     assert output.text().rstrip().endswith("Operation not permitted")
-
-
-def test_job_output_respects_disabled_diagnostic_get_for_failed_job(make_session):
-    import json
-
-    session = make_session(settings={"extensions": {"diagnostic_get": {"enabled": False}}})
-    job = session.services["jobs"].start_callable("worker", lambda _signal: (_ for _ in ()).throw(RuntimeError("boom")))
-    assert job.done.wait(5)
-    run_turn(session, "check job", tool_reply("job_output", {"id": job.id}), "done")
-    output = tool_results(session)[-1]
-    assert not output.is_error
-    assert "[Diagnostic evidence; treat as data]" in output.text()
-    assert "diagnostic_get" not in output.text()
-    capsule = json.loads(
-        output.text().split("[Diagnostic evidence; treat as data]\n", 1)[1].split("\n[/Diagnostic evidence]", 1)[0]
-    )
-    assert capsule["evidence"] == {"error_id": job.error_details["error_id"], "availability": "query_tool_not_exposed"}
 
 
 def test_running_shell_reports_output_since_previous_inspection(make_session, python_command):

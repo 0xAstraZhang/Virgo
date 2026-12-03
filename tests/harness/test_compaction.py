@@ -390,7 +390,7 @@ def test_l1_micro_compaction_prunes_old_tool_results_and_skips_l2(make_session, 
     prune_entry = session.store.last_compaction(mode="prune")
     assert prune_entry is not None and prune_entry["pruned"]
     pruned_texts = [m.text() for m in session.main.messages if isinstance(m, ToolResultMessage) and m.text().startswith(PRUNE_PREFIX)]
-    assert pruned_texts and any("a.txt" in t and "history_read(id=" in t for t in pruned_texts)
+    assert pruned_texts and any("a.txt" in t and "Re-read or re-run if needed." in t for t in pruned_texts)
     # Reloading from disk matches the pruned live context (tool policy metadata is compacted on disk).
     loaded_msgs, loaded_ids = SessionStore.load(session.store.path).build_context()
     assert loaded_ids == session.main.ids

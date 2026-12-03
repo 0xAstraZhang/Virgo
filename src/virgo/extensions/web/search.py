@@ -26,7 +26,6 @@ class Search(WebAccess):
             resolve_backend=self.execution_backend,
             resolve_api_key=lambda ctx: self.deepseek_key(self._model_for(ctx)),
             before_search=self.consume,
-            execution_context=api.services["execution"].for_context,
         )
 
     def set_selection(self, choice: str) -> None:

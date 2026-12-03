@@ -235,16 +235,3 @@ def test_full_context_restores_original_active_branch_after_multiple_compactions
     assert compacted[0].kind == "summary" and "Latest summary" in compacted[0].text()
     assert len(compacted) == 2
     assert compacted_ids == [branch_point, final_id]
-
-
-def test_checkpoint_keeps_only_applied_file_changes(make_session):
-    changes = [{"op": "create", "path": "first.txt", "content": "ready"},
-               {"op": "move", "path": "first.txt", "destination": "second.txt"},
-               {"op": "delete", "path": "missing.txt"}]
-    session = make_session(("file_changes", {"changes": changes}), "Stopped.", "Applied some changes.",
-                           persist=True, settings={"compaction": {"keepRecentTokens": 0}})
-    session.prompt("Make the changes.")
-    session.compact()
-    assert SessionStore.load(session.store.path).last_compaction()["details"]["modified_files"] == [
-        "first.txt", "second.txt",
-    ]

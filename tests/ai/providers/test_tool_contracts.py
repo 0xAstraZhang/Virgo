@@ -6,7 +6,6 @@ import re
 import sys
 import threading
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -17,8 +16,11 @@ from virgo.ai.types import Context, Model, StreamOptions, TextContent, UserMessa
 from virgo.tools.output import MAX_BYTES, MAX_LINES, save_output
 
 from tests.support import SUPPORT
+from tests.support.anthropic import block_events, message_end, message_start
+from tests.support.diagnostics import chained_error
 from tests.support.harness import read_all_output, run_tool, run_turn, tool_results, wait_until
-from tests.support.http import fake_api
+from tests.support.http import bypass_proxies, fake_api, sse
+from tests.support.sdk_streams import chat_chunk, text_reply
 
 
 def undocumented(schema, path):
@@ -93,11 +95,9 @@ def oversized_receipt(session, server, api, result):
     wire = capture_request(server, api, session.main.request_context(session.main.messages[:-1]))
     text, = wire_receipts(wire, api)
     assert len(text.encode()) <= MAX_BYTES and len(text.splitlines()) <= MAX_LINES
-    receipt = json.loads(text)
-    assert receipt["truncated"] and "read_output" in text
-    assert receipt["output_id"] == result.details["output_id"]
-    saved = json.loads(read_all_output(session, receipt["output_id"]))
-    return receipt, saved
+    identifier = result.details["output_id"]
+    assert text == result.text() and identifier in text
+    return json.loads(read_all_output(session, identifier))
 
 
 @pytest.mark.parametrize("api", PROVIDER_APIS)
@@ -111,12 +111,9 @@ def test_oversized_search_receipt_on_wire(make_session, server, api, monkeypatch
         monkeypatch.setattr("virgo.tools.web.DUCKDUCKGO_URL", endpoint["url"])
         result = run_tool(session, "Search", "web_search", {"query": "five"})
     assert len(endpoint["requests"]) == 1
-    receipt, saved = oversized_receipt(session, server, api, result)
-    assert receipt["backend"] == "duckduckgo" and receipt["query"] == "five"
-    assert receipt["total_count"] == len(rows)
-    count = receipt["shown_count"]
-    assert 0 < count < len(rows) and receipt["results"] == rows[:count]
-    assert saved == {"query": "five", "backend": "duckduckgo", "retrieved_at": receipt["retrieved_at"], "results": rows}
+    saved = oversized_receipt(session, server, api, result)
+    assert saved["retrieved_at"]
+    assert saved == {"query": "five", "backend": "duckduckgo", "retrieved_at": saved["retrieved_at"], "results": rows}
 
 
 @pytest.mark.parametrize("api", PROVIDER_APIS)
@@ -129,17 +126,11 @@ def test_oversized_resource_receipt_on_wire(make_session, server, api):
     })
     wait_until(lambda: session.tool("read_mcp_resource"))
     result = run_tool(session, "Read the resource", "read_mcp_resource", {"server": "schemas", "uri": uri})
-    receipt, saved = oversized_receipt(session, server, api, result)
-    assert receipt["shown_count"] == receipt["total_count"] == 1
-    [item] = receipt["contents"]
-    assert item["uri"] == uri and item["text"]
-    original = sample * 40_000
-    assert original.startswith(item["text"]) and item["text"] != original
-    assert saved["contents"] == [{"uri": uri, "text": original}]
-    assert {key: receipt[key] for key in ("resultType", "cacheScope", "ttlMs")} == {
+    saved = oversized_receipt(session, server, api, result)
+    assert saved["contents"] == [{"uri": uri, "text": sample * 40_000}]
+    assert {key: saved[key] for key in ("resultType", "cacheScope", "ttlMs")} == {
         "resultType": "complete", "cacheScope": "private", "ttlMs": 0,
     }
-    assert all(saved[key] == receipt[key] for key in saved if key != "contents")
 
 
 @pytest.fixture
@@ -174,19 +165,19 @@ def test_mixed_resource_receipt_preserves_metadata_and_binary_ids_on_wire(resour
         text, image = output
         assert image["image_url"] == f"data:image/png;base64,{pixel_png}"
         output = text["text"]
-    receipt = json.loads(output)
-    assert len(output.encode()) <= MAX_BYTES and len(output.splitlines()) <= MAX_LINES
-    assert receipt.get("images_omitted", False) is (not vision)
-    assert receipt["_meta"] == {"version": 7} and receipt["shown_count"] == receipt["total_count"] == 3
-    entry, image, binary = receipt["contents"]
-    assert entry["text_truncated"] and entry["text"] and body.startswith(entry["text"])
-    assert entry["mimeType"] == "text/plain" and entry["_meta"] == {"language": "zh"}
+    else:
+        assert output.endswith("[image omitted: fixture does not accept images]")
+    preview = result.content[0].text
+    assert preview in output and len(preview.encode()) <= MAX_BYTES and len(preview.splitlines()) <= MAX_LINES
+    identifier = result.details["output_id"]
+    assert identifier in preview
+    saved = json.loads(read_all_output(session, identifier))
+    assert saved["_meta"] == {"version": 7}
+    entry, image, binary = saved["contents"]
+    assert entry["text"] == body and entry["mimeType"] == "text/plain" and entry["_meta"] == {"language": "zh"}
     assert image["image_index"] == 0 and image["base64_chars"] == len(pixel_png)
     assert binary["encoding"] == "base64" and binary["base64_chars"] == 4
-    assert result.details["output_ids"] == [receipt["output_id"], binary["output_id"]]
-    saved = json.loads(read_all_output(session, receipt["output_id"]))
-    assert saved["contents"] == [{k: v for k, v in {**entry, "text": body}.items() if k != "text_truncated"},
-                                 image, binary]
+    assert result.details["output_ids"] == [identifier, binary["output_id"]]
     assert read_all_output(session, binary["output_id"]) == "AAEC"
 
 
@@ -200,15 +191,16 @@ def test_resource_receipt_at_serialized_limits(resource_fixture, server, unit, e
     assert not result.is_error, result.text()
     wire = capture_request(server, "openai", session.main.request_context(session.main.messages[:-1]))
     visible = wire_receipts(wire, "openai")[-1]
-    receipt = json.loads(visible)
     assert len(visible.encode()) <= MAX_BYTES and len(visible.splitlines()) <= MAX_LINES
     if not extra:
-        assert "output_id" not in receipt and not list(session.main.execution_context.outputs.directory.glob("*.log"))
+        receipt = json.loads(visible)
+        assert "output_id" not in result.details and not list(session.main.execution_context.outputs.directory.glob("*.log"))
         assert receipt["contents"][0]["text"] == body
         assert (len(visible.encode()) == MAX_BYTES if unit == "bytes" else len(visible.splitlines()) == MAX_LINES)
     else:
-        assert receipt["truncated"] and receipt["shown_count"] == len(receipt["contents"])
-        saved = json.loads(read_all_output(session, receipt["output_id"]))
+        identifier = result.details["output_id"]
+        assert identifier in visible
+        saved = json.loads(read_all_output(session, identifier))
         assert saved["contents"][0]["text"] == body
 
 
@@ -217,12 +209,10 @@ def test_resource_metadata_and_full_collection_remain_recoverable(resource_fixtu
     metadata = {"large": "界" * MAX_BYTES}
     count = 800
     items = [{"text": "first", "mimeType": "text/plain", "_meta": metadata}, *[{"text": str(n)} for n in range(count)]]
-    receipt, saved = oversized_receipt(session, server, "openai", invoke(items, _meta=metadata))
+    saved = oversized_receipt(session, server, "openai", invoke(items, _meta=metadata))
     assert saved["_meta"] == saved["contents"][0]["_meta"] == metadata
     assert [item["text"] for item in saved["contents"]] == [item["text"] for item in items]
-    assert receipt["total_count"] == count + 1
-    assert 0 < receipt["shown_count"] == len(receipt["contents"]) < count + 1
-    assert receipt["contents"][0]["mimeType"] == "text/plain"
+    assert saved["contents"][0]["mimeType"] == "text/plain"
 
 
 def test_failed_resource_spill_keeps_error_and_image_without_replay(resource_fixture, server, pixel_png, monkeypatch):
@@ -241,28 +231,23 @@ def test_failed_resource_spill_keeps_error_and_image_without_replay(resource_fix
     assert (session.cwd / "resource-reads").read_text().splitlines() == ["schema://local/fixture"]
 
 
-def test_slow_repeated_resource_reads_stay_json_on_wire(resource_fixture, server, monkeypatch):
+def test_repeated_resource_reads_reference_original_on_wire(resource_fixture, server):
     session, _ = resource_fixture
     uri, sample = "schema://local/fixture", "x" * 800
     (session.cwd / "resource.json").write_text(json.dumps({"contents": [{"uri": uri, "text": sample}]}))
-    ticks = iter([0, 11, 20, 31])
-    monkeypatch.setattr("virgo.extensions.mcp.time", SimpleNamespace(monotonic=lambda: next(ticks)))
     call = ("read_mcp_resource", {"server": "schemas", "uri": uri})
     run_turn(session, "Read twice", call, call, "done")
     wire = capture_request(server, "openai", session.main.request_context(session.main.messages[:-1]))
-    first, second = map(json.loads, wire_receipts(wire, "openai"))
-    assert first == second and first["duration_seconds"] == 11 and first["contents"][0]["text"] == sample
+    first, second = wire_receipts(wire, "openai")
+    assert json.loads(first)["contents"][0]["text"] == sample
+    assert tool_results(session)[0].tool_call_id in second and "same text as read_mcp_resource" in second
 
 
 @pytest.mark.parametrize("api", PROVIDER_APIS)
-def test_evidence_for_counting_and_history_retrieval_on_wire(api, make_session, project, server):
+def test_evidence_for_counting_and_output_offsets_on_wire(api, make_session, project, server):
     session = make_session(refresh_models=False, extensions=False)
-    session.store.append_message(UserMessage("ß" * 9000 + "Straße" + "." * 460 + "release code KITE-731"))
     (project / "notes").write_bytes(b"tag tag\ntag\n")
     (project / "opaque").write_bytes(b"tag\x00end")
-    args = {"query": "STRASSE", "ignore_case": True}
-    hit, = json.loads(run_tool(session, "Retrieve the marker", "history_search", args).text())["matches"]
-    run_tool(session, "Read around it", "history_read", {"id": hit["id"], "offset": hit["read_offset"]})
     run_tool(session, "Count hits", "grep", {"pattern": "tag", "mode": "count"})
     run_tool(session, "Inspect this file", "grep", {"path": "opaque", "pattern": "tag"})
     record = save_output("ready", project, "log", execution_context=session.main.execution_context)
@@ -273,10 +258,7 @@ def test_evidence_for_counting_and_history_retrieval_on_wire(api, make_session, 
     grep = specs["grep"].get("parameters", specs["grep"].get("input_schema"))
     assert "matching lines" in grep["properties"]["mode"]["description"]
     assert "occurrences" in grep["properties"]["mode"]["description"]
-    assert "read_offset" in specs["history_search"]["description"]
-    search, read, count, binary, past_end = wire_receipts(wire, api)
-    assert json.loads(search)["matches"] == [hit] and "Straße" in hit["excerpt"] and "KITE" not in hit["excerpt"]
-    assert "release code KITE-731" in json.loads(read)["text"]
+    count, binary, past_end = wire_receipts(wire, api)
     assert "notes:2" in count and "Binary files skipped: 1" in count
     assert "binary" in binary.lower() and "opaque" in binary and "(no matches)" not in binary
     assert "100" in past_end and "5 bytes" in past_end
@@ -314,12 +296,12 @@ def test_extension_receipt_reaches_provider_without_opaque_metadata(make_session
     if payload:
         assert payload in receipt
     else:
-        assert "no content" in receipt.lower()
+        assert receipt == ("[Tool result: failed]" if failed and api != "anthropic" else "(no output)")
     assert "ui-only-fixture" not in str(wire)
 
 
 @pytest.mark.parametrize("api", PROVIDER_APIS)
-def test_provider_receipts_distinguish_live_stopping_undelivered_partial_and_paged(
+def test_provider_receipts_distinguish_live_stopping_undelivered_and_paged(
     make_session, server, api, monkeypatch, project,
 ):
     session = make_session(refresh_models=False)
@@ -341,30 +323,18 @@ def test_provider_receipts_distinguish_live_stopping_undelivered_partial_and_pag
         assert cleanup_started.wait(5)
         run_tool(session, "Stop", "job_kill", {"id": job})
         run_tool(session, "Reply", "agent_send", {"agent_id": child, "reply_to": "closed-question", "message": "Yes"})
-        run_tool(session, "Create", "file_changes", {"changes": [
-            {"op": "create", "path": "first.txt", "content": "first"},
-            {"op": "create", "path": "existing.txt", "content": "replacement"},
-        ]})
         run_tool(session, "Page", "read", {"path": "existing.txt", "byte_limit": 4})
         history = list(session.main.messages)
     finally:
         release_child.set()
 
     wire = capture_request(server, api, Context("", history))
-    started, stopping, undelivered, partial, page = wire_receipts(wire, api)
+    started, stopping, undelivered, page = wire_receipts(wire, api)
     assert child in started and job in started
     assert job in stopping and "stop requested" in stopping.lower() and "release" in stopping.lower()
     assert "not_delivered" in undelivered and "closed" in undelivered.lower()
-    assert "first.txt" in partial and "existing.txt" in partial
-    assert (project / "first.txt").read_text() == "first"
     assert (project / "existing.txt").read_text() == "retained fixture text"
     assert "reta" in page and "byte_offset=4" in page
-
-
-def test_file_changes_move_error_names_the_missing_field(make_session):
-    session = make_session()
-    result = run_tool(session, "move", "file_changes", {"changes": [{"op": "move", "path": "a"}]})
-    assert result.is_error and "changes[0].destination" in result.text() and "required" in result.text()
 
 
 @pytest.mark.parametrize("api", PROVIDER_APIS)
@@ -392,21 +362,10 @@ def test_recovery_instructions_and_receipts_on_wire(api, make_session, server, p
         invoke("glob", pattern="*.txt")
         invoke("grep", pattern="marker")
     invoke("edit", path="data", edits=[{"old_text": "ab", "new_text": "AB"}], old_text="cd", new_text="CD")
-    invoke("file_changes", changes=[{"op": "move", "path": "data"}])
     invoke("read", path="data", byte_offset=6)
     invoke("read", path="data", byte_offset=100)
     assert (project / "data").read_bytes() == b"abcdef"
 
-    outcomes = iter([False, True])
-    session.register_tool(AgentTool("operation", "Inspect a receipt", {"type": "object"},
-                                   lambda *_: ToolResult.text("identical evidence", is_error=next(outcomes))))
-    for _ in range(2):
-        invoke("operation")
-    search = {"query": "identical evidence", "scope": "tool_results", "limit": 1}
-    page = json.loads(invoke("history_search", **search).text())
-    first, = page["matches"]
-    invoke("history_read", id=first["id"])
-    invoke("history_search", **search, before_id=page["next_before_id"])
     (project / "rows").write_bytes(b"hit one\nhit two\n")
     args = {"path": "rows", "pattern": "hit", "limit": 1}
     page = invoke("grep", **args)
@@ -421,23 +380,99 @@ def test_recovery_instructions_and_receipts_on_wire(api, make_session, server, p
     wire = capture_request(server, api, session.main.request_context(session.main.messages[:-1]))
     tools = {tool["name"]: tool.get("parameters", tool.get("input_schema"))
              for item in wire["tools"] for tool in [item.get("function", item)]}
-    move = next(b for b in tools["file_changes"]["properties"]["changes"]["items"]["anyOf"]
-                if b["properties"]["op"]["enum"] == ["move"])
-    assert "directory" in move["properties"]["destination"]["description"]
-    source_help = move["properties"]["path"]["description"].lower()
-    assert "source" in source_help and "destination" in source_help
     assert "cursor" in tools["grep"]["properties"]["cursor"]["description"]
-    assert "next_before_id" in tools["history_search"]["properties"]["before_id"]["description"]
     receipts = {}
     for name, body in zip(calls, wire_receipts(wire, api), strict=True):
         receipts.setdefault(name, []).append(body)
     assert all("incomplete" in receipts[name][0].lower() for name in ("glob", "grep"))
-    assert "old_text" in receipts["edit"][0] and "changes[0].destination" in receipts["file_changes"][0]
+    assert "old_text" in receipts["edit"][0]
     assert "End of file" in receipts["read"][0] and "6-byte" in receipts["read"][1]
-    failed, succeeded = [json.loads(body)["matches"][0] for body in receipts["history_search"]]
-    assert failed["is_error"] is True and json.loads(receipts["history_search"][0])["next_before_id"] == failed["id"]
-    assert succeeded["is_error"] is False and succeeded["id"] != failed["id"]
-    assert json.loads(receipts["history_read"][0])["is_error"] is True
     assert "cursor=" in receipts["grep"][1] and "rows:2:hit two" in receipts["grep"][2]
     assert identifier in receipts["report"][0] and len(receipts["report"][0].encode()) <= MAX_BYTES
     assert "31 " in receipts["read_output"][0]
+
+
+def tool_call_reply(api, calls):
+    if api == "openai":
+        tools = [{"index": i, "id": call_id, "type": "function",
+                  "function": {"name": name, "arguments": json.dumps(args)}} for i, (call_id, name, args) in enumerate(calls)]
+        return sse([chat_chunk({"tool_calls": tools}), chat_chunk({}, finish="tool_calls")])
+    [(call_id, name, args)] = calls
+    block = {"type": "tool_use", "id": call_id, "name": name, "input": {}}
+    delta = {"type": "input_json_delta", "partial_json": json.dumps(args)}
+    return sse([message_start(model="wire-test", message_id="reply-1", input_tokens=10, output_tokens=1),
+                *block_events(0, block, delta), *message_end("tool_use", 10)], named=True)
+
+
+def test_chat_request_follows_parallel_reads_with_one_attachment(make_session, monkeypatch, project, pixel_png):
+    bypass_proxies(monkeypatch)
+    (project / "notes.txt").write_text("some notes")
+    calls = [("pic", "read", {"path": "pixel.png"}), ("notes", "read", {"path": "notes.txt"})]
+    with fake_api(replies=[{"body": tool_call_reply("openai", calls)},
+                           {"body": b"".join(text_reply("openai", "done"))}]) as server:
+        session = make_session(refresh_models=False, persist=True, settings={
+            "compaction": {"enabled": False}, "retry": {"maxRetries": 0},
+        })
+        session.model = session.main.model = Model("wire-test", "reader", "openai", base_url=server["url"], options={"apiKey": "test"})
+        session.prompt("Read both files")
+    requests = [entry["json"] for entry in server["requests"]]
+    assert session.main.agent.last_text == "done"
+    assert len(requests) == 2
+    assert [m.text() for m in session.main.messages if isinstance(m, UserMessage)] == ["Read both files"]
+    tail = requests[1]["messages"][-4:]
+    assert [m["role"] for m in tail] == ["assistant", "tool", "tool", "user"]
+    call, picture, notes, attachment = tail
+    assert [c["id"] for c in call["tool_calls"]] == ["pic", "notes"]
+    assert picture == {"role": "tool", "tool_call_id": "pic", "content": "Image: pixel.png (image/png, 67 bytes, 1x1)"}
+    assert notes["role"] == "tool" and notes["tool_call_id"] == "notes" and "some notes" in notes["content"]
+    assert attachment == {"role": "user", "content": [
+        {"type": "text", "text": "Image from tool call pic."},
+        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{pixel_png}"}},
+    ]}
+
+
+@pytest.mark.parametrize("api", ["openai", "anthropic"])
+@pytest.mark.parametrize("outcome", ["success", "recovered", "failed"])
+def test_tool_outcome_reaches_provider_once(make_session, monkeypatch, api, outcome):
+    bypass_proxies(monkeypatch)
+
+    def probe(*_):
+        if outcome == "success":
+            return ToolResult.text("backend is healthy")
+        raise chained_error("backend operation failed", FileNotFoundError("backend adapter manifest is missing"))
+
+    reply = {"body": b"".join(text_reply(api, "Complete."))}
+    with fake_api(replies=[{"body": tool_call_reply(api, [("probe-call", "probe_backend", {})])}, reply, reply]) as server:
+        session = make_session(refresh_models=False, settings={"compaction": {"enabled": False}, "retry": {"maxRetries": 0}})
+        session.model = session.main.model = Model("wire-test", "wire-test", api, base_url=server["url"], options={"apiKey": "test"})
+        session.register_tool(AgentTool("probe_backend", "Check the backend.", {"type": "object"}, probe, side_effect="read"))
+        if outcome == "recovered":
+            session.bus.on("tool_result", lambda *_: ToolResult.text("backend recovered by result hook"))
+        session.prompt("Check the backend once.")
+        assert session.main.agent.last_text == "Complete." and not session.wakeups and not session.run_pending()
+        assert len(server["requests"]) == 2
+        [result] = tool_results(session)
+        wire = server["requests"][1]["json"]
+        [visible] = wire_receipts(wire, api)
+        assert result.is_error is (outcome == "failed")
+        if api == "anthropic":
+            block = wire["messages"][-1]["content"][0]
+            assert block["tool_use_id"] == result.tool_call_id and block["is_error"] is result.is_error
+        else:
+            assert wire["messages"][-1]["tool_call_id"] == result.tool_call_id
+        if outcome == "failed":
+            assert "backend operation failed" in visible
+            assert ("[Tool result: failed]" in visible) is (api == "openai")
+        else:
+            assert visible == ("backend recovered by result hook" if outcome == "recovered" else "backend is healthy")
+        if outcome != "success":
+            error = result.details["error"] if result.is_error else result.details["related_errors"][0]
+            record = session.diagnostics.lookup(error["error_id"])
+            assert record["cause_chain"][-1]["message"] == "backend adapter manifest is missing"
+            assert record["error_id"] not in visible and record["log_path"] not in visible
+        session.prompt("Reply briefly.")
+        requests = [entry["json"] for entry in server["requests"]]
+        assert len(requests) == 3
+        for earlier, later in zip(requests, requests[1:], strict=False):
+            assert earlier.get("system") == later.get("system") and earlier["tools"] == later["tools"]
+            assert later["messages"][:len(earlier["messages"])] == earlier["messages"]

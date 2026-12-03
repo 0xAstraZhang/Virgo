@@ -19,9 +19,9 @@ def test_all_builtin_tools_reject_unknown_arguments(make_session):
     tools = {t.name: t for t in session.tools_for("main")}
     expected = {
         "read", "write", "edit", "glob", "grep", "present_file", "read_output",
-        "current_time", "compact_context", "session_info", "history_search", "history_read",
+        "compact_context",
         "ask_user", "job_output", "job_kill", "job_input", "job_list", "agent", "agent_send",
-        "agent_list", "todo_write", "diagnostic_get", "web_search", "web_fetch",
+        "agent_list", "todo_write", "web_search", "web_fetch",
     }
     shell_names = {n for n in ("bash", "powershell") if n in tools}
     assert shell_names
@@ -163,8 +163,7 @@ def test_core_tools_have_core_owner_and_shell_diagnostics_module_exists(make_ses
         for (owner, _ns), entries in session._tools._groups.items()
         for tool, _roles in entries
     }
-    for name in ("current_time", "compact_context", "session_info", "history_search", "history_read"):
-        assert owners.get(name) == "core", f"{name} should be owned by 'core', got {owners.get(name)!r}"
+    assert owners["compact_context"] == "core"
 
 
 def test_foreground_short_command_avoids_disk_spool_and_registry_rewrite(make_session, python_command):
@@ -241,7 +240,7 @@ def test_process_order_and_failed_permission_prerequisite(broker_session, monkey
     faux.script("test", faux.reply(tools=[
         ("request_permissions", {} if invalid else {
             "permissions": {"write_paths": [str(target)]}, "reason": "Write outside workspace"}),
-        ("file_changes", {"changes": [{"op": "create", "path": "note", "content": "done"}]}),
+        ("write", {"path": "note", "content": "done"}),
         ("read", {"path": "note"}),
         (shell.name, {"command": "echo marker"}),
     ]), faux.reply("done"))
@@ -273,21 +272,6 @@ def test_explicit_saved_byte_units_and_preview_budget(make_session, project):
     budget_result_text(result, project, "long", access)
     assert result.as_text().count("x") > MAX_BYTES - 1024
     assert len(result.as_text().encode()) <= MAX_BYTES
-
-
-def test_file_changes_failure_and_exact_edit_receipts(make_session, project):
-    from tests.support.harness import run_tool
-
-    session = make_session()
-    (project / "sample").write_text("a\nb\n")
-    result = run_tool(session, "edit", "file_changes", {"changes": [
-        {"op": "edit", "path": "sample", "edits": [
-            {"old_text": "a", "new_text": "a"}, {"oldText": "b", "newText": "c"},
-        ]},
-        {"op": "delete", "path": "missing"},
-    ]})
-    assert result.is_error and (project / "sample").read_text() == "a\nc\n"
-    assert "1 replacement" in result.text() and "failed_index" in result.text()
 
 
 def test_reject_conflicting_or_empty_tool_arguments(make_session):
@@ -337,9 +321,6 @@ def test_child_contract_is_local_to_its_own_conversation(make_session):
     send = tools["agent_send"]
     assert validate({"agent_id": "sibling", "message": "work"}, send.parameters)[1]
     assert "agent_list" not in str(send.spec())
-    for name in ("history_read", "history_search"):
-        assert "agent_id" not in tools[name].parameters["properties"]
-    assert "session_info" in tools
     for name in {"bash", "powershell"} & tools.keys():
         assert "yield_time" not in str(tools[name].spec())
 
@@ -369,6 +350,7 @@ def test_new_bounds_and_job_receipt_schema(make_session):
 
     tools = {tool.name: tool for tool in make_session().tools_for("main")}
     for name, args in (("job_input", {"id": "some", "chars": ""}), ("grep", {"pattern": "q", "context": 999999}),
-                       ("glob", {"pattern": "*", "path": ""}), ("todo_write", {"todos": [], "explanation": "x"*8000})):
+                       ("glob", {"pattern": "*", "path": ""}),
+                       ("todo_write", {"todos": [{"content": "x" * 8000, "status": "pending"}]})):
         assert validate(args, tools[name].parameters)[1]
     assert not validate({"job_ids": ["job"], "timeout": 0.01}, tools["agent_wait"].parameters)[1]

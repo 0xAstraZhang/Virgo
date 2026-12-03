@@ -15,7 +15,6 @@ from ..agent.types import AgentTool, ToolContext, ToolResult
 from ..ai.types import TextContent
 from ..diagnostics import error_summary
 from ..execution import FileAccessDenied, HostContext, SandboxContext
-from ..harness.diagnostic_view import MAX_DIAGNOSTIC_BYTES, failed_job_capsules
 from ..harness.extensions import ExtensionAPI
 from ..harness.jobs import JOB_OUTPUT_PREVIEW_BYTES, Job, JobManager
 from ..i18n import english
@@ -121,7 +120,6 @@ def setup(api: ExtensionAPI) -> None:
         return result
 
     def single_output(job, ctx, *, wait_notice=""):
-        runtime = api.runtime_for_context(ctx)
         status = job.status
         label = job.label if len(job.label) <= 300 else job.label[:300] + "…"
         head = f"{job.id} [{english('features.jobs.state.' + status)}] {english('features.jobs.kind.' + job.kind)}: {label} ({job.elapsed()})"
@@ -139,14 +137,11 @@ def setup(api: ExtensionAPI) -> None:
             head += english("features.jobs.exit_code", code=job.exit_code)
         if job.boundary is not None:
             details["boundary"] = job.boundary
+            if hint := job.boundary.get("hint"):
+                head += "\n" + hint["message"]
         if job.error_details is not None:
             details.update(error=job.error_details, related_errors=job.related_errors)
             head += "\n" + error_summary(job.error_details)
-        query_tool = runtime.diagnostic_query_tool_name() if runtime is not None else None
-        capsules = failed_job_capsules(
-            job, details, query_tool=query_tool, budget=MAX_DIAGNOSTIC_BYTES * 2,
-        )
-        capsule_text = "\n".join(capsules)
         captured = None
         if job.log is not None:
             try:
@@ -173,14 +168,13 @@ def setup(api: ExtensionAPI) -> None:
                         )
             if not captured.truncated:
                 head += "\n" + english("features.jobs.captured", count=captured.total_bytes, output_id=str(job.log))
-        full_head = f"{head}\n{capsule_text}" if capsule_text else head
-        heading = full_head.encode("utf-8")
+        heading = head.encode("utf-8")
         # A long diagnostic can use any space left after the output ID and tail are rendered.
         notice_bytes = len(wait_notice.encode("utf-8")) + 1 if wait_notice else 0
         preview_bytes = max(0, JOB_OUTPUT_PREVIEW_BYTES - notice_bytes)
         reserved_bytes = min(len(heading) + 1, preview_bytes // 2)
         body_bytes = preview_bytes - reserved_bytes
-        reserved_lines = len((full_head + "\n").splitlines()) + len(wait_notice.splitlines())
+        reserved_lines = len((head + "\n").splitlines()) + len(wait_notice.splitlines())
         body_lines = MAX_LINES - reserved_lines
         if captured is None:
             captured = bound(
@@ -198,25 +192,11 @@ def setup(api: ExtensionAPI) -> None:
             )
         heading_limit = preview_bytes - len(displayed.encode("utf-8")) - 1
         heading_cut = len(heading) > heading_limit
-        if not heading_cut:
-            head = full_head
-        else:
-            if capsule_text and len(capsule_text.encode("utf-8")) > heading_limit // 2:
-                capsules = failed_job_capsules(
-                    job, details, query_tool=query_tool, budget=heading_limit // 2,
-                )
-                capsule_text = "\n".join(capsules)
-            capsule_bytes = len(capsule_text.encode("utf-8")) + 1 if capsule_text else 0
-            base_limit = max(0, heading_limit - capsule_bytes)
-            raw_base = head.encode("utf-8")
-            if len(raw_base) > base_limit:
-                ellipsis = "…".encode()
-                head = (
-                    raw_base[: max(0, base_limit - len(ellipsis))].decode("utf-8", errors="ignore")
-                    + ("…" if base_limit >= len(ellipsis) else "")
-                )
-            if capsule_text:
-                head = f"{head}\n{capsule_text}" if head else capsule_text
+        if heading_cut:
+            ellipsis = "…".encode()
+            head = heading[:max(0, heading_limit - len(ellipsis))].decode("utf-8", errors="ignore")
+            if heading_limit >= len(ellipsis):
+                head += "…"
         return ToolResult.text(
             head + "\n" + displayed,
             {

@@ -605,10 +605,6 @@ class JobManager:
                 text += "\n" + hint["message"]
             if job.error_details is not None:
                 text += "\n" + error_summary(job.error_details)
-            evidence = ([job.error_details] if job.error_details is not None else []) + job.related_errors
-            # Retain evidence before delivery, so a broken UI/notification path
-            # cannot prevent the original lead from querying it on its next run.
-            self.session.retain_diagnostics(job.accounting_store, evidence)
             with self._completed:
                 if job.awaiting_receipt or job.agent_waiters:
                     job.receipt_ready = True

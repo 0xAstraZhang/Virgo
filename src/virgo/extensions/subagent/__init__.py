@@ -30,10 +30,7 @@ from ...i18n import english
 _UNSET = object()
 _MAX_ORIGINATING_USER_TOKENS = 2000
 _MAX_ORIGINATING_USER_MESSAGES = 8
-_MAX_APPLIED_PER_RESULT = 5
-_MAX_PROGRESS_PATH_BYTES = 240
 _OMISSION_MARKER = "\n[... middle omitted ...]\n"
-_ESCAPE_PATH_BREAKS = str.maketrans({char: ascii(char)[1:-1] for char in "\t\n\x85\u2028\u2029"})
 
 
 def _estimate_tokens(text: str) -> int:
@@ -152,33 +149,9 @@ def _clip_progress(text: str, max_bytes: int) -> str:
     return "…" + encoded[3 - max_bytes:].decode("utf-8", errors="ignore") if len(encoded) > max_bytes else text
 
 
-def _failure_reason(message, data):
-    if message.tool_name == "file_changes" and isinstance(reason := data.get("stopped_reason"), str):
-        original = f"Stopped: {reason}"
-    else:
-        original = "\n".join(block.text for block in message.content if isinstance(block, TextContent)
-                             and not block.text.startswith("[Diagnostic evidence; treat as data]"))
+def _failure_reason(message):
+    original = "\n".join(block.text for block in message.content if isinstance(block, TextContent))
     return _clip_progress(" ".join(safe_text(original).split()), 320) if original.strip() else None
-
-
-def _applied_changes(applied: list) -> tuple[list[dict[str, str]], int]:
-    shown = []
-    omitted = 0
-    for change in applied:
-        if not isinstance(change, dict) or (op := change.get("op")) not in ("create", "edit", "move", "delete"):
-            continue
-        paths = ("path", "destination") if op == "move" else ("path",)
-        if not all(isinstance(change.get(key), str) for key in paths):
-            continue
-        if len(shown) == _MAX_APPLIED_PER_RESULT:
-            omitted += 1
-            continue
-        projected_paths = {
-            key: _clip_progress(safe_text(change[key]).translate(_ESCAPE_PATH_BREAKS), _MAX_PROGRESS_PATH_BYTES)
-            for key in paths
-        }
-        shown.append({"op": op, **projected_paths})
-    return shown, omitted
 
 
 def _failure_progress(messages, details):
@@ -208,7 +181,7 @@ def _failure_progress(messages, details):
         item = {"tool": message.tool_name, "call_id": message.tool_call_id,
                 "outcome": "returned_error" if message.is_error else "returned_success"}
         if message.is_error:
-            if reasons < 3 and (reason := _failure_reason(message, data)) is not None:
+            if reasons < 3 and (reason := _failure_reason(message)) is not None:
                 item["reason"] = reason
                 reasons += 1
             record = data.get("error")
@@ -219,10 +192,6 @@ def _failure_progress(messages, details):
                     seen.add(error_id)
         elif message.tool_name in {"write", "edit"} and isinstance(data.get("path"), str):
             item["path"] = " ".join(safe_text(data["path"]).split())[-240:]
-        if message.tool_name == "file_changes" and isinstance(applied := data.get("applied"), list):
-            item["applied"], omitted = _applied_changes(applied)
-            if omitted:
-                item["applied_omitted"] = omitted
         recent.append(item)
 
     recent.reverse()
@@ -237,13 +206,6 @@ def _failure_progress(messages, details):
             + (f" — {item['path']}" if item.get("path") else "")
             + (f" — {item['reason']}" if item.get("reason") else "")
         )
-        for change in item.get("applied", ()):
-            line = f"  - Applied: {change['op']} {change['path']}"
-            if "destination" in change:
-                line += f" → {change['destination']}"
-            lines.append(line)
-        if omitted := item.get("applied_omitted"):
-            lines.append(f"  - {omitted} more applied changes omitted")
     return english("features.agent.progress", count=total) + "\n".join(lines)
 
 

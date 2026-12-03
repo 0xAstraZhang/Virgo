@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from ..ai.stream import EventStream, StreamEvent
-from ..ai.types import AssistantMessage, ImageContent, TextContent, ToolCall, ToolResultMessage, ToolSpec
+from ..ai.types import AssistantMessage, ImageContent, TextContent, ToolResultMessage, ToolSpec
 from ..i18n.locales.en.tools import MESSAGES as ENGLISH_TOOL_TEXT
 
 
@@ -210,8 +210,6 @@ class AgentConfig:
     before_tool_execute: Callable[[ToolCallEvent], Block | None] | None = None
     can_run: Callable[[], bool] | None = None
     on_error: Callable[[dict], None] | None = None
-    # Pure, optional view applied once before a result enters model history.
-    project_tool_result: Callable[[ToolCall, ToolResult], list] | None = None
     # Optional upper-layer classifier mapping a returned error ToolResult to a diagnostic kind ("fatal" | "blocked" | None).
     classify_tool_error: Callable[[ToolResult, str | None], str | None] | None = None
 

@@ -1,11 +1,10 @@
-"""Trashing and restoring a session updates late diagnostic/notification ownership."""
+"""Trashing and restoring a session updates late notification ownership."""
 
 from __future__ import annotations
 
 import pytest
 
 from virgo.ai.types import UserMessage
-from virgo.diagnostics import capture_error
 
 
 def saved_conversation(make_session, title):
@@ -16,7 +15,7 @@ def saved_conversation(make_session, title):
 
 
 @pytest.mark.parametrize("current", [True, False])
-def test_trash_removes_late_notification_and_diagnostic_destination(make_session, trash, current):
+def test_trash_removes_late_notification_destination(make_session, trash, current):
     session, original, owner = saved_conversation(make_session, "saved conversation")
     path = owner.path
     if not current:
@@ -24,15 +23,12 @@ def test_trash_removes_late_notification_and_diagnostic_destination(make_session
     session.trash_session(path)
     retained_entries = list(owner.entries)
     pending = list(original.wakeups)
-    evidence = capture_error("late background failure", phase="background.run")
 
-    session.notify("late background completion", store=owner, diagnostics=(evidence,))
-    session.retain_diagnostics(owner, (evidence,))
+    session.notify("late background completion", store=owner)
 
     assert session.runtime_for_store(owner) is None
     assert list(original.wakeups) == pending
     assert owner.entries == retained_entries
-    assert original.diagnostic_access.get(evidence["error_id"]) is None
     assert not session.wakeups and not path.exists()
     assert session.runtime_for_store(session.store) is session.main
 
@@ -76,11 +72,9 @@ def test_restored_session_rebinds_same_id_to_new_runtime(make_session, trash):
     assert not original.wakeups and not active.wakeups
 
 
-@pytest.mark.parametrize("operation", ["notify", "retain_diagnostics"])
-def test_deleted_runtime_cannot_receive_stale_lookup_delivery(make_session, monkeypatch, trash, operation):
+def test_deleted_runtime_cannot_receive_stale_lookup_delivery(make_session, monkeypatch, trash):
     session, original, owner = saved_conversation(make_session, "delete before delivery commits")
     path = owner.path
-    evidence = capture_error("late evidence", phase="background.run")
     lookup = session.runtime_for_store
     deleted = False
     after_delete = []
@@ -97,12 +91,8 @@ def test_deleted_runtime_cannot_receive_stale_lookup_delivery(make_session, monk
         return runtime
 
     monkeypatch.setattr(session, "runtime_for_store", stale_lookup)
-    if operation == "notify":
-        session.notify("late completion", store=owner, diagnostics=(evidence,))
-    else:
-        session.retain_diagnostics(owner, (evidence,))
+    session.notify("late completion", store=owner)
 
     assert deleted and not path.exists()
     assert owner.entries == after_delete
-    assert original.diagnostic_access.get(evidence["error_id"]) is None
     assert not original.wakeups and not session.wakeups

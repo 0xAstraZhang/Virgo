@@ -54,11 +54,9 @@ def test_denied_inline_read_then_parent_request(broker_session, tmp_path, langua
     assert "user declined" in message and "broader" in message
     assert "non-interactive" not in message
     deliveries = faux.CALLS["test"][-1]["messages"]
-    projected = ["\n".join(b["text"] for b in m["content"]) for m in deliveries if m["role"] == "toolResult"]
-    assert len(projected) == 2
-    for visible, reason in zip(projected, ("user_declined", "already_denied_this_turn"), strict=True):
-        assert '"escalation_available":false' in visible and f'"reason":"{reason}"' in visible
-        assert "private-file-canary" not in visible
+    visible = ["\n".join(b["text"] for b in m["content"]) for m in deliveries if m["role"] == "toolResult"]
+    assert visible == [first.text(), second.text()]
+    assert all("private-file-canary" not in text for text in visible)
 
 
 def test_only_covering_path_grants_are_blocked(broker_session, tmp_path):

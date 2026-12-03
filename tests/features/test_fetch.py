@@ -498,7 +498,7 @@ def test_provider_http_fetch_preserves_both_long_urls(make_session, monkeypatch,
     create.assert_called_once_with("web-fetch")
 
 
-def test_slow_fetch_is_one_bounded_json_object_in_next_provider_request(make_session, monkeypatch, http):
+def test_slow_fetch_keeps_bounded_json_and_duration_in_next_provider_request(make_session, monkeypatch, http):
     body = '"' * 30000
     elapsed = 0
     monkeypatch.setattr(web_fetch, "time", SimpleNamespace(monotonic=lambda: elapsed))
@@ -512,9 +512,10 @@ def test_slow_fetch_is_one_bounded_json_object_in_next_provider_request(make_ses
     session = make_session(settings={"compaction": {"enabled": False}})
     run_turn(session, "Read the slow page", ("web_fetch", {"url": "https://example.com/article"}), "Done")
     wire = calls()[1]["messages"][-1]
-    text = "\n".join(block["text"] for block in wire["content"])
-    data = json.loads(text)
-    assert not wire["is_error"] and data["duration_seconds"] == 11
+    payload, duration = wire["content"]
+    text = payload["text"]
+    assert duration["text"] == "[Tool duration: 11s]"
+    assert not wire["is_error"] and json.loads(text)["duration_seconds"] == 11
     assert len(text.encode()) <= 51200 and len(text.splitlines()) <= 2000
 
 
@@ -528,10 +529,11 @@ def _bounded_fetch(session, monkeypatch, url="https://example.com/article"):
     prepared = normalize(context.messages, model)
     provider_result = prepared[-1]
     text = openai.convert_messages(context.system, prepared)[-1]["content"] if model.api == "openai" else provider_result.text()
-    data = json.loads(text)
-    assert len(text.encode()) <= 51200 and len(text.splitlines()) <= 2000
-    assert text == result.text() and provider_result.is_error is result.is_error
-    return data, result, create
+    payload = result.text()
+    suffix = "\n[Tool result: failed]" if result.is_error and model.api == "openai" else ""
+    assert text == payload + suffix and provider_result.is_error is result.is_error
+    assert len(payload.encode()) <= 51200 and len(payload.splitlines()) <= 2000
+    return json.loads(payload), result, create
 
 
 def _assert_resumable_fetch(session, monkeypatch, data, details, expected):

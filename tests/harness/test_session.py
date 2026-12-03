@@ -13,7 +13,6 @@ import textwrap
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
-from datetime import datetime
 
 import pytest
 
@@ -69,18 +68,6 @@ def test_offline_session_runs_without_loading_http_transport(project):
             session.shutdown()
     """)
     subprocess.run([sys.executable, "-c", script], cwd=project, check=True, timeout=30)
-
-
-def test_current_time_returns_local_timestamp(make_session):
-    session = make_session(("current_time", {}), "done", extensions=False)
-    assert "current_time" in {tool.name for tool in session.tools_for("subagent")}
-    start = datetime.now().astimezone().replace(microsecond=0)
-    session.prompt("What time is it?")
-    [result] = tool_results(session)
-    reported = datetime.fromisoformat(result.text().split(" (")[0])
-    assert reported.astimezone().strftime("(%A, %Z)") in result.text()
-    assert start <= reported <= datetime.now().astimezone()
-    assert reported.utcoffset() == reported.astimezone().utcoffset()
 
 
 def test_session_persists_and_resumes(make_session, project):
