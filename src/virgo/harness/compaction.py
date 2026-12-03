@@ -877,9 +877,12 @@ class CompactionController:
         return prune, max(summary_threshold, floor)
 
     def _due_action(self, model) -> Literal["prune", "summary"] | None:
-        if not self.rt.compaction or not self.rt.session.settings.get("compaction.enabled", True):
+        settings = self.rt.session.settings
+        if not self.rt.compaction or not settings.get("compaction.enabled", True):
             return None
         window = model.context_window
+        if window <= 0 and settings.get("compaction.triggerTokens") is None:
+            return None
         if self._length_recovery is not None:
             if (self._length_recovery == "pending" and window > 0
                     and self.rt.context_tokens() >= self.cap_floor(window, window)):

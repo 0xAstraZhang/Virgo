@@ -79,6 +79,11 @@ def file_reads(project, names, line, repeats):
         yield faux.reply(tools=[("read", {"path": name}, f"r{i}")])
 
 
+def saved_checkpoints(session):
+    branch = SessionStore.load(session.store.path).branch()
+    return [(entry["mode"], entry["reason"]) for entry in branch if entry["type"] == "compaction"]
+
+
 def test_find_cut_never_splits_tool_pairs():
     msgs = [
         UserMessage("x" * 400),
@@ -132,14 +137,20 @@ def test_runtime_estimate_counts_project_instructions_and_tools_without_request_
     assert session.store.total_usage() == dict(input=0, output=0, cache_read=0, cache_write=0)
 
 
-def test_manual_compaction_keeps_recent_and_strips_thinking(make_session, project):
-    s = make_session(persist=True, settings={"compaction": {"keepRecentTokens": 10}})
+@pytest.mark.parametrize("window", [200_000, 0], ids=["known-window", "unknown-window"])
+def test_manual_compaction_keeps_recent_and_strips_thinking(make_session, project, window):
+    s = make_session(persist=True, settings={
+        "providers": {"faux": {"models": {"test": {"contextWindow": window}}}},
+        "compaction": {"keepRecentTokens": 10},
+    })
     big = "data " * 2000
     for i in range(3):
         run_turn(s, f"question {i}", scripted(faux.reply(f"answer {i} {big}", thinking="secret reasoning")))
     faux.push("test", scripted())
     res = s.compact(focus="the API")
     assert res is not None and res["tokens_before"] > 0 and res["strategy"] == "in_context"
+    assert len(calls()) == 4
+    assert saved_checkpoints(s) == [("summary", "manual")]
     msgs = s.main.messages
     assert msgs[0].kind == "summary" and "build the thing" in msgs[0].text()
     assert not any(
@@ -252,6 +263,27 @@ def test_auto_compaction_triggers_before_model_call(make_session):
     assert s.main.agent.last_text == "after compaction"
 
 
+@pytest.mark.parametrize("window, compaction, expect_summary", [
+    pytest.param(0, {}, False, id="unknown-window"),
+    pytest.param(0, {"triggerTokens": 1}, True, id="unknown-window-at-explicit-trigger"),
+    pytest.param(0, {"triggerTokens": 200_000}, False, id="unknown-window-below-explicit-trigger"),
+    pytest.param(1_024, {}, True, id="known-window-above-ratio"),
+    pytest.param(200_000, {}, False, id="known-window-below-ratio"),
+])
+def test_first_turn_auto_compaction(make_session, window, compaction, expect_summary):
+    session = make_session(persist=True, refresh_models=False, settings={
+        "providers": {"faux": {"models": {"test": {"contextWindow": window}}}},
+        "compaction": compaction,
+    })
+    faux.handler("test", scripted("Hello."))
+    session.prompt("Hello")
+
+    requests = ["summary" if _is_summary_call(call) else "task" for call in calls()]
+    assert requests == (["summary", "task"] if expect_summary else ["task"])
+    assert saved_checkpoints(session) == ([("summary", "auto")] if expect_summary else [])
+    assert session.main.agent.last_text == "Hello."
+
+
 @pytest.mark.parametrize("trigger, budget, expected_requests", [
     pytest.param(1_000_000, 2, ["task", "task"], id="deferred-summary"),
     pytest.param(1, 1, ["task"], id="no-budget-for-summary"),
@@ -311,6 +343,30 @@ def test_portable_compaction_reloads_image_in_kept_tail(make_session, pixel_png)
 # ---------------------------------------------------------------------------
 # L1: Batch Micro-Compaction tests
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("explicit_trigger", [False, True], ids=["ratio-only", "explicit-tokens"])
+def test_unknown_window_pruning_of_old_read_results(make_session, project, explicit_trigger):
+    session = make_session(
+        *file_reads(project, ("a.txt", "b.txt", "c.txt"), "Original contents of {name}\n", 500),
+        "Inspected all three files.", persist=True, refresh_models=False, settings={
+            "providers": {"faux": {"models": {"test": {"contextWindow": 0}}}},
+            "compaction": {"enabled": False, "keepRecentTokens": 50},
+        },
+    )
+    session.prompt("Read the three files.")
+    # Put the same eligible history below an explicit summary trigger but above its prune threshold.
+    if explicit_trigger:
+        session.settings.set("compaction.triggerTokens", session.context_tokens() + 1000)
+    session.settings.set("compaction.enabled", True)
+    faux.handler("test", scripted("Finished."))
+    session.prompt("Finish the task.")
+
+    assert len(calls()) == 5
+    assert session.main.agent.last_text == "Finished."
+    assert saved_checkpoints(session) == ([("prune", "auto")] if explicit_trigger else [])
+    first_read = next(m for m in calls()[-1]["messages"] if m.get("tool_call_id") == "r1")
+    assert (PRUNE_PREFIX if explicit_trigger else "Original contents of a.txt") in first_read["content"][0]["text"]
 
 
 def test_l1_micro_compaction_prunes_old_tool_results_and_skips_l2(make_session, project):

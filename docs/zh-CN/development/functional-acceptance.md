@@ -38,6 +38,7 @@
 | [会话](../../../tests/harness/test_session.py)：`test_session_persists_and_resumes`、`test_resume_modes_recover_torn_tail`；[恢复生命周期](../../../tests/harness/test_recovery_lifecycle.py)：`test_background_failure_targets_original_runtime_after_switch` | 持久恢复，以及 UI 切换会话后的异步归属 |
 | [提示组装](../../../tests/harness/test_prompt.py)：`test_user_system_and_project_context_survive_for_their_roles`、`test_permission_switch_updates_requests_and_restores_the_original_prefix` | 适用指令及受权限影响的请求前缀 |
 | [模型请求压缩](../../../tests/harness/test_requested_compaction.py) | 并行工具批次落盘后执行压缩，保留用户追加输入、清单状态与只读权限，并可恢复会话 |
+| [自动压缩](../../../tests/harness/test_compaction.py) · `test_first_turn_auto_compaction`、`test_unknown_window_pruning_of_old_read_results` | 通过提供方调用和落盘检查点验证窗口比例阈值与显式 token 阈值，覆盖窗口未知的情况 |
 | [压缩](../../../tests/harness/test_compaction.py)：`test_manual_compaction_keeps_recent_and_strips_thinking`、`test_cancelled_compaction_ends_run_without_retry`；[提供商恢复](../../../tests/harness/test_compaction_protocols.py)：`test_provider_overflow_recovery` | 结构/历史完整性、取消与协议超限恢复；不证明任意语义保留 |
 | [技能](../../../tests/features/test_skills.py)：`test_skills_listed_and_forced`；[MCP](../../../tests/features/test_mcp_extension.py)：`test_mcp_extension_reports_unavailable_servers_without_stopping`、`test_mcp_each_large_block_uses_originating_subagent_store` | 指令选择、外部服务失败隔离与结果归属 |
 | [test_observability.py](../../../tests/harness/test_observability.py)：`test_main_request_header_is_persisted_before_dispatch_on_change` | 分派前记录有效配置 |
