@@ -21,13 +21,10 @@ from ...agent.types import AgentTool, ToolContext, ToolResult
 from ...execution import FileAccessDenied, HostContext
 from ...file_access import IGNORE_DIRS, resolve_read_path
 from ...i18n import english
+from .._regex_scan import RegexStopped, needs_regex_worker, regex_worker
 from ..output_text import _encode, compile_search, search_excerpt
-from ._common import MAX_GREP_FILE_BYTES, display_path, get_max_walk_files
-from ._regex_scan import RegexScan, RegexStopped
+from ._common import MAX_GREP_FILE_BYTES, display_path, file_errors, get_max_walk_files
 
-_REGEX_TIMEOUT = 0.5
-_MAX_INLINE_CASELESS_LITERAL = 64
-_REGEX_META = frozenset(r"\.^$*+?{}[]()|")
 _MAX_BRACE_EXPANSIONS = 64
 _DEFAULT_GLOB_LIMIT = 200
 _MAX_GLOB_LIMIT = 2000
@@ -218,6 +215,7 @@ def _walk(
         scan.reached_limit = max_walk
 
 
+@file_errors
 def _glob(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
     if ctx.signal.is_set():
         return ToolResult.error(english("tools.fs.cancelled"), details={"cancelled": True})
@@ -227,9 +225,11 @@ def _glob(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
     except ValueError as error:
         return ToolResult.error(str(error))
     access.check_read(base)
-    if not base.exists():
+    try:
+        mode = base.stat().st_mode
+    except FileNotFoundError:
         return ToolResult.error(english("tools.fs.file_missing", path=args.get("path") or "."))
-    if not base.is_dir():
+    if not stat.S_ISDIR(mode):
         return ToolResult.error(english("tools.fs.not_directory", path=args.get("path") or "."))
 
     entry_type = args.get("type") or "files"
@@ -343,10 +343,10 @@ def _literal_search_bytes(
     pattern: str, *, fixed_strings: bool, ignore_case: bool, multiline: bool
 ) -> bytes | None:
     """Return a needle only when byte containment is equivalent to the text search."""
-    if (ignore_case and (not pattern.isascii() or len(pattern) > _MAX_INLINE_CASELESS_LITERAL)) or not pattern or "\ufffd" in pattern:
-        # Decoding malformed input can introduce a replacement character.
+    if needs_regex_worker(pattern, fixed_strings, ignore_case) or (ignore_case and not pattern.isascii()):
         return None
-    if not fixed_strings and not _REGEX_META.isdisjoint(pattern):
+    if not pattern or "\ufffd" in pattern:
+        # Decoding malformed input can introduce a replacement character.
         return None
     if not multiline and pattern.splitlines() != [pattern]:
         return None
@@ -601,10 +601,7 @@ def _grep_page(args, ctx, access, cleanup):
         args["pattern"], fixed_strings=fixed_strings, ignore_case=ignore_case, multiline=multiline
     )
 
-    needs_worker = (
-        not fixed_strings and not _REGEX_META.isdisjoint(args["pattern"])
-        or ignore_case and len(args["pattern"]) > _MAX_INLINE_CASELESS_LITERAL
-    )
+    needs_worker = needs_regex_worker(args["pattern"], fixed_strings, ignore_case)
     prefix = _required_prefix(args["pattern"]) if needs_worker and not ignore_case else None
     worker = None
 
@@ -613,11 +610,7 @@ def _grep_page(args, ctx, access, cleanup):
         if ctx.signal.is_set():
             raise RegexStopped(english("tools.fs.cancelled"))
         if worker is None:
-            try:
-                worker = RegexScan(rx.pattern, rx.flags, ctx.signal, _REGEX_TIMEOUT)
-            except (OSError, RuntimeError) as error:
-                raise RegexStopped(f"Could not start the regex worker: {error}") from error
-            cleanup.callback(worker.close)
+            worker = cleanup.enter_context(regex_worker(rx, ctx.signal))
         return worker
 
     out: list[str] = []
@@ -629,8 +622,8 @@ def _grep_page(args, ctx, access, cleanup):
     resume_entry = None
     resume_skip = 0
     if cursor is not None:
-        if "offset" in args:
-            return ToolResult.error("Use cursor or offset, not both.")
+        if offset:
+            return ToolResult.error("Omit the nonzero offset to continue with cursor.")
         match = re.fullmatch(r"(\d{1,16}):(\d{1,16}):(\d{1,16}):[0-9a-f]{16}", cursor, re.ASCII)
         if match is None:
             return ToolResult.error(english("tools.fs.grep_stale"))

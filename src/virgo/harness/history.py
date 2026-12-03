@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from itertools import groupby
 
 from ..agent.types import AgentTool, ToolResult
 from ..tools.output import MAX_BYTES, output_ids
@@ -29,17 +30,41 @@ def _history_json(value) -> str:
     return text.replace("\x85", r"\u0085").replace("\u2028", r"\u2028").replace("\u2029", r"\u2029")
 
 
-def _match_positions(text, needle, ignore_case):
-    folded = text.casefold() if ignore_case else text
-    source = folded_start = 0
-    for match in re.finditer(re.escape(needle), folded):
-        pos = match.start()
-        if len(folded) != len(text):
-            while source < len(text) and folded_start + len(text[source].casefold()) <= pos:
-                folded_start += len(text[source].casefold())
-                source += 1
-            pos = source
-        yield pos
+def _matches(spans, needle, ignore_case):
+    pattern = re.compile(re.escape(needle))
+    for offset, text in spans:
+        folded = text.casefold() if ignore_case else text
+        source = folded_start = 0
+        for match in pattern.finditer(folded):
+            pos = match.start()
+            if len(folded) != len(text):
+                while source < len(text) and folded_start + len(text[source].casefold()) <= pos:
+                    folded_start += len(text[source].casefold())
+                    source += 1
+                pos = source
+            yield offset, text, pos
+
+
+def _call_spans(content, tool_name, omit_lookups):
+    """Keep adjacent searchable calls together with their offset in the full JSON lines."""
+    def included(block):
+        name = block["name"]
+        return ((tool_name is None or name == tool_name)
+                and not (omit_lookups and name in ("history_search", "history_read")))
+
+    offset = 0
+    calls = [block for block in content if block["type"] == "tool_call"]
+    # Only calls preceding an included call contribute to a searchable offset.
+    while calls and not included(calls[-1]):
+        calls.pop()
+    for visible, group in groupby(calls, key=included):
+        text = "\n".join(
+            json.dumps({"id": call["id"], "name": call["name"], "arguments": call["arguments"]}, ensure_ascii=False)
+            for call in group
+        )
+        if visible:
+            yield offset, text
+        offset += len(text) + 1
 
 
 def install_history_tools(session):
@@ -73,15 +98,9 @@ def install_history_tools(session):
             fields = {"id": entry["id"], "role": role}
             content = message.get("content", [])
             if scope == "tool_calls":
-                calls = [
-                    json.dumps({"id": block["id"], "name": block["name"], "arguments": block["arguments"]},
-                               ensure_ascii=False)
-                    for block in content if block["type"] == "tool_call"
-                    and (tool_name is None or block["name"] == tool_name)
-                    and not (omit_lookups and block["name"] in ("history_search", "history_read"))
-                ]
-                if calls:
-                    yield {**fields, "scope": scope}, "\n".join(calls)
+                spans = list(_call_spans(content, tool_name, omit_lookups))
+                if spans:
+                    yield {**fields, "scope": scope}, spans
                 continue
             if omit_lookups and message.get("tool_name") in ("history_search", "history_read"):
                 continue
@@ -101,7 +120,7 @@ def install_history_tools(session):
                     fields["output_id"] = identifiers[0]
                     if len(identifiers) > 1:
                         fields["output_ids"] = identifiers
-            yield fields, text
+            yield fields, [(0, text)]
 
     def search(args, ctx):
         entries = conversation(ctx, args.get("agent_id"))
@@ -129,18 +148,18 @@ def install_history_tools(session):
             if index is None:
                 return ToolResult.error("before_id is unavailable on this branch. Start a new history_search.")
             entries = entries[:index + int(match_index is not None)]
-        for fields, text in messages(entries, scope, tool_name=tool_name, omit_lookups=tool_name is None):
-            for number, pos in enumerate(_match_positions(text, needle, ignore_case)):
+        for fields, spans in messages(entries, scope, tool_name=tool_name, omit_lookups=tool_name is None):
+            for number, (base, text, pos) in enumerate(_matches(spans, needle, ignore_case)):
                 if fields["id"] == before and match_index is not None and number < match_index:
                     continue
                 if skipped < offset:
                     skipped += 1
                     continue
                 start = max(0, pos - 80)
-                hit = {**fields, "match_offset": pos, "excerpt": text[start : start + 320]}
-                # A filtered tool-call view can have different offsets from the complete JSONL message.
-                if scope != "tool_calls" and start + len(hit["excerpt"]) > _READ_CHARS:
-                    hit["read_offset"] = start
+                excerpt = text[start:start + 320]
+                hit = {**fields, "match_offset": base + pos, "excerpt": excerpt}
+                if base + start + len(excerpt) > _READ_CHARS:
+                    hit["read_offset"] = base + start
                 width = len(_history_json(hit).encode()) + (2 if matches else 0)
                 cursor = {"next_before_id": fields["id"], "next_match_index": number}
                 if matches and (len(matches) == limit or page_bytes + width + len(_history_json(cursor).encode()) + 4 > MAX_BYTES):
@@ -157,7 +176,8 @@ def install_history_tools(session):
             return entries
         offset = args.get("offset", 0)
         tool_calls = args.get("scope") is None and next(messages(entries, "tool_calls", entry_id=args["id"]), None)
-        for fields, text in messages(entries, args.get("scope"), entry_id=args["id"]):
+        for fields, spans in messages(entries, args.get("scope"), entry_id=args["id"]):
+            (_, text), = spans  # An unfiltered read always covers the entire entry.
             if offset > len(text):
                 return ToolResult.error(f"Character offset {offset} exceeds total_chars={len(text)}.")
             end = offset + _READ_CHARS

@@ -5,7 +5,31 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
+
+MATCH_TIMEOUT = 0.5
+_MAX_INLINE_CASELESS_LITERAL = 64
+_REGEX_META = frozenset(r"\.^$*+?{}[]()|")
+
+
+def needs_regex_worker(pattern: str, fixed_strings: bool, ignore_case: bool) -> bool:
+    return (
+        not fixed_strings and not _REGEX_META.isdisjoint(pattern)
+        or ignore_case and len(pattern) > _MAX_INLINE_CASELESS_LITERAL
+    )
+
+
+@contextmanager
+def regex_worker(rx, signal):
+    try:
+        worker = RegexScan(rx.pattern, rx.flags, signal, MATCH_TIMEOUT)
+    except (OSError, RuntimeError) as error:
+        raise RegexStopped(f"Could not start the regex worker: {error}") from error
+    try:
+        yield worker
+    finally:
+        worker.close()
 
 
 class RegexStopped(Exception):
@@ -24,7 +48,7 @@ class RegexScan:
             [sys.executable, "-I", "-S", str(Path(__file__).with_name("_regex_worker.py"))],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         )
-        self.guard = threading.Thread(target=self._watch, name="grep regex deadline")
+        self.guard = threading.Thread(target=self._watch, name="regex search deadline")
         try:
             self.guard.start()
             # Acknowledge compilation before the first search budget starts.

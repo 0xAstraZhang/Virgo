@@ -27,7 +27,9 @@ from ..agent.types import AgentEvent, ToolResult
 from ..ai.types import TextContent
 from ..diagnostics import capture_error, error_summary, safe_text
 from ..execution import ExecutionCancelled, ExecutionFailed, ExecutionUnavailable, cleanup_process
+from ..execution_types import InvalidWorkingDirectory
 from ..i18n import english
+from ..output_store import OutputPipe
 from ..tools.bash import kill_tree, spawn, wait_for_command
 from ..tools.output import open_output, read_output, save_output
 from ..tools.output_text import MAX_LINES, exceeds_budget, visible_byte_window
@@ -36,6 +38,7 @@ from .contracts import JobHost
 
 _NOTIFICATION_PREVIEW_CHARS = 1200
 JOB_OUTPUT_PREVIEW_BYTES = 8 * 1024
+_INPUT_QUIET_SECONDS = 0.1
 
 
 @dataclass(frozen=True)
@@ -59,6 +62,7 @@ class Job:
     signal: threading.Event = field(default_factory=threading.Event)
     proc: object = None
     input_fd: int | None = None
+    interactive_output: OutputPipe | None = field(default=None, repr=False)
     input_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     awaiting_receipt: bool = False
     receipt_ready: bool = False
@@ -282,7 +286,7 @@ class JobManager:
         cancelled = isinstance(error, (KeyboardInterrupt, ExecutionCancelled))
         job.status = "killed" if cancelled else "failed"
         job.ended = time.time()
-        if isinstance(error, Exception):
+        if isinstance(error, Exception) and not isinstance(error, InvalidWorkingDirectory):
             self._report(job, error, phase="background.start", kind="aborted" if cancelled else "fatal",
                          code="EXECUTION_UNAVAILABLE" if isinstance(error, ExecutionUnavailable) else (
                              "EXECUTION_FAILED" if isinstance(error, ExecutionFailed) else None))
@@ -339,6 +343,7 @@ class JobManager:
             with contextlib.ExitStack() as pipes:
                 options = {}
                 if interactive:
+                    job.interactive_output = fh
                     reader, writer = os.pipe()
                     pipes.callback(os.close, reader)
                     job.input_fd = writer
@@ -667,10 +672,11 @@ class JobManager:
                     record, offset=job.receipt_offset, limit=JOB_OUTPUT_PREVIEW_BYTES, align_utf8=True,
                 )
             except OSError as error:
-                return receipt(
-                    f"{message} Job {job.id} output could not be read: {error}".lstrip(),
-                    {"job_id": job.id, "output_id": str(record), "boundary": dict(job.boundary or {})}, is_error=True,
-                )
+                details = {"job_id": job.id, "output_id": str(record), "boundary": dict(job.boundary or {})}
+                if wait_ended:
+                    details["wait_ended"] = wait_ended
+                    message += f" [wait_ended={wait_ended}]"
+                return receipt(f"{message} Job {job.id} output could not be read: {error}".lstrip(), details, is_error=True)
             end = start + len(data)
             facts = {
                 "job_id": job.id, "status": status, "output_id": str(record),
@@ -738,11 +744,13 @@ class JobManager:
 
     def wait_for_jobs(self, selected: list[Job], *, all_jobs: bool, signal: threading.Event,
                       pending_input: Callable[[], bool], questions: Callable[[set[str]], list],
-                      batch: dict | None, foreground: bool = False, timeout: float | None = None, claim: bool = False) -> tuple[str, list]:
+                      batch: dict | None, foreground: bool = False, timeout: float | None = None, claim: bool = False,
+                      observed_output_bytes: int | None = None) -> tuple[str, list]:
         """Join child runs, or observe jobs for a bounded time while retaining their asynchronous notifications."""
         if timeout == 0 and not claim and not foreground:
             return ("cancelled" if signal.is_set() else "snapshot"), []
         deadline = None if timeout is None else time.monotonic() + timeout
+        quiet_deadline = None
         children = [job for job in selected if job.kind == "agent"]
         with self._completed:
             cohort = self._batch_children(batch)
@@ -769,11 +777,22 @@ class JobManager:
                     if pending_input():
                         return "user_input", []
                     interval = 0.2  # A direct ToolContext can be cancelled without a bus wake.
+                    now = time.monotonic()
                     if deadline is not None:
-                        remaining = deadline - time.monotonic()
+                        remaining = deadline - now
                         if remaining <= 0:
                             return "timeout", []
                         interval = min(interval, remaining)
+                    if observed_output_bytes is not None:
+                        job = selected[0]
+                        captured = job.interactive_output.captured_bytes
+                        if captured != observed_output_bytes:
+                            observed_output_bytes = captured
+                            quiet_deadline = now + _INPUT_QUIET_SECONDS
+                        elif quiet_deadline is not None and now >= quiet_deadline:
+                            if job.exit_code is None and not job.signal.is_set() and job.status == "running":
+                                return "output_quiet", []
+                        interval = min(interval, _INPUT_QUIET_SECONDS)
                     self._completed.wait(interval)
             finally:
                 for job in children:

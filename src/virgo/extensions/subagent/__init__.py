@@ -534,9 +534,12 @@ def setup(api: ExtensionAPI) -> None:
     register_wait(api)
 
     def execute(args: dict, ctx: ToolContext) -> ToolResult:
-        prompt, desc = args["prompt"], args.get("description") or args["prompt"][:60]
-        raw_agent_id = args.get("agent_id")
-        agent_id = raw_agent_id.strip() if isinstance(raw_agent_id, str) and raw_agent_id.strip() else None
+        for key in ("description", "prompt", "agent_id"):
+            if key in args and (not isinstance(args[key], str) or not args[key].strip()):
+                return ToolResult.error(f"{key} must contain non-whitespace text.")
+        prompt = args["prompt"]
+        desc = args.get("description") or prompt.strip()[:60]
+        agent_id = args["agent_id"].strip() if "agent_id" in args else None
         read_only = args.get("read_only")
         if read_only is not None and not isinstance(read_only, bool):
             return ToolResult.error("read_only must be a boolean.")
@@ -643,9 +646,9 @@ def setup(api: ExtensionAPI) -> None:
         jobs = api.services.get("jobs")
         background_enabled = bool(jobs is not None and jobs.background_enabled)
         properties = {
-            "description": {"type": "string", "minLength": 1},
-            "prompt": {"type": "string", "minLength": 1},
-            "agent_id": {"type": "string", "minLength": 1},
+            "description": {"type": "string", "pattern": r"\S"},
+            "prompt": {"type": "string", "pattern": r"\S"},
+            "agent_id": {"type": "string", "pattern": r"\S"},
             "read_only": {"type": "boolean"},
         }
         if background_enabled:

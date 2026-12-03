@@ -5,7 +5,7 @@ import json
 
 from ...agent.types import AgentTool, ToolResult
 from ...harness.diagnostic_view import failed_job_capsules
-from ...tools.output import MAX_BYTES, save_output
+from ...tools.output import MAX_BYTES, add_output_records, save_output
 
 
 def _wire_json(value):
@@ -113,7 +113,9 @@ def register_wait(api):
             receipt["questions"] = questions
         if ended == "cancelled":
             receipt["cancelled"] = True
-        return ToolResult.text(answer_receipt(receipt, answers), receipt, is_error=ended == "cancelled")
+        text = answer_receipt(receipt, answers)
+        records = [job.log for item, job in answers if "output_id" in item]
+        return ToolResult.text(text, add_output_records(receipt, records), is_error=ended == "cancelled")
 
     api.register_tool(AgentTool.builtin(
         "agent_wait", wait, {

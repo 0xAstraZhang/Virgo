@@ -61,6 +61,197 @@ def test_owned_publication_preserves_the_running_batch(make_session):
     assert [result.text() for result in tool_results(session)] == ["old", "old", "new"]
 
 
+@pytest.mark.parametrize("model_fallback", [False, True], ids=["request-fallback", "model-fallback"])
+def test_fallback_dispatch_uses_only_its_prepared_declarations(make_session, monkeypatch, model_fallback):
+    session = make_session(refresh_models=False, extensions=False, settings={"retry": {"fallbackModel": "faux/report"}})
+    monkeypatch.setattr(session.main.agent.signal, "wait", lambda _: False)
+    api = ExtensionAPI(session, "fixture")
+    executed = []
+    schema = {"type": "object", "properties": {"view": {"type": "string"}}, "required": ["view"]}
+    for name in ("preview", "report"):
+        api.register_tool(AgentTool(name, name, schema, lambda a, c: executed.append(c.call_id) or "ok"))
+    attempt = "preview"
+
+    def prepare(_runtime, ctx, model):
+        view = "report" if model.id == "report" else attempt
+        ctx.tools = [spec for spec in ctx.tools if spec.name == view]
+        ctx.tools[0].parameters["properties"]["view"]["enum"] = [view]
+
+    def fallback(*_):
+        nonlocal attempt
+        attempt = "report"
+        return "fixture-fallback"
+
+    def rewrite(event, _session):
+        if event.call_id == "rewritten":
+            event.args["view"] = "preview"
+
+    api.add_request_preparer("select", prepare)
+    api.on("tool_call", rewrite)
+    response = faux.reply(tools=[
+        ("preview", {"view": "preview"}, "hidden"),
+        ("absent", {}, "unknown"),
+        ("report", {"view": "preview"}, "invalid"),
+        ("report", {"view": "report"}, "rewritten"),
+        ("report", {"view": "report"}, "valid"),
+    ])
+    if model_fallback:
+        overloaded = faux.error("overloaded", kind="retryable")
+        faux.script("test", overloaded, overloaded, faux.reply("done"))
+        faux.script("report", response)
+    else:
+        api.add_request_fallback("switch", fallback)
+        faux.script("test", faux.error("Fixture requested a fallback"), response, faux.reply("done"))
+    session.prompt("Show the report")
+    if model_fallback:
+        assert [r["tools"] for r in calls()] == [["preview"], ["preview"], ["preview"]]
+        assert [r["tools"] for r in calls("report")] == [["report"]]
+    else:
+        assert [r["tools"] for r in calls()] == [["preview"], ["report"], ["report"]]
+    hidden, unknown, invalid, rewritten, valid = tool_results(session)
+    assert executed == ["valid"]
+    assert hidden.text() == "Unknown tool: preview. Available: report"
+    assert unknown.text() == "Unknown tool: absent. Available: report"
+    assert all(r.is_error and not r.details["execution"]["started"] for r in (hidden, unknown, invalid, rewritten))
+    assert all("report" in r.text() and "$.view" in r.text() for r in (invalid, rewritten))
+    assert not valid.is_error
+
+
+def test_unloaded_tools_stay_out_of_the_fallback_request(make_session):
+    session = make_session(refresh_models=False, extensions=False)
+    api = ExtensionAPI(session, "fixture")
+    old = AgentTool("previous", "", {}, lambda *_: "previous")
+    new = AgentTool("current", "", {}, lambda *_: "current")
+    api.replace_tools("reports", [(old, ("main",))])
+
+    def prepare(_runtime, ctx, _model):
+        ctx.tools = [spec for spec in ctx.tools if spec.name in {"previous", "current"}]
+
+    api.add_request_preparer("reports", prepare)
+
+    def fallback(*_):
+        api.replace_tools("reports", [(new, ("main",))])
+        return "fixture-fallback"
+
+    api.add_request_fallback("switch", fallback)
+    faux.script("test", faux.error("Fixture requested a fallback"), faux.reply(tools=[
+        ("previous", {}), ("current", {}),
+    ]), faux.reply("done"))
+    session.prompt("Read the current report")
+    assert [r["tools"] for r in calls()] == [["previous"], ["current"], ["current"]]
+    removed, current = tool_results(session)
+    assert removed.text() == "Unknown tool: previous. Available: current"
+    assert not removed.details["execution"]["started"] and current.text() == "current"
+
+
+@pytest.mark.parametrize("next_name", ["current", "previous"], ids=["unloaded", "replaced"])
+def test_unpublication_before_dispatch_does_not_call_retired_or_new_tools(make_session, next_name):
+    session = make_session(refresh_models=False, extensions=False)
+    api = ExtensionAPI(session, "fixture")
+    executed = []
+
+    def tool(name):
+        return AgentTool(name, "", {}, lambda _, ctx: executed.append(ctx.call_id) or name)
+
+    api.replace_tools("reports", [(tool("previous"), ("main",))])
+
+    def reply(_ctx):
+        api.replace_tools("reports", [(tool(next_name), ("main",))])
+        return faux.reply(tools=[("previous", {}), ("current", {})])
+
+    faux.script("test", reply, faux.reply(tools=[(next_name, {}, "next")]), faux.reply("done"))
+    session.prompt("Show reports")
+    first, second, _ = calls()
+    assert "previous" in first["tools"] and "current" not in first["tools"]
+    assert next_name in second["tools"]
+    removed, late, ready = tool_results(session)
+    assert executed == ["next"]
+    assert removed.is_error and not removed.details["execution"]["started"]
+    assert "no longer available" in removed.text()
+    assert late.is_error and not late.details["execution"]["started"] and ready.text() == next_name
+    assert late.text() == "Unknown tool: current. Available: " + ", ".join(sorted(first["tools"]))
+
+
+def test_prepared_empty_tool_set_survives_dispatch(make_session):
+    session = make_session(refresh_models=False, extensions=False)
+    api = ExtensionAPI(session, "fixture")
+    api.register_tool(AgentTool("preview", "", {}, lambda *_: "should be hidden"))
+    api.add_request_preparer("empty", lambda _, ctx, __: ctx.tools.clear())
+    faux.script("test", faux.reply(tools=[("preview", {}), ("absent", {})]), faux.reply("done"))
+    session.prompt("Preview")
+    assert all(req["tools"] == [] for req in calls())
+    hidden, unknown = tool_results(session)
+    for result in (hidden, unknown):
+        assert result.is_error and not result.details["execution"]["started"]
+        assert result.text() == f"Unknown tool: {result.tool_name}. Available: (none)"
+
+
+@pytest.mark.parametrize("withdrawn", [False, True], ids=["hidden", "withdrawn"])
+def test_failed_prerequisite_still_blocks_dependent_call(make_session, withdrawn):
+    session = make_session(refresh_models=False, extensions=False)
+    api = ExtensionAPI(session, "fixture")
+    executed = []
+    request = AgentTool("request", "", {}, lambda *_: "ok", prerequisite_for="process")
+    process = AgentTool("run_fixture", "", {}, lambda *_: executed.append(True) or "ok", execution_scope="process")
+    api.register_tool(process)
+    api.replace_tools("gate", [(request, ("main",))])
+
+    def prepare(_rt, ctx, _model):
+        if not withdrawn:
+            ctx.tools = [s for s in ctx.tools if s.name != request.name]
+
+    def respond(ctx):
+        assert (request.name in [s.name for s in ctx.tools]) == withdrawn
+        if withdrawn:
+            api.replace_tools("gate", [])
+        return faux.reply(tools=[(request.name, {}), (process.name, {})])
+
+    api.add_request_preparer("gate", prepare)
+    faux.script("test", respond, faux.reply("done"))
+    session.prompt("Run after the prerequisite")
+    gate, dependent = tool_results(session)
+    assert gate.is_error and not gate.details["execution"]["started"]
+    assert executed == [] and dependent.is_error and not dependent.details["execution"]["started"]
+
+
+def test_validation_retains_schema_sent_before_tool_parameters_change(make_session):
+    session = make_session(refresh_models=False, extensions=False)
+    schema = {"type": "object", "properties": {"view": {"enum": ["summary"]}}}
+    api = ExtensionAPI(session, "fixture")
+    tool = AgentTool("preview", "", schema, lambda *_: "ok")
+    api.register_tool(tool)
+
+    def respond(ctx):
+        spec = next(t for t in ctx.tools if t.name == "preview")
+        assert spec.parameters["properties"]["view"]["enum"] == ["summary"]
+        tool.parameters["properties"]["view"]["enum"].append("detail")
+        return faux.reply(tools=[("preview", {"view": "detail"})])
+
+    faux.script("test", respond, faux.reply(tools=[("preview", {"view": "detail"})]), faux.reply("done"))
+    session.prompt("Preview details")
+    first, second = tool_results(session)
+    assert first.is_error and not first.details["execution"]["started"] and "$.view" in first.text()
+    assert second.text() == "ok" and not second.is_error
+
+
+def test_request_schema_distinguishes_boolean_from_numeric_enum(make_session):
+    session = make_session(refresh_models=False, extensions=False)
+    api = ExtensionAPI(session, "fixture")
+    schema = {"properties": {"flag": {"enum": [False, 1]}}}
+    api.register_tool(AgentTool("preview", "", schema, lambda *_: "ok"))
+
+    def prepare(_runtime, ctx, _model):
+        preview = next(spec for spec in ctx.tools if spec.name == "preview")
+        preview.parameters["properties"]["flag"]["enum"] = [0, 1]
+
+    api.add_request_preparer("numeric_flags", prepare)
+    faux.script("test", faux.reply(tools=[("preview", {"flag": False}), ("preview", {"flag": 1})]), faux.reply("done"))
+    session.prompt("Preview both flags")
+    invalid, valid = tool_results(session)
+    assert invalid.is_error and not invalid.details["execution"]["started"] and "$.flag" in invalid.text()
+    assert valid.text() == "ok"
+
+
 def test_failed_extension_rolls_back_and_cleanup_continues(make_session, project):
     home = project.parent / "home"
     directory = home / "extensions"

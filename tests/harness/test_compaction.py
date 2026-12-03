@@ -515,9 +515,11 @@ def test_auto_compaction_waits_for_growth_from_first_reported_input(make_session
     )
     runtime = session.main
     assert runtime.compacted_at == 1
+    # The synthetic usage figures exercise two reads. Keep their advertised tool budget fixed.
+    runtime.tools[:] = [session.tool("read")]
+    runtime.rebuild_system()
     (project / "small.txt").write_text("s" * 200)
     (project / "large.txt").write_text("L" * 4000)
-    # Keep the compacted estimate well below the synthetic usage threshold across tool catalogs.
     summary = AssistantMessage([TextContent("progress " * 60)])
     install_responses(
         monkeypatch, summary,
@@ -1349,7 +1351,10 @@ def test_request_skipped_without_an_eligible_prefix_or_when_disabled(make_sessio
     notice = seen[-1][1].messages[-1]
     if disabled:
         assert all(tool.name != "compact_context" for tool in seen[0][1].tools)
-        assert notice.is_error and "disabled" in notice.text()
+        assert notice.is_error and not notice.details["execution"]["started"]
+        assert notice.text() == "Unknown tool: compact_context. Available: " + ", ".join(
+            sorted(tool.name for tool in seen[0][1].tools)
+        )
     else:
         assert notice.kind == "notification" and "skipped" in notice.text() and "eligible" in notice.text()
 

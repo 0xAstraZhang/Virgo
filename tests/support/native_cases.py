@@ -76,12 +76,20 @@ def interactive_job_input(native, project):
         "reason": "Write the response outside the workspace", "permissions": {"write_paths": [str(outside)]},
     })
     assert not grant.is_error, grant.text()
+    extra = project.parent / "unrelated-grant"
+    extra.mkdir()
+    later_file = extra / "note.txt"
+    later_file.write_text("original")
     source = f"""import sys
 from pathlib import Path
 print('waiting for characters', flush=True)
 value = sys.stdin.buffer.read(5)
 Path({str(outside / 'echo')!r}).write_bytes(value)
 print('received-' + value.decode(), flush=True)
+if sys.stdin.buffer.read(1) == b'x':
+    try: Path({str(later_file)!r}).write_text('updated')
+    except OSError: print('launch permissions retained', flush=True)
+    else: raise AssertionError('running process acquired the later grant')
 sys.stdin.buffer.read(1)
 """
     command = python_command(native, source)
@@ -93,13 +101,31 @@ sys.stdin.buffer.read(1)
         assert response.details["output_start"] == 0
         assert response.details["output_end"] == response.details["output_bytes"] > 0
         assert not response.details["truncated"] and "waiting for characters" in response.text()
+        native.ui.answers.append("y")
+        granted = run_tool(native, "Read an unrelated directory", "request_permissions", {
+            "reason": "Inspect an unrelated directory", "permissions": {"read_paths": [str(extra)]},
+        })
+        assert not granted.is_error and granted.details["grants"] == [
+            {"resource": "read_paths", "target": str(extra.resolve())}
+        ], granted.text()
+        assert str(extra.resolve()) not in job.execution_context.resources.read_paths
         result = run_tool(native, "Send five characters", "job_input", {"id": job.id, "chars": "hello", "yield_time": 2})
         assert not result.is_error, result.text()
         assert result.details["output_id"] == response.details["output_id"]
         assert result.details["output_start"] == response.details["output_end"]
         assert result.details["output_start"] < result.details["output_end"] == result.details["output_bytes"]
         assert not result.details["truncated"] and "received-hello" in result.text()
+        assert result.details["boundary"]["effective"]["native_process"] == response.details["boundary"]["effective"]["native_process"]
+        assert result.details["wait_ended"] == "output_quiet"
         assert (outside / "echo").read_bytes() == b"hello"
+        native.ui.answers.append("y")
+        granted = run_tool(native, "Grant write access for future work", "request_permissions", {
+            "reason": "Update the note in a later operation", "permissions": {"write_paths": [str(later_file)]},
+        })
+        assert not granted.is_error, granted.text()
+        check = run_tool(native, "Check the running process", "job_input", {"id": job.id, "chars": "x", "yield_time": 2})
+        assert not check.is_error and "launch permissions retained" in check.text(), check.text()
+        assert later_file.read_text() == "original"
         native.services["execution"].revoke()
         rejected = run_tool(native, "Send after revoke", "job_input", {"id": job.id, "chars": "again"})
         assert rejected.is_error and "different permissions" in rejected.text()

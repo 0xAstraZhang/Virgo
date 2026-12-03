@@ -5,6 +5,7 @@ MESSAGES = {
     "core.agent.hook_failed": "Tool call hook failed: {error}",
     "core.agent.invalid_args": "Invalid arguments:\n{errors}",
     "core.agent.invalid_json": "Tool arguments were not a valid JSON object. Re-issue the call.",
+    "core.agent.invalid_json_location": "Invalid JSON at line {line}, column {column}. Re-issue the call with a JSON object.",
     "core.agent.length_continue": "The output token limit cut your reply short. Pick up where you left off. "
     "Make the required tool call or finish the answer concisely without repeating earlier text or reasoning.",
     "core.agent.length_continue_empty": "You reached the output token limit before giving a visible answer. "
@@ -20,6 +21,7 @@ MESSAGES = {
     "be truncated. Re-issue the call (split large content into smaller "
     "steps).",
     "core.agent.turn_limit": "[Stopped: reached the {turns}-turn limit.]",
+    "core.agent.tool_unavailable": "Tool {name} is no longer available for this request.",
     "core.agent.unknown_tool": "Unknown tool: {name}. Available: {tools}",
     "language.description": "show or change the interface language",
     "language.usage": "Usage: /language [{languages}]",

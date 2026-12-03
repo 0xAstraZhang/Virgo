@@ -8,7 +8,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from virgo.agent import Agent, AgentTool, Block, Continue, ToolResult
+from virgo import ai
+from virgo.agent import Agent, AgentConfig, AgentTool, Block, Continue, ToolResult
 from virgo.ai.providers import faux
 from virgo.ai.types import AssistantMessage, ToolResultMessage, UserMessage
 from virgo.ai.validate import INVALID_ARGUMENTS
@@ -164,6 +165,27 @@ def test_preflight_failures_are_emitted_before_preparing_the_next_call():
     assert results[0].is_error and not results[1].is_error
 
 
+def test_ai_stream_dispatch_uses_declarations_of_the_request():
+    first, second = echo_tool("first"), echo_tool("second")
+    offered = [first.spec()]
+    model = ai.resolve_model("faux/loop")
+
+    def call(messages, signal):
+        return ai.stream(model, ai.Context("sys", messages, offered), ai.StreamOptions(signal=signal))
+
+    def respond(ctx):
+        assert [tool.name for tool in ctx.tools] == ["first"]
+        return faux.reply(tools=[("first", {}), ("second", {})])
+
+    faux.script("loop", respond, faux.reply("done"))
+    agent = Agent(AgentConfig([first, second], call))
+    agent.prompt("Read the preview")
+    ok, hidden = [m for m in agent.messages if isinstance(m, ToolResultMessage)]
+    assert ok.text() == "first:"
+    assert hidden.is_error and not hidden.details["execution"]["started"]
+    assert hidden.text() == "Unknown tool: second. Available: first"
+
+
 def test_errors_become_tool_results():
     agent, _ = run_agent(
         [echo_tool("a"), AgentTool("boom", "x", {"type": "object"}, lambda a, c: 1 / 0)],
@@ -172,7 +194,7 @@ def test_errors_become_tool_results():
     )
     results = [m for m in agent.messages if isinstance(m, ToolResultMessage)]
     assert results[0].is_error and "Unknown tool" in results[0].text()
-    assert not results[1].is_error and results[1].text() == "a:5"  # number coerced to string
+    assert results[1].is_error and "$.x: expected string" in results[1].text()
     assert results[2].is_error and "ZeroDivisionError" in results[2].text()
     assert results[3].is_error and "Invalid arguments" in results[3].text()
     assert agent.last_text == "recovered"
@@ -186,6 +208,49 @@ def test_non_object_tool_arguments_become_an_error_result():
     res = next(m for m in agent.messages if isinstance(m, ToolResultMessage))
     assert res.is_error and "JSON object" in res.text()
     assert agent.last_text == "recovered"
+
+
+@pytest.mark.parametrize("draft", [False, True])
+def test_preflight_rejects_implicit_targets_before_tool_execution(draft):
+    from virgo.tools.file_changes import FILE_CHANGES
+    from virgo.tools.fs import READ
+
+    called = []
+
+    def inert(tool):
+        schema = dict(tool.parameters)
+        if draft:
+            schema["$schema"] = "https://json-schema.org/draft/2020-12/schema"
+        return replace(tool, parameters=schema, execute=lambda args, ctx: called.append(args) or "accepted")
+
+    change = {"op": "create", "path": "notes.txt", "content": "draft"}
+    array_only = replace(FILE_CHANGES, name="array_only", prepare_arguments=None)
+    agent, _ = run_agent(
+        [inert(READ), inert(array_only), inert(FILE_CHANGES)],
+        faux.reply(tools=[("read", {"path": 23}), ("array_only", {"changes": change}),
+                          ("file_changes", {"changes": change}),
+                          ("read", {"path": "23", "byte_offset": "0"})]),
+        faux.reply("done"),
+    )
+    results = [m for m in agent.messages if isinstance(m, ToolResultMessage)]
+    assert called == [{"changes": [change]}, {"path": "23", "byte_offset": 0}]
+    assert [(r.is_error, r.details["execution"]["started"]) for r in results] == [
+        (True, False), (True, False), (False, True), (False, True),
+    ]
+
+
+def test_malformed_tool_arguments_report_location_without_the_payload():
+    from virgo.ai.validate import parse_tool_arguments
+
+    marker = "private-fixture-" * 150
+    raw = '{\n  "x": "' + marker + '", "value":\n  }'
+    tool = echo_tool()
+    tool.execute = Mock(return_value="unexpected")
+    agent, _ = run_agent([tool], faux.reply(tools=[("echo", parse_tool_arguments(raw))]), faux.reply("done"))
+    result, = (m for m in agent.messages if isinstance(m, ToolResultMessage))
+    assert result.is_error and "line 3, column 3" in result.text()
+    assert marker not in str(faux.CALLS["loop"][-1]["messages"])
+    tool.execute.assert_not_called()
 
 
 def test_length_stop_rejects_possibly_truncated_tool_calls():

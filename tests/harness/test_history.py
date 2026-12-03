@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from virgo.ai.types import AssistantMessage, TextContent, UserMessage
+from virgo.ai.types import AssistantMessage, TextContent, ToolCall, UserMessage
 
 from tests.support.harness import run_tool
 
@@ -32,6 +32,33 @@ def test_history_casefold_excerpt_and_read_offset_locate_the_original_text(make_
     assert hit["id"] == entry and "Straße" in hit["excerpt"]
     page = json.loads(run_tool(session, "inspect", "history_read", {"id": entry, "offset": hit["read_offset"]}).text())
     assert page["text"].startswith(hit["excerpt"])
+
+
+@pytest.mark.parametrize("filters, excluded", [({}, "history_read"), ({"tool_name": "read"}, "glob")])
+def test_filtered_call_hits_locate_the_original_call(make_session, filters, excluded):
+    session = make_session()
+    target = "Straße"
+    entry = session.store.append_message(AssistantMessage([
+        ToolCall("preceding", excluded, {"id": target + "界" * 8400}),
+        ToolCall("first", "read", {"path": target}),
+        ToolCall("intervening", excluded, {"id": target}),
+        ToolCall("second", "read", {"path": target}),
+    ]))
+    args = {"query": "STRASSE", "ignore_case": True, "scope": "tool_calls", "limit": 1, **filters}
+    for call_id in ("first", "second"):
+        found = json.loads(run_tool(session, "Search recorded calls", "history_search", args).text())
+        hit, = found["matches"]
+        assert hit["id"] == entry and call_id in hit["excerpt"] and excluded not in hit["excerpt"]
+        read = {"id": entry, "scope": hit["scope"]}
+        page = json.loads(run_tool(session, "Read the match", "history_read",
+                                   {**read, "offset": hit["match_offset"]}).text())
+        assert page["text"].startswith(target)
+        excerpt = json.loads(run_tool(session, "Read the excerpt", "history_read",
+                                      {**read, "offset": hit["read_offset"]}).text())
+        assert excerpt["text"].startswith(hit["excerpt"])
+        if call_id == "first":
+            args.update(before_id=found["next_before_id"], match_index=found["next_match_index"])
+    assert "next_before_id" not in found
 
 
 def test_history_pages_transmit_escaped_unicode_from_recorded_json(make_session):

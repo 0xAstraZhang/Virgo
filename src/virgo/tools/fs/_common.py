@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 from dataclasses import replace
+from functools import wraps
 from pathlib import Path
 
 from ...agent.types import AgentTool, ToolResult
@@ -14,13 +15,6 @@ from ...paths import file_lock as _default_file_lock
 BOM = "\ufeff"
 MAX_GREP_FILE_BYTES = 5 * 1024 * 1024
 MAX_EDIT_BYTES = 20 * 1024 * 1024
-IMAGE_TYPES = {
-    ".png": "image/png",
-    ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".gif": "image/gif",
-    ".webp": "image/webp",
-}
 
 
 def display_path(p: Path, cwd: Path) -> str:
@@ -40,6 +34,20 @@ def get_max_walk_files() -> int:
     """Allow tests to override virgo.tools.fs.MAX_WALK_FILES without import cycles."""
     pkg = sys.modules.get("virgo.tools.fs")
     return int(getattr(pkg, "MAX_WALK_FILES", MAX_WALK_FILES)) if pkg is not None else MAX_WALK_FILES
+
+
+def file_errors(operation):
+    """Report filesystem failures inline while preserving Broker denial receipts."""
+    @wraps(operation)
+    def execute(*args, **kwargs):
+        try:
+            return operation(*args, **kwargs)
+        except FileAccessDenied:
+            raise
+        except OSError as error:
+            return ToolResult.error(str(error))
+
+    return execute
 
 
 def make_file_tool(tool: AgentTool, execution) -> AgentTool:

@@ -12,7 +12,7 @@ from virgo.harness.compaction import PRUNE_PREFIX, prune_tool_results
 from virgo.tools.output import MAX_BYTES, MAX_LINES, save_output
 
 from tests.support import SUPPORT
-from tests.support.harness import read_all_output, run_tool, tool_results, wait_until
+from tests.support.harness import read_all_output, run_tool, run_turn, tool_results, wait_until
 
 _OUTPUT_ID = r"\bout_[0-9a-f]+\b"
 
@@ -36,6 +36,31 @@ def _stub(session, name):
     text = result.text()
     assert text.startswith(PRUNE_PREFIX)
     return text
+
+
+def test_recover_truncated_child_answers_from_pruned_wait(make_session):
+    session = make_session(persist=True)
+    answers = ["First report. " * 2700, "Second report. " * 2600, "Complete short report."]
+    jobs = []
+    for i, answer in enumerate(answers):
+        run_turn(session, "Delegate", ("agent", {"prompt": f"Inspect item {i}", "description": "Review"}),
+                 answer, "Acknowledged")
+        jobs.append(tool_results(session)[-1].details["job_id"])
+    full = run_tool(session, "Collect reports", "agent_wait", {"job_ids": jobs})
+    items = json.loads(full.text())["jobs"]
+    assert [item.get("truncated", False) for item in items] == [True, True, False]
+    first, second = [item["output_id"] for item in items if item.get("truncated")]
+    assert items[-1]["result"] == answers[-1]
+    session = _prune_and_reopen(session, make_session)
+
+    stub = _stub(session, "agent_wait")
+    match = re.search(r"read_output\(output_id='(out_[0-9a-f]+)'\)", stub)
+    assert match and match[1] == first and "1 additional" in stub
+    assert full.details["output_id"] == first and full.details["output_ids"] == [first, second]
+    assert read_all_output(session, match[1]) == answers[0]
+    hit = _lookup(session, "agent_wait", "wait_ended")
+    assert hit["output_id"] == first and hit["output_ids"] == [first, second]
+    assert read_all_output(session, hit["output_ids"][1]) == answers[1]
 
 
 def test_recover_oversized_grep_after_l1_and_reopen(make_session, project):

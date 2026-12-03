@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 
 import pytest
 
@@ -125,6 +126,7 @@ def test_job_tool_specs_describe_live_output_and_optional_wait(make_session, lan
     assert "tool activity" in query.description and "immediately" in query.description
     assert "600" in query.parameters["properties"]["wait"]["description"]
     assert query.parameters["required"] == ["id"]
+    assert "agent_wait" in query.description and "job_output" in specs["agent_wait"].description
     child_shell = next(tool for tool in session.tools_for("subagent") if tool.name == shell.name).spec()
     assert "background=true" not in child_shell.description
 
@@ -654,7 +656,8 @@ def test_interactive_job_receives_two_lines_and_rejects_stale_input(make_session
         wait_until(lambda expected=line: expected in supervision.read_output(job.log, execution_context=job.execution_context).text)
     assert job.done.wait(5)
     run_turn(session, "stale", tool_reply("job_input", {"id": job.id, "chars": "third"}), "done")
-    assert tool_results(session)[-1].is_error
+    stale = tool_results(session)[-1]
+    assert stale.is_error and "exited" in stale.text()
 
 
 def test_db_input_requires_confirmation_only_for_the_owned_database_job(make_session, monkeypatch):
@@ -730,6 +733,9 @@ def test_wait_yields_to_user_input_without_stopping_the_job(make_session, monkey
         assert not job.done.is_set()
         receipt = tool_results(session)[-1]
         assert "user_input" in receipt.text()
+        assert receipt.details["pending"] == [{"job_id": job.id, "status": "running"}]
+        if not group:
+            assert "Tool results returned" in receipt.text() and receipt.details["job_id"] == job.id
         assert not receipt.is_error
         assert sum(m.text() == "change focus" for m in session.main.messages if m.role == "user") == 1
     finally:
@@ -935,7 +941,7 @@ def test_input_wait_returns_early_and_leaves_process_running(make_session, pytho
     shell = selected(session)
     command = python_command(
         "from pathlib import Path\nimport sys\nassert sys.stdin.buffer.read(1) == b'x'\n"
-        "Path('received').touch()\nprint(sys.stdin.buffer.read(1).decode(), flush=True)", shell=shell,
+        "print('ack', flush=True)\nPath('received').touch()\nprint(sys.stdin.buffer.read(1).decode(), flush=True)", shell=shell,
     )
     start = run_tool(session, "start", shell.tool_name, {"command": command, "background": True, "interactive": True})
     job = session.services["jobs"].get(start.details["job_id"])
@@ -1010,3 +1016,192 @@ def test_shell_launch_wait_releases_for_parent_input(make_session, python_comman
         runner.join(6)
         for job in session.services["jobs"].active():
             session.services["jobs"].kill(job)
+
+
+def test_interactive_input_waits_for_fresh_output_then_quiet(make_session, python_command):
+    session = make_session()
+    shell = selected(session)
+    command = python_command(
+        "import sys, time\nprint('ready', flush=True)\n"
+        "for line in sys.stdin:\n"
+        "    if line.strip() == 'echo':\n"
+        "        print('first', flush=True)\n"
+        "        time.sleep(0.04)\n"
+        "        print('second', flush=True)\n", shell=shell,
+    )
+    start = run_tool(session, "start reader", shell.tool_name, {"command": command, "background": True, "interactive": True})
+    jobs = session.services["jobs"]
+    job = jobs.get(start.details["job_id"])
+    wait_until(lambda: "ready" in jobs.output(job))
+    args = {"id": job.id, "chars": "echo\n", "yield_time": 2}
+    started = time.monotonic()
+    reply = run_tool(session, "echo", "job_input", args)
+    elapsed = time.monotonic() - started
+    assert elapsed < 1.5, f"interactive reply took {elapsed:.3f}s of a 2s wait"
+    assert reply.details["wait_ended"] == "output_quiet" and reply.details["status"] == "running"
+    assert "first" in reply.text() and "second" in reply.text()
+    finished = run_tool(session, "finish", "job_input", {"id": job.id, "close_stdin": True, "yield_time": 2})
+    assert finished.details["wait_ended"] == "completed" and finished.details["exit_code"] == 0
+
+
+def test_input_wait_ignores_unread_output_captured_before_write(make_session, python_command):
+    session = make_session()
+    shell = selected(session)
+    command = python_command("import sys; print('old', flush=True); sys.stdin.read()", shell=shell)
+    launch = run_tool(session, "start", shell.tool_name, {"command": command, "background": True, "interactive": True})
+    jobs = session.services["jobs"]
+    job = jobs.get(launch.details["job_id"])
+    wait_until(lambda: "old" in jobs.output(job))
+    started = time.monotonic()
+    result = run_tool(session, "send", "job_input", {"id": job.id, "chars": "x", "yield_time": 0.45})
+    assert time.monotonic() - started >= 0.43
+    assert result.details["wait_ended"] == "timeout" and "old" in result.text()
+    snapshot = run_tool(session, "send again", "job_input", {"id": job.id, "chars": "y"})
+    assert snapshot.details["wait_ended"] == "snapshot"
+
+
+@pytest.mark.parametrize(("interactive", "reason"), [(False, "interactive=true"), (True, "stdin is already closed")])
+def test_input_explains_unavailable_stdin(make_session, python_command, interactive, reason):
+    session = make_session()
+    shell = selected(session)
+    command = python_command("from pathlib import Path\nimport time\n"
+                             "while not Path('finish').exists(): time.sleep(0.02)", shell=shell)
+    launch = run_tool(session, "start", shell.tool_name, {"command": command, "background": True, "interactive": interactive})
+    args = {"id": launch.details["job_id"], "close_stdin": True}
+    try:
+        if interactive:
+            assert not run_tool(session, "close stdin", "job_input", args).is_error
+        result = run_tool(session, "send EOF", "job_input", args)
+        assert result.is_error and reason in result.text()
+    finally:
+        (session.cwd / "finish").touch()
+
+
+@pytest.mark.parametrize("grouped", [True, False])
+def test_cancelled_output_wait_preserves_snapshot(make_session, python_command, grouped):
+    session = make_session()
+    shell = selected(session)
+    command = python_command("import sys; print('x' * 8500 + 'ready for input', flush=True); sys.stdin.read()", shell=shell)
+    launch = run_tool(session, "start", shell.tool_name, {"command": command, "background": True, "interactive": True})
+    jobs = session.services["jobs"]
+    job = jobs.get(launch.details["job_id"])
+    wait_until(lambda: "ready for input" in jobs.output(job))
+    context = ToolContext("check", session.cwd, threading.Event(), origin=session.main.origin)
+    if not grouped:
+        previous = session.tool("job_output").execute({"id": job.id}, context)
+        assert "ready for input" in previous.as_text()
+    context.signal.set()
+    result = session.tool("job_output").execute({"id": [job.id] if grouped else job.id, "wait": 5}, context)
+    assert result.is_error and result.details["wait_ended"] == "cancelled" and result.details["cancelled"]
+    assert result.details["pending"] == [{"job_id": job.id, "status": "running", "output_id": str(job.log)}]
+    if not grouped:
+        assert result.content[0].text.rstrip().endswith("ready for input") and result.details["job_id"] == job.id
+        assert len(result.as_text().encode()) <= 8192
+
+
+@pytest.mark.parametrize("change", ["workspace", "executor", "backend", "output_store", "mode", "revision", "private_paths",
+                                    "narrowed_network", "removed_allow", "added_deny", "child_runtime"])
+def test_input_does_not_cross_launch_boundary(broker_session, monkeypatch, change):
+    from dataclasses import replace
+
+    from virgo.execution import SandboxExecutor
+    from virgo.execution_policy import PathRule
+
+    from tests.support.execution import child_runtime
+
+    session = broker_session()
+    runtime = session.main
+    initial = runtime.execution_context
+    job = supervision.Job("job1", "bash", "read a line", accounting_store=runtime.origin.root, execution_context=initial)
+    monkeypatch.setattr(session.services["jobs"], "get", lambda _id: job)
+
+    def send(runtime):
+        ctx = ToolContext("input", session.cwd, threading.Event(), runtime.name, origin=runtime.origin)
+        return session.tool("job_input").execute({"id": job.id, "close_stdin": True}, ctx)
+
+    if change == "child_runtime":
+        with child_runtime(session, "reader", parent=runtime) as child:
+            error = send(child)
+        assert error.is_error and "originating runtime" in error.as_text()
+        return
+    job.boundary = initial.describe()
+    if change == "backend":
+        job.boundary["backend"] = "other-backend"
+    policy = initial.policy
+    options = {
+        "backend": {},
+        "workspace": {"workspace": initial.workspace.parent},
+        "executor": {"executor": SandboxExecutor()},
+        "output_store": {"outputs": object()},
+        "mode": {"resources": replace(initial.resources, id="read-only")},
+        "revision": {"permission_snapshot": replace(initial.permission_snapshot, revision=7)},
+        "private_paths": {"private_paths": ()},
+        "narrowed_network": {"resources": replace(initial.resources, policy=replace(policy, network_allowed=False))},
+        "removed_allow": {"resources": replace(initial.resources, policy=replace(policy, filesystem=()))},
+        "added_deny": {"resources": replace(initial.resources, policy=policy.with_rules(PathRule(session.cwd, "write", "deny")))},
+    }
+    current = replace(initial, **options[change])
+    monkeypatch.setattr(session.services["execution"], "for_context", lambda ctx: current)
+    error = send(runtime)
+    assert error.is_error and "different permissions" in error.as_text()
+
+
+def test_job_input_documents_character_limit(make_session):
+    from virgo.ai.validate import validate
+
+    schema = make_session().tool("job_input").parameters
+    assert "4096" in schema["properties"]["chars"]["description"]
+    for count, valid in [(4096, True), (4097, False)]:
+        _, errors = validate({"id": "job", "chars": "界" * count}, schema)
+        assert (not errors) == valid
+
+
+def test_job_input_reports_write_and_wait_when_output_read_fails(make_session, python_command, monkeypatch):
+    session = make_session()
+    shell = selected(session)
+    command = python_command("import sys; sys.stdin.read()", shell=shell)
+    launch = run_tool(session, "start", shell.tool_name, {"command": command, "background": True, "interactive": True})
+    job = session.services["jobs"].get(launch.details["job_id"])
+
+    def fail_read(*args, **kwargs):
+        raise OSError("injected output read failure")
+
+    monkeypatch.setattr(job.execution_context.outputs, "read", fail_read)
+    result = run_tool(session, "send once", "job_input", {"id": job.id, "chars": "界"})
+    assert result.is_error and "Sent 3 bytes." in result.text()
+    assert result.details["wait_ended"] == "snapshot" and "wait_ended=snapshot" in result.text()
+
+
+@pytest.mark.parametrize("reason", ["completed", "cancelled", "needs_reply", "user_input", "timeout"])
+def test_input_quiet_window_yields_to_existing_wait_outcomes(make_session, monkeypatch, reason):
+    from types import SimpleNamespace
+
+    jobs = make_session().services["jobs"]
+    captured = SimpleNamespace(captured_bytes=0)
+    job = supervision.Job("reader", "bash", "read", interactive_output=captured)
+    signal = threading.Event()
+    now = 0.0
+    interrupted = False
+
+    def advance(interval):
+        nonlocal now, interrupted
+        now += interval
+        if captured.captured_bytes == 0:
+            captured.captured_bytes = 1
+            return
+        # Make the quiet interval and the competing event due on the same wake.
+        now = 2.0 if reason == "timeout" else now + 0.8
+        interrupted = True
+        if reason == "completed":
+            job.done.set()
+        elif reason == "cancelled":
+            signal.set()
+
+    monkeypatch.setattr(supervision, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(jobs._completed, "wait", advance)
+    ended, _ = jobs.wait_for_jobs(
+        [job], all_jobs=False, signal=signal, batch=None, timeout=2.0, observed_output_bytes=0,
+        pending_input=lambda: interrupted and reason == "user_input",
+        questions=lambda _: ["question"] if interrupted and reason == "needs_reply" else [],
+    )
+    assert ended == reason

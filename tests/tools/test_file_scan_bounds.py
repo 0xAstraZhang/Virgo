@@ -93,12 +93,12 @@ def child_processes(monkeypatch):
 def test_grep_interrupts_one_match(project, monkeypatch, multiline, cancel, child_processes):
     # Each record checks a fixed-width window, then advances two characters.
     # This is a finite, linear, successful match on a single local line.
-    from virgo.tools.fs import search
+    from virgo.tools import _regex_scan
 
     pattern = r"^(?:(?=[A-Z0-9]{256})[A-Z]\d)*[A-Z0-9]{0,255}$"
     (project / "records").write_bytes(b"A2" * 2_000_000)
     ctx = ToolContext("grep", project, threading.Event())
-    monkeypatch.setattr(search, "_REGEX_TIMEOUT", 2.0 if cancel else 0.04, raising=False)
+    monkeypatch.setattr(_regex_scan, "MATCH_TIMEOUT", 2.0 if cancel else 0.04)
     timer = threading.Timer(0.025, ctx.signal.set)
     started = None
 
@@ -211,11 +211,112 @@ def test_tolerant_edit_reports_count_and_five_locations(project, source, needle)
 
 
 def test_multiline_budget_allows_progress_through_already_reported_line(project, monkeypatch):
-    from virgo.tools.fs import search
+    from virgo.tools import _regex_scan
 
     (project / "rows").write_bytes(b"x" * 2_000_000 + b"\nlast")
-    monkeypatch.setattr(search, "_REGEX_TIMEOUT", 0.08)
+    monkeypatch.setattr(_regex_scan, "MATCH_TIMEOUT", 0.08)
     result = GREP.execute({"path": "rows", "pattern": ".", "multiline": True},
                           ToolContext("grep", project, threading.Event()))
     assert not result.is_error and result.details["matches"] == 2, result.as_text()
     assert result.as_text().endswith("rows:2:last")
+
+
+@pytest.fixture
+def saved_search(project):
+    from virgo.output_store import OutputStore
+    from virgo.tools.output import make_read_output_tool, save_output
+
+    access = HostContext.unrestricted(project, outputs=OutputStore(project / "records"))
+    reader = make_read_output_tool(lambda _: access)
+    ctx = ToolContext("read", project, threading.Event())
+
+    def arrange(payload):
+        record = save_output(payload, project, "fixture", execution_context=access)
+        return lambda **args: reader.execute({"output_id": record.id, **args}, ctx)
+
+    return arrange, ctx.signal
+
+
+@pytest.mark.parametrize("cancel", [False, True], ids=["timeout", "cancel"])
+def test_saved_regex_interrupts_stalled_worker(saved_search, child_processes, monkeypatch, cancel):
+    # The stub acknowledges its input, then idles without performing any regex operation.
+    stub = """
+import marshal, sys, time
+reader, writer = sys.stdin.buffer, sys.stdout.buffer
+for response in (True, 'matching'):
+    marshal.load(reader)
+    marshal.dump(response, writer)
+    writer.flush()
+time.sleep(3)
+"""
+    arrange, signal = saved_search
+    query = arrange("before\nitem 42\nafter\n")
+    popen, load = subprocess.Popen, marshal.load
+    existing_threads = set(threading.enumerate())
+    guards = set()
+    acknowledged_at = None
+
+    def slow_worker(argv, **kwargs):
+        assert argv[-1].endswith("_regex_worker.py")
+        return popen([*argv[:-1], "-c", stub], **kwargs)
+
+    def on_ack(stream):
+        nonlocal acknowledged_at
+        reply = load(stream)
+        if reply == "matching":
+            acknowledged_at = time.perf_counter()
+            guards.update(set(threading.enumerate()) - existing_threads)
+            if cancel:
+                # Freeze the match clock after acknowledgement. Only cancellation can interrupt this wait.
+                now = time.monotonic()
+                monkeypatch.setattr(time, "monotonic", lambda: now)
+                signal.set()
+        return reply
+
+    monkeypatch.setattr(subprocess, "Popen", slow_worker)
+    monkeypatch.setattr(marshal, "load", on_ack)
+    result = query(pattern=r"item \d+", context=1)
+    assert result.is_error, result.as_text()
+    assert acknowledged_at is not None and time.perf_counter() - acknowledged_at < 2
+    assert len(child_processes) == 1 and "item 42" not in result.as_text()
+    if cancel:
+        assert result.details["cancelled"] and "cancel" in result.as_text().lower()
+    else:
+        assert "timed out" in result.as_text() and "fixed_strings" in result.as_text()
+    assert child_processes[0].returncode not in (None, 0)
+    assert guards and not any(thread.is_alive() for thread in guards)
+
+
+def test_saved_regex_reuses_worker_and_preserves_log_lines(saved_search, child_processes):
+    arrange, _ = saved_search
+    query = arrange("skip\n" + "miss\n" * 4096 + "東京\r2\u2028ok\nafter\n東京\r3\u2028ok")
+    args = {"pattern": r"^東京\r\d\u2028ok$", "context": 1, "line_offset": 2, "max_matches": 1}
+    literal = query(pattern="東京", fixed_strings=True)
+    assert literal.details["matches"] == 2 and not child_processes
+    page = query(**args)
+    assert page.details["matches"] == 1 and page.details["next_line_offset"] == 4100
+    assert "4097-miss\n4098:東京\r2\u2028ok\n4099-after" in page.as_text()
+    assert len(child_processes) == 1
+    resumed = query(**{**args, "line_offset": page.details["next_line_offset"]})
+    assert resumed.as_text() == "4100:東京\r3\u2028ok"
+    assert len(child_processes) == 2
+
+
+def test_saved_regex_stops_before_reading_a_wide_trailing_row(saved_search, monkeypatch):
+    from virgo.output_store import OutputStore
+
+    arrange, _ = saved_search
+    query = arrange("hit 1\nhit 2\n" + "trailing text " * 100_000)
+    positions = []
+    open_read = OutputStore.open_read
+
+    @contextmanager
+    def observe(store, record):
+        with open_read(store, record) as (stream, size):
+            yield stream, size
+            positions.append(stream.tell())
+
+    monkeypatch.setattr(OutputStore, "open_read", observe)
+    page = query(pattern=r"hit \d", max_matches=1)
+    assert page.details["next_line_offset"] == 2 and "1:hit 1" in page.as_text()
+    assert max(positions) <= 64 * 1024

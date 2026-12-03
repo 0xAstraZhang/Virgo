@@ -21,7 +21,7 @@ from ..ai.types import AssistantMessage, ImageContent, TextContent, ToolCall, To
 from ..ai.validate import INVALID_ARGUMENTS, validate
 from ..diagnostics import capture_error, emergency_write, safe_text
 from ..i18n import english
-from .types import AgentConfig, AgentEvent, ToolCallEvent, ToolContext, ToolResult
+from .types import AgentConfig, AgentEvent, AgentStream, RequestTools, ToolCallEvent, ToolContext, ToolResult
 
 Emit = Callable[[AgentEvent], None]
 Queue = Callable[[], list]
@@ -82,7 +82,7 @@ def run_loop(
                     return
                 length_continues += 1
             turns += 1
-            msg = _stream_assistant(messages, cfg, emit, signal)
+            msg, request_tools = _stream_assistant(messages, cfg, emit, signal)
             messages.append(msg)
             fragment = msg.text()
             if msg.stop_reason not in ("stop", "length") or msg.tool_calls():
@@ -95,12 +95,9 @@ def run_loop(
                 emit(AgentEvent("turn_end", cfg.name, message=msg))
                 return
             calls = msg.tool_calls()
-            # Harness capabilities can refresh at a model-call boundary.
-            # Each execution batch still uses one stable tool snapshot.
             results, terminate = ([], False)
             if calls:
-                tools = {t.name: t for t in cfg.tools}
-                results, terminate = _execute(calls, msg, tools, cfg, emit, signal)
+                results, terminate = _execute(calls, msg, request_tools(), cfg, emit, signal)
             for r in results:
                 push(r)
             emit(AgentEvent("turn_end", cfg.name, message=msg, tool_results=results))
@@ -132,7 +129,7 @@ def run_loop(
                     length_prompt = "core.agent.length_continue"
                 elif recovery_used in (None, "core.agent.length_continue"):
                     length_prompt = "core.agent.length_continue_empty"
-                elif recovery_used == "core.agent.length_continue_empty" and cfg.tools:
+                elif recovery_used == "core.agent.length_continue_empty" and request_tools().schemas:
                     length_prompt = "core.agent.length_smaller_step"
             if needs_response or pending or length_prompt:
                 continue
@@ -158,11 +155,20 @@ def run_loop(
 
 def _stream_assistant(
     messages: list, cfg: AgentConfig, emit: Emit, signal: threading.Event
-) -> AssistantMessage:
+) -> tuple[AssistantMessage, Callable[[], RequestTools]]:
+    request_tools = cfg.tool_snapshot
     started = False
     msg = AssistantMessage()
     try:
         stream = cfg.call_model(messages, signal)
+        if isinstance(stream, AgentStream):
+            request_tools = stream.request_tools
+        else:
+            declared = cfg.tool_snapshot(stream.tool_specs)
+
+            def request_tools():
+                return declared.for_dispatch(cfg.tools)
+
         for ev in stream:
             msg = ev.partial
             if not started:
@@ -184,7 +190,7 @@ def _stream_assistant(
             emit(AgentEvent("message_start", cfg.name, message=msg))
     if signal.is_set() and msg.stop_reason != "error":
         msg.stop_reason = "aborted"
-    return msg
+    return msg, request_tools
 
 
 def _tool_details(res: ToolResult) -> dict:
@@ -356,7 +362,7 @@ def _segment_order(events, indices) -> TopologicalSorter[int]:
 
 
 def _execute(
-    calls: list[ToolCall], msg: AssistantMessage, tools: dict, cfg: AgentConfig, emit: Emit, signal
+    calls: list[ToolCall], msg: AssistantMessage, tools: RequestTools, cfg: AgentConfig, emit: Emit, signal
 ) -> tuple[list, bool]:
     results: list[ToolResult | None] = [None] * len(calls)
     events: list[ToolCallEvent | None] = [None] * len(calls)
@@ -368,10 +374,10 @@ def _execute(
         _execution_facts(results[i])
         _end(cfg, emit, calls[i], results[i])
 
-    def validate_call(args, tool):
+    def validate_call(args, tool, schema):
         args, errors = validate(args, tool.parameters)
-        if not errors and tool.name in cfg.request_schemas:
-            args, errors = validate(args, cfg.request_schemas[tool.name])
+        if not errors:
+            args, errors = validate(args, schema)
         return args, errors
 
     # 1. preflight, in source order
@@ -394,18 +400,28 @@ def _execute(
                 english("core.agent.truncated_arguments"),
             )
             continue
-        tool = tools.get(call.name)
-        if tool is None:
-            reject(i, english("core.agent.unknown_tool", name=call.name, tools=", ".join(sorted(tools))))
+        if call.name not in tools.schemas:
+            available = ", ".join(sorted(tools.schemas)) or "(none)"
+            reject(i, english("core.agent.unknown_tool", name=call.name, tools=available))
             continue
+        tool = tools.catalog.get(call.name)
+        if tool is None or call.name in tools.withdrawn:
+            reject(i, english("core.agent.tool_unavailable", name=call.name))
+            continue
+        schema = tools.schemas[call.name]
         if not isinstance(call.arguments, dict) or INVALID_ARGUMENTS in call.arguments:
-            reject(i, english("core.agent.invalid_json"))
+            location = call.arguments.get(INVALID_ARGUMENTS) if isinstance(call.arguments, dict) else None
+            if isinstance(location, dict) and all(type(location.get(k)) is int and location[k] > 0
+                                                  for k in ("line", "column")):
+                reject(i, english("core.agent.invalid_json_location", line=location["line"], column=location["column"]))
+            else:
+                reject(i, english("core.agent.invalid_json"))
             continue
         args = dict(call.arguments)
         try:
             if tool.prepare_arguments:
                 args = tool.prepare_arguments(args)
-            args, errs = validate_call(args, tool)
+            args, errs = validate_call(args, tool, schema)
         except Exception as e:  # noqa: BLE001
             reject(i, english("core.agent.invalid_args", errors=f"- {type(e).__name__}: {safe_text(e)}"), phase="tool.prepare", error=e)
             continue
@@ -417,7 +433,7 @@ def _execute(
             try:
                 block = cfg.before_tool_call(ev)
                 if block is None:
-                    ev.args, errors = validate_call(ev.args, tool)
+                    ev.args, errors = validate_call(ev.args, tool, schema)
             except Exception as e:  # noqa: BLE001
                 reject(i, english("core.agent.hook_failed", error=safe_text(e)), error=e)
                 continue
@@ -534,7 +550,7 @@ def _execute(
     segment = []
     blocked_scopes = {}
     for i, call in enumerate(calls):
-        tool = tools.get(call.name)
+        tool = tools.catalog.get(call.name)
         if events[i] is None:
             if tool and tool.prerequisite_for:
                 blocked_scopes[tool.prerequisite_for] = tool.name

@@ -32,10 +32,11 @@ from ..ai.types import (
 from ..diagnostics import capture_error, emergency_write, error_summary, safe_text
 from ..execution import is_windows_sandbox_supported
 from ..execution_policy import is_native_windows, normalize_approval_policy
+from ..execution_types import InvalidWorkingDirectory
 from ..i18n import Translator, english, normalize_language
 from ..output_store import OutputStore
 from ..tools.output import budget_result_text
-from ..tools.shell import Shell
+from ..tools.shell import Shell, ShellTool
 from . import preferences
 from .commands import Commands, expand_template, load_templates, parse_frontmatter, register_builtins
 from .core_tools import install_core_tools
@@ -956,6 +957,9 @@ class AgentSession:
             provider = self.services["execution"]
             return getattr(provider, method)(ev) or self._persistence_block(ev)
         except Exception as error:
+            if isinstance(error, InvalidWorkingDirectory) and isinstance(ev.tool, ShellTool) and "workdir" in ev.args:
+                result = ev.tool.invalid_workdir(error)
+                return Block(result.as_text(), details=result.details)
             runtime = ev.origin.runtime if ev.origin is not None else self.main
             details = runtime.report_error(error, phase=f"permission.{method}", context={
                 "tool_name": ev.tool_name, "tool_call_id": ev.call_id,

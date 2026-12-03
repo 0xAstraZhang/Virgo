@@ -593,3 +593,58 @@ def test_workdir_used_for_final_command_review_after_argument_hook(make_session,
     assert not receipt.is_error, receipt.text()
     assert reviewed[-1] == (subdir, session.cwd)
     assert (subdir / "reviewed-marker").is_file()
+
+
+@pytest.mark.parametrize("when", ["preflight", "after_hook"])
+@pytest.mark.parametrize("workdir", ["bad\0path", "missing", "file"])
+def test_invalid_explicit_workdir_is_recoverable(broker_session, monkeypatch, workdir, when):
+    session = broker_session()
+    (session.cwd / "file").touch()
+    started = []
+    monkeypatch.setattr("virgo.tools.bash.spawn", lambda *a, **kw: started.append(True))
+    shell = session.tool(selected(session).tool_name)
+    remove_hook = None
+    if when == "after_hook":
+        def rewrite(event, _session):
+            if event.tool_name == shell.name:
+                event.args["workdir"] = workdir
+
+        remove_hook = session.bus.on("tool_call", rewrite, priority=50)
+    receipt = invoke(session, "echo ready", workdir="." if when == "after_hook" else workdir)
+    assert receipt.is_error and "error" not in receipt.details, receipt.text()
+    assert "workdir" in receipt.text().lower()
+    assert receipt.details["boundary"]["payload_started"] is False
+    assert not started and not session.ui.questions
+    if remove_hook:
+        remove_hook()
+    monkeypatch.setattr(shell, "execute", lambda *_: started.append(True) or "ready")
+    corrected = invoke(session, "echo ready", workdir=".")
+    assert not corrected.is_error and started == [True]
+
+
+@pytest.mark.parametrize("job_args", [{"background": True}, {"yield_time": 0}])
+def test_missing_job_workdir_leaves_no_failed_job_or_diagnostic(broker_session, job_args):
+    from tests.support.diagnostics import session_records
+
+    session = broker_session(persist=True)
+    receipt = invoke(session, "echo ready", workdir="absent", **job_args)
+    assert receipt.is_error and "error" not in receipt.details
+    assert not session.services["jobs"].jobs and not session_records(session)
+
+
+@pytest.mark.parametrize("method", ["preflight", "before_execute"])
+def test_workdir_does_not_hide_boundary_failure(broker_session, monkeypatch, method):
+    session = broker_session()
+    provider = session.services["execution"].sandbox
+    started = []
+    shell = session.tool(selected(session).tool_name)
+    monkeypatch.setattr(shell, "execute", lambda *_: started.append(True) or "ran")
+
+    def unavailable(event):
+        raise OSError("injected boundary failure")
+
+    monkeypatch.setattr(provider, method, unavailable)
+    receipt = invoke(session, "echo ready", workdir=".")
+    assert receipt.is_error and receipt.details["status"] == "execution_unavailable"
+    assert receipt.details["error"]["phase"] == f"permission.{method}"
+    assert receipt.details["boundary"]["payload_started"] is False and not started and not session.ui.questions

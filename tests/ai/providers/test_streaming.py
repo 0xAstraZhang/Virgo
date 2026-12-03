@@ -200,9 +200,12 @@ def test_anthropic_interrupted_stream_preserves_reported_usage(
     }
 
 
-@pytest.mark.parametrize("arguments", ["null", '"src"', "[1, 2]"])
-@pytest.mark.parametrize("provider", ["anthropic", "openai"])
-def test_non_object_tool_arguments_are_marked_invalid(server, sdk_stream, provider, arguments):
+@pytest.mark.parametrize("arguments,location", [
+    ("null", None), ('"src"', None), ("[1, 2]", None),
+    ('{\n  "sample": "private fixture", "value":\n}', {"line": 3, "column": 1}),
+])
+@pytest.mark.parametrize("provider", ["anthropic", "openai", "openai-responses", "openai-codex"])
+def test_non_object_tool_arguments_are_marked_invalid(server, provider, arguments, location):
     # They used to reach the agent loop as None / str / list and crash the run in dict(arguments).
     if provider == "anthropic":
         events = [
@@ -211,13 +214,28 @@ def test_non_object_tool_arguments_are_marked_invalid(server, sdk_stream, provid
             *ANTHROPIC_EVENTS[-2:],
         ]
         server["body"] = sse(events, named=True)
-    else:
+    elif provider == "openai":
         call = {"index": 0, "id": "call_1", "type": "function", "function": {"name": "read", "arguments": arguments}}
         server["body"] = sse([openai_chunk({"tool_calls": [call]}), openai_chunk({}, finish="tool_calls")])
+    else:
+        item = {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "read", "arguments": arguments}
+        server["body"] = sse([{"type": "response.completed", "response": {"status": "completed", "output": [item]}}],
+                             named=provider == "openai-responses")
     ctx = Context("", [UserMessage("hi")], [ToolSpec("read", "Read", {"type": "object"})])
-    msg = sdk_stream(provider, ctx).result()
+    model = ai.Model(provider, "fixture", provider, base_url=server["url"],
+                     options={"apiKey": "test-key", "authMetadata": {"accountId": "fixture"}})
+    msg = ai.stream(model, ctx, StreamOptions()).result()
     assert msg.stop_reason == "tool_use"
-    assert msg.tool_calls()[0].arguments == {INVALID_ARGUMENTS: arguments}
+    assert msg.tool_calls()[0].arguments == {INVALID_ARGUMENTS: location}
+
+
+@pytest.mark.parametrize("decoded", [{"path": "notes.txt"}, {}, [], ["private fixture"]])
+def test_anthropic_complete_input_block_without_json_deltas(server, sdk_stream, decoded):
+    block = {**ANTHROPIC_EVENTS[8]["content_block"], "input": decoded}
+    server["body"] = sse([ANTHROPIC_EVENTS[0], *block_events(0, block), *ANTHROPIC_EVENTS[-2:]], named=True)
+    message = sdk_stream("anthropic").result()
+    assert message.stop_reason == "tool_use"
+    assert message.tool_calls()[0].arguments == (decoded if isinstance(decoded, dict) else {INVALID_ARGUMENTS: None})
 
 
 def test_openai_streaming_roundtrip(server, sdk_stream):

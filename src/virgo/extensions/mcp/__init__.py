@@ -38,6 +38,7 @@ from virgo.agent import AgentTool, ToolResult
 from virgo.ai.types import ImageContent, TextContent
 from virgo.diagnostics import capture_error, safe_text
 from virgo.file_access import same_directory
+from virgo.tools.images import IMAGE_TYPES, MAX_IMAGE_BYTES
 from virgo.tools.output import add_output_records, budget_result_text, save_output
 from virgo.tools.output_json import json_items_result
 
@@ -55,18 +56,46 @@ if TYPE_CHECKING:
 STARTUP_WAIT = 2.0
 
 
-def _blob_metadata(blob, mime, images, records, cwd, name, execution_context):
-    metadata = {"base64_chars": len(blob)}
-    if mime and mime.startswith("image/"):
-        metadata["image_index"] = len(images)
-        images.append(ImageContent(blob, mime))
-    else:
-        if execution_context is None:
-            raise ValueError("Saving an embedded resource requires its originating runtime.")
-        record = save_output(blob, cwd, name, execution_context=execution_context)
-        records.append(record)
+class _Attachments:
+    """Keep image indices, saved IDs and partial storage failures local to one reply."""
+
+    def __init__(self, cwd, name, execution_context):
+        self.cwd = cwd
+        self.name = name
+        self.execution_context = execution_context
+        self.images = []
+        self.records = []
+        self.failure = None
+
+    def add(self, blob, mime):
+        metadata = {"base64_chars": len(blob)}
+        media_type = (mime or "").partition(";")[0].strip().lower()
+        # Padding distinguishes decoded lengths that share the same base64 length.
+        decoded_size = len(blob) * 3 // 4 - blob.endswith("=") - blob.endswith("==")
+        if media_type in IMAGE_TYPES.values() and decoded_size <= MAX_IMAGE_BYTES:
+            metadata["image_index"] = len(self.images)
+            self.images.append(ImageContent(blob, media_type))
+            return metadata
+        if self.execution_context is None:
+            message = "The tool already ran. Saving this attachment requires its originating runtime."
+            self.failure = self.failure or ValueError(message)
+            return {**metadata, "error": message}
+        try:
+            record = save_output(blob, self.cwd, self.name, execution_context=self.execution_context)
+        except OSError as error:
+            self.failure = self.failure or error
+            return {**metadata, "error": "The tool already ran, but this attachment could not be stored."}
+        self.records.append(record)
         metadata.update(encoding="base64", output_id=record.id)
-    return metadata
+        return metadata
+
+    def finish(self, result, secrets):
+        result.details = add_output_records(result.details, self.records)
+        if self.failure is not None:
+            result.is_error = True
+            if "error" not in result.details:
+                result.details["error"] = capture_error(self.failure, phase="tool.execute", secrets=secrets)
+        return result
 
 
 def _content(result: types.CallToolResult, cwd: Path, name: str, *, execution_context, secrets, details) -> ToolResult:
@@ -82,25 +111,25 @@ def _content(result: types.CallToolResult, cwd: Path, name: str, *, execution_co
                 text = "[text unavailable: diagnostic redaction failed]"
         converted.content.append(TextContent(text))
 
-    records = []
-    images = []
+    attachments = _Attachments(cwd, name, execution_context)
     for item in result.content:
         if item.type == "text":
             add_text(item.text)
         elif item.type == "image":
-            image = ImageContent(item.data, item.mime_type)
-            images.append(image)
-            converted.content.append(image)
+            metadata = attachments.add(item.data, item.mime_type)
+            if "image_index" in metadata:
+                converted.content.append(attachments.images[-1])
+            else:
+                add_text(json.dumps({"mime_type": item.mime_type, **metadata}, ensure_ascii=False))
         elif item.type == "audio":
             add_text(f"[audio {item.mime_type}]")
         elif item.type == "resource":
             resource = item.resource
             metadata = {"uri": str(resource.uri), "mime_type": resource.mime_type}
             if getattr(resource, "blob", None) is not None:
-                metadata.update(_blob_metadata(resource.blob, resource.mime_type, images, records,
-                                               cwd, name, execution_context))
+                metadata.update(attachments.add(resource.blob, resource.mime_type))
                 if "image_index" in metadata:
-                    converted.content.append(images[-1])
+                    converted.content.append(attachments.images[-1])
             add_text(json.dumps(metadata, ensure_ascii=False) + "\n" + (getattr(resource, "text", "") or ""))
         elif item.type == "resource_link":
             add_text(json.dumps(item.model_dump(mode="json", by_alias=True, exclude_none=True), ensure_ascii=False))
@@ -125,45 +154,49 @@ def _content(result: types.CallToolResult, cwd: Path, name: str, *, execution_co
             add_text(structured)
     if not converted.content:
         add_text("(no content)")
-    converted.details = add_output_records(converted.details, records)
+    attachments.finish(converted, secrets)
     if failure := budget_result_text(converted, cwd, name, execution_context, remember=True):
         converted.details["error"] = capture_error(failure, phase="tool.execute", secrets=secrets)
     return converted
+
+
+def _call_details(connection, name):
+    return {"mcp": True, "server": connection.name, "tool": name, "boundary": connection.boundary}
+
+
+def _call_error(connection, name, ctx, error):
+    details = _call_details(connection, name)
+    message = safe_text(error, secrets=connection._secrets)
+    if isinstance(error, MCPCallCancelled):
+        details.update(status="aborted", cancelled=True)
+        return ToolResult.error(message, details=details)
+    message = f"{connection.name}: {message}"
+    stderr = connection.stderr_tail() if not connection.ready else ""
+    if stderr:
+        details["stderr"] = stderr
+        if stderr not in message:
+            message += f"\n{stderr}"
+    details["error"] = capture_error(
+        error, phase="tool.execute", secrets=connection._secrets, message=message,
+        context={"agent": ctx.agent, "tool_name": name, "tool_call_id": ctx.call_id, "server": connection.name},
+    )
+    return ToolResult.error(message, details=details)
 
 
 def _agent_tool(api, connection: _Connection, spec, name: str) -> AgentTool:
     raw_name = spec.name
 
     def execute(args, ctx):
-        details = {"mcp": True, "server": connection.name, "tool": name}
         try:
             result = connection.call(raw_name, args, ctx.signal)
-        except MCPCallCancelled as error:
-            details.update(status="aborted", cancelled=True, boundary=connection.boundary)
-            return ToolResult.error(str(error), details=details)
-        except Exception as error:
-            message = f"{connection.name}: {safe_text(error, secrets=connection._secrets)}"
-            stderr = connection.stderr_tail() if not connection.ready else ""
-            if stderr and stderr not in message:
-                message += f"\n{stderr}"
-            details["boundary"] = connection.boundary
-            details["error"] = capture_error(
-                error, phase="tool.execute", secrets=connection._secrets, message=message,
-                context={
-                    "agent": ctx.agent, "tool_name": name, "tool_call_id": ctx.call_id, "server": connection.name,
-                },
+            runtime = api.runtime_for_context(ctx)
+            return _content(
+                result, ctx.cwd, name,
+                execution_context=runtime.execution_context if runtime is not None else None,
+                secrets=connection._secrets, details=_call_details(connection, name),
             )
-            if stderr:
-                details["stderr"] = stderr
-            return ToolResult.error(message, details=details)
-        runtime = api.runtime_for_context(ctx)
-        converted = _content(
-            result, ctx.cwd, name,
-            execution_context=runtime.execution_context if runtime is not None else None,
-            secrets=connection._secrets, details=details,
-        )
-        converted.details["boundary"] = connection.boundary
-        return converted
+        except Exception as error:
+            return _call_error(connection, name, ctx, error)
 
     description = (spec.description or "").strip() or (
         f"Call {raw_name} with the schema declared by this server. No usage description was supplied."
@@ -198,29 +231,25 @@ def _resource_tools(api, connections):
             try:
                 started = time.monotonic()
                 result = connection.resource(name, args, ctx.signal)
+                details = _call_details(connection, name)
                 if name == "read_mcp_resource":
-                    images = []
-                    records = []
+                    attachments = _Attachments(ctx.cwd, name, runtime.execution_context)
                     data = result.model_dump(mode="json", by_alias=True, exclude_none=True)
                     for item in data["contents"]:
                         if "blob" in item:
                             blob = item.pop("blob")
-                            item.update(_blob_metadata(blob, item.get("mimeType"), images, records, ctx.cwd,
-                                                       name, runtime.execution_context))
+                            item.update(attachments.add(blob, item.get("mimeType")))
                     converted = json_items_result(data, "contents", ctx.cwd, name, runtime.execution_context,
-                                                  images=images, secrets=connection._secrets,
+                                                  details=details, images=attachments.images, secrets=connection._secrets,
                                                   duration=time.monotonic() - started)
-                    converted.details = add_output_records(converted.details, records)
-                    return converted
+                    return attachments.finish(converted, connection._secrets)
                 payload = result.model_dump_json(by_alias=True, exclude_none=True)
-            except MCPCallCancelled as error:
-                return ToolResult.error(str(error), details={"status": "aborted", "cancelled": True})
+                converted = ToolResult.text(payload, details=details)
+                if failure := budget_result_text(converted, ctx.cwd, name, runtime.execution_context, remember=True):
+                    details["error"] = capture_error(failure, phase="tool.execute", secrets=connection._secrets)
+                return converted
             except Exception as error:
-                return ToolResult.error(f"{connection.name}: {safe_text(error, secrets=connection._secrets)}")
-            converted = ToolResult.text(payload)
-            if failure := budget_result_text(converted, ctx.cwd, name, runtime.execution_context, remember=True):
-                converted.details = {"error": capture_error(failure, phase="tool.execute", secrets=connection._secrets)}
-            return converted
+                return _call_error(connection, name, ctx, error)
 
         field_usage = ("Exact resource URI obtained from this server's resource list or template."
                        if field == "uri" else "Opaque nextCursor from this server's previous page. Omit to start.")

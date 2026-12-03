@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from virgo.ai.validate import (
     INVALID_ARGUMENTS,
     parse_tool_arguments,
@@ -21,8 +23,9 @@ def test_validate_coercions():
         },
         "required": ["n"],
     }
-    v, errs = validate({"n": "4", "flag": "true", "items": "one", "obj": '{"k": "v"}'}, schema)
+    v, errs = validate({"n": "4", "flag": "true", "items": '["one"]', "obj": '{"k": "v"}'}, schema)
     assert errs == [] and v == {"n": 4, "flag": True, "items": ["one"], "obj": {"k": "v"}}
+    assert validate({"n": "4", "items": "one"}, schema)[1]
     _, errs = validate({"obj": {}}, schema)
     assert errs == ["$.n: required", "$.obj.k: required"]
     value, errs = validate({"obj": {}, "items": None, "n": "four"}, schema)
@@ -33,8 +36,9 @@ def test_validate_coercions():
 def test_tool_arguments_must_be_a_json_object():
     assert parse_tool_arguments('{"path": "a"}') == {"path": "a"}
     assert parse_tool_arguments("") == parse_tool_arguments("  ") == {}
-    for raw in ("null", '"src"', "[1, 2]", "3", '{"path": '):
-        assert parse_tool_arguments(raw) == {INVALID_ARGUMENTS: raw}
+    for raw in ("null", '"src"', "[1, 2]", "3"):
+        assert parse_tool_arguments(raw) == {INVALID_ARGUMENTS: None}
+    assert parse_tool_arguments('{"path": ') == {INVALID_ARGUMENTS: {"line": 1, "column": 10}}
 
 
 def test_valid_schema_and_tuple_items():
@@ -176,3 +180,22 @@ def test_extended_union_reports_the_invalid_array_item():
     ]}
     _, errors = validate([""], schema)
     assert any("$[0]" in error and "empty" in error for error in errors)
+
+
+@pytest.mark.parametrize("draft", [{}, {"$schema": "https://json-schema.org/draft/2020-12/schema"}])
+def test_union_error_lists_expected_types(draft):
+    union = {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]}
+    _, errors = validate({"id": 12}, {**draft, "properties": {"id": union}})
+    assert len(errors) == 1 and all(term in errors[0] for term in ("$.id", "string", "array"))
+
+
+@pytest.mark.parametrize("draft", [{}, {"$schema": "https://json-schema.org/draft/2020-12/schema"}])
+def test_missing_operation_lists_choices(draft):
+    from virgo.tools.file_changes import FILE_CHANGES
+
+    _, errors = validate({"changes": [{"path": "sample.txt", "destination": "new.txt"}]},
+                         {**draft, **FILE_CHANGES.parameters})
+    assert len(errors) == 1 and all(term in errors[0] for term in
+                                    ("$.changes[0].op", "required", "edit", "create", "move", "delete"))
+    _, errors = validate({"changes": [{"op": "move", "path": "sample.txt"}]}, {**draft, **FILE_CHANGES.parameters})
+    assert len(errors) == 1 and "destination" in errors[0] and "required" in errors[0]

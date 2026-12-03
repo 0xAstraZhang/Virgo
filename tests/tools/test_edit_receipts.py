@@ -171,3 +171,81 @@ def test_large_file_changes_failure_keeps_recovery_in_first_model_page(make_sess
     assert result.details.get("output_id") or "read_output" in result.text()
     assert '"failed_index": 60' in result.text() and '"retry_from_index": 60' in result.text()
     assert "Stopped:" in result.text() and path.read_text(encoding="utf-8") == before
+
+
+@pytest.mark.parametrize("form", ["array-json", "object", "object-json"])
+def test_file_changes_normalizes_edit_aliases_before_validation(broker_session, form):
+    import json
+
+    from tests.support.harness import run_tool
+
+    session = broker_session(approval="never")
+    path = session.cwd / "note"
+    path.write_bytes(b"ok ok")
+    change = {"op": "edit", "path": "note"}
+    aliases = {"oldText": "ok", "newText": "yes", "replaceAll": True}
+    if form == "array-json":
+        changes = json.dumps([{**change, "edits": [aliases]}])
+    elif form == "object":
+        changes = {**change, "old_text": "ok", "new_text": "yes", "replace_all": True}
+    else:
+        changes = json.dumps({**change, **aliases})
+    result = run_tool(session, "edit", "file_changes", {"changes": changes})
+    assert not result.is_error, result.text()
+    assert path.read_bytes() == b"yes yes"
+
+
+@pytest.mark.parametrize("tool", [EDIT, FILE_CHANGES], ids=["edit", "file_changes"])
+@pytest.mark.parametrize("other_change", [False, True])
+def test_edit_reports_unchanged_tolerant_replacements(project, other_change, tool):
+    path = project / "note"
+    path.write_bytes(b"alpha\r\nalpha\r\nomega")
+    edits = [{"old_text": "alpha   ", "new_text": "alpha", "replace_all": True}]
+    if other_change:
+        edits.append({"old_text": "omega", "new_text": "end"})
+    args = {"path": path.name, "edits": edits}
+    if tool is FILE_CHANGES:
+        args = {"changes": [{"op": "edit", **args}]}
+    result = tool.execute(args, ToolContext("edit", project, threading.Event()))
+    assert result.is_error != other_change
+    receipt = result.as_text()
+    assert "edits[0]" in receipt and "2 unchanged" in receipt and "whitespace" in receipt
+    assert "identical to old_text" not in receipt
+    if other_change:
+        assert "1 replacement)" in receipt and path.read_bytes() == b"alpha\r\nalpha\r\nend"
+    else:
+        assert path.read_bytes() == b"alpha\r\nalpha\r\nomega"
+
+
+def test_edit_rejects_overlapping_changed_and_unchanged_requests(project):
+    path = project / "source"
+    path.write_text("alpha")
+    args = {"path": path.name, "edits": [
+        {"old_text": "alpha", "new_text": "alpha"}, {"old_text": "pha", "new_text": "xyz"},
+    ]}
+    result = EDIT.execute(args, ToolContext("edit", project, threading.Event()))
+    assert result.is_error and "overlap" in result.as_text().lower()
+    assert path.read_text() == "alpha"
+
+
+def test_file_changes_and_single_edit_own_their_parameter_descriptions(monkeypatch):
+    branches = FILE_CHANGES.parameters["properties"]["changes"]["items"]["anyOf"]
+    edit = next(b["properties"]["edits"] for b in branches if "edits" in b["properties"])
+    monkeypatch.setitem(edit["items"]["properties"]["old_text"], "description", "Batch-specific text.")
+    assert "Batch-specific" not in EDIT.spec().parameters["properties"]["edits"]["items"]["properties"]["old_text"]["description"]
+
+
+def test_file_tool_specs_explain_operation_paths_paging_and_tool_selection():
+    from virgo.tools import GLOB, GREP, READ, WRITE
+
+    branches = FILE_CHANGES.spec().parameters["properties"]["changes"]["items"]["anyOf"]
+    paths = {b["properties"]["op"]["enum"][0]: b["properties"]["path"]["description"].lower() for b in branches}
+    for op, clue in [("edit", "edit"), ("delete", "delete"), ("move", "source"), ("create", "new")]:
+        assert clue in paths[op]
+    assert all(name in FILE_CHANGES.description for name in ("edit", "write"))
+    assert "edit" in WRITE.description and "write" in EDIT.description
+    assert "sub/**" in GLOB.spec().parameters["properties"]["pattern"]["description"]
+    byte_limit = READ.spec().parameters["properties"]["byte_limit"]["description"]
+    assert "50 KiB" in byte_limit and "2,000" in byte_limit
+    assert "10,000" in GREP.spec().parameters["properties"]["limit"]["description"]
+    assert "2 MiB" in GREP.description

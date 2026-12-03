@@ -28,6 +28,7 @@ from .execution_types import (
     ExecutionFailed,
     ExecutionUnavailable,
     FileAccessDenied,
+    InvalidWorkingDirectory,
     ProcessHandle,
     ProcessRequest,
     _merge_environment,
@@ -245,8 +246,7 @@ class SandboxContext(_BrokerFiles):
             raise ExecutionUnavailable(
                 str(error), reason="invalid_cwd", dimension=error.dimension, target=error.target,
             ) from error
-        if not cwd.is_dir():
-            raise ExecutionUnavailable(f"Working directory is unavailable: {cwd}", reason="invalid_cwd", target=cwd)
+        InvalidWorkingDirectory.require_directory(cwd)
         return cwd
 
     def validate_native(self, cwd: Path):

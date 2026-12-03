@@ -461,3 +461,72 @@ def test_status_reports_host_authority_without_sandbox_roots(make_session):
     output = session.ui.lines[-1]
     assert "Permissions: No-Limit" in output and "Host · OS permissions" in output
     assert "Read roots:" not in output and "Next task:" not in output
+
+
+@pytest.mark.parametrize("access", ["read_paths", "write_paths"])
+def test_request_path_resolution_error_is_recoverable_and_atomic(broker_session, monkeypatch, access):
+    import virgo.harness.resource_approvals as approvals
+
+    session = broker_session(preset="read-only")
+    resolver = "resolve_read_path" if access == "read_paths" else "resolve_write_path"
+    resolve = getattr(approvals, resolver)
+
+    def resolve_input(value, *args, **kwargs):
+        if value == "unavailable":
+            raise NotADirectoryError("component is not a directory")
+        return resolve(value, *args, **kwargs)
+
+    monkeypatch.setattr(approvals, resolver, resolve_input)
+    run_turn(session, "Request paths", request(**{access: ["note.txt", "unavailable"]}), "done")
+    result, = tool_results(session)
+    assert result.is_error and "component is not a directory" in result.text()
+    assert "error" not in result.details and not session.ui.questions
+    assert not session.services["execution"].sandbox._session_grants
+
+
+def test_request_with_explicit_network_default_then_separate_shell(broker_session, monkeypatch):
+    from tests.support.shell import selected
+
+    session = broker_session(preset="read-only", ui=RecordingUI(["y", "y"]))
+    shell = session.tool(selected(session).tool_name)
+    launches = []
+    other = session.cwd / "another-report"
+    other.mkdir()
+
+    def execute(_args, context):
+        policy = session.services["execution"].for_context(context).policy
+        assert policy.allows(other, "write") and not policy.network_allowed
+        launches.append(len(session.ui.questions))
+        return "ran"
+
+    monkeypatch.setattr(shell, "execute", execute)
+    target = session.cwd / "report"
+    target.mkdir()
+    args = {"command": "echo report"}
+    permission = request(shell.name, args, write_paths=[str(target)], network_allowed=False)
+    run_turn(session, "Grant access", permission, "done")
+    result, = tool_results(session)
+    assert not result.is_error and not launches and len(session.ui.questions) == 1
+    assert result.details["grants"] == [{"resource": "write_paths", "target": str(target)}]
+    another = request(shell.name, args, write_paths=[str(other)], network_allowed=False)
+    run_turn(session, "Run once", faux.reply(tools=[another, (shell.name, args)]), "done")
+    assert [r.is_error for r in tool_results(session)] == [False, False, False]
+    assert launches == [2]
+    run_turn(session, "Empty request", request(network_allowed=False), "done")
+    assert "at least one" in tool_results(session)[-1].text() and len(session.ui.questions) == 2
+
+
+def test_registered_permission_description_explains_execution_order(broker_session):
+    session = broker_session()
+    spec = next(t for t in session.main.request_context([]).tools if t.name == "request_permissions")
+    assert "grant only" in spec.description.lower()
+    assert "separate" in spec.description.lower() and "same turn" in spec.description.lower()
+
+
+@pytest.mark.parametrize("access", ["read_paths", "write_paths"])
+def test_permission_request_rejects_non_directory_component(broker_session, access):
+    session = broker_session(preset="read-only", ui=RecordingUI(["y"]))
+    (session.cwd / "report.txt").touch()
+    run_turn(session, "Request paths", request(**{access: ["report.txt/page"]}), "done")
+    result, = tool_results(session)
+    assert result.is_error and "error" not in result.details and not session.ui.questions

@@ -385,3 +385,21 @@ def test_foreground_abort_uses_bound_shell_and_rejects_midrun_switch(session):
     observed = result(session)
     assert observed.details.get("status") == "aborted", (observed.text(), observed.details)
     assert not (session.cwd / "unexpected").exists()
+
+
+def test_sandbox_registers_conditional_powershell_guidance_without_probing(broker_session, tmp_path, monkeypatch):
+    from virgo.harness import shell_commands
+
+    candidate = tmp_path / ("pwsh.exe" if os.name == "nt" else "pwsh")
+    candidate.touch(mode=0o755)
+    probe = shell_commands.probe_shell
+
+    def discover_without_execution(value, *, t, execute):
+        assert execute is False
+        return probe(value, t=t, execute=False)
+
+    monkeypatch.setattr(shell_commands, "probe_shell", discover_without_execution)
+    session = broker_session(shell_catalog=(), settings={"shell": {"executable": str(candidate)}})
+    assert selected(session).version == "unknown"
+    spec = next(tool for tool in session.main.request_context([]).tools if tool.name == "powershell")
+    assert "7.4" in spec.description and "$LASTEXITCODE" in spec.description

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import re
 import stat
@@ -973,3 +974,98 @@ def test_small_byte_pages_preserve_complete_utf8(project, byte_limit):
         assert offset == (end if end < len(text.encode()) else None)
         pages.append(page)
     assert "".join(pages) == text
+
+
+@pytest.mark.parametrize(("tool", "extra"), [
+    ("read", {}), ("edit", {"old_text": "ok", "new_text": "new"}), ("glob", {"pattern": "*"}),
+])
+def test_file_component_used_as_directory_is_an_ordinary_path_error(broker_session, tool, extra):
+    from tests.support.harness import run_tool
+
+    session = broker_session(approval="never")
+    path = session.cwd / "regular.txt"
+    path.write_text("ok")
+    result = run_tool(session, "use a file as a directory", tool, {"path": "regular.txt/child", **extra})
+    assert result.is_error and "regular.txt" in result.text()
+    assert result.details.get("status") != "resource_denied" and "error" not in result.details
+    if os.name == "posix":
+        assert "directory" in result.text().lower()
+    assert path.read_text() == "ok" and not session.ui.questions
+
+
+@pytest.mark.parametrize(("tool", "extra", "syscall"), [
+    ("read", {}, "open"), ("edit", {"old_text": "ok", "new_text": "new"}, "replace"),
+    ("glob", {"pattern": "*"}, "stat"),
+])
+def test_filesystem_access_errors_are_reported_inline(broker_session, monkeypatch, tool, extra, syscall):
+    from tests.support.harness import run_tool
+
+    session = broker_session(approval="never")
+    target = session.cwd / "target"
+    if tool == "glob":
+        target.mkdir()
+    else:
+        target.write_text("ok")
+    original = getattr(os, syscall)
+
+    def denied(*args, **kwargs):
+        if args[1 if syscall == "replace" else 0] == target:
+            raise PermissionError(errno.EACCES, "Filesystem permission denied", str(target))
+        return original(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, syscall, denied)
+        result = run_tool(session, "try the file tool", tool, {"path": target.name, **extra})
+    assert result.is_error and "Filesystem permission denied" in result.text()
+    assert result.details.get("status") != "resource_denied" and "error" not in result.details
+    assert not session.ui.questions
+    if target.is_file():
+        assert target.read_text() == "ok"
+
+
+@pytest.mark.parametrize("exception", [OSError(errno.ENAMETOOLONG, "Cannot resolve file path"), RuntimeError("Symlink loop")])
+def test_unresolvable_file_path_stops_before_dispatch(broker_session, monkeypatch, exception):
+    from tests.support.harness import run_tool
+
+    session = broker_session(approval="never")
+    target = session.cwd / "note"
+    target.write_text("ok")
+    original = Path.resolve
+
+    def fail_on_note(path, *args, **kwargs):
+        if path == target:
+            raise exception
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", fail_on_note)
+    result = run_tool(session, "read", "read", {"path": target.name})
+    assert result.is_error and result.details["execution"]["started"] is False
+    assert result.details.get("status") != "resource_denied" and "error" not in result.details
+    assert str(exception) in result.text() and not session.ui.questions
+
+
+@pytest.mark.parametrize("paging", [{"offset": 1}, {"limit": 2}, {"tail": True}, {"byte_offset": 0}, {"byte_limit": 4}])
+def test_read_requires_whole_image_arguments(project, pixel_png, paging):
+    page = READ.execute({"path": "pixel.png", **paging}, ctx(project))
+    assert page.is_error and "image" in page.as_text().lower() and "path" in page.as_text().lower()
+    assert len(page.content) == 1
+    assert not READ.execute({"path": "pixel.png", "tail": False}, ctx(project)).is_error
+
+
+def test_read_reports_an_unresolvable_link_as_a_file_error(broker_session, monkeypatch):
+    from tests.support.harness import run_tool
+
+    session = broker_session(approval="never")
+    target = session.cwd / "note"
+    target.write_text("ok")
+    original = os.open
+
+    def loop(path, *args, **kwargs):
+        if path == target:
+            raise OSError(errno.ELOOP, "Too many symbolic links", str(target))
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", loop)
+    result = run_tool(session, "read", "read", {"path": target.name})
+    assert result.is_error and "Too many symbolic links" in result.text()
+    assert "error" not in result.details and result.details.get("status") != "resource_denied"

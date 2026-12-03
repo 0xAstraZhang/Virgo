@@ -12,7 +12,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 
 from ..diagnostics import capture_error, safe_text
-from .types import AssistantMessage
+from .types import AssistantMessage, ToolSpec
 
 
 @dataclass
@@ -33,7 +33,8 @@ def aborted_event(message: AssistantMessage) -> StreamEvent:
 class EventStream:
     """Single-pass events. Use a with block when leaving iteration early."""
 
-    def __init__(self, events: Iterator[StreamEvent], fallback: AssistantMessage):
+    def __init__(self, events: Iterator[StreamEvent], fallback: AssistantMessage, *, tool_specs: list[ToolSpec] | None = None):
+        self.tool_specs = tool_specs
         self._events = events
         self._final: AssistantMessage | None = None
         self._last = fallback

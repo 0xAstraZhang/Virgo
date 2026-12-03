@@ -346,6 +346,8 @@ def test_grep_cursor_checks_query_and_boundary_and_keeps_skip_local(project):
     cursor = first.details["next_cursor"]
     assert GREP.execute({**args, "cursor": cursor, "pattern": "other"}, ctx).is_error
     assert GREP.execute({**args, "cursor": cursor, "offset": 1}, ctx).is_error
+    page = GREP.execute({**args, "cursor": cursor, "offset": 0}, ctx)
+    assert not page.is_error and page.as_text().splitlines()[-1] == "a:2:hit 2"
     a.write_text("changed")
     assert GREP.execute({**args, "cursor": cursor}, ctx).as_text() == "b:1:hit 3"
     a.unlink()

@@ -1,13 +1,16 @@
 """English tools messages."""
 
 MESSAGES = {
-    "tools.file_changes.parameters.properties.changes.description": "Apply 1–64 changes in array order. A failure leaves earlier changes in place.",
+    "tools.file_changes.parameters.properties.changes.description": "Apply 1–64 changes in order. Paths are absolute or relative to cwd. A failure leaves earlier changes in place.",
     "tools.file_changes.parameters.properties.changes.items.properties.op.description": "Operation on path.",
-    "tools.file_changes.parameters.properties.changes.items.properties.path.description": "Source or target path, relative to cwd or absolute.",
+    "tools.file_changes.path.edit": "Existing UTF-8 file to edit.",
+    "tools.file_changes.path.create": "New file to create at an unused path.",
+    "tools.file_changes.path.move": "Existing source file to move to destination.",
+    "tools.file_changes.path.delete": "Existing file to delete.",
     "tools.file_changes.parameters.properties.changes.items.properties.destination.description": "Unused destination path in an existing directory.",
     "tools.file_changes.parameters.properties.changes.items.properties.content.description": "For create, the entire new file contents, including intended trailing newline.",
     "tools.file_changes.label": "File changes",
-    "tools.file_changes.description": "Apply ordered regular-file changes. Preflight checks all paths and rejects symlinks in every mode. Create requires an absent file. Edit receipts show counts, source lines and samples. Correct failed_index and resume at retry_from_index (zero-based). For partial_move, inspect both paths and reconcile the move before continuing with the next change.",
+    "tools.file_changes.description": "Use for ordered multi-file changes, exclusive create, move or delete. For one file, use edit for replacements or write for complete contents. Preflight checks all paths and rejects symlinks in every mode. Create requires an absent file. Edit receipts show counts, source lines and samples. Correct failed_index and resume at retry_from_index (zero-based). For partial_move, inspect both paths and reconcile the move before continuing with the next change.",
     "tools.agent_list.label": "List sub-agents",
     "tools.agent_list.description": "List reusable conversations. Their statuses are running, done, error, aborted or incomplete. Job tools report execution states running, completed, failed or killed. Includes descriptions, read_only mode, turns, latest job IDs and open questions. Use agent_send with the question's message_id to reply.",
     "tools.history_search.parameters.properties.agent_id.description": "Omit for own history. A lead may select a child ID from agent_list.",
@@ -24,7 +27,7 @@ MESSAGES = {
     "tools.history_search.parameters.properties.before_id.description": "Pass the top-level next_before_id and any next_match_index with the same query and filters to page through older matches. Omit offset.",
     "tools.history_read.parameters.properties.agent_id.description": "Use the same child ID as history_search. Omit for own history.",
     "tools.history_read.parameters.properties.id.description": "Exact entry ID returned by history_search.",
-    "tools.history_read.parameters.properties.offset.description": "Character offset. Start at 0 or at the search hit's read_offset, then use next_offset from each page.",
+    "tools.history_read.parameters.properties.offset.description": "Character offset in the original text. Use match_offset for the hit or read_offset for its excerpt, then next_offset to continue.",
     "tools.history_read.parameters.properties.scope.description": "conversation for text, tool_results for receipts, tool_calls for JSON lines of call IDs, names and arguments. Omit for text or receipts.",
     "tools.history_read.label": "Read conversation message",
     "tools.history_read.description": "Read original message or receipt text by history_search ID. Continue with next_offset. For saved output IDs use read_output.",
@@ -37,21 +40,20 @@ MESSAGES = {
     ),
     "tools.agent_send.parameters.properties.agent_id.description": "Child ID from agent_list, or parent when sent by a child.",
     "tools.agent_send.parameters.properties.message.description": "Information, a question, or the answer to the identified question.",
-    "tools.agent_send.parameters.properties.kind.description": "Defaults to inform. Supplying reply_to implies reply.",
+    "tools.agent_send.parameters.properties.kind.description": "Defaults to inform. With reply_to, omit kind or set it to reply.",
     "tools.agent_send.parameters.properties.reply_to.description": "Exact message_id of the still-open question being answered.",
     "tools.job_input.parameters.properties.id.description": "job_id of an interactive Shell job from this task.",
     "tools.job_input.label": "Send process input",
     "tools.job_input.description": "Send exact UTF-8 characters and/or close stdin for an interactive shell job in this task. Returns new output and byte offsets after an optional wait, up to 8 KiB from the forward cursor shared with the launch receipt.",
     "tools.job_input.parameters.properties.close_stdin.description": "Close the process's stdin pipe (send EOF) after writing chars, if provided.",
-    "tools.job_input.parameters.properties.yield_time.description": "Seconds to wait after writing (0–60, default 0). User input or a child question in this tool batch ends the wait early. Check the bytes-sent receipt before sending more input.",
-    "tools.job_input.parameters.properties.chars.description": "UTF-8 characters to send verbatim. Include a newline to submit a line. Optional when close_stdin=true.",
+    "tools.job_input.parameters.properties.yield_time.description": "Maximum seconds after writing (0–60, default 0). Returns early on process exit, a quiet interval after fresh output, cancellation, user input or a child question in this tool batch. Check the bytes sent before sending more.",
+    "tools.job_input.parameters.properties.chars.description": "Send up to 4096 Unicode code points verbatim as UTF-8. Include a newline to submit a line. Optional when close_stdin=true.",
     "tools.job_list.label": "List background jobs",
     "tools.job_list.description": "List active jobs and retained completions for this task: job_id, agent_id, kind, status, label, elapsed, interactive (stdin writable), exit_code and output_id. The supervisor retains its latest 256 finished jobs.",
     "tools.agent_wait.label": "Wait for child agents",
-    "tools.agent_wait.description": "Wait for child runs without model polling. Returns immediately for completed runs. "
-    "Reports child answers within a shared 50 KiB budget and consumes completion notifications for children finishing during the wait. A child question or new user input "
-    "returns control while remaining jobs continue. Answer a question with agent_send and its message_id, then "
-    "wait again as needed. Use agent_list to find known runs.",
+    "tools.agent_wait.description": "Wait for child runs and deliver their answers within a shared 50 KiB budget. The wait claims completion notifications for runs finishing during it. "
+    "Default all mode with no timeout marks the results required for print-mode completion. Use grouped job_output for status only. "
+    "A child question or user input interrupts the wait. Reply with agent_send and the message_id.",
     "tools.agent_wait.parameters.properties.job_ids.description": "List of 1–64 job_id values "
     "from agent receipts. Each job_id identifies one run of a reusable agent_id.",
     "tools.agent_wait.parameters.properties.timeout.description": "Seconds for this call (0–600, default 600). With mode all, omit timeout to require the selected results for print-mode completion. An explicit timeout checks progress. Jobs continue after timeout.",
@@ -110,8 +112,8 @@ MESSAGES = {
     "tools.diagnostic_get.parameters.properties.error_id.description": "Exact diagnostic ID provided to this agent by a tool or model failure.",
     "tools.diagnostic_get.parameters.properties.section.description": "Evidence section to retrieve. Defaults to summary.",
     "tools.diagnostic_get.label": "Diagnostic evidence",
-    "tools.edit.description": "Edit UTF-8 files up to 20 MiB. Replacements match original non-overlapping spans, first exactly, then with normalized punctuation/spaces or trimmed line endings. Whitespace-only spans require exact matches. Receipts give counts, source lines, changed samples and fallback evidence. Edit indices start at 0.",
-    "tools.edit.parameters.properties.edits.description": "Non-overlapping replacements for the same original file. Put all replacement fields inside edits. All must match before writing.",
+    "tools.edit.description": "Replace text in one UTF-8 file up to 20 MiB. Use write to replace the whole file. Replacements match original non-overlapping spans, first exactly, then with normalized punctuation/spaces or trimmed line endings. Whitespace-only spans require exact matches. Receipts give counts, source lines, changed samples and fallback evidence. Edit indices start at 0.",
+    "tools.edit.parameters.properties.edits.description": "At least one replacement, with no item-count limit. All must match non-overlapping spans in the same original file before writing.",
     "tools.edit.parameters.properties.edits.items.properties.old_text.description": "Original text to match. Include enough surrounding context to identify one location unless replacing all.",
     "tools.edit.parameters.properties.path.description": "Existing text file to edit, relative to the working directory or absolute.",
     "tools.edit.label": "Edit",
@@ -120,6 +122,7 @@ MESSAGES = {
     "tools.fetch.backend": "fetch.backend must be http or deepseek.",
     "tools.fetch.cancelled": "Web fetch cancelled.",
     "tools.fetch.content_type": "Unsupported page content type: {type}; HTML, text, Markdown, JSON and XML are supported.",
+    "tools.fetch.deepseek_client": "Could not initialize the DeepSeek page reader connection ({reason}). Check the proxy and CA certificate settings.",
     "tools.fetch.deepseek_http": "The DeepSeek page reader returned HTTP {status}. The target page status is unknown.",
     "tools.fetch.deepseek_invalid": "DeepSeek returned an invalid fetch response.",
     "tools.fetch.dns": "Could not resolve the page hostname.",
@@ -166,7 +169,7 @@ MESSAGES = {
     "tools.fs.edit_missing": "edits[{index}]: old_text not found in {path}. Read the file again and copy the "
     "exact text.",
     "tools.fs.edit_overlap": "Edits overlap; merge them into a single edit.",
-    "tools.fs.edit_unchanged": "No changes: new_text is identical to old_text.",
+    "tools.fs.edit_unchanged": "No changes. The resulting file is identical to the original.",
     "tools.fs.edited": "Edited {path} ({count} {replacements}).",
     "tools.fs.byte_eof": "End of file at byte offset {total} ({total} bytes total).",
     "tools.fs.byte_past_end": "Byte offset {offset} is past the end of this {total}-byte file.",
@@ -176,7 +179,7 @@ MESSAGES = {
     "tools.fs.grep_context_omitted": "[Some surrounding context exceeded the page's output budget.]",
     "tools.fs.grep_page": "[Continue grep with cursor={cursor} (or rescan with offset={next_offset}). Finish any shortened page with read_output first.]",
     "tools.fs.grep_stale": "This cursor does not match the current grep query or file listing. Restart the search without cursor.",
-    "tools.grep.parameters.properties.cursor.description": "Opaque cursor from the previous page. Repeat the query and filters, omitting offset.",
+    "tools.grep.parameters.properties.cursor.description": "Opaque cursor from the previous page. Repeat the query and filters. Omit offset or pass 0.",
     "tools.fs.grep_row_too_large": "The first matching row exceeds the search output budget.",
     "tools.fs.grep_skipped_large": "[Files skipped for size (over {mib} MiB): {count}]",
     "tools.fs.grep_file_large": "{path} exceeds the {mib} MiB grep limit. Use read with a line or byte range to inspect it.",
@@ -187,6 +190,8 @@ MESSAGES = {
     "tools.fs.invalid_utf8": "{path} is not valid UTF-8 and cannot be edited as text.",
     "tools.fs.is_directory": "{path} is a directory. Use glob to list files.",
     "tools.fs.large_image": "Image is larger than 5MB.",
+    "tools.fs.last_line_tail": "The last line does not fit on this page. Read its final bytes with "
+    "read(path={path!r}, byte_offset={start}, byte_limit={max_bytes}).",
     "tools.fs.long_line": "Line {line} exceeds {max_kb} KiB. Page through the file with "
     "read(path={path!r}, byte_offset={start}, byte_limit={max_bytes}). Byte offsets count from the start of the file.",
     "tools.fs.more_matches": "... {count} more; narrow the pattern",
@@ -205,7 +210,7 @@ MESSAGES = {
     "tools.fs.replacements": "replacements",
     "tools.fs.written": "{verb} {path} ({size} bytes).",
     "tools.glob.description": "Glob paths newest first. Use ** recursively, ./ at the search root and braces for alternatives. Directories end in /. Scans up to 100,000 entries. Narrow path or pattern to see more. Honors .gitignore by default and always skips .git.",
-    "tools.glob.parameters.properties.pattern.description": "Path glob. A bare file name matches at any depth, e.g. *.py; prefix ./ for the search root.",
+    "tools.glob.parameters.properties.pattern.description": "A bare name matches at any depth. Prefix ./ for the search root. A trailing slash is ignored. Use sub/** for contents or type=directories with sub/ for the directory itself.",
     "tools.glob.label": "Glob",
     "tools.glob.parameters.properties.include_ignored.description": "Include files ignored by .gitignore and "
     "build, dist, node_modules, venv, .venv, __pycache__, .mypy_cache, .pytest_cache, .ruff_cache, .tox and .idea (still skips .git)",
@@ -214,11 +219,11 @@ MESSAGES = {
     "tools.glob.parameters.properties.path.description": "Directory to search",
     "tools.glob.parameters.properties.type.description": "Entry types to return: 'files' (default), 'directories', or 'all'",
     "tools.grep.description": "Search text files. Match and context excerpts show about 500 characters per line. Directory scans skip .git, respect .gitignore by default and report skipped unreadable, binary or >5 MiB files. Direct file targets must be regular, readable text files within the size limit. "
-    "Returns path:line:text, paths, or path:count. Use the displayed cursor to resume without rereading earlier files.",
+    "Each page holds up to 2 MiB of result rows. Returns path:line:text, paths, or path:count. Use the displayed cursor to resume without rereading earlier files.",
     "tools.grep.parameters.properties.pattern.description": "Search expression, interpreted as a Python regular expression unless fixed_strings=true.",
     "tools.grep.parameters.properties.ignore_case.description": "Match without regard to case (default false).",
     "tools.grep.label": "Grep",
-    "tools.grep.parameters.properties.limit.description": "Maximum matching lines in content mode or matching files in files/count mode (default 100).",
+    "tools.grep.parameters.properties.limit.description": "Maximum matching lines in content mode or matching files in files/count mode (default 100, max 10,000).",
     "tools.grep.parameters.properties.context.description": "Lines of context before and after each match. Positive context requires content mode.",
     "tools.grep.parameters.properties.exclude_glob.description": "Skip files matching this glob, e.g. '*_test.py' or '*.lock'",
     "tools.grep.parameters.properties.fixed_strings.description": "Treat pattern as a literal string instead of "
@@ -236,7 +241,8 @@ MESSAGES = {
     "tools.job_kill.label": "Stop job",
     "tools.job_output.description": "Inspect a background job. Running Shell jobs report captured bytes, changes since the last inspection, and an output_id for read_output. "
     "Running sub-agents report tool activity. Their answer or failure becomes available at completion. "
-    "The default returns immediately. Shell previews are capped at 8 KiB. List mode returns statuses and available exit codes/output IDs without answer bodies and preserves async completion notifications.",
+    "The default returns immediately. Shell previews are capped at 8 KiB. List mode waits for any completion and reports statuses, exit codes and output IDs. "
+    "It preserves completion notifications and print-mode requirements. Use agent_wait to collect child answers.",
     "tools.job_output.label": "Background output",
     "tools.job_output.parameters.properties.id.description": "One job_id for output, or a list of up to 64 job IDs to wait for any completion. A list returns completed and pending jobs and the reason the wait ended.",
     "tools.job_output.parameters.properties.wait.description": "Seconds to wait for completion (default 0, capped at 600). User input or a question from a child awaited in this tool batch ends the wait early (user_input or needs_reply). Use agent_send to answer a returned question. Jobs keep running.",
@@ -274,9 +280,9 @@ MESSAGES = {
     "tools.output.truncated": "[Output truncated: showing the tail (limit {max_lines} lines / {max_kb}KB; "
     "{total} bytes total; bytes [{start}, {end}), {lines} lines shown). Full output ID: {path}; use read_output with pattern, tail, "
     "line_offset/line_limit, or byte_offset/byte_limit]\n",
-    "tools.read.description": "Text pages show <line>|text (omit prefixes in edit), up to 2000 lines / 50 KiB. Use offset/limit, tail, or byte_offset/byte_limit for long lines. PNG, JPG/JPEG, GIF and WebP images up to 5 MiB are returned whole; paging is for text.",
+    "tools.read.description": "Text pages show <line>|text (omit prefixes in edit), up to 2000 lines / 50 KiB. Use offset/limit, tail, or byte_offset/byte_limit for long lines. PNG, JPG/JPEG, GIF and WebP images up to 5 MiB are returned whole. Pass only path for images.",
     "tools.read.label": "Read",
-    "tools.read.parameters.properties.byte_limit.description": "UTF-8 bytes per page (default 50KB). A smaller limit still returns the first complete character.",
+    "tools.read.parameters.properties.byte_limit.description": "UTF-8 bytes per text page (default and maximum 50 KiB, 51,200 bytes). Each byte page also fits up to 2,000 lines. A smaller limit still returns the first complete character.",
     "tools.read.parameters.properties.byte_offset.description": "0-based byte offset. At EOF returns the file size. Beyond EOF returns an error.",
     "tools.read.parameters.properties.limit.description": "Maximum number of lines",
     "tools.read.parameters.properties.offset.description": "1-based line to start from",
@@ -301,6 +307,8 @@ MESSAGES = {
     "tools.read_output.label": "Read output",
     "tools.read_output.search_gap": "[Search paused at line {line}, exceeding the 1 MiB regex scan limit. Unsearched bytes [{start}, {end}); byte paging starts at byte_offset={start}.]",
     "tools.read_output.lines_more": "\n[Showing lines {start}-{end}. More lines follow; use line_offset={next_line} to continue.]",
+    "tools.read_output.line_past_end": "line_offset {offset} is past the end of the saved output ({total} lines).",
+    "tools.read_output.last_line_tail": "The last line does not fit on this page. Read its final bytes with the same output_id and tail=true alone.",
     "tools.read_output.long_line": "Line {line} exceeds the {limit} page budget. Read its bytes with byte_offset={offset} and byte_limit.",
     "tools.read_output.parameters.properties.context.description": "Lines of context before and after each match.",
     "tools.read_output.parameters.properties.fixed_strings.description": "Treat pattern as a literal string instead of a regular expression.",
@@ -313,19 +321,21 @@ MESSAGES = {
     "tools.read_output.parameters.properties.output_id.description": "Opaque output_id from a tool receipt.",
     "tools.read_output.parameters.properties.pattern.description": "Search output lines with a Python regular expression (or literal string with fixed_strings=true).",
     "tools.read_output.parameters.properties.tail.description": "Read from the end of the output (last byte_limit bytes, or last line_limit lines).",
-    "tools.read_output.pattern_required": "fixed_strings, ignore_case, context, and max_matches require pattern.",
+    "tools.read_output.partial_last_line": "\n[Partial last line, {total_bytes}B total. Use tail=true alone.]",
+    "tools.read_output.pattern_required": "Non-default fixed_strings, ignore_case, context, and max_matches require pattern.",
     "tools.read_output.search_more": "[matches={count} line_offset={next_line}]",
     "tools.read_output.tail_lines": "\n[Showing last lines {start}-{end} of {total}.]",
     "tools.read_output.tail_lines_partial": "\n[Showing last {count} lines (byte tail of {total_bytes}-byte output).]",
     "tools.request_permissions.description": "Request session or persistent read/write path or network access "
-    "for a managed file or Shell operation. File tools also prompt on demand. Hard-denied paths cannot be granted.",
+    "for a managed file or Shell operation. This requests a grant only. Issue a separate Shell call after this request, "
+    "including in the same turn. File tools also prompt on demand. Hard-denied paths cannot be granted.",
     "tools.request_permissions.label": "Request resources",
     "tools.request_permissions.parameters.properties.arguments.description": "Optional target tool arguments "
     "for approval display. Schema-checked only when tool is specified.",
     "tools.request_permissions.parameters.properties.permissions.description": "Additional path prefixes or "
     "Shell network access to request.",
     "tools.request_permissions.parameters.properties.permissions.properties.network_allowed.description": "Request "
-    "Shell/task network access.",
+    "Shell/task network access with true. False or omission requests no network change.",
     "tools.request_permissions.parameters.properties.permissions.properties.read_paths.description": "Additional "
     "file or directory paths to read.",
     "tools.request_permissions.parameters.properties.permissions.properties.write_paths.description": "Additional "
@@ -371,6 +381,9 @@ MESSAGES = {
     "tools.shell.errors.compatibility": "Cmdlet errors stop execution. Compatibility mode: check $LASTEXITCODE "
     "after EACH native command; only the last native exit is propagated "
     "automatically.",
+    "tools.shell.errors.powershell_unknown": "Cmdlet errors stop execution. On engines supporting "
+    "$PSNativeCommandUseErrorActionPreference (standard in PowerShell 7.4+), native failures also stop execution. "
+    "On older engines without that support, check $LASTEXITCODE after each native command.",
     "tools.shell.errors.posix": "Bash/Zsh use set -e -o pipefail. Handle expected grep/diff status 1 and upstream SIGPIPE (141) with head.",
     "tools.shell.errors.powershell": "Cmdlet errors stop execution. Native command failures also stop "
     "execution; handle expected nonzero statuses explicitly.",
@@ -429,8 +442,7 @@ MESSAGES = {
     "tools.web_search.parameters.properties.limit.description": "Number of results, 1–10 (default 5).",
     "tools.web_search.parameters.properties.query.description": "Search query, at most 128 characters for "
     "DeepSeek or 2000 for DuckDuckGo.",
-    "tools.write.description": "Create or overwrite a file with the given content. Parent directories are "
-    "created.",
+    "tools.write.description": "Create or overwrite one file with its entire contents, creating parent directories as needed. Use edit for targeted replacements.",
     "tools.write.parameters.properties.content.description": "Entire new file contents, including intended trailing newline. Replaces any existing contents.",
     "tools.write.parameters.properties.path.description": "File to create or overwrite, relative to the working directory or absolute.",
     "tools.write.label": "Write",

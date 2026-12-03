@@ -13,6 +13,7 @@ from virgo.ai.providers import openai as oai
 from virgo.ai.transform import normalize
 from virgo.ai.types import (
     AssistantMessage,
+    ImageContent,
     Model,
     RawContent,
     TextContent,
@@ -21,6 +22,7 @@ from virgo.ai.types import (
     ToolResultMessage,
     UserMessage,
 )
+from virgo.ai.validate import INVALID_ARGUMENTS
 from virgo.harness.store import SessionStore
 
 
@@ -282,3 +284,51 @@ def test_slow_tool_duration_is_visible_in_request_but_private_details_stay_local
     assert "187" in wire[-1]["content"] and "done" in wire[-1]["content"]
     assert "fixture secret" not in wire[-1]["content"]
     assert result.text() == "done"
+
+
+def test_multi_block_reference_requires_identical_plain_blocks_and_a_visible_original():
+    head = "page metadata"
+    body = "page body\n" * 64
+
+    def pair(identifier, blocks, args=None, error=False):
+        return [AssistantMessage([ToolCall(identifier, "read_output", args or {"byte_offset": 0})]),
+                ToolResultMessage(identifier, "read_output", blocks, is_error=error)]
+
+    plain = [TextContent(head), TextContent(body)]
+    first, second = pair("first", plain), pair("next", plain)
+    view = normalize(first + second, _RESPONSES)
+    assert view[1].content == plain and "first" in view[-1].text() and body not in view[-1].text()
+    assert second[1].content == plain
+    for other in (pair("next", [TextContent(head + "\n" + body)]),
+                  pair("next", [TextContent(body), TextContent(head)]),
+                  pair("next", [TextContent(head), TextContent(body, citations=[{"url": "example"}])]),
+                  pair("next", [TextContent(head), TextContent(body, native={"id": "annotation"})]),
+                  pair("next", [*plain, ImageContent("YQ==", "image/png")]),
+                  pair("next", plain, {"byte_offset": 128}), pair("next", plain, error=True)):
+        assert normalize(first + other, _ANTHROPIC)[-1].content == other[-1].content
+    for blocks in ([TextContent(head), TextContent(body, native={})],
+                   [TextContent(head), TextContent(body, citations=[{"url": "example"}])],
+                   [*plain, ImageContent("YQ==", "image/png")]):
+        assert normalize(pair("first", blocks) + pair("next", blocks), _ANTHROPIC)[-1].content == blocks
+    short = [TextContent(head), TextContent("short page")]
+    assert normalize(pair("first", short) + pair("next", short), _RESPONSES)[-1].content == short
+    assert normalize(first + [UserMessage("next turn")] + second, _RESPONSES)[-1].content == plain
+    assert normalize(second, _RESPONSES)[-1].content == plain
+
+
+@pytest.mark.parametrize("arguments", [{INVALID_ARGUMENTS: '{"sample": "private fixture",}'}, ["private fixture"]])
+def test_previous_invalid_argument_placeholder_is_safe_to_replay(arguments):
+    history = [AssistantMessage([ToolCall("first", "inspect", arguments)]),
+               ToolResultMessage("first", "inspect", [TextContent("Invalid JSON object")], is_error=True)]
+    wire = responses.convert_messages(normalize(history, _RESPONSES))
+    assert "private fixture" not in str(wire)
+    assert history[0].tool_calls()[0].arguments == arguments
+
+
+def test_same_text_with_different_json_arguments_keeps_both_results():
+    blocks = [TextContent("metadata"), TextContent("ordinary sample\n" * 40)]
+    history = []
+    for identifier, value in (("first", True), ("second", 1)):
+        history.extend([AssistantMessage([ToolCall(identifier, "inspect", {"value": value})]),
+                        ToolResultMessage(identifier, "inspect", blocks)])
+    assert normalize(history, _RESPONSES)[-1].content == blocks

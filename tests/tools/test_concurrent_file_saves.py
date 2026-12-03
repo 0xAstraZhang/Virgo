@@ -1,5 +1,6 @@
 """Concurrent editor saves and recovery through the session's file tools."""
 
+import errno
 import os
 import stat
 import sys
@@ -175,3 +176,45 @@ def test_move_to_existing_destination_can_resume_with_unused_name(broker_session
     resumed = run_tool(session, "use a free name", "file_changes", {"changes": remaining})
     assert not resumed.is_error and not source.exists()
     assert (session.cwd / "unused").read_bytes() == b"old" and destination.read_bytes() == b"keep"
+
+
+@pytest.mark.parametrize("operation", [
+    "create", "cross-volume-move",
+    pytest.param("move", marks=pytest.mark.skipif(sys.platform == "win32", reason="native rename")),
+])
+def test_unsupported_exclusive_publication_reports_recovery(
+    broker_session, monkeypatch, force_cross_device_move, operation,
+):
+    session = broker_session(approval="never")
+    source = session.cwd / "source"
+    source.write_text("keep")
+    target = session.cwd / "target"
+    original = os.link
+    supported = False
+
+    def no_links(src, dst, *args, **kwargs):
+        if dst == target and not supported:
+            raise OSError(errno.ENOTSUP, "Operation not supported")
+        return original(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "link", no_links)
+    if operation == "cross-volume-move":
+        force_cross_device_move(source)
+    change = ({"op": "create", "path": "target", "content": "new"} if operation == "create"
+              else {"op": "move", "path": "source", "destination": "target"})
+    changes = [{"op": "create", "path": "first", "content": "done"}, change]
+    before = set(session.cwd.iterdir())
+    result = run_tool(session, "apply", "file_changes", {"changes": changes})
+
+    assert result.is_error and result.details["retry_from_index"] == 1
+    assert "hard link" in result.text().lower() and "destination" in result.text().lower()
+    assert source.read_text() == "keep" and not target.exists()
+    assert (session.cwd / "first").read_text() == "done"
+    assert set(session.cwd.iterdir()) == before | {session.cwd / "first"}
+
+    supported = True
+    remaining = changes[result.details["retry_from_index"]:]
+    retry = run_tool(session, "retry the remaining changes", "file_changes", {"changes": remaining})
+    assert not retry.is_error
+    assert target.read_text() == ("new" if operation == "create" else "keep")
+    assert source.exists() == (operation == "create")

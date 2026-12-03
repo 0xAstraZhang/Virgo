@@ -66,6 +66,21 @@ def test_reply_cannot_be_routed_to_an_expired_or_foreign_question(make_session):
     assert "question" in receipt.text().lower()
 
 
+@pytest.mark.parametrize("kind", ["inform", "question", "reply"])
+def test_mismatched_reply_parameters_identify_the_correction(make_session, kind):
+    args = {"kind": kind, "agent_id": "subagent-1", "message": "Review complete."}
+    if kind != "reply":
+        args["reply_to"] = "msg_fixture"
+    session = make_session(("agent_send", args), "done", first_prompt="Send the update")
+    receipt, = tool_results(session)
+    data = json.loads(receipt.text())
+    assert receipt.is_error and data["status"] == "not_delivered"
+    if kind == "reply":
+        assert "requires reply_to" in data["reason"]
+    else:
+        assert kind in data["reason"] and "omit" in data["reason"].lower() and "reply_to" in data["reason"]
+
+
 def test_child_update_queued_while_parent_idle_survives_reopen(make_session):
     session = make_session(persist=True)
     path = session.store.path

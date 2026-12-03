@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import io
 import json
 import os
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,13 +21,15 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from virgo.agent import ToolContext
+from virgo.agent import AgentTool, ToolContext
 from virgo.ai.providers import faux
-from virgo.ai.types import ImageContent, TextContent, ToolResultMessage
+from virgo.ai.types import Context, ImageContent, Model, StreamOptions, TextContent, ToolResultMessage
 from virgo.diagnostics import safe_text
 from virgo.execution import HostContext
 from virgo.extensions import mcp as mcp_ext
 from virgo.extensions.mcp import transport
+from virgo.extensions.mcp.discovery import ToolDiscovery
+from virgo.harness.extensions import ExtensionAPI
 from virgo.output_store import OutputPipe
 from virgo.tools.output import MAX_BYTES, MAX_LINES
 
@@ -1274,6 +1278,81 @@ def test_resource_only_servers_route_overlapping_uris_and_paginate(make_session,
     assert invoke("read_mcp_resource", server="second", uri=uri)["contents"][0]["text"] == "two"
 
 
+@pytest.fixture
+def deferred_catalog(make_session):
+    session = make_session(refresh_models=False, extensions=False)
+    api = ExtensionAPI(session, "fixture")
+    discovery = ToolDiscovery(api)
+    executed = []
+
+    def publish(*names):
+        entries = [(AgentTool(name, "Fixture operation", {}, lambda _, ctx: executed.append(ctx.agent) or "ok"),
+                    ("main", "subagent")) for name in names]
+        discovery.publish(entries, dict.fromkeys(names, "demo"))
+        api.replace_tools("demo", entries)
+
+    return session, publish, executed
+
+
+def test_unpublishing_during_prepare_keeps_deferred_definition_hidden(deferred_catalog):
+    session, publish, executed = deferred_catalog
+    name = "mcp__demo__list_reports"
+    publish(name)
+    api = ExtensionAPI(session, "publisher")
+    api.add_request_preparer("disconnect", lambda *_: publish(), order=0)
+    run_turn(session, "Show reports", (name, {}), "done", reset=True)
+    assert {name, "tool_search"}.isdisjoint(calls()[0]["tools"])
+    result, = tool_results(session)
+    assert result.is_error and not result.details["execution"]["started"] and executed == []
+
+
+def test_deferred_dispatch_begins_on_next_request_of_selecting_runtime(deferred_catalog):
+    session, publish, executed = deferred_catalog
+    name = "mcp__demo__list_reports"
+    publish(name)
+    run_turn(session, "Show reports", faux.reply(tools=[("tool_search", {"query": "reports"}), (name, {})]),
+             (name, {}), "done", reset=True)
+    search, early, ready = tool_results(session)
+    first, second, _ = calls()
+    assert name in search.text() and name not in first["tools"] and name in second["tools"]
+    assert early.is_error and early.text().endswith("Available: " + ", ".join(sorted(first["tools"])))
+    assert not early.details["execution"]["started"] and ready.text() == "ok"
+    child = session.create_runtime("reader", "subagent", parent=session.main)
+    try:
+        faux.script("test", faux.reply(tools=[(name, {})]), faux.reply("done"))
+        child.agent.prompt("Show reports")
+        result, = [m for m in child.messages if isinstance(m, ToolResultMessage)]
+        assert name not in calls()[0]["tools"] and result.is_error and not result.details["execution"]["started"]
+    finally:
+        session.release_runtime(child)
+    assert executed == ["main"]
+
+
+@pytest.mark.parametrize(("tool", "query"), [
+    ("list_reports", "listReports"), ("list_reports", "ListReports"),
+    ("listReports", "list_reports"), ("ListReports", "list reports"),
+    ("get_http_status", "getHTTPStatus"),
+])
+def test_search_matches_identifier_word_boundaries(deferred_catalog, tool, query):
+    session, publish, executed = deferred_catalog
+    name = "mcp__demo__" + tool
+    publish(name)
+    run_turn(session, "Find the operation", ("tool_search", {"query": query}), "done", reset=True)
+    result, = tool_results(session)
+    assert result.text().splitlines() == [name, "Total matches: 1."]
+    assert name in calls()[-1]["tools"] and executed == []
+
+
+def test_search_ranks_all_identifier_words_ahead_of_partial_matches(deferred_catalog):
+    session, publish, executed = deferred_catalog
+    name = "mcp__demo__listReports"
+    publish(name, *(f"mcp__demo__archived_reports_{i}" for i in range(5)))
+    run_turn(session, "Find reports", ("tool_search", {"query": "list reports"}), "done", reset=True)
+    result, = tool_results(session)
+    assert result.text().splitlines()[0] == name
+    assert name in calls()[-1]["tools"] and executed == []
+
+
 def test_opt_in_discovery_selects_mcp_tools_for_only_the_calling_runtime(make_session, project):
     write_servers(project / ".virgo" / "mcp.json", calculator=stdio(str(SERVER)))
     session = make_session(settings={"extensions": {"mcp": {"deferTools": True}}})
@@ -1402,6 +1481,179 @@ def test_embedded_binary_resource_is_recoverable(report_session):
     assert metadata["encoding"] == "base64"
     read = session.tool("read_output").execute({"output_id": metadata["output_id"]}, context(session.main))
     assert read.content[-1].text == "AQID"
+
+
+def serialized_requests(ctx):
+    from virgo.ai.providers import anthropic, codex, openai, responses
+
+    for api, adapter in (("openai", openai), ("openai-responses", responses),
+                         ("openai-codex", codex), ("anthropic", anthropic)):
+        yield api, adapter.build_params(Model(api, "fixture", api), ctx, StreamOptions())
+
+
+def test_mcp_missing_root_type_is_rejected_before_provider_requests(mcp_peer, make_session):
+    schema = {"properties": {"city": {"type": "string"}}, "required": ["city"], "additionalProperties": False}
+    mcp_peer.tools = [{"name": "update", "inputSchema": schema}, {"name": "good", "inputSchema": {"type": "object"}}]
+    session = make_session(refresh_models=False, settings={"mcpServers": {"remote": mcp_peer.config("http")}})
+    status = session.tool("mcp_status").execute({}, context(session.main))
+    [row] = status.details["mcp_status"]
+    assert row["state"] == "unavailable" and "inputSchema.type" in row["error"]
+    assert session.tool("mcp__remote__update") is None
+    session.main.refresh_tools()
+    for api, request in serialized_requests(session.main.request_context([])):
+        tools = [tool.get("function", tool) for tool in request["tools"]]
+        names = {tool["name"] for tool in tools}
+        assert "mcp_status" in names and names.isdisjoint({"mcp__remote__update", "mcp__remote__good"}), api
+
+
+@pytest.fixture(params=[REPORT, "read_mcp_resource"])
+def attachment_call(request, make_session, project):
+    name = request.param
+    uri = "schema://local/fixture"
+    marker = "fixture-local-value"
+    args = {} if name == REPORT else {"server": "echo", "uri": uri}
+    argv = peer_args("report") if name == REPORT else [str(SUPPORT / "mcp_resource_peer.py")]
+    session = make_session(refresh_models=False, settings={
+        "mcpServers": {"echo": stdio(*argv, env={"FIXTURE_MARKER": marker})},
+    })
+    wait_until(lambda: session.tool(name))
+
+    def invoke(*items):
+        # The first image exercises tools/call's direct ImageContent path. Other blobs are embedded resources.
+        resources = [{"uri": uri, **item} for item in items]
+        if name == REPORT:
+            blocks = [{"type": "resource", "resource": resource} for resource in resources]
+            if items[0].get("mimeType", "").startswith("image/"):
+                blocks[0] = {"type": "image", "mimeType": items[0]["mimeType"], "data": items[0]["blob"]}
+            set_report(session, *blocks)
+        else:
+            (project / "resource.json").write_text(json.dumps({"contents": resources}), encoding="utf-8")
+        return session.tool(name).execute(args, context(session.main))
+
+    return session, name, invoke
+
+
+def test_mcp_attachment_mime_and_recovery(attachment_call, pixel_png):
+    session, name, invoke = attachment_call
+    svg = base64.b64encode(b'<svg xmlns="http://www.w3.org/2000/svg"/>').decode()
+    result = invoke({"mimeType": "image/svg+xml", "blob": svg}, {"mimeType": "image/tiff", "blob": "SUkqAA=="},
+                    {"mimeType": "image/png", "blob": pixel_png})
+    assert not result.is_error
+    images = [block for block in result.content if isinstance(block, ImageContent)]
+    assert images == [ImageContent(pixel_png, "image/png")]
+    entries = ([json.loads(block.text) for block in result.content if isinstance(block, TextContent)]
+               if name == REPORT else json.loads(result.as_text())["contents"])
+    assert entries[-1]["image_index"] == 0
+    ctx = Context("", [ToolResultMessage("attachment", name, result.content, details=result.details)])
+    for api, wire in serialized_requests(ctx):
+        body = json.dumps(wire)
+        assert pixel_png in body and svg not in body and "SUkqAA==" not in body, api
+    key = "mime_type" if name == REPORT else "mimeType"
+    for entry, mime, data in zip(entries[:2], ("image/svg+xml", "image/tiff"), (svg, "SUkqAA=="), strict=True):
+        assert (entry[key], entry["base64_chars"], entry["encoding"]) == (mime, len(data), "base64")
+        page = session.tool("read_output").execute({"output_id": entry["output_id"]}, context(session.main))
+        assert page.content[-1].text == data
+
+
+def test_mcp_attachment_decoded_size_limit(attachment_call, pixel_png):
+    session, _, invoke = attachment_call
+    limit = 5 * 1024 * 1024
+    png = base64.b64decode(pixel_png)
+    for size in (limit, limit + 1):
+        # Insert a correctly sized ancillary text chunk before IEND.
+        note = b"Note\0".ljust(size - len(png) - 12, b" ")
+        chunk = b"tEXt" + note
+        framed = len(note).to_bytes(4, "big") + chunk + zlib.crc32(chunk).to_bytes(4, "big")
+        data = base64.b64encode(png[:-12] + framed + png[-12:]).decode()
+        result = invoke({"mimeType": "image/png", "blob": data})
+        assert not result.is_error
+        images = [block for block in result.content if isinstance(block, ImageContent)]
+        if size == limit:
+            assert len(images) == 1 and len(images[0].data) == len(data)
+        else:
+            assert len(images) == 0
+            assert len(result.as_text().encode()) <= MAX_BYTES
+            store = session.main.execution_context.outputs
+            record = store.lookup(result.details["output_id"])
+            assert store.read(record, limit=len(data))[0] == data.encode()
+
+
+def test_mcp_attachment_write_failure_preserves_siblings_and_redacts(attachment_call, pixel_png, monkeypatch):
+    session, name, invoke = attachment_call
+    store = session.main.execution_context.outputs
+    write = OutputPipe.write
+
+    def fail_pdf_write(stream, data):
+        if data == b"JVBERg==":
+            write(stream, data[:2])
+            raise OSError("fixture disk error for fixture-local-value")
+        return write(stream, data)
+
+    monkeypatch.setattr(OutputPipe, "write", fail_pdf_write)
+    result = invoke({"mimeType": "application/octet-stream", "blob": "AQID"},
+                    {"mimeType": "application/pdf", "blob": "JVBERg=="},
+                    {"mimeType": "image/png", "blob": pixel_png}, {"text": "sibling note"})
+    assert result.is_error and "already ran" in result.as_text()
+    assert result.details["boundary"]["provider"] == "host"
+    assert result.details["server"] == "echo" and result.details["tool"] == name
+    error = result.details["error"]
+    assert error["exception_type"] == "OSError" and "fixture disk error" in error["message"]
+    assert "fixture-local-value" not in result.as_text() + json.dumps(result.details)
+    identifier = result.details["output_id"]
+    assert {path.stem for path in store.directory.glob("*.log")} == {identifier}
+    assert identifier in result.as_text() and "sibling note" in result.as_text()
+    assert "JVBERg==" not in result.as_text() and "application/pdf" in result.as_text()
+    assert ImageContent(pixel_png, "image/png") in result.content
+    assert store.read(store.lookup(identifier), limit=4)[0] == b"AQID"
+    log = "dispatches" if name == REPORT else "resource-reads"
+    assert len((session.cwd / log).read_text().splitlines()) == 1
+
+
+def test_mcp_resource_disconnect_retains_redacted_stderr(make_session):
+    peer = stdio(str(SUPPORT / "mcp_resource_peer.py"), env={"FIXTURE_MARKER": "fixture-local-value"})
+    session = make_session(refresh_models=False, settings={"mcpServers": {"resources": peer}})
+    wait_until(lambda: session.tool("read_mcp_resource"))
+    run_turn(session, "Read the resource", ("read_mcp_resource", {"server": "resources",
+             "uri": "schema://local/disconnect"}), "done", reset=True)
+    [failed] = tool_results(session)
+    assert failed.is_error and "resource peer closed" in failed.text()
+    assert failed.details["boundary"]["provider"] == "host"
+    error = failed.details["error"]
+    assert error["cause_chain"] and error["context"]["server"] == "resources"
+    stderr = session.main.diagnostic_access.read(error["error_id"], "stderr")
+    assert stderr["status"] == "ok" and "resource peer closed" in stderr["text"]
+    assert "fixture-local-value" not in failed.text() + json.dumps(failed.details) + stderr["text"]
+
+
+def test_mcp_resource_rpc_error_redacts_cause_and_keeps_session(mcp_peer, make_session):
+    mcp_peer.capabilities = {"resources": {}}
+    config = {**mcp_peer.config("http"), "headers": {"X-Fixture": "fixture-local-value"}}
+    session = make_session(refresh_models=False, settings={"mcpServers": {"remote": config}})
+    wait_until(lambda: session.tool("list_mcp_resources"))
+    list_resources = session.tool("list_mcp_resources")
+    mcp_peer.mode = "rpc-error"
+    mcp_peer.error_message = "expired cursor for fixture-local-value"
+    result = list_resources.execute({"server": "remote", "cursor": "stale"}, context(session.main))
+    assert result.is_error and "expired cursor" in result.as_text()
+    assert "fixture-local-value" not in result.as_text() + json.dumps(result.details)
+    error = result.details["error"]
+    assert error["context"]["tool_name"] == "list_mcp_resources" and error["cause_chain"]
+    assert result.details["boundary"] == {"provider": "host", "transport": "streamable-http"}
+    assert "stderr" not in result.details and _remote_state(session) == "ready"
+    mcp_peer.mode = "ok"
+    assert not list_resources.execute({"server": "remote"}, context(session.main)).is_error
+
+
+def test_mcp_cancelled_resource_list_has_boundary(make_session):
+    peer = stdio(str(SUPPORT / "mcp_resource_peer.py"))
+    session = make_session(refresh_models=False, settings={"mcpServers": {"resources": peer}})
+    wait_until(lambda: session.tool("list_mcp_resources"))
+    signal = threading.Event()
+    signal.set()
+    caller = ToolContext("cancelled", session.cwd, signal, session.main.name, origin=session.main.origin)
+    result = session.tool("list_mcp_resources").execute({"server": "resources"}, caller)
+    assert result.is_error and result.details["cancelled"] and result.details["status"] == "aborted"
+    assert result.details["boundary"]["provider"] == "host" and "error" not in result.details
 
 
 def test_mcp_budgets_once_and_rechecks_changed_hook_text(report_session, monkeypatch):

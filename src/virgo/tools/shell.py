@@ -5,7 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 
 from ..agent.types import AgentTool, ToolResult
-from ..execution_types import ExecutionCancelled, ExecutionFailed, ExecutionUnavailable
+from ..execution_types import (
+    ExecutionCancelled,
+    ExecutionFailed,
+    ExecutionUnavailable,
+    InvalidWorkingDirectory,
+)
 from ..file_access import resolve_read_path
 from ..i18n import english
 from . import bash as _bash
@@ -45,8 +50,18 @@ class ShellTool(AgentTool):
     def working_directory(args, cwd):
         value = args["workdir"]
         if not isinstance(value, str) or not value:
-            raise ValueError("workdir must be a nonempty path")
-        return resolve_read_path(value, cwd)
+            raise InvalidWorkingDirectory("expected a nonempty path")
+        try:
+            return resolve_read_path(value, cwd)
+        except (ValueError, OSError, RuntimeError) as error:
+            raise InvalidWorkingDirectory(str(error)) from error
+
+    @staticmethod
+    def invalid_workdir(error):
+        return ToolResult.error(str(error), details={
+            "status": "invalid_workdir",
+            "boundary": {"reason": "invalid_cwd", "payload_started": False, "side_effects": "none"},
+        })
 
 
 def make_shell_tool(shell: Shell, jobs=None, *, execution=None, on_unavailable=None) -> ShellTool:
@@ -120,18 +135,16 @@ def make_shell_tool(shell: Shell, jobs=None, *, execution=None, on_unavailable=N
         policy = None
         try:
             if "workdir" in args:
-                try:
-                    cwd = ShellTool.working_directory(args, ctx.cwd)
-                except (ValueError, OSError, RuntimeError) as error:
-                    raise ExecutionUnavailable(str(error), reason="invalid_cwd") from error
-                ctx = replace(ctx, cwd=cwd)
+                ctx = replace(ctx, cwd=ShellTool.working_directory(args, ctx.cwd))
             policy = execution(ctx) if execution is not None else None
-            if "workdir" in args and (policy is None or policy.provider == "host") and not ctx.cwd.is_dir():
-                raise ExecutionUnavailable(f"Working directory is unavailable: {ctx.cwd}", reason="invalid_cwd")
+            if "workdir" in args and (policy is None or policy.provider == "host"):
+                InvalidWorkingDirectory.require_directory(ctx.cwd)
 
             result = execute_with_policy(args, ctx, policy)
         except ExecutionCancelled as error:
             result = _cancelled_result(error)
+        except InvalidWorkingDirectory as error:
+            result = ShellTool.invalid_workdir(error) if "workdir" in args else _unavailable_result(error)
         except ExecutionUnavailable as error:
             fallback = None
             if on_unavailable is not None and policy is not None and getattr(policy, "provider", None) != "host":
@@ -163,8 +176,9 @@ def make_shell_tool(shell: Shell, jobs=None, *, execution=None, on_unavailable=N
     def execute_with_policy(args, ctx, policy):
         timeout = min(float(args.get("timeout") or _bash.DEFAULT_TIMEOUT), _bash.MAX_TIMEOUT)
         yield_time = args.get("yield_time")
-        if "preview_kib" in args and (args.get("background") or yield_time is not None):
-            return ToolResult.error("preview_kib applies to foreground commands only. Omit it with background or yield_time.")
+        preview_kib = args.get("preview_kib", _bash.DEFAULT_PREVIEW_KIB)
+        if preview_kib != _bash.DEFAULT_PREVIEW_KIB and (args.get("background") or yield_time is not None):
+            return ToolResult.error("Custom preview_kib applies to foreground commands only. Omit it with background or yield_time.")
         if yield_time is not None and jobs is None:
             return ToolResult.error("yield_time requires background job support.")
         if yield_time is not None and args.get("background"):
@@ -198,7 +212,7 @@ def make_shell_tool(shell: Shell, jobs=None, *, execution=None, on_unavailable=N
             return ToolResult.text(
                 started, details={"job_id": job.id, "output_id": str(job.log), "boundary": dict(job.boundary or {})},
             )
-        preview_bytes = int(args.get("preview_kib", _bash.DEFAULT_PREVIEW_KIB)) * 1024
+        preview_bytes = int(preview_kib) * 1024
         out, code, status = _bash.run_command(
             args["command"],
             ctx.cwd,
@@ -251,9 +265,10 @@ def make_shell_tool(shell: Shell, jobs=None, *, execution=None, on_unavailable=N
 
     error_key = "tools.shell.errors.posix"
     if shell.tool_name == "powershell":
-        error_key = (
-            "tools.shell.errors.powershell" if shell.native_errors else "tools.shell.errors.compatibility"
-        )
+        if shell.native_errors is None:
+            error_key = "tools.shell.errors.powershell_unknown"
+        else:
+            error_key = "tools.shell.errors.powershell" if shell.native_errors else "tools.shell.errors.compatibility"
     elif shell.kind in {"sh", "dash"}:
         error_key = "tools.shell.errors.sh"
     return ShellTool(

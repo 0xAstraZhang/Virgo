@@ -26,6 +26,22 @@ class ExecutionUnavailable(RuntimeError):
         self.reason, self.dimension, self.target = reason, dimension, target
 
 
+class InvalidWorkingDirectory(ExecutionUnavailable):
+    """An invalid directory supplied to an operation, before payload startup."""
+
+    def __init__(self, message, *, target=None):
+        super().__init__(f"Invalid workdir: {message}", reason="invalid_cwd", target=target)
+
+    @classmethod
+    def require_directory(cls, path: Path) -> None:
+        try:
+            directory = path.is_dir()
+        except OSError as error:
+            raise cls(str(error), target=path) from error
+        if not directory:
+            raise cls(f"expected an existing directory at {path}", target=path)
+
+
 class ExecutionFailed(RuntimeError):
     """Execution/control failed after release; effects may already exist."""
 

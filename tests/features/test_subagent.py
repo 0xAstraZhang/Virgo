@@ -248,6 +248,15 @@ def test_subagent_schema_exposes_capabilities_not_types(make_session):
     assert "<agent_types>" not in session.main.system
 
 
+@pytest.mark.parametrize("field", ["description", "prompt", "agent_id"])
+def test_blank_delegation_argument_cannot_create_a_child(make_session, field):
+    args = {"description": "Review", "prompt": "Inspect the report.", field: " \t\u3000\n"}
+    session = make_session(("agent", args), "done", first_prompt="Delegate review")
+    result, = tool_results(session)
+    assert result.is_error and field in result.text()
+    assert session.subagent_store_for().list() == []
+
+
 @pytest.mark.parametrize("answer", [("fixture line\n" * 5000) + "END", "fixture " * 8000 + "END"],
                          ids=["many-lines", "one-line"])
 def test_long_foreground_answer_keeps_resume_id_visible(make_session, answer):

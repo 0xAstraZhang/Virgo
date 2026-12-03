@@ -10,9 +10,11 @@
 
 客户端 `web_search` 每次调用都读取当前生效的 `search.timeout`，默认 15 秒，上限 30 秒。保存该设置后，当前会话的下一次搜索就会使用最新的有效值。
 
+客户端访问 DeepSeek 官方搜索和网页读取 API 时遵循 `HTTPS_PROXY` 和 `NO_PROXY`。HTTP 直连抓取网页时绕过环境代理，检查 DNS 返回的所有地址，连接其中一个已审查的公网地址，并使用原始主机名设置 Host 和验证 TLS 证书。
+
 客户端 `web_fetch` 每次调用只有一个抓取截止期，由 `fetch.timeout` 指定，默认 20 秒。在 `auto` 模式下，若 DeepSeek 网页读取服务返回 HTTP 404、429、5xx、无效响应或遇到传输超时，HTTP 直连可以使用剩余时间。例如，默认设置下，首路耗时 19 秒后，直连最多还可用 1 秒。调用取消或到达截止期时，工具返回错误。读取超时表示未收到完整页面。
 
-HTTP 直连收到 429 表示目标网站对本次请求限流。DeepSeek 凭据或余额错误（HTTP 401/402/403），以及显式 `/fetch deepseek` 模式下的读取错误，会直接返回读取服务的错误，此时目标页面状态仍未知。显式调用配额（`extensions.web.maxCalls`，以及托管网页工具未提供对应控制项时的 `search.maxUses` / `fetch.maxUses`）在 `auto` 模式下会回退到客户端 `web_search` / `web_fetch` 工具以强制执行限额，在 `native` 模式下则明确报错。
+HTTP 直连收到 429 表示目标网站对本次请求限流。若 DeepSeek 读取服务和直连均失败，JSON 回执的 `error` 给出直连失败原因，`deepseek_error` 给出先前读取服务的失败原因。两处的 HTTP 状态及可能的 `Retry-After` 值各自对应返回它们的服务。DeepSeek 凭据或余额错误（HTTP 401/402/403），以及显式 `/fetch deepseek` 模式下的读取错误，会直接返回读取服务的错误，此时目标页面状态仍未知。显式调用配额（`extensions.web.maxCalls`，以及托管网页工具未提供对应控制项时的 `search.maxUses` / `fetch.maxUses`）在 `auto` 模式下会回退到客户端 `web_search` / `web_fetch` 工具以强制执行限额，在 `native` 模式下则明确报错。
 
 ## 默认模式与选择方式
 
@@ -27,8 +29,8 @@ Core 依据 deny 优先的 `PermissionPolicy` 校验每次工具调用：
 
 - **文件工具**（`read`、`write`、`edit`、`glob`、`grep`、`present_file`）由 Broker 直接按 `PermissionPolicy` 执行。越界路径与修改 `.virgo` 在派发前按需弹窗询问，解析符号链接以展示真实目标路径，批准后当场放行执行。`read`、`write`、`edit`、`present_file` 按解析后的精确文件路径授权；`glob`、`grep` 按请求的目录前缀授权。高敏凭据路径（`~/.virgo`、`~/.ssh`、`~/.aws` 等）硬性拒绝，不可授权。
   在 POSIX 系统上，`write` 和 `edit` 保留已有文件的权限位。`write` 或 `file_changes` 的 `create` 操作新建文件时，组权限和其他用户权限受父目录限制，文件系统按常规创建规则应用进程的 umask。父目录为 `0755` 时，umask 为 `022` 得到 `0644`，为 `077` 得到 `0600`。新文件始终不会全局可写。
-- **Shell 命令**在 **Read-Only** 与 **Workspace-Edit** 下运行在 OS 沙箱中，可通过 `request_permissions`（`tool` 与 `arguments` 为可选字段）申请额外路径前缀或联网开关（`network_allowed: true`），支持与对应 Shell 工具在同一轮发出。当无法进行交互式提权审批时（**No-Limit**、`--approval never` 或非交互界面），`request_permissions` 会自动对模型隐藏。
-- **高危 Shell 命令**（`git push --force`、推送至受保护分支、`git reset --hard`、`git clean -f`、`curl | sh`、工作区外递归删除、部署/发布、云资源删除，以及通过数据库/缓存 CLI 执行的破坏性 SQL/Redis 语句）在 **Read-Only** 与 **Workspace-Edit** 模式下均需逐次确认。用户明确选择 `n` 时返回 `user_declined`，并告知模型命令未启动、仅在用户要求时才可重试。无法交互确认、确认取消、确认失效和审批被禁用时分别返回对应原因。在 **No-Limit** 模式下该确认默认关闭（`permissions.confirmHighRisk: false`），如需开启可将其设为 `true`。
+- **Shell 命令**在 **Read-Only** 与 **Workspace-Edit** 下运行在 OS 沙箱中，可通过 `request_permissions`（`tool` 与 `arguments` 为可选字段）申请额外路径前缀或联网开关（`network_allowed: true`）。省略 `network_allowed` 或传入 `false` 均保留现有网络权限。该工具只申请授权。执行命令需要单独调用 Shell，可以在同一条模型回复中将 Shell 调用排在权限请求之后。当无法进行交互式提权审批时（**No-Limit**、`--approval never` 或非交互界面），`request_permissions` 会自动对模型隐藏。
+- **高危 Shell 命令**（`git push --force`、推送至受保护分支、`git reset --hard`、`git clean -f`、`curl | sh`、工作区外递归删除、部署/发布、云资源删除，以及通过数据库/缓存 CLI 执行的破坏性 SQL/Redis 语句）在 **Read-Only** 与 **Workspace-Edit** 模式下均需逐次确认。对于普通提交说明或打印参数中带引号的管道示例，分类器能确认参数是字面文本时会按文本处理。用户明确选择 `n` 时返回 `user_declined`，并告知模型命令未启动、仅在用户要求时才可重试。无法交互确认、确认取消、确认失效和审批被禁用时分别返回对应原因。在 **No-Limit** 模式下该确认默认关闭（`permissions.confirmHighRisk: false`），如需开启可将其设为 `true`。
 - **沙箱不可用时的一次性回退**：当原生沙箱后端在启动载荷前无法建立时，Virgo 明确报错，并在交互式会话中提供显式的“本次使用 No-Limit”选项（不改变会话模式）。
 - **允许（`y`）**：按 `(read_paths | write_paths, 规范路径)` 或 `network_allowed` 在内存中为当前 `(对话, 模式)` 作用域授予临时权限。不同 `(对话, 模式)` 组合的授权彼此隔离且在切换时保留，调用 `/permissions revoke` 或 `/permissions ask|never` 时清空。
 - **拒绝（`n`）**：返回 `reason: user_declined` 和 `escalation_available: false`。无法确认、请求取消或失效、审批被禁用时均不记录为用户拒绝。重复申请或申请被已拒绝范围涵盖的权限时，直接返回 `already_denied_this_turn` 而不再弹窗。路径按规范化后的目录层级比较：父目录涵盖子路径，写权限涵盖读权限。同级路径仍可申请，写权限被拒后仍可申请读权限。联网和外部工具的拒绝仅适用于相同授权。新一轮用户提问或执行 `/permissions revoke` 会清除同轮拒绝记录。

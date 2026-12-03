@@ -47,8 +47,9 @@ def scan():
     hits = iter(())
     while True:
         operation, subject, limit = marshal.load(reader)
-        if operation == "lines":
-            lines = subject.decode("utf-8", errors="replace").splitlines()
+        if operation in ("lines", "log_lines"):
+            # Saved log rows have already been split on LF by the Broker.
+            lines = subject if operation == "log_lines" else subject.decode("utf-8", errors="replace").splitlines()
             hits = (
                 (number, match.span())
                 for number, line in _with_progress(enumerate(lines), reply)

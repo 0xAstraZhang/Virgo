@@ -10,13 +10,18 @@ from virgo.agent import AgentTool, ToolResult
 
 
 def _terms(text):
-    return frozenset(re.findall(r"[^\W_]+", text.casefold()))
+    # Keep joined spellings searchable by substring as well as by identifier words.
+    words = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", " ", text)
+    return frozenset(re.findall(r"[^\W_]+", words.casefold()) + re.findall(r"[^\W_]+", text.casefold()))
 
 
 class ToolDiscovery:
     def __init__(self, api):
         self.api = api
         self.catalog = {}
+        # A runtime can still hold a retired object when preparation overlaps publication.
+        # AgentTool is unhashable, so track the live objects by identity with weak values.
+        self.published = weakref.WeakValueDictionary()
         self.selected = weakref.WeakKeyDictionary()
         self.lock = threading.Lock()
         self.tool = AgentTool(
@@ -38,6 +43,7 @@ class ToolDiscovery:
         catalog = {tool.name: (tool, servers[tool.name], _terms(tool.name) | _terms(servers[tool.name]),
                                _terms(tool.description)) for tool, _ in entries}
         with self.lock:
+            self.published.update((id(tool), tool) for tool, _ in entries)
             self.catalog = catalog
             for selected in self.selected.values():
                 for name in selected.keys() - catalog.keys():
@@ -86,4 +92,8 @@ class ToolDiscovery:
     def prepare(self, runtime, context, _model):
         with self.lock:
             selected = self.selected.get(runtime, ())
-            context.tools = [tool for tool in context.tools if tool.name not in self.catalog or tool.name in selected]
+            hidden = {tool.name for tool in runtime.tools if self.published.get(id(tool)) is tool
+                      and (tool.name not in selected or self.catalog[tool.name][0] is not tool)}
+            if not self.catalog and any(tool is self.tool for tool in runtime.tools):
+                hidden.add(self.tool.name)
+            context.tools = [tool for tool in context.tools if tool.name not in hidden]

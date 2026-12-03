@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import random
 import threading
 import time
@@ -12,6 +13,7 @@ from pathlib import Path
 
 from .. import ai
 from ..agent import Agent, AgentConfig, AgentEvent, AgentTool, ToolCallEvent
+from ..agent.types import AgentStream, RequestTools
 from ..ai.providers._errors import retry_after_seconds
 from ..ai.stream import EventStream, StreamEvent, aborted_event
 from ..ai.types import (
@@ -49,10 +51,14 @@ def _classify_tool_error(res, default_kind: str | None) -> str | None:
         or isinstance(boundary, dict) and boundary.get("cleanup") == "failed"
     ):
         kind = "fatal"
+    elif status == "file_error" and kind == "blocked":
+        kind = None  # A file path could not be resolved during admission.
     elif status in ("resource_denied", "high_risk_denied"):
         kind = "blocked"
     elif details.get("related_errors") and kind is None:
         kind = "fatal"
+    if kind == "blocked" and status == "invalid_workdir":
+        return None
     if kind == "blocked" and res.as_text().strip().lower() == "sub-agent was aborted.":
         return None
     return kind
@@ -498,50 +504,56 @@ class Runtime:
             reported = compaction_mod.reported_context_tokens(self.messages, self.compacted_at)
             if reported is not None:
                 return reported
-        context = self._base_context(self.messages)
+        context = self._base_context(self.messages, self.tools)
         return compaction_mod.estimate_tokens(context.messages, len(context.messages),
                                               system=context.system, tools=context.tools)
 
-    def _base_context(self, messages: list) -> Context:
+    def _base_context(self, messages: list, tools: list[AgentTool]) -> Context:
         """Assemble model instructions and tool declarations for this runtime."""
         s = self.session
         system = self.system + "\n\n<language>\n" + english("harness.response_language") + "\n</language>"
         execution_provider = s.services["execution"]
         filter_tools = getattr(execution_provider, "filter_tools", None)
-        visible_tools = filter_tools(self, self.tools) if callable(filter_tools) else self.tools
+        visible_tools = filter_tools(self, tools) if callable(filter_tools) else tools
         interactive = getattr(s.ui, "interactive", False)
-        tools = [tool.spec() for tool in visible_tools if (interactive or not tool.requires_interactive_ui)
+        specs = [tool.spec() for tool in visible_tools if (interactive or not tool.requires_interactive_ui)
                  and (tool.name != "compact_context" or self.compaction and s.settings.get("compaction.enabled", True))]
         if instructions := execution_provider.instructions(self):
             system += "\n\n" + instructions
         for _order, _name, section in sorted(s.request_sections, key=lambda item: item[0]):
             if instructions := section(self):
                 system += "\n\n" + instructions
-        return Context(system, messages, tools)
+        return Context(system, messages, specs)
 
     def request_context(self, messages: list, model=None) -> Context:
         """Use the same instructions, tools and extension view for generation and compaction."""
+        return self._prepared_request(messages, model or self.model)[0]
+
+    def _prepared_request(self, messages, model) -> tuple[Context, list[AgentTool]]:
         s = self.session
         view = s.bus.chain("context", list(messages), self)
-        context = self._base_context(view)
-        target_model = model or self.model
+        tools = self.tools.copy()
+        context = self._base_context(view, tools)
         for _order, _name, prepare in sorted(s.request_preparers, key=lambda item: item[0]):
-            prepare(self, context, target_model)
-        return context
+            prepare(self, context, model)
+        return context, tools
 
     # -- model calls ---------------------------------------------------------
-    def refresh_tools(self) -> None:
-        """Adopt registered tools at a request boundary while retaining local restrictions."""
-        version, registered = self.session.tool_snapshot(self.role)
-        if version == self._tool_version:
-            return
+    def _runtime_tools(self, registered):
         local = [tool for tool in self.tools if self._registered_tools.get(tool.name) is not tool
                  or (self.role != "main" and isinstance(tool, ShellTool))]
         local_names = {tool.name for tool in local}
         allowed = [tool for tool in registered if tool.name not in local_names and (
             self._dynamic_tools or tool.name in self._allowed_tool_names
         )]
-        self.tools[:] = [*allowed, *local]
+        return [*allowed, *local]
+
+    def refresh_tools(self) -> None:
+        """Adopt registered tools at a request boundary while retaining local restrictions."""
+        version, registered = self.session.tool_snapshot(self.role)
+        if version == self._tool_version:
+            return
+        self.tools[:] = self._runtime_tools(registered)
         self.agent.cfg.tools = self.tools
         self._registered_tools = {tool.name: tool for tool in registered}
         self._tool_version = version
@@ -565,14 +577,20 @@ class Runtime:
     def call_model(self, messages: list, signal: threading.Event) -> EventStream:
         if self.can_run() and not signal.is_set():
             self.session.bus.emit("runtime_request", self)
-            self.refresh_tools()
         self._call_started = time.monotonic()
         self._model_call_id = uuid.uuid4().hex
         self._attempt_number = 0
         fallback = AssistantMessage(api=self.model.api, provider=self.model.provider, model=self.model.id)
-        return EventStream(self._attempts(messages, signal), fallback)
+        declared = RequestTools()
 
-    def _attempts(self, messages: list, signal: threading.Event):
+        def request_tools():
+            version, registered = self.session.tool_snapshot(self.role)
+            tools = self.tools if version == self._tool_version else self._runtime_tools(registered)
+            return declared.for_dispatch(tools)
+
+        return AgentStream(self._attempts(messages, signal, declared), fallback, request_tools)
+
+    def _attempts(self, messages: list, signal: threading.Event, declared: RequestTools):
         s = self.session
         max_retries = int(s.settings.get("retry.maxRetries", 3))
         wait_budget = max(0.0, float(s.settings.get("retry.maxWaitSeconds", 120)))
@@ -586,6 +604,7 @@ class Runtime:
             if not self.can_run() or signal.is_set():
                 yield aborted_event(AssistantMessage())
                 return
+            self.refresh_tools()
             model_key = (model.spec, model.context_window)
             if model_key != checked_model:
                 if self.compactor.before_request(model) == "cancelled":
@@ -596,10 +615,9 @@ class Runtime:
             if not self.can_run() or signal.is_set():
                 yield aborted_event(AssistantMessage())
                 return
-            ctx = self.request_context(messages, model)
-            declared = {spec.name: spec.parameters for spec in ctx.tools}
-            self.agent.cfg.request_schemas = {tool.name: declared[tool.name] for tool in self.tools
-                                              if tool.name in declared and declared[tool.name] != tool.parameters}
+            ctx, tools = self._prepared_request(messages, model)
+            declared.catalog = {tool.name: tool for tool in tools}
+            declared.schemas = {spec.name: copy.deepcopy(spec.parameters) for spec in ctx.tools}
             opts = StreamOptions(
                 signal=signal, max_tokens=s.settings.get("maxTokens"), effort=self.effort_for(model),
                 prompt_cache_key=self.diagnostic_id, io_bridge=s.io_bridge,

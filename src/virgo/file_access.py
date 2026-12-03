@@ -53,17 +53,25 @@ def same_directory(left: Path, right: Path) -> bool:
         return False
 
 
+def _resolve(path: Path) -> Path:
+    try:
+        return path.resolve()
+    except RuntimeError as error:
+        # Python 3.11 and 3.12 report symlink loops as RuntimeError.
+        raise OSError(errno.ELOOP, str(error), str(path)) from error
+
+
 def resolve_read_path(raw: str | Path, cwd: Path) -> Path:
     """Resolve a read/search path to its real filesystem location."""
-    return lexical_path(raw, cwd).resolve()
+    return _resolve(lexical_path(raw, cwd))
 
 
 def resolve_write_path(raw: str | Path, cwd: Path) -> Path:
     """Resolve ancestor symlinks while preserving the final path component."""
     lex = lexical_path(raw, cwd)
     if lex.parent == lex or not lex.name:
-        return lex.resolve()
-    return lex.parent.resolve() / lex.name
+        return _resolve(lex)
+    return _resolve(lex.parent) / lex.name
 
 
 def check_read(path: Path, policy: PermissionPolicy) -> None:
@@ -116,35 +124,14 @@ def open_read(path: Path, policy: PermissionPolicy, *, resolved_parent: bool = F
             resolved = path
         except OSError as error:
             if error.errno != errno.ELOOP:
-                if error.errno == errno.ENOTDIR:
-                    raise FileAccessDenied(
-                        f"Cannot open symbolic link or non-file target: {path}",
-                        target=path,
-                    ) from error
                 raise
-            resolved = path.resolve()
+            resolved = _resolve(path)
             check_read(resolved, policy)
-            try:
-                fd = os.open(resolved, flags)
-            except OSError as inner:
-                if inner.errno in {errno.ELOOP, errno.ENOTDIR}:
-                    raise FileAccessDenied(
-                        f"Cannot open symbolic link or non-file target: {resolved}",
-                        target=resolved,
-                    ) from inner
-                raise
-    else:
-        resolved = path.resolve()
-        check_read(resolved, policy)
-        try:
             fd = os.open(resolved, flags)
-        except OSError as error:
-            if error.errno in {errno.ELOOP, errno.ENOTDIR}:
-                raise FileAccessDenied(
-                    f"Cannot open symbolic link or non-file target: {resolved}",
-                    target=resolved,
-                ) from error
-            raise
+    else:
+        resolved = _resolve(path)
+        check_read(resolved, policy)
+        fd = os.open(resolved, flags)
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(stream.fileno())
         if stat.S_ISDIR(info.st_mode):
@@ -199,6 +186,18 @@ def current_file_version(path: Path) -> tuple[int, ...]:
         return file_version(os.fstat(fd))
     finally:
         os.close(fd)
+
+
+def publish_hard_link(source: Path | str, destination: Path) -> None:
+    """Publish an unused name, preserving the OS error for collisions and cross-device moves."""
+    try:
+        os.link(source, destination)
+    except OSError as error:
+        if (error.errno in {errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.EPERM}
+                or getattr(error, "winerror", None) in {1, 50}):
+            raise OSError(error.errno, f"{error.strerror}. Choose a destination on a filesystem "
+                          "that permits hard links for exclusive publication", str(destination)) from error
+        raise
 
 
 def _new_file_mode(staged: Path) -> int:
@@ -256,7 +255,7 @@ def open_mutation(path: Path, policy: PermissionPolicy, *, create: bool,
         if not create:
             raise
     except OSError as error:
-        if error.errno in {errno.ELOOP, errno.ENOTDIR} and not policy.unrestricted:
+        if error.errno == errno.ELOOP and not policy.unrestricted:
             raise FileAccessDenied(
                 f"Refusing to modify symbolic link target: {target}",
                 dimension="protected_path", target=target,
@@ -313,7 +312,7 @@ def open_mutation(path: Path, policy: PermissionPolicy, *, create: bool,
                 pass
             if exclusive:
                 # Publishing a new name must not overwrite a concurrent creator.
-                os.link(tmp_path, destination)
+                publish_hard_link(tmp_path, destination)
             else:
                 if edit_version is not None:
                     try:
