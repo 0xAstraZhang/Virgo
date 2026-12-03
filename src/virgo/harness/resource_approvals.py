@@ -205,8 +205,10 @@ class ResourceApprovals:
                         raise ValueError("File operations require a path")
                     targets = ([("read", resolve_read_path(path, event.cwd))] if event.tool.read_only
                                else [("write", resolve_write_path(path, event.cwd))])
-            except (KeyError, TypeError, ValueError) as error:
-                return self._denial(policy, str(error), "filesystem")
+            except (KeyError, TypeError, ValueError, OSError) as error:
+                return ToolResult.error(str(error), details={"status": "file_error", "boundary": {
+                    **policy.describe(), "dimension": "filesystem", "payload_started": False, "side_effects": "none",
+                }})
             missing = []
             for mode, target in targets:
                 try:

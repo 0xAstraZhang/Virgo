@@ -22,7 +22,7 @@ from ...execution import FileAccessDenied, HostContext
 from ...file_access import IGNORE_DIRS, resolve_read_path
 from ...i18n import english
 from ..output_text import _encode, compile_search, search_excerpt
-from ._common import MAX_GREP_FILE_BYTES, display_path, get_max_walk_files
+from ._common import MAX_GREP_FILE_BYTES, display_path, file_errors, get_max_walk_files
 from ._regex_scan import RegexScan, RegexStopped
 
 _REGEX_TIMEOUT = 0.5
@@ -218,6 +218,7 @@ def _walk(
         scan.reached_limit = max_walk
 
 
+@file_errors
 def _glob(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
     if ctx.signal.is_set():
         return ToolResult.error(english("tools.fs.cancelled"), details={"cancelled": True})
@@ -227,9 +228,11 @@ def _glob(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
     except ValueError as error:
         return ToolResult.error(str(error))
     access.check_read(base)
-    if not base.exists():
+    try:
+        mode = base.stat().st_mode
+    except FileNotFoundError:
         return ToolResult.error(english("tools.fs.file_missing", path=args.get("path") or "."))
-    if not base.is_dir():
+    if not stat.S_ISDIR(mode):
         return ToolResult.error(english("tools.fs.not_directory", path=args.get("path") or "."))
 
     entry_type = args.get("type") or "files"
@@ -629,8 +632,8 @@ def _grep_page(args, ctx, access, cleanup):
     resume_entry = None
     resume_skip = 0
     if cursor is not None:
-        if "offset" in args:
-            return ToolResult.error("Use cursor or offset, not both.")
+        if offset:
+            return ToolResult.error("Omit the nonzero offset to continue with cursor.")
         match = re.fullmatch(r"(\d{1,16}):(\d{1,16}):(\d{1,16}):[0-9a-f]{16}", cursor, re.ASCII)
         if match is None:
             return ToolResult.error(english("tools.fs.grep_stale"))

@@ -3,18 +3,19 @@
 from __future__ import annotations
 
 import difflib
+import heapq
 import json
 import re
 from collections.abc import Iterator
 from contextlib import ExitStack
-from itertools import chain, islice, pairwise
+from itertools import chain, islice, repeat
 from pathlib import Path
 
 from ...agent.types import AgentTool, ToolContext, ToolResult
 from ...execution import HostContext
 from ...file_access import resolve_write_path
 from ...i18n import english
-from ._common import BOM, MAX_EDIT_BYTES, display_path, get_file_lock
+from ._common import BOM, MAX_EDIT_BYTES, display_path, file_errors, get_file_lock
 
 _CHAR_MAP = str.maketrans({
     char: normal
@@ -172,6 +173,8 @@ def _edit(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
         spans: list[tuple[int, int, str, int, int, int]] = []
         fallback_notes = []
         fallback_count = 0
+        matches = []
+        replacements = []
         for n, e in enumerate(args["edits"]):
             old = (e.get("old_text") or "").replace("\r\n", "\n")
             new = e["new_text"].replace("\r\n", "\n")
@@ -202,26 +205,41 @@ def _edit(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
                         lines=", ".join(lines),
                     )
                 )
-            previous_start, first = 0, 1
-            for start, end in chain(sample, found):
-                first += _breaks(content, previous_start, start)
-                previous_start = start
-                last = first + _breaks(content, start, end - 1)
-                if content[start:end] == new:
-                    continue
-                if how != "exact":
-                    missing_newline = (how == "whitespace" and end == len(content) and old.endswith("\n")
-                                       and content.count("\n", start, end) < old.count("\n"))
-                    method = "whitespace_eof" if missing_newline else how
-                    fallback_count += 1
-                    if len(fallback_notes) < 20:
-                        fallback_notes.append(english("tools.fs.edit_match_" + method, index=n, first=first, last=last))
-                spans.append((start, end, new, n, first, last))
-        spans.sort()
-        for left, right in pairwise(spans):
-            if left[1] > right[0]:
+            replacements.append((old, new, how))
+            matches.append(zip(chain(sample, found), repeat(n), strict=False))
+
+        # Check every requested span in source order, including matches that already have the new text.
+        # Keep only changed spans for the write, even if replace_all found many unchanged matches.
+        unchanged = {}
+        previous_start, first = 0, 1
+        previous_end, previous_edit, previous_last = 0, 0, 0
+        for (start, end), n in heapq.merge(*matches):
+            old, new, how = replacements[n]
+            first += _breaks(content, previous_start, start)
+            previous_start = start
+            last = first + _breaks(content, start, end - 1)
+            if previous_end > start:
                 return ToolResult.error(english("tools.fs.edit_overlap") +
-                                        f" Edits {left[3]} and {right[3]} overlap on source lines {right[4]}–{min(left[5], right[5])}.")
+                                        f" Edits {previous_edit} and {n} overlap on source lines {first}–{min(previous_last, last)}.")
+            previous_end, previous_edit, previous_last = end, n, last
+            if content[start:end] == new:
+                count, line = unchanged.get(n, (0, first))
+                unchanged[n] = (count + 1, line)
+                continue
+            if how != "exact":
+                missing_newline = (how == "whitespace" and end == len(content) and old.endswith("\n")
+                                   and content.count("\n", start, end) < old.count("\n"))
+                method = "whitespace_eof" if missing_newline else how
+                fallback_count += 1
+                if len(fallback_notes) < 20:
+                    fallback_notes.append(english("tools.fs.edit_match_" + method, index=n, first=first, last=last))
+            spans.append((start, end, new, n, first, last))
+
+        unchanged_notes = [
+            f"edits[{n}]: {count} unchanged ({replacements[n][2]} match, first on line {line}). "
+            "The matched source already equals new_text."
+            for n, (count, line) in sorted(unchanged.items())
+        ]
         offsets = _raw_offsets(raw, (pos for start, end, *_ in spans for pos in (start, end)))
         pieces = []
         previous_end = 0
@@ -239,7 +257,7 @@ def _edit(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
         pieces.append(raw[previous_end:])
         updated = "".join(pieces)
         if updated == raw:
-            return ToolResult.error(english("tools.fs.edit_unchanged"))
+            return ToolResult.error("\n".join([english("tools.fs.edit_unchanged"), *unchanged_notes]))
         final = (BOM if bom else "") + updated
         stream.seek(0)
         stream.write(final.encode("utf-8", errors="replace"))
@@ -274,14 +292,14 @@ def _edit(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
             count=len(spans),
             replacements=english("tools.fs.replacements" if len(spans) > 1 else "tools.fs.replacement"),
         )
-        + "\n" + "\n".join([summary, *samples, *fallback_notes]),
+        + "\n" + "\n".join([summary, *unchanged_notes, *samples, *fallback_notes]),
         details={"path": str(p), "diff": diff[:20000]},
     )
 
 
 EDIT = AgentTool.builtin(
     "edit",
-    _edit,
+    file_errors(_edit),
     {
         "path": {"type": "string", "minLength": 1},
         "edits": {

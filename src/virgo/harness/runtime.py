@@ -49,6 +49,8 @@ def _classify_tool_error(res, default_kind: str | None) -> str | None:
         or isinstance(boundary, dict) and boundary.get("cleanup") == "failed"
     ):
         kind = "fatal"
+    elif status == "file_error" and kind == "blocked":
+        kind = None  # A file path could not be resolved during admission.
     elif status in ("resource_denied", "high_risk_denied"):
         kind = "blocked"
     elif details.get("related_errors") and kind is None:

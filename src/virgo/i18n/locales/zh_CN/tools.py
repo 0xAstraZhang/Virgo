@@ -8,7 +8,7 @@ MESSAGES = {
     "tools.agent_wait.parameters.properties.mode.description": "all（默认）等待列出的全部作业；any 在至少一个作业结束时返回。失败或取消也属于终态。",
     "tools.compact_context.label": "请求上下文压缩",
     "tools.file_changes.label": "跨文件修改",
-    "tools.file_changes.description": "按顺序修改普通文件。每项提供 op 和 path，edit 还需 edits，create 需要 content，"
+    "tools.file_changes.description": "多文件有序修改、独占创建、移动或删除普通文件时使用。单文件局部替换用 edit，整文件写入用 write。每项提供 op 和 path，edit 还需 edits，create 需要 content，"
     "move 需要尚不存在的 destination，delete 会删除文件。执行前检查权限。编辑回执列出替换次数、原文行号和变更示例。"
     "根据 failed_index 修正失败项，从 retry_from_index 重试（索引从 0 开始）。出现 partial_move 时，先检查两个路径并处理已发布的目标，再继续下一项。",
     "tools.agent_list.label": "列出子代理",

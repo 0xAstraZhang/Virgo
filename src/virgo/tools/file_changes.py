@@ -13,13 +13,14 @@ from ..agent.types import AgentTool, ToolResult
 from ..diagnostics import safe_text
 from ..execution import FileAccessDenied, HostContext
 from ..execution_policy import is_native_windows
-from ..file_access import current_file_version, file_version, resolve_write_path
+from ..file_access import current_file_version, file_version, publish_hard_link, resolve_write_path
+from ..i18n import english
 from ..paths import file_lock
 from .fs import EDIT, _edit, _write
 
 _PATH = {"type": "string", "minLength": 1}
 _FIELDS = {
-    "edit": {"edits": EDIT.parameters["properties"]["edits"]},
+    "edit": {"edits": EDIT.spec().parameters["properties"]["edits"]},
     "create": {"content": {"type": "string"}},
     "move": {"destination": dict(_PATH)},
     "delete": {},
@@ -54,7 +55,7 @@ def _move(path, destination, access):
                 if is_native_windows():
                     os.rename(path, destination)
                     return
-                os.link(path, destination)
+                publish_hard_link(path, destination)
             except OSError as error:
                 if error.errno != errno.EXDEV:
                     raise
@@ -66,7 +67,7 @@ def _move(path, destination, access):
                 shutil.copystat(path, temporary)
                 if current_file_version(path) != copied_version:
                     raise ValueError(f"Source changed during move: {path}") from None
-                os.link(temporary, destination)
+                publish_hard_link(temporary, destination)
             published = True
         if copied_version is None:
             # Creating the hard link can change ctime. Both names must still refer to one file.
@@ -158,6 +159,13 @@ def _changes(args, ctx, *, access=None):
 
 def _prepare_changes(args):
     changes = args.get("changes")
+    if isinstance(changes, str):
+        try:
+            changes = json.loads(changes)
+        except json.JSONDecodeError:
+            return args
+    if isinstance(changes, dict):
+        changes = [changes]
     if not isinstance(changes, list):
         return args
     return {**args, "changes": [EDIT.prepare_arguments(c) if isinstance(c, dict) and c.get("op") == "edit" else c
@@ -169,7 +177,11 @@ FILE_CHANGES = AgentTool.builtin(
     {"changes": {"type": "array", "minItems": 1, "maxItems": 64, "items": {"anyOf": [
         {
             "type": "object",
-            "properties": {"op": {"type": "string", "enum": [op]}, "path": _PATH, **fields},
+            "properties": {
+                "op": {"type": "string", "enum": [op]},
+                "path": {**_PATH, "description": english(f"tools.file_changes.path.{op}")},
+                **fields,
+            },
             "required": ["op", "path", *fields],
             "additionalProperties": False,
         }

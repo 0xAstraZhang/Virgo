@@ -1,13 +1,16 @@
 """English tools messages."""
 
 MESSAGES = {
-    "tools.file_changes.parameters.properties.changes.description": "Apply 1–64 changes in array order. A failure leaves earlier changes in place.",
+    "tools.file_changes.parameters.properties.changes.description": "Apply 1–64 changes in order. Paths are absolute or relative to cwd. A failure leaves earlier changes in place.",
     "tools.file_changes.parameters.properties.changes.items.properties.op.description": "Operation on path.",
-    "tools.file_changes.parameters.properties.changes.items.properties.path.description": "Source or target path, relative to cwd or absolute.",
+    "tools.file_changes.path.edit": "Existing UTF-8 file to edit.",
+    "tools.file_changes.path.create": "New file to create at an unused path.",
+    "tools.file_changes.path.move": "Existing source file to move to destination.",
+    "tools.file_changes.path.delete": "Existing file to delete.",
     "tools.file_changes.parameters.properties.changes.items.properties.destination.description": "Unused destination path in an existing directory.",
     "tools.file_changes.parameters.properties.changes.items.properties.content.description": "For create, the entire new file contents, including intended trailing newline.",
     "tools.file_changes.label": "File changes",
-    "tools.file_changes.description": "Apply ordered regular-file changes. Preflight checks all paths and rejects symlinks in every mode. Create requires an absent file. Edit receipts show counts, source lines and samples. Correct failed_index and resume at retry_from_index (zero-based). For partial_move, inspect both paths and reconcile the move before continuing with the next change.",
+    "tools.file_changes.description": "Use for ordered multi-file changes, exclusive create, move or delete. For one file, use edit for replacements or write for complete contents. Preflight checks all paths and rejects symlinks in every mode. Create requires an absent file. Edit receipts show counts, source lines and samples. Correct failed_index and resume at retry_from_index (zero-based). For partial_move, inspect both paths and reconcile the move before continuing with the next change.",
     "tools.agent_list.label": "List sub-agents",
     "tools.agent_list.description": "List reusable conversations. Their statuses are running, done, error, aborted or incomplete. Job tools report execution states running, completed, failed or killed. Includes descriptions, read_only mode, turns, latest job IDs and open questions. Use agent_send with the question's message_id to reply.",
     "tools.history_search.parameters.properties.agent_id.description": "Omit for own history. A lead may select a child ID from agent_list.",
@@ -110,8 +113,8 @@ MESSAGES = {
     "tools.diagnostic_get.parameters.properties.error_id.description": "Exact diagnostic ID provided to this agent by a tool or model failure.",
     "tools.diagnostic_get.parameters.properties.section.description": "Evidence section to retrieve. Defaults to summary.",
     "tools.diagnostic_get.label": "Diagnostic evidence",
-    "tools.edit.description": "Edit UTF-8 files up to 20 MiB. Replacements match original non-overlapping spans, first exactly, then with normalized punctuation/spaces or trimmed line endings. Whitespace-only spans require exact matches. Receipts give counts, source lines, changed samples and fallback evidence. Edit indices start at 0.",
-    "tools.edit.parameters.properties.edits.description": "Non-overlapping replacements for the same original file. Put all replacement fields inside edits. All must match before writing.",
+    "tools.edit.description": "Replace text in one UTF-8 file up to 20 MiB. Use write to replace the whole file. Replacements match original non-overlapping spans, first exactly, then with normalized punctuation/spaces or trimmed line endings. Whitespace-only spans require exact matches. Receipts give counts, source lines, changed samples and fallback evidence. Edit indices start at 0.",
+    "tools.edit.parameters.properties.edits.description": "At least one replacement, with no item-count limit. All must match non-overlapping spans in the same original file before writing.",
     "tools.edit.parameters.properties.edits.items.properties.old_text.description": "Original text to match. Include enough surrounding context to identify one location unless replacing all.",
     "tools.edit.parameters.properties.path.description": "Existing text file to edit, relative to the working directory or absolute.",
     "tools.edit.label": "Edit",
@@ -167,7 +170,7 @@ MESSAGES = {
     "tools.fs.edit_missing": "edits[{index}]: old_text not found in {path}. Read the file again and copy the "
     "exact text.",
     "tools.fs.edit_overlap": "Edits overlap; merge them into a single edit.",
-    "tools.fs.edit_unchanged": "No changes: new_text is identical to old_text.",
+    "tools.fs.edit_unchanged": "No changes. The resulting file is identical to the original.",
     "tools.fs.edited": "Edited {path} ({count} {replacements}).",
     "tools.fs.byte_eof": "End of file at byte offset {total} ({total} bytes total).",
     "tools.fs.byte_past_end": "Byte offset {offset} is past the end of this {total}-byte file.",
@@ -177,7 +180,7 @@ MESSAGES = {
     "tools.fs.grep_context_omitted": "[Some surrounding context exceeded the page's output budget.]",
     "tools.fs.grep_page": "[Continue grep with cursor={cursor} (or rescan with offset={next_offset}). Finish any shortened page with read_output first.]",
     "tools.fs.grep_stale": "This cursor does not match the current grep query or file listing. Restart the search without cursor.",
-    "tools.grep.parameters.properties.cursor.description": "Opaque cursor from the previous page. Repeat the query and filters, omitting offset.",
+    "tools.grep.parameters.properties.cursor.description": "Opaque cursor from the previous page. Repeat the query and filters. Omit offset or pass 0.",
     "tools.fs.grep_row_too_large": "The first matching row exceeds the search output budget.",
     "tools.fs.grep_skipped_large": "[Files skipped for size (over {mib} MiB): {count}]",
     "tools.fs.grep_file_large": "{path} exceeds the {mib} MiB grep limit. Use read with a line or byte range to inspect it.",
@@ -206,7 +209,7 @@ MESSAGES = {
     "tools.fs.replacements": "replacements",
     "tools.fs.written": "{verb} {path} ({size} bytes).",
     "tools.glob.description": "Glob paths newest first. Use ** recursively, ./ at the search root and braces for alternatives. Directories end in /. Scans up to 100,000 entries. Narrow path or pattern to see more. Honors .gitignore by default and always skips .git.",
-    "tools.glob.parameters.properties.pattern.description": "Path glob. A bare file name matches at any depth, e.g. *.py; prefix ./ for the search root.",
+    "tools.glob.parameters.properties.pattern.description": "A bare name matches at any depth. Prefix ./ for the search root. A trailing slash is ignored. Use sub/** for contents or type=directories with sub/ for the directory itself.",
     "tools.glob.label": "Glob",
     "tools.glob.parameters.properties.include_ignored.description": "Include files ignored by .gitignore and "
     "build, dist, node_modules, venv, .venv, __pycache__, .mypy_cache, .pytest_cache, .ruff_cache, .tox and .idea (still skips .git)",
@@ -215,11 +218,11 @@ MESSAGES = {
     "tools.glob.parameters.properties.path.description": "Directory to search",
     "tools.glob.parameters.properties.type.description": "Entry types to return: 'files' (default), 'directories', or 'all'",
     "tools.grep.description": "Search text files. Match and context excerpts show about 500 characters per line. Directory scans skip .git, respect .gitignore by default and report skipped unreadable, binary or >5 MiB files. Direct file targets must be regular, readable text files within the size limit. "
-    "Returns path:line:text, paths, or path:count. Use the displayed cursor to resume without rereading earlier files.",
+    "Each page holds up to 2 MiB of result rows. Returns path:line:text, paths, or path:count. Use the displayed cursor to resume without rereading earlier files.",
     "tools.grep.parameters.properties.pattern.description": "Search expression, interpreted as a Python regular expression unless fixed_strings=true.",
     "tools.grep.parameters.properties.ignore_case.description": "Match without regard to case (default false).",
     "tools.grep.label": "Grep",
-    "tools.grep.parameters.properties.limit.description": "Maximum matching lines in content mode or matching files in files/count mode (default 100).",
+    "tools.grep.parameters.properties.limit.description": "Maximum matching lines in content mode or matching files in files/count mode (default 100, max 10,000).",
     "tools.grep.parameters.properties.context.description": "Lines of context before and after each match. Positive context requires content mode.",
     "tools.grep.parameters.properties.exclude_glob.description": "Skip files matching this glob, e.g. '*_test.py' or '*.lock'",
     "tools.grep.parameters.properties.fixed_strings.description": "Treat pattern as a literal string instead of "
@@ -275,9 +278,9 @@ MESSAGES = {
     "tools.output.truncated": "[Output truncated: showing the tail (limit {max_lines} lines / {max_kb}KB; "
     "{total} bytes total; bytes [{start}, {end}), {lines} lines shown). Full output ID: {path}; use read_output with pattern, tail, "
     "line_offset/line_limit, or byte_offset/byte_limit]\n",
-    "tools.read.description": "Text pages show <line>|text (omit prefixes in edit), up to 2000 lines / 50 KiB. Use offset/limit, tail, or byte_offset/byte_limit for long lines. PNG, JPG/JPEG, GIF and WebP images up to 5 MiB are returned whole; paging is for text.",
+    "tools.read.description": "Text pages show <line>|text (omit prefixes in edit), up to 2000 lines / 50 KiB. Use offset/limit, tail, or byte_offset/byte_limit for long lines. PNG, JPG/JPEG, GIF and WebP images up to 5 MiB are returned whole. Pass only path for images.",
     "tools.read.label": "Read",
-    "tools.read.parameters.properties.byte_limit.description": "UTF-8 bytes per page (default 50KB). A smaller limit still returns the first complete character.",
+    "tools.read.parameters.properties.byte_limit.description": "UTF-8 bytes per text page (default and maximum 50 KiB, 51,200 bytes). Each byte page also fits up to 2,000 lines. A smaller limit still returns the first complete character.",
     "tools.read.parameters.properties.byte_offset.description": "0-based byte offset. At EOF returns the file size. Beyond EOF returns an error.",
     "tools.read.parameters.properties.limit.description": "Maximum number of lines",
     "tools.read.parameters.properties.offset.description": "1-based line to start from",
@@ -430,8 +433,7 @@ MESSAGES = {
     "tools.web_search.parameters.properties.limit.description": "Number of results, 1–10 (default 5).",
     "tools.web_search.parameters.properties.query.description": "Search query, at most 128 characters for "
     "DeepSeek or 2000 for DuckDuckGo.",
-    "tools.write.description": "Create or overwrite a file with the given content. Parent directories are "
-    "created.",
+    "tools.write.description": "Create or overwrite one file with its entire contents, creating parent directories as needed. Use edit for targeted replacements.",
     "tools.write.parameters.properties.content.description": "Entire new file contents, including intended trailing newline. Replaces any existing contents.",
     "tools.write.parameters.properties.path.description": "File to create or overwrite, relative to the working directory or absolute.",
     "tools.write.label": "Write",

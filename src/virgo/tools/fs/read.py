@@ -16,7 +16,7 @@ from ...file_access import resolve_read_path, resolve_write_path
 from ...i18n import english
 from ...output_store import seek_utf8_boundary
 from ..output_text import MAX_BYTES, MAX_LINES, _line_window, file_line_page, visible_byte_window
-from ._common import IMAGE_TYPES, display_path, get_file_lock
+from ._common import IMAGE_TYPES, display_path, file_errors, get_file_lock
 
 _TAIL_EXACT_COUNT_MAX_BYTES = 10 * 1024 * 1024
 _UTF8_CONT_RE = re.compile(rb"[\x80-\xbf]*")
@@ -220,6 +220,7 @@ def _image_dimensions(raw):
     return None
 
 
+@file_errors
 def _read(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
     if not ctx.signal.is_set():
         try:
@@ -252,6 +253,9 @@ def _read_file(args, ctx, access):
     try:
         mime = IMAGE_TYPES.get(p.suffix.lower())
         if mime:
+            if has_line_args or tail or byte_offset is not None or byte_limit is not None:
+                access.check_read(p)
+                return ToolResult.error("Image reads return the whole image. Call read with only its path.")
             limit = 5 * 1024 * 1024
             raw = access.read_bytes(p, max_bytes=limit)
             if raw is None or len(raw) > limit:

@@ -407,7 +407,8 @@ def test_recovery_instructions_and_receipts_on_wire(api, make_session, server, p
     move = next(b for b in tools["file_changes"]["properties"]["changes"]["items"]["anyOf"]
                 if b["properties"]["op"]["enum"] == ["move"])
     assert "directory" in move["properties"]["destination"]["description"]
-    assert "Source or target" in move["properties"]["path"]["description"]
+    source_help = move["properties"]["path"]["description"].lower()
+    assert "source" in source_help and "destination" in source_help
     assert "cursor" in tools["grep"]["properties"]["cursor"]["description"]
     assert "next_before_id" in tools["history_search"]["properties"]["before_id"]["description"]
     receipts = {}
