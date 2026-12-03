@@ -198,32 +198,20 @@ def test_mixed_edit_forms_reject_before_writing(make_session, project):
     original = b"alpha=1\nbeta=1\n"
     target.write_bytes(original)
     session = make_session()
-    for old, new in (("old_text", "new_text"), ("oldText", "newText")):
-        result = run_tool(session, "edit", "edit", {
-            "path": "config", "edits": [{"old_text": "alpha=1", "new_text": "alpha=2"}],
-            old: "beta=1", new: "beta=2",
-        })
-        assert result.is_error and old in result.text() and "edits" in result.text()
-        assert target.read_bytes() == original
+    result = run_tool(session, "edit", "edit", {
+        "path": "config", "edits": [{"start": "1:01", "after": "0", "content": "change"}],
+    })
+    assert result.is_error and "start" in result.text() and target.read_bytes() == original
 
 
-def test_byte_read_distinguishes_empty_eof_and_out_of_range(make_session, project):
+def test_read_distinguishes_empty_and_out_of_range(make_session, project):
     from tests.support.harness import run_tool
 
     session = make_session()
-    (project / "data").write_bytes(b"abcdef")
     (project / "empty").touch()
-    empty = run_tool(session, "read", "read", {"path": "empty", "byte_offset": 0})
-    assert not empty.is_error and "empty file" in empty.text()
-    assert "0 bytes" in empty.text()
-    (project / "unicode").write_bytes("界".encode())
-    aligned = run_tool(session, "read", "read", {"path": "unicode", "byte_offset": 1})
-    assert not aligned.is_error and "End of file" in aligned.text() and "3 bytes" in aligned.text()
-    for offset, failed in ((6, False), (100, True)):
-        result = run_tool(session, "read", "read", {"path": "data", "byte_offset": offset})
-        assert result.is_error is failed
-        assert "6" in result.text() and "empty file" not in result.text()
-        assert str(offset) in result.text()
+    assert "empty file" in run_tool(session, "read", "read", {"path": "empty"}).text()
+    result = run_tool(session, "read", "read", {"path": "empty", "offset": 100})
+    assert result.is_error and "100" in result.text() and "0 lines" in result.text()
 
 
 @pytest.mark.parametrize("invalid", [False, True], ids=["denied", "invalid-preflight"])
@@ -262,11 +250,9 @@ def test_explicit_saved_byte_units_and_preview_budget(make_session, project):
     session = make_session()
     access = session.main.execution_context
     record = save_output_bytes(b"\xff" * 12, project, "test", execution_context=access)
-    args = {"output_id": record.id, "byte_offset": 0, "byte_limit": 6}
-    page = run_tool(session, "bytes", "read_output", args)
-    assert not page.is_error and page.content[-1].text == "\ufffd" * 2
-    assert "end_offset=2" in page.text()
-    assert validate({"output_id": record.id, "offset": 1}, session.tool("read_output").parameters)[1]
+    page = run_tool(session, "lines", "read_output", {"output_id": record.id, "limit": 1})
+    assert not page.is_error and page.text() == "1|" + "\ufffd" * 12
+    assert validate({"output_id": record.id, "offset": 0}, session.tool("read_output").parameters)[1]
 
     result = ToolResult([TextContent("tag"), TextContent("x" * (2 * MAX_BYTES)), TextContent("end")])
     budget_result_text(result, project, "long", access)
@@ -306,11 +292,11 @@ def test_large_tail_and_image_metadata_are_visible(make_session, project):
     with (project / "log").open("wb") as stream:
         stream.write(b"a" * (11 * 1024 * 1024) + b"\nfinal\xff\n")
     result = run_tool(session, "tail", "read", {"path": "log", "tail": True, "limit": 1})
-    assert f"byte_offset={11 * 1024 * 1024 + 1}" in result.text()
+    assert result.text().startswith("final�\n") and "Line numbers unavailable" in result.text()
     png = b"\x89PNG\r\n\x1a\n" + struct.pack(">I4sII", 13, b"IHDR", 201, 102)
     (project / "fixture.png").write_bytes(png)
     image = run_tool(session, "read", "read", {"path": "fixture.png"})
-    assert "201x102" in image.text() and "image/png" in image.text() and "24 bytes" in image.text()
+    assert "image/png" in image.text() and "24 bytes" in image.text()
 
 
 def test_child_contract_is_local_to_its_own_conversation(make_session):
@@ -332,9 +318,8 @@ def test_invalid_image_and_malformed_byte_page(project):
     (project / "broken.png").write_bytes(b"not an image")
     assert READ.execute({"path": "broken.png"}, ctx).is_error
     (project / "text").write_bytes(b"\xff" * 20)
-    page = READ.execute({"path": "text", "byte_limit": 10}, ctx)
-    assert len(page.content[0].text.encode()) <= 10
-    assert page.details["next_byte_offset"] == 3
+    page = READ.execute({"path": "text", "limit": 1}, ctx)
+    assert page.as_text().endswith("|" + "�" * 20)
 
 
 def test_large_line_page_displays_known_file_size(project):
@@ -342,7 +327,7 @@ def test_large_line_page_displays_known_file_size(project):
 
     (project / "rows").write_bytes(b"hello\n" * 2000)
     result = READ.execute({"path": "rows", "limit": 2}, ToolContext("page", project, threading.Event()))
-    assert "12000" in result.as_text()
+    assert "1-2 of 2000" in result.as_text() and result.details["total_bytes"] == 12000
 
 
 def test_new_bounds_and_job_receipt_schema(make_session):

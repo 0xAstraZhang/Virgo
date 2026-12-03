@@ -90,7 +90,7 @@ def test_sandbox_file_tools_atomic_replace_preserves_hardlink_targets(broker_ses
     arguments = (
         {"path": alias.name, "content": "changed\n"}
         if tool == "write"
-        else {"path": alias.name, "edits": [{"old_text": "original", "new_text": "changed"}]}
+        else {"path": alias.name, "edits": [{"start": "1:85", "content": "changed"}]}
     )
     result = run_tool(session, "Update the ordinary project file", tool, arguments)
     assert not result.is_error, result.text()
@@ -99,30 +99,31 @@ def test_sandbox_file_tools_atomic_replace_preserves_hardlink_targets(broker_ses
 
 
 @pytest.mark.parametrize("arguments", [
-    {"edits": [{"old_text": "first", "new_text": "changed"}, {"old_text": "second"}]},
-    {"oldText": "second"},
+    {"edits": [{"start": "1:57", "content": "changed"}, {"start": "2:69"}]},
+    {"edits": [{"after": "0"}]},
 ])
 def test_edit_requires_explicit_replacement(broker_session, project, arguments):
     session = broker_session(refresh_models=False, extensions=False)
     path = project / "config.txt"
     path.write_bytes(b"first\nsecond\n")
     rejected = run_tool(session, "Edit the config", "edit", {"path": path.name, **arguments})
-    assert rejected.is_error and "new_text" in rejected.text()
+    assert rejected.is_error and "content" in rejected.text()
     assert path.read_bytes() == b"first\nsecond\n"
 
     deleted = run_tool(session, "Remove the second line", "edit", {
-        "path": path.name, "edits": [{"old_text": "second\n", "new_text": ""}],
+        "path": path.name, "edits": [{"start": "2:69", "content": ""}],
     })
     assert not deleted.is_error and path.read_bytes() == b"first\n"
 
 
 def test_incomplete_search_notice_survives_output_paging(broker_session, project, monkeypatch):
+    monkeypatch.setattr("virgo.tools.fs.search.shutil.which", lambda _: None)
     monkeypatch.setattr("virgo.tools.fs.MAX_WALK_FILES", 1)
     (project / "a").write_text(("hit" + "x" * 490 + "\n") * 120)
     (project / "z").touch()
     session = broker_session(refresh_models=False, extensions=False)
     result = run_tool(session, "Search for matching lines", "grep", {"pattern": "hit", "limit": 120})
-    assert "output_id" in result.text()
+    assert result.details["output_id"] in result.text()
     assert "incomplete" in result.text().lower()
 
 
@@ -140,7 +141,7 @@ def test_sandbox_file_mutation_roundtrip_and_failed_edit(broker_session, project
         [
             ("write", {"path": str(target), "content": text}),
             ("write", {"path": str(target), "content": text}),
-            ("edit", {"path": str(target), "edits": [{"old_text": "original", "new_text": "changed"}]}),
+            ("edit", {"path": str(target), "edits": [{"start": "1:85", "content": "changed"}]}),
         ]
     ):
         result = run_tool(session, "Update the ordinary file", tool, arguments)
@@ -154,10 +155,10 @@ def test_sandbox_file_mutation_roundtrip_and_failed_edit(broker_session, project
     before = target.stat()
     metadata_before = {p.relative_to(project) for p in (project / ".virgo").rglob("*")}
     assert not any((project / p).is_file() for p in metadata_before)
-    for old, new in [("missing", "bad"), ("changed", "changed")]:
+    for old, new in [("1:ff", "bad"), ("1:fa", "changed")]:
         result = run_tool(
             session, "Attempt an edit that cannot change the file",
-            "edit", {'path': str(target), 'edits': [{'old_text': old, 'new_text': new}]},
+            "edit", {'path': str(target), 'edits': [{'start': old, 'content': new}]},
         )
         assert result.is_error
         assert target.stat().st_ino == before.st_ino and target.stat().st_mode == before.st_mode
@@ -187,7 +188,7 @@ def test_sandbox_file_tool_rejects_path_replacement_after_permission_check(
     arguments = (
         {"path": "ordinary.txt", "content": "changed\n"}
         if tool == "write"
-        else {"path": "ordinary.txt", "edits": [{"old_text": "original", "new_text": "changed"}]}
+        else {"path": "ordinary.txt", "edits": [{"start": "1:85", "content": "changed"}]}
     )
     faux.script("test", faux.reply(tools=[(tool, arguments)]), faux.reply("done"))
     errors = []
@@ -580,7 +581,7 @@ def test_sandbox_file_mutation_rejects_metadata_symlink(broker_session, project,
     target.write_text("original")
     session = broker_session(refresh_models=False, extensions=False)
     arguments = ({"path": target.name, "content": "changed"} if tool == "write" else
-                 {"path": target.name, "edits": [{"old_text": "original", "new_text": "changed"}]})
+                 {"path": target.name, "edits": [{"start": "1:85", "content": "changed"}]})
     faux.script("test", faux.reply(tools=[
         (tool, arguments),
         ("write", {"path": ".virgo/settings.json", "content": "{}"}),

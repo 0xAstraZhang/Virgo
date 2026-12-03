@@ -101,11 +101,10 @@ def test_mcp_bounds_mixed_error_result_before_session_hook(report_session):
     assert [path.stem for path in store.directory.glob("*.log")] == [identifier]
     read = session.tool("read_output")
     page = read.execute({"output_id": identifier}, context(session.main))
-    assert f"next_offset={MAX_BYTES}]" in page.content[0].text
-    assert page.content[1].text == large[:MAX_BYTES] and page.details["next_offset"] == MAX_BYTES
-    last = read.execute({"output_id": identifier, "byte_offset": MAX_BYTES}, context(session.main))
-    assert "next_offset=null]" in last.content[0].text
-    assert last.content[1].text == large[MAX_BYTES:] and last.details["next_offset"] is None
+    assert page.as_text().startswith("1|" + large[:4000]) and page.details["next_offset"] is None
+    assert "[+" in page.as_text()
+    with store.open_read(store.lookup(identifier)) as (stream, size):
+        assert stream.read(size).decode() == large
 
 
 def test_mcp_each_large_block_uses_originating_subagent_store(report_session):
@@ -1476,7 +1475,7 @@ def test_embedded_binary_resource_is_recoverable(report_session):
     metadata = json.loads(result.as_text())
     assert metadata["encoding"] == "base64"
     read = session.tool("read_output").execute({"output_id": metadata["output_id"]}, context(session.main))
-    assert read.content[-1].text == "AQID"
+    assert read.content[-1].text == "1|AQID"
 
 
 def serialized_requests(ctx):
@@ -1548,7 +1547,7 @@ def test_mcp_attachment_mime_and_recovery(attachment_call, pixel_png):
     for entry, mime, data in zip(entries[:2], ("image/svg+xml", "image/tiff"), (svg, "SUkqAA=="), strict=True):
         assert (entry[key], entry["base64_chars"], entry["encoding"]) == (mime, len(data), "base64")
         page = session.tool("read_output").execute({"output_id": entry["output_id"]}, context(session.main))
-        assert page.content[-1].text == data
+        assert page.content[-1].text == "1|" + data
 
 
 def test_mcp_attachment_decoded_size_limit(attachment_call, pixel_png):

@@ -1,11 +1,10 @@
-"""Broker-owned output records with per-session persistence and UTF-8-aligned paging.
+"""Broker-owned output records with per-session persistence.
 
 Model-facing references are opaque output IDs (never host filesystem paths).
 Children write through an OS pipe; only the Broker holds the backing file.
 """
 from __future__ import annotations
 
-import codecs
 import json
 import os
 import re
@@ -15,9 +14,7 @@ import stat
 import threading
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
-from io import FileIO
 from pathlib import Path
-from weakref import ref
 
 from .execution_types import ExecutionFailed, ExecutionUnavailable, FileAccessDenied
 from .paths import SessionArtifacts, atomic_text_writer
@@ -39,50 +36,11 @@ def _harden_dir(path: Path) -> None:
             pass
 
 
-_UTF8_CONTINUATIONS = re.compile(rb"[\x80-\xbf]*")
-
-
-def leading_utf8_continuations(data: bytes, limit: int = 3) -> int:
-    """Count continuation bytes at the beginning of a sliced UTF-8 sequence."""
-    return _UTF8_CONTINUATIONS.match(data, 0, limit).end()
-
-
-def seek_utf8_boundary(stream, start: int, total: int, *, live: bool = False, tail: bool = False) -> int:
-    """Seek to a UTF-8 boundary, keeping the last character when it fills a tiny tail."""
-    if 0 < start < total:
-        previous = min(start, 3)
-        stream.seek(start - previous)
-        prefix = stream.read(previous)
-        _, complete = codecs.utf_8_decode(prefix, "replace", False)
-        pending = prefix[complete:]
-        if pending:
-            width = 2 if pending[0] < 0xE0 else 3 if pending[0] < 0xF0 else 4
-            remaining = stream.read(min(width - len(pending), total - start))
-            try:
-                # Only a live writer can complete a partial character at the snapshot boundary.
-                codecs.utf_8_decode(pending + remaining, "strict", not live)
-            except UnicodeDecodeError:
-                pass  # Stray bytes have their own source positions.
-            else:
-                # A tiny byte tail may consist solely of the end of one character.
-                start = start - len(pending) if tail and start + len(remaining) == total else start + len(remaining)
-    stream.seek(start)
-    return start
-
-
-def _trim_incomplete_utf8_tail(data: bytes) -> bytes:
-    """An incremental decoder needs at most the last three bytes to detect a cut."""
-    suffix = data[-3:]
-    _, consumed = codecs.utf_8_decode(suffix, "replace", False)
-    return data[:len(data) - len(suffix) + consumed]
-
-
 @dataclass(frozen=True)
 class OutputRecord:
     id: str
     store: OutputStore = field(repr=False, compare=False)
     _path: Path = field(repr=False, compare=False)
-    _writer: ref[FileIO] | None = field(default=None, repr=False, compare=False)
 
     def __str__(self) -> str:
         return self.id
@@ -307,7 +265,7 @@ class OutputStore(SessionArtifacts):
         except BaseException:
             path.unlink(missing_ok=True)
             raise
-        record = OutputRecord(identifier, self, path, ref(target))
+        record = OutputRecord(identifier, self, path)
         try:
             with self._lock:
                 self._records[identifier] = record
@@ -369,28 +327,11 @@ class OutputStore(SessionArtifacts):
             yield stream, total
 
     def read(self, record: OutputRecord, *, offset: int = 0, limit: int = 50 * 1024,
-             tail: bool = False, align_utf8: bool = False) -> tuple[bytes, int, int]:
-        # A writer can finish between observing the spool size and reading it.
-        # Sample its state first and keep every read within the captured extent.
-        writer = record._writer() if isinstance(record, OutputRecord) and record._writer else None
-        live = writer is not None and not writer.closed
+             tail: bool = False) -> tuple[bytes, int, int]:
         with self.open_read(record) as (stream, total):
             start = max(0, total - limit) if tail else min(max(0, offset), total)
-            if align_utf8:
-                start = seek_utf8_boundary(stream, start, total, live=live, tail=tail)
-            else:
-                stream.seek(start)
-            data = stream.read(total - start if tail else min(limit, total - start))
-            if align_utf8 and data and not tail and limit < 4 and not _trim_incomplete_utf8_tail(data):
-                # Allow the first character to exceed a tiny forward page's budget.
-                extra = stream.read(min(4, total - start) - len(data))
-                for byte in extra:
-                    data += bytes([byte])
-                    if _trim_incomplete_utf8_tail(data):
-                        break
-            if align_utf8 and (live or start + len(data) < total):
-                data = _trim_incomplete_utf8_tail(data)
-        return data, total, start
+            stream.seek(start)
+            return stream.read(min(limit, total - start)), total, start
 
     def detach(self) -> None:
         with self._lock:

@@ -224,17 +224,17 @@ def test_preflight_rejects_implicit_targets_before_tool_execution(draft):
             schema["$schema"] = "https://json-schema.org/draft/2020-12/schema"
         return replace(tool, parameters=schema, execute=lambda args, ctx: called.append(args) or "accepted")
 
-    edit = {"old_text": "old", "new_text": "new"}
+    edit = {"start": "1:e5", "content": "new"}
     array_only = replace(EDIT, name="array_only", prepare_arguments=None)
     agent, _ = run_agent(
         [inert(READ), inert(array_only), inert(EDIT)],
         faux.reply(tools=[("read", {"path": 23}), ("array_only", {"path": "note", "edits": edit}),
-                          ("edit", {"path": "note", **edit}),
-                          ("read", {"path": "23", "byte_offset": "0"})]),
+                          ("edit", {"path": "note", "edits": [edit]}),
+                          ("read", {"path": "23", "offset": "1"})]),
         faux.reply("done"),
     )
     results = [m for m in agent.messages if isinstance(m, ToolResultMessage)]
-    assert called == [{"path": "note", "edits": [edit]}, {"path": "23", "byte_offset": 0}]
+    assert called == [{"path": "note", "edits": [edit]}, {"path": "23", "offset": 1}]
     assert [(r.is_error, r.details["execution"]["started"]) for r in results] == [
         (True, False), (True, False), (False, True), (False, True),
     ]

@@ -108,7 +108,7 @@ def test_resumed_image_read_reaches_destination(make_session, pixel_png, monkeyp
 
     assert resumed.main.messages[:-2] == before
     _, _, result, _ = before
-    assert result.content == session.main.messages[2].content == [TextContent("Image: pixel.png (image/png, 67 bytes, 1x1)"), ImageContent(pixel_png, "image/png")]
+    assert result.content == session.main.messages[2].content == [TextContent("Image: pixel.png (image/png, 67 bytes)"), ImageContent(pixel_png, "image/png")]
     entries = SessionStore.load(session.store.path).entries
     stored_users = [e["message"]["content"] for e in entries if e["type"] == "message" and e["message"]["role"] == "user"]
     assert stored_users == ["inspect", "continue"]
@@ -117,7 +117,7 @@ def test_resumed_image_read_reaches_destination(make_session, pixel_png, monkeyp
         _, call, reply, _, _ = request["json"]["messages"]
         assert call["content"][0]["id"] == reply["content"][0]["tool_use_id"] == "read-1"
         assert reply["content"][0]["content"] == [
-            {"type": "text", "text": "Image: pixel.png (image/png, 67 bytes, 1x1)"},
+            {"type": "text", "text": "Image: pixel.png (image/png, 67 bytes)"},
             {"type": "image", "source": {"type": "base64", "data": pixel_png, "media_type": "image/png"}},
         ]
     elif api == "openai":
@@ -125,7 +125,7 @@ def test_resumed_image_read_reaches_destination(make_session, pixel_png, monkeyp
         assert [m["role"] for m in tail] == ["assistant", "tool", "user", "assistant", "user"]
         call, reply, attachment, _, _ = tail
         assert call["tool_calls"][0]["id"] == reply["tool_call_id"] == "read-1"
-        assert reply["content"] == "Image: pixel.png (image/png, 67 bytes, 1x1)"
+        assert reply["content"] == "Image: pixel.png (image/png, 67 bytes)"
         assert attachment == {"role": "user", "content": [
             {"type": "text", "text": "Image from tool call read-1."}, {"type": "image_url", "image_url": {"url": url}},
         ]}
@@ -133,7 +133,7 @@ def test_resumed_image_read_reaches_destination(make_session, pixel_png, monkeyp
         _, call, reply, _, _ = request["json"]["input"]
         assert call["call_id"] == reply["call_id"] == "read-1"
         assert reply["output"] == [
-            {"type": "input_text", "text": "Image: pixel.png (image/png, 67 bytes, 1x1)"}, {"type": "input_image", "image_url": url, "detail": "auto"},
+            {"type": "input_text", "text": "Image: pixel.png (image/png, 67 bytes)"}, {"type": "input_image", "image_url": url, "detail": "auto"},
         ]
 
 

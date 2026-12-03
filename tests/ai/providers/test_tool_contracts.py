@@ -78,15 +78,15 @@ def test_repeated_saved_output_page_on_wire(make_session, server, api):
     session = make_session(refresh_models=False)
     record = save_output("a page of plain text\n" * 400, session.cwd, "fixture",
                          execution_context=session.main.execution_context)
-    args = {"output_id": record.id, "byte_offset": 0, "byte_limit": 4096}
+    args = {"output_id": record.id, "offset": 1, "limit": 20}
     run_turn(session, "Read the same page twice",
              faux.reply(tools=[("read_output", args, "page1"), ("read_output", args, "page2")]), "done")
     first, repeated = tool_results(session)
-    assert len(first.content) == 2 and first.content == repeated.content
-    assert "next_offset=4096" in first.content[0].text
+    assert len(first.content) == 1 and first.content == repeated.content
+    assert "offset=21" in first.content[0].text
     wire = capture_request(server, api, session.main.request_context(session.main.messages[:-1]))
     page, reference = wire_receipts(wire, api)
-    assert first.content[0].text in page and first.content[1].text in page
+    assert first.content[0].text in page
     assert "page1" in reference and len(reference.encode()) < 128
 
 
@@ -251,17 +251,17 @@ def test_evidence_for_counting_and_output_offsets_on_wire(api, make_session, pro
     run_tool(session, "Count hits", "grep", {"pattern": "tag", "mode": "count"})
     run_tool(session, "Inspect this file", "grep", {"path": "opaque", "pattern": "tag"})
     record = save_output("ready", project, "log", execution_context=session.main.execution_context)
-    run_tool(session, "Check offset", "read_output", {"output_id": record.id, "byte_offset": 100})
+    run_tool(session, "Check offset", "read_output", {"output_id": record.id, "offset": 100})
 
     wire = capture_request(server, api, session.main.request_context(session.main.messages[:-1]))
     specs = {s["name"]: s for item in wire["tools"] for s in [item.get("function", item)]}
     grep = specs["grep"].get("parameters", specs["grep"].get("input_schema"))
     assert "matching lines" in grep["properties"]["mode"]["description"]
-    assert "occurrences" in grep["properties"]["mode"]["description"]
+    assert "per file" in grep["properties"]["mode"]["description"]
     count, binary, past_end = wire_receipts(wire, api)
-    assert "notes:2" in count and "Binary files skipped: 1" in count
+    assert "notes:2" in count and "opaque:" not in count
     assert "binary" in binary.lower() and "opaque" in binary and "(no matches)" not in binary
-    assert "100" in past_end and "5 bytes" in past_end
+    assert "100" in past_end and "1 lines" in past_end
 
 
 @pytest.mark.parametrize("api", PROVIDER_APIS)
@@ -287,7 +287,7 @@ def test_extension_receipt_reaches_provider_without_opaque_metadata(make_session
     assert "description" in operation["description"].lower()
     edit = next(item for item in specs if item["name"] == "edit")
     parameters = edit.get("parameters", edit.get("input_schema"))
-    assert "original" in parameters["properties"]["edits"]["items"]["properties"]["old_text"]["description"].lower()
+    assert "original" in parameters["properties"]["edits"]["items"]["properties"]["start"]["description"].lower()
     if api == "anthropic":
         assert wire["messages"][-1]["content"][0]["is_error"] is failed
     receipt, = wire_receipts(wire, api)
@@ -315,7 +315,7 @@ def test_provider_receipts_distinguish_live_stopping_undelivered_and_paged(
 
     monkeypatch.setattr(session, "release_runtime", hold_child_cleanup)
     faux.handler("test", lambda _: faux.reply("done"))
-    (project / "existing.txt").write_text("retained fixture text", encoding="utf-8")
+    (project / "existing.txt").write_text("retained\nfixture text", encoding="utf-8")
     try:
         run_turn(session, "Delegate", ("agent", {"description": "Research", "prompt": "Research", "background": True}))
         started, = tool_results(session)
@@ -323,7 +323,7 @@ def test_provider_receipts_distinguish_live_stopping_undelivered_and_paged(
         assert cleanup_started.wait(5)
         run_tool(session, "Stop", "job_kill", {"id": job})
         run_tool(session, "Reply", "agent_send", {"agent_id": child, "reply_to": "closed-question", "message": "Yes"})
-        run_tool(session, "Page", "read", {"path": "existing.txt", "byte_limit": 4})
+        run_tool(session, "Page", "read", {"path": "existing.txt", "limit": 1})
         history = list(session.main.messages)
     finally:
         release_child.set()
@@ -333,8 +333,8 @@ def test_provider_receipts_distinguish_live_stopping_undelivered_and_paged(
     assert child in started and job in started
     assert job in stopping and "stop requested" in stopping.lower() and "release" in stopping.lower()
     assert "not_delivered" in undelivered and "closed" in undelivered.lower()
-    assert (project / "existing.txt").read_text() == "retained fixture text"
-    assert "reta" in page and "byte_offset=4" in page
+    assert (project / "existing.txt").read_text() == "retained\nfixture text"
+    assert "retained" in page and "offset=2" in page
 
 
 @pytest.mark.parametrize("api", PROVIDER_APIS)
@@ -358,36 +358,36 @@ def test_recovery_instructions_and_receipts_on_wire(api, make_session, server, p
         return scandir(path)
 
     with monkeypatch.context() as patched:
+        patched.setattr("virgo.tools.fs.search.shutil.which", lambda _: None)
         patched.setattr(os, "scandir", scan)
         invoke("glob", pattern="*.txt")
         invoke("grep", pattern="marker")
-    invoke("edit", path="data", edits=[{"old_text": "ab", "new_text": "AB"}], old_text="cd", new_text="CD")
-    invoke("read", path="data", byte_offset=6)
-    invoke("read", path="data", byte_offset=100)
+    invoke("edit", path="data", edits=[{"start": "1:ff", "content": "AB"}])
+    invoke("read", path="data", offset=1)
+    invoke("read", path="data", offset=100)
     assert (project / "data").read_bytes() == b"abcdef"
 
     (project / "rows").write_bytes(b"hit one\nhit two\n")
     args = {"path": "rows", "pattern": "hit", "limit": 1}
-    page = invoke("grep", **args)
-    cursor = re.search(r"cursor=([\w:]+)", page.text())[1]
-    invoke("grep", **args, cursor=cursor)
+    invoke("grep", **args)
+    invoke("grep", **args, offset=1)
     blocks = [TextContent(f"{i:02} " + "x" * 4093) for i in range(32)]
     session.register_tool(AgentTool("report", "Read a report", {"type": "object"}, lambda *_: ToolResult(blocks)))
     report = invoke("report")
     identifier = re.search(r"Full output ID: (out_\w+)", report.text())[1]
-    invoke("read_output", output_id=identifier, byte_offset=31 * 4097, byte_limit=3)
+    invoke("read_output", output_id=identifier, offset=32, limit=1)
 
     wire = capture_request(server, api, session.main.request_context(session.main.messages[:-1]))
     tools = {tool["name"]: tool.get("parameters", tool.get("input_schema"))
              for item in wire["tools"] for tool in [item.get("function", item)]}
-    assert "cursor" in tools["grep"]["properties"]["cursor"]["description"]
+    assert "offset" in tools["grep"]["properties"]
     receipts = {}
     for name, body in zip(calls, wire_receipts(wire, api), strict=True):
         receipts.setdefault(name, []).append(body)
     assert all("incomplete" in receipts[name][0].lower() for name in ("glob", "grep"))
-    assert "old_text" in receipts["edit"][0]
-    assert "End of file" in receipts["read"][0] and "6-byte" in receipts["read"][1]
-    assert "cursor=" in receipts["grep"][1] and "rows:2:hit two" in receipts["grep"][2]
+    assert "stale anchor" in receipts["edit"][0]
+    assert "|abcdef" in receipts["read"][0] and "100" in receipts["read"][1]
+    assert "|hit one" in receipts["grep"][1] and "|hit two" in receipts["grep"][2]
     assert identifier in receipts["report"][0] and len(receipts["report"][0].encode()) <= MAX_BYTES
     assert "31 " in receipts["read_output"][0]
 
@@ -423,7 +423,7 @@ def test_chat_request_follows_parallel_reads_with_one_attachment(make_session, m
     assert [m["role"] for m in tail] == ["assistant", "tool", "tool", "user"]
     call, picture, notes, attachment = tail
     assert [c["id"] for c in call["tool_calls"]] == ["pic", "notes"]
-    assert picture == {"role": "tool", "tool_call_id": "pic", "content": "Image: pixel.png (image/png, 67 bytes, 1x1)"}
+    assert picture == {"role": "tool", "tool_call_id": "pic", "content": "Image: pixel.png (image/png, 67 bytes)"}
     assert notes["role"] == "tool" and notes["tool_call_id"] == "notes" and "some notes" in notes["content"]
     assert attachment == {"role": "user", "content": [
         {"type": "text", "text": "Image from tool call pic."},

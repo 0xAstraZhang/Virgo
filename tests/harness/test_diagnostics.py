@@ -80,7 +80,7 @@ def test_routine_shell_and_file_errors_only_surface_as_tool_results(make_session
         (shell, {"command": "exit 52"}),
         (shell, {"command": python_command(session, "import time; time.sleep(5)"), "timeout": 0.1}),
         ("read", {"path": "missing.txt"}),
-        ("edit", {"path": "example.txt", "edits": [{"old_text": "absent", "new_text": "change"}]}),
+        ("edit", {"path": "example.txt", "edits": [{"start": "1:c4", "content": "change"}]}),
     ]), faux.reply("done"))
     session.prompt("Run the checks")
 
@@ -89,7 +89,7 @@ def test_routine_shell_and_file_errors_only_surface_as_tool_results(make_session
     assert command.details["boundary"]["payload_started"] is True
     assert timeout.details["status"] == "timeout"
     assert "missing.txt" in missing.text()
-    assert "example.txt" in mismatch.text() and (project / "example.txt").read_text() == "original"
+    assert "stale anchor" in mismatch.text() and "|original" in mismatch.text() and (project / "example.txt").read_text() == "original"
     ends = [ev for ev in session.ui.events if ev.type == "tool_execution_end"]
     assert len(ends) == 4
     for message in (command, timeout, missing, mismatch):

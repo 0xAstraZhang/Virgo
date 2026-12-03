@@ -11,22 +11,7 @@ from pathlib import Path
 from ..ai.types import TextContent
 from ..i18n import english
 from ..output_store import OutputRecord, private_output_store
-from .output_text import DEFAULT_OUTPUT_MATCHES as DEFAULT_OUTPUT_MATCHES
-from .output_text import (
-    MAX_BYTES,
-    MAX_LINES,
-    _blocks,
-    _encode,
-    _line_window,
-    exceeds_budget,
-    truncate_head,
-    truncate_tail,
-    visible_byte_window,
-)
-from .output_text import MAX_OUTPUT_CONTEXT as MAX_OUTPUT_CONTEXT
-from .output_text import MAX_OUTPUT_MATCHES as MAX_OUTPUT_MATCHES
-from .output_text import file_line_window as file_line_window
-from .output_text import search_excerpt as search_excerpt
+from .output_text import MAX_BYTES, MAX_LINES, _encode, exceeds_budget, truncate_head, truncate_tail
 
 
 @dataclass(frozen=True)
@@ -37,19 +22,10 @@ class CommandOutput:
     total_bytes: int = 0
     boundary: dict | None = None
     source_tail: bytes | None = None
-    tail_end: int | None = None
 
 
 def save_output(text: str, cwd: Path, prefix: str, *, execution_context=None) -> OutputRecord:
-    record, stream = open_output(cwd, prefix, execution_context=execution_context)
-    try:
-        with stream:
-            for block in _blocks(text):
-                stream.write(_encode(block))
-    except BaseException:
-        record.unlink(missing_ok=True)
-        raise
-    return record
+    return save_output_bytes(_encode(text), cwd, prefix, execution_context=execution_context)
 
 
 def bound(text: str, cwd: Path, prefix: str, keep: str = "head", *, max_bytes: int = MAX_BYTES, max_lines: int = MAX_LINES,
@@ -57,7 +33,7 @@ def bound(text: str, cwd: Path, prefix: str, keep: str = "head", *, max_bytes: i
     """Bound in-memory text, spilling the full text to private storage when it is cut."""
     shown, cut = (truncate_tail if keep == "tail" else truncate_head)(text, max_bytes=max_bytes, max_lines=max_lines)
     record = save_output(text, cwd, prefix, execution_context=execution_context) if cut else None
-    size = len(text) if text.isascii() else sum(len(_encode(block)) for block in _blocks(text))
+    size = len(text) if text.isascii() else len(_encode(text))
     return CommandOutput(shown, record, cut, size)
 
 
@@ -74,7 +50,7 @@ def budget_with_record(
     if not exceeds_budget(text, max_bytes, max_lines):
         return text, None
     record = save_output(text, cwd, prefix, execution_context=execution_context)
-    total, _ = _line_window(_blocks(text), 1, 0)
+    total = len(text.splitlines())
     where = english("tools.output.last" if keep == "tail" else "tools.output.first")
 
     def render(shown: str, count: int) -> str:
@@ -182,8 +158,7 @@ def save_output_bytes(data: bytes, cwd: Path, prefix: str, *, execution_context=
     record, stream = open_output(cwd, prefix, execution_context=execution_context)
     try:
         with stream:
-            for start in range(0, len(data), 64 * 1024):
-                stream.write(data[start : start + 64 * 1024])
+            stream.write(data)
     except BaseException:
         record.unlink(missing_ok=True)
         raise
@@ -206,12 +181,12 @@ def open_deferred_output(cwd: Path, prefix: str, *, spill_after: int = MAX_BYTES
 def read_output(record: OutputRecord, *, max_bytes: int = MAX_BYTES, max_lines: int = MAX_LINES,
                 execution_context=None) -> CommandOutput:
     store = execution_context.outputs if execution_context is not None else record.store
-    data, total, start = store.read(record, limit=max_bytes, tail=True, align_utf8=True)
+    data, total, start = store.read(record, limit=max_bytes, tail=True)
     text, cut = truncate_tail(
         data.decode("utf-8", errors="replace"), max_bytes=max_bytes, max_lines=max_lines
     )
     end = start + len(data)
-    return CommandOutput(text, record, start > 0 or end < total or cut, total, source_tail=data, tail_end=end)
+    return CommandOutput(text, record, start > 0 or end < total or cut, total, source_tail=data)
 
 
 def display_output(output: CommandOutput, *, max_bytes: int = MAX_BYTES, reserved_bytes: int = 0,
@@ -222,23 +197,11 @@ def display_output(output: CommandOutput, *, max_bytes: int = MAX_BYTES, reserve
     if not output.truncated and len(_encode(text)) <= available:
         return text
 
-    def header_for(start, end, lines):
-        return english(
-            "tools.output.truncated", start=start, end=end, lines=lines, max_lines=MAX_LINES,
-            max_kb=str(max_bytes / 1024).removesuffix(".0"), total=output.total_bytes, path=output.path,
-        )
-
-    raw = output.source_tail if output.source_tail is not None else _encode(output.text)
-    end = output.tail_end if output.tail_end is not None else output.total_bytes
-    header = header_for(end, end, MAX_LINES)
-    # Include the pointer in the budget so the harness won't truncate the tail again.
-    body_bytes = available - len(_encode(header))
-    if body_bytes <= 0:
-        return _encode(header)[:available].decode("utf-8", errors="ignore")
-    window = visible_byte_window(raw, tail=True, max_bytes=body_bytes,
-                                 max_lines=MAX_LINES - reserved_lines - len(header.splitlines()))
-    text = window.decode("utf-8", errors="replace")
-    return header_for(end - len(window), end, len(text.splitlines())) + text
+    header = english("tools.output.truncated", max_lines=MAX_LINES, max_kb=f"{max_bytes / 1024:g}",
+                     total=output.total_bytes, path=output.path)
+    text, _ = truncate_tail(output.source_tail.decode(errors="replace") if output.source_tail is not None else output.text,
+                            max_bytes=available - len(_encode(header)), max_lines=MAX_LINES - reserved_lines - 1)
+    return _encode(header)[:available].decode(errors="ignore") + text
 
 
 def make_read_output_tool(resolve_context):

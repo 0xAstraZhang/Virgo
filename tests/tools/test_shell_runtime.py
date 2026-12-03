@@ -154,12 +154,11 @@ def test_process_receipt_cursor_follows_visible_lines(make_session, tool):
     assert details["output_start"] == 0 and details["output_bytes"] == len(data)
     end = details["output_end"]
     oid = details["output_id"]
-    page = poll_tool(session, "read_output", output_id=oid, byte_offset=end)
-    assert 0 < end < len(data) and details["truncated"], (end, page.text())
-    assert f"output_end={end}" in receipt.text() and f"byte_offset={end}" in receipt.text()
-    assert receipt.text().split(f"byte_offset={end}).\n", 1)[1] == data[:end].decode()
+    page = poll_tool(session, "read_output", output_id=oid, offset=data[:end].count(b"\n") + 1, limit=2000)
+    assert 0 < end < len(data) and details["truncated"]
+    assert f"output_end={end}" in receipt.text() and receipt.text().endswith(data[:end].decode())
     assert len(receipt.text().splitlines()) <= MAX_LINES and len(receipt.text().encode()) <= 8192
-    assert page.content[-1].text.encode() == data[end:] and page.details["next_offset"] is None
+    assert [row.partition("|")[2] for row in page.text().splitlines()] == data[end:].decode().splitlines()
 
 
 def test_job_output_heading_fits_with_actual_tail(make_session):
@@ -171,9 +170,7 @@ def test_job_output_heading_fits_with_actual_tail(make_session):
     assert tail.details["status"] == "completed" and tail.details["output_bytes"] == len(data)
     oid = launch.details["output_id"]
     assert tail.details["output_id"] == oid and oid in tail.text()
-    span = re.search(r"bytes \[(\d+), (\d+)\).*\]\n", tail.text())
-    assert span and 0 < int(span[1]) < int(span[2]) == len(data)
-    assert tail.text()[span.end():] == data[int(span[1]):].decode()
+    assert data.endswith(tail.text().split("read_output to page or search.]\n", 1)[1].encode())
     assert len(tail.text().splitlines()) <= MAX_LINES and len(tail.text().encode()) <= 8192
 
 
@@ -191,7 +188,7 @@ def test_log_search_cursor_counts_visible_matches_on_progress_lines(make_session
     oid = launch_log(session, data, yield_time=5).details["output_id"]
     line = 1
     while line <= 121:
-        page = poll_tool(session, "read_output", output_id=oid, pattern="hit", line_offset=line)
+        page = poll_tool(session, "read_output", output_id=oid, pattern="hit", offset=line, limit=4)
         visible = [int(n) for n in re.findall(r"(?m)^\d+:hit-(\d+)", page.text())]
         count = page.details["matches"]
         assert len(visible) == count > 0
@@ -199,23 +196,10 @@ def test_log_search_cursor_counts_visible_matches_on_progress_lines(make_session
         assert len(page.text().splitlines()) <= MAX_LINES
         line += count
         if line <= 121:
-            assert page.details["truncated"] and page.details["next_line_offset"] == line
-            assert f"line_offset={line}" in page.text()
+            assert page.details["next_offset"] == line
+            assert f"offset={line}" in page.text()
         else:
-            assert not page.details["truncated"] and page.details["next_line_offset"] is None
-
-
-@pytest.mark.parametrize("limit", [64, 128, 256])
-def test_log_search_context_and_cursor_share_byte_budget(make_session, limit):
-    session = make_session()
-    data = b"hit" + b"x" * 135 + b"\n" + b"c" * 500 + b"\nhit again\n"
-    oid = launch_log(session, data, yield_time=5).details["output_id"]
-    page = poll_tool(session, "read_output", output_id=oid, pattern="hit", context=1, byte_limit=limit, max_matches=1)
-    assert page.details["context_omitted"] and page.details["matches"] == 1
-    assert len(page.text().encode()) <= limit
-    assert "1:hit" in page.text() and "context" in page.text().lower() and "line_offset=3" in page.text()
-    rest = poll_tool(session, "read_output", output_id=oid, pattern="hit", line_offset=3)
-    assert rest.text() == "3:hit again"
+            assert page.details["next_offset"] is None
 
 
 @pytest.mark.parametrize("engine", ENGINES)
@@ -277,13 +261,14 @@ def test_noisy_daemon_job_output_preview_and_full_spool(make_session, engine):
     finally:
         (session.cwd / "release").touch()
 
-    offset = 0
-    while offset < len(payload):
-        page = poll_tool(session, "read_output", output_id=preview.details["output_id"], byte_offset=offset)
-        chunk = page.content[-1].text.encode()
-        assert chunk and page.details["offset"] == offset and chunk == payload[offset:offset + len(chunk)]
-        offset += len(chunk)
-        assert page.details["next_offset"] == (offset if offset < len(payload) else None)
+    rows = []
+    offset = 1
+    while offset is not None:
+        page = poll_tool(session, "read_output", output_id=preview.details["output_id"], offset=offset)
+        body = page.text().partition("\n[Showing ")[0]
+        rows.extend(row.partition("|")[2] for row in body.splitlines())
+        offset = page.details["next_offset"]
+    assert "\n".join(rows).encode() + b"\n" == payload
 
 
 @pytest.mark.parametrize("long_error", [False, True], ids=["completed", "long-error"])
@@ -307,8 +292,8 @@ def test_job_result_preview_spills_full_text(make_session, long_error):
     assert preview.details["output_id"] in preview.text()
     if long_error:
         assert preview.details["error"]["error_id"] == job.error_details["error_id"]
-    page = poll_tool(session, "read_output", output_id=preview.details["output_id"], byte_offset=0)
-    assert page.content[-1].text == payload
+    page = poll_tool(session, "read_output", output_id=preview.details["output_id"], offset=1)
+    assert page.text().startswith("1|" + payload[:4000]) and "[+" in page.text()
 
 
 def test_short_job_result_keeps_text_without_spilling(make_session):
@@ -334,11 +319,9 @@ def test_foreground_preview_can_be_sized_without_rerunning_the_command(make_sess
     assert not preview.is_error, preview.text()
     header, body = preview.text().split("\n", 1)
     assert len(preview.text().encode()) <= 4096 and body.endswith("DONE" + ending)
-    page = poll_tool(session, "read_output", output_id=preview.details["output_id"], byte_offset=0)
-    saved = page.content[-1].text.encode()
-    assert saved == ending.join(["KEY=42", "x" * 8192, "DONE", ""]).encode()
-    assert saved.endswith(body.encode())
-    assert f"bytes [{len(saved) - len(body.encode())}, {len(saved)})" in header
+    page = poll_tool(session, "read_output", output_id=preview.details["output_id"], offset=1)
+    assert "1|KEY=42" in page.text() and "3|DONE" in page.text() and "[+" in page.text()
+    assert "Full output ID" in header
     assert "KEY=42" not in preview.text()
     match = poll_tool(session, "read_output", output_id=preview.details["output_id"], pattern="^KEY")
     assert match.text() == "1:KEY=42"
@@ -352,10 +335,9 @@ def test_foreground_preview_and_read_output_keep_50_kib(make_session, engine):
     preview = invoke(session, python_command(selected(session), "print('x' * 60000)"))
     assert preview.details["truncated"] is True and "50KB" in preview.text()
     assert 49 * 1024 < len(preview.text().encode()) <= 50 * 1024
-    assert session.tool("read_output").parameters["properties"]["byte_limit"]["maximum"] == 50 * 1024
-    for args in ({}, {"byte_limit": 50 * 1024}):
-        page = poll_tool(session, "read_output", output_id=preview.details["output_id"], **args)
-        assert page.content[-1].text == "x" * (50 * 1024) and page.details["next_offset"] == 50 * 1024
+    assert session.tool("read_output").parameters["properties"]["limit"]["maximum"] == 2000
+    page = poll_tool(session, "read_output", output_id=preview.details["output_id"])
+    assert page.text().startswith("1|" + "x" * 4000 + " ... [+") and page.details["next_offset"] is None
 
 
 CHILD_PROBE = """

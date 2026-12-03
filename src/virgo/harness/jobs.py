@@ -11,6 +11,7 @@ model-facing tools and commands; they never own the supervision itself.
 
 from __future__ import annotations
 
+import codecs
 import contextlib
 import json
 import os
@@ -18,6 +19,7 @@ import subprocess
 import threading
 import time
 import uuid
+from bisect import bisect_left
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -32,7 +34,7 @@ from ..i18n import english
 from ..output_store import OutputPipe
 from ..tools.bash import kill_tree, spawn, wait_for_command
 from ..tools.output import open_output, read_output, save_output
-from ..tools.output_text import MAX_LINES, exceeds_budget, visible_byte_window
+from ..tools.output_text import MAX_LINES, exceeds_budget
 from ..tools.shell import Shell, sandbox_failure_details
 from .contracts import JobHost
 
@@ -665,7 +667,7 @@ class JobManager:
             status = job.status
             try:
                 data, total, start = job.execution_context.outputs.read(
-                    record, offset=job.receipt_offset, limit=JOB_OUTPUT_PREVIEW_BYTES, align_utf8=True,
+                    record, offset=job.receipt_offset, limit=JOB_OUTPUT_PREVIEW_BYTES,
                 )
             except OSError as error:
                 details = {"job_id": job.id, "output_id": str(record), "boundary": dict(job.boundary or {})}
@@ -673,7 +675,12 @@ class JobManager:
                     details["wait_ended"] = wait_ended
                     message += f" [wait_ended={wait_ended}]"
                 return receipt(f"{message} Job {job.id} output could not be read: {error}".lstrip(), details, is_error=True)
-            end = start + len(data)
+            def decode_prefix(width):
+                final = status != "running" and start + width == total
+                return codecs.utf_8_decode(data[:width], "replace", final)
+
+            body, consumed = decode_prefix(len(data))
+            end = start + consumed
             facts = {
                 "job_id": job.id, "status": status, "output_id": str(record),
                 "output_bytes": total, "output_start": start, "output_end": end, "truncated": end < total,
@@ -697,22 +704,25 @@ class JobManager:
                 )
                 lines = [message, f"[{fields}]"] if message else [f"[{fields}]"]
                 if facts["truncated"]:
-                    lines.append(f"Continue with read_output(output_id={str(record)!r}, byte_offset={facts['output_end']}).")
+                    lines.append(f"Inspect saved lines with read_output(output_id={str(record)!r}).")
                 return "\n".join([*lines, *notes])
 
             head = heading()
-            body = data.decode("utf-8", errors="replace")
             if data and exceeds_budget(head + "\n" + body + suffix, JOB_OUTPUT_PREVIEW_BYTES):
                 # A cut adds a continuation notice. Reserve it using the longest possible end offset.
                 facts["truncated"] = True
                 overhead = heading() + "\n" + suffix
-                data = visible_byte_window(
-                    data, max_lines=MAX_LINES - len(overhead.splitlines()),
-                    max_bytes=JOB_OUTPUT_PREVIEW_BYTES - len(overhead.encode(errors="replace")),
-                )
-                facts["output_end"] = start + len(data)
+                width = max(0, JOB_OUTPUT_PREVIEW_BYTES - len(overhead.encode(errors="replace")))
+                height = max(0, MAX_LINES - len(overhead.splitlines()))
+
+                def too_large(length):
+                    return exceeds_budget(decode_prefix(length)[0], width, height)
+
+                # Keep the longest visible source prefix, even when invalid bytes expand on display.
+                stop = bisect_left(range(consumed + 1), True, key=too_large)
+                body, consumed = decode_prefix(max(0, stop - 1))
+                facts["output_end"] = start + consumed
                 head = heading()
-                body = data.decode("utf-8", errors="replace")
             job.receipt_offset = facts["output_end"]
         return receipt(head + ("\n" + body if body else ""), {**details, **facts}, is_error=status in {"failed", "killed"})
 

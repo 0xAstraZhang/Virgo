@@ -9,6 +9,7 @@ import pytest
 from virgo.agent import AgentTool, ToolResult
 from virgo.ai.types import ImageContent, TextContent
 from virgo.harness.compaction import PRUNE_PREFIX, prune_tool_results
+from virgo.tools.fs._common import format_hashline
 from virgo.tools.output import MAX_BYTES, MAX_LINES, save_output
 
 from tests.support import SUPPORT
@@ -67,7 +68,7 @@ def test_recover_oversized_grep_after_l1_and_reopen(make_session, project):
 
     stub = _stub(session, "grep")
     assert f"read_output(output_id={identifier!r})" in stub
-    assert read_all_output(session, identifier) == "\n".join(f"matches.txt:{n}:{line}" for n, line in enumerate(lines, 1))
+    assert read_all_output(session, identifier) == "\n".join(f"matches.txt:{format_hashline(n, line)}" for n, line in enumerate(lines, 1))
 
     foreign = make_session()
     assert run_tool(foreign, "Try another session's output", "read_output", {"output_id": identifier}).is_error

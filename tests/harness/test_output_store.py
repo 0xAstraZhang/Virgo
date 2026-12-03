@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import os
-import re
 from contextlib import contextmanager
 from io import BytesIO
 
@@ -113,51 +112,16 @@ def test_in_memory_session_retains_outputs_only_for_evaluation(make_session, pro
         assert reopened.read(reopened.lookup(record.id))[0] == b"result"
 
 
-def test_byte_cursor_is_visible_in_provider_messages(make_session, project):
-    session = make_session(extensions=False, refresh_models=False)
-    payload = "AB界CD"
-    record = save_output(payload, project, "fixture", execution_context=session.main.execution_context)
-    offset, chunks = 0, []
-    for expected_next in ("2", "6", "null"):
-        results = read_outputs(session, {"output_id": record.id, "byte_offset": offset, "byte_limit": 4})
-        message = provider_text(results)
-        header, separator, body = message.partition("\n")
-        cursor = re.search(r"\bnext_offset=(\d+|null)\b", header)
-        assert cursor, f"Missing model-visible continuation in {message!r}"
-        assert separator and cursor[1] == expected_next
-        assert f"output_id={record.id}" in header and "total_bytes=7" in header
-        chunks.append(body)
-        if cursor[1] != "null":
-            offset = int(cursor[1])
-    assert "".join(chunks) == payload
-
-
-def test_search_cursor_survives_a_tiny_preview(saved_queries):
-    query = saved_queries("hit\nhit\n", extensions=False, refresh_models=False)
-    visible = provider_text(query({"pattern": "hit", "byte_limit": 5}))
-    assert "1:hit" in visible and "line_offset=2" in visible
-
-
-def test_small_search_page_locates_a_match_that_cannot_be_displayed(saved_queries):
-    query = saved_queries("first\n界\nlast\n", extensions=False)
-    result, = query({"pattern": "界", "byte_limit": 3})
-    assert not result.is_error and "matched line 2" in result.text() and "offset=6" in result.text()
-    assert result.details["matches"] == 1
-    recovered, = query({"byte_offset": 6, "byte_limit": 3})
-    assert recovered.content[-1].text == "界"
-
-
 def test_saved_output_reports_empty_eof_and_invalid_offsets(saved_queries):
     query = saved_queries("one\ntwo\n", extensions=False)
-    eof, past, search_past = query({"byte_offset": 8}, {"byte_offset": 90}, {"pattern": "two", "line_offset": 30})
-    assert not eof.is_error and "end of output" in eof.text().lower() and "8" in eof.text()
-    assert past.is_error and "90" in past.text() and "8" in past.text()
+    past, search_past = query({"offset": 90}, {"pattern": "two", "offset": 30})
+    assert past.is_error and "90" in past.text() and "2 lines" in past.text()
     assert search_past.is_error and "30" in search_past.text() and "2 lines" in search_past.text()
     empty, = saved_queries("", extensions=False)({})
     assert not empty.is_error and "empty" in empty.text().lower() and "0 bytes" in empty.text()
 
 
-@pytest.mark.parametrize("args", [{"pattern": "late"}, {"line_offset": 1}, {"line_offset": 2}])
+@pytest.mark.parametrize("args", [{"pattern": "late"}, {"offset": 1}, {"offset": 2}])
 def test_live_output_line_queries_respect_their_announced_snapshot(make_session, monkeypatch, args):
     session = make_session(extensions=False)
     store = session.main.execution_context.outputs
@@ -174,34 +138,18 @@ def test_live_output_line_queries_respect_their_announced_snapshot(make_session,
         writer.write(b"early row\n")
         monkeypatch.setattr(store, "open_read", growing)
         result, = read_outputs(session, {"output_id": record.id, **args})
-    if args.get("line_offset") == 2:
+    if args.get("offset") == 2:
         assert result.is_error and "1 lines" in result.text()
     else:
         assert not result.is_error and "late row" not in result.text()
         assert result.details["total_bytes"] == len(b"early row\n")
 
 
-@pytest.mark.parametrize("limits", [{}, {"byte_limit": 160}], ids=["default", "small-page"])
+@pytest.mark.parametrize("limits", [{}, {"limit": 1}], ids=["default", "small-page"])
 def test_saved_search_keeps_distant_hit_visible(saved_queries, limits):
     query = saved_queries("界" * 900 + "NEEDLE\n")
     body = provider_text(query({"pattern": "NEEDLE", **limits}))
     assert "1:…" in body and "NEEDLE" in body and len(body) < 520
-
-
-def test_saved_search_reports_unsearched_bytes_and_can_resume(saved_queries):
-    prefix = "first\n"
-    wide = "a" * (1024 * 1024) + "NEEDLE\n"
-    read = saved_queries(prefix + wide + "last NEEDLE\n")
-
-    def query(**params):
-        return provider_text(read(params))
-
-    body = query(pattern="NEEDLE", line_offset=2)
-    assert "line 2" in body and "line_offset=3" in body and "no matches" not in body.lower()
-    assert f"[{len(prefix)}, {len(prefix) + len(wide)})" in body
-    assert query(pattern="NEEDLE", line_offset=2) == body
-    assert "3:last NEEDLE" in query(pattern="NEEDLE", line_offset=3)
-    assert "NEEDLE" in query(byte_offset=len(prefix) + len(wide) - 7, byte_limit=7)
 
 
 @pytest.mark.parametrize("extra", ["", "b"])
@@ -209,15 +157,15 @@ def test_regex_end_anchor_only_matches_a_complete_line(saved_queries, extra):
     data = "x" * (1024 * 1024 - 1) + "A" + extra
     result, = saved_queries(data)({"pattern": "A$"})
     if extra:
-        assert result.details["matches"] == 0 and result.details["truncated"]
-        assert "[0, 1048577)" in result.text() and "line_offset=" not in result.text()
+        assert result.details["matches"] == 0
+        assert result.text() == "(no matches)"
     else:
         assert result.details["matches"] == 1 and result.text().endswith("A")
 
 
 def test_read_output_survives_session_resume(make_session, project):
     """Output spilled in a persisted session remains readable after session resume."""
-    payload = "line-content-" + ("你好世界🚀" * 10000)
+    payload = "line-content-" + ("你好世界🚀" * 100)
     first = make_session(session="new", extensions=False, refresh_models=False)
     try:
         record = save_output(payload, project, "shell", execution_context=first.main.execution_context)
@@ -230,19 +178,8 @@ def test_read_output_survives_session_resume(make_session, project):
         first.shutdown()
 
     resumed = make_session(session=session_path, extensions=False, refresh_models=False)
-    collected = []
-    offset = 0
-    while True:
-        res, = read_outputs(resumed, {"output_id": output_id, "byte_offset": offset, "byte_limit": 4096})
-        assert not res.is_error, res.text()
-        text = res.content[-1].text
-        assert "\ufffd" not in text, "UTF-8 boundary alignment must not split multibyte characters"
-        collected.append(text)
-        next_offset = res.details["next_offset"]
-        if next_offset is None:
-            break
-        offset = next_offset
-    assert "".join(collected) == payload
+    res, = read_outputs(resumed, {"output_id": output_id})
+    assert not res.is_error and res.text() == "1|" + payload
 
 
 def test_deferred_spill_to_detached_store_fails_on_close(tmp_path):
@@ -326,8 +263,8 @@ def test_truncated_command_persists_record_and_trash_cleans_up(make_session, pro
     assert output_id and output_id.startswith("out_")
     assert list(out_dir.glob("*.log"))
 
-    page, = read_outputs(session, {"output_id": output_id, "byte_offset": 0, "byte_limit": 100})
-    assert not page.is_error and page.content[-1].text == "x" * 100
+    page, = read_outputs(session, {"output_id": output_id, "limit": 1})
+    assert not page.is_error and page.text().startswith("1|" + "x" * 4000 + " ... [+")
 
     session.trash_session(session_path)
     assert not out_dir.exists()
@@ -344,50 +281,8 @@ def test_utf8_pagination_on_a_seekable_snapshot(tmp_path):
     record, stream = store.create()
     with stream:
         stream.write("A界BC".encode())
-    assert store.read(record, offset=1, limit=4, align_utf8=True) == ("界B".encode(), 6, 1)
-    assert store.read(record, offset=2, limit=3, align_utf8=True) == (b"BC", 6, 4)
-
-
-@pytest.mark.parametrize("tail", [True, False])
-def test_live_utf8_snapshot_defers_only_incomplete_final_bytes(tmp_path, tail):
-    store = OutputStore(tmp_path / "outputs")
-    record, spool = store._open_spool()
-    with spool:
-        spool.write(b"abc\xff\xe7")
-        assert store.read(record, align_utf8=True, tail=tail) == (b"abc\xff", 5, 0)
-    assert store.read(record, align_utf8=True, tail=tail) == (b"abc\xff\xe7", 5, 0)
-
-
-def test_live_utf8_cursor_waits_for_complete_characters(tmp_path):
-    store = OutputStore(tmp_path / "outputs")
-    record, spool = store._open_spool()
-    payload = "🚀a界β".encode()
-    cursor = 0
-    received = []
-    with spool:
-        for size, byte in enumerate(payload, 1):
-            spool.write(bytes([byte]))
-            data, total, start = store.read(record, offset=cursor, align_utf8=True)
-            assert start == cursor and total == size
-            received.append(data.decode())
-            cursor = start + len(data)
-            assert cursor == len(payload[:size].decode(errors="ignore").encode())
-    assert "".join(received).encode() == payload
-
-
-def test_read_output_exposes_cursor_before_partially_written_character(make_session):
-    session = make_session(extensions=False, refresh_models=False)
-    store = session.main.execution_context.outputs
-    record, spool = store._open_spool()
-    with spool:
-        char = "界".encode()
-        spool.write(b"start" + char[:2])
-        first, = read_outputs(session, {"output_id": record.id})
-        assert first.details["total_bytes"] == 7 and first.details["next_offset"] == 5
-        assert first.content[-1].text == "start"
-        spool.write(char[2:])
-    last, = read_outputs(session, {"output_id": record.id, "byte_offset": first.details["next_offset"]})
-    assert last.details["next_offset"] is None and last.content[-1].text == "界"
+    assert store.read(record, offset=1, limit=4) == ("界B".encode(), 6, 1)
+    assert store.read(record, offset=2, limit=3) == ("A界BC".encode()[2:5], 6, 2)
 
 
 def test_live_read_stays_within_reported_size(tmp_path):
@@ -402,7 +297,7 @@ def test_live_read_stays_within_reported_size(tmp_path):
     record, spool = store._open_spool()
     with spool:
         spool.write(b"first")
-        assert store.read(record, align_utf8=True) == (b"first", 5, 0)
+        assert store.read(record) == (b"first", 5, 0)
 
 
 def test_utf8_pagination_and_cross_session_isolation(tmp_path):
@@ -420,14 +315,13 @@ def test_utf8_pagination_and_cross_session_isolation(tmp_path):
     chunks = []
     offset = 0
     while True:
-        data, total, start = store_a.read(rec, offset=offset, limit=7, align_utf8=True)
-        decoded = data.decode("utf-8")  # Must decode strictly without errors!
-        chunks.append(decoded)
+        data, total, start = store_a.read(rec, offset=offset, limit=7)
+        chunks.append(data)
         end = start + len(data)
         if end >= total:
             break
         offset = end
-    assert "".join(chunks) == sample
+    assert b"".join(chunks) == sample.encode()
 
     # Cross-session isolation.
     with pytest.raises(FileAccessDenied):
@@ -442,65 +336,39 @@ def test_read_output_search_tail_and_line_paging(saved_queries):
 
     query = saved_queries(payload, persist=True, extensions=False, refresh_models=False)
     lit, first_hit, second_hit, tail_res, page_res, miss = query(
-        {"pattern": "item[0]", "fixed_strings": True, "context": 1},
-        {"pattern": "error", "ignore_case": True, "max_matches": 1},
-        {"pattern": "error", "ignore_case": True, "line_offset": 6},
-        {"tail": True, "line_limit": 3},
-        {"line_offset": 10, "line_limit": 3},
+        {"pattern": r"item\[0\]"},
+        {"pattern": "error", "ignore_case": True, "limit": 1},
+        {"pattern": "error", "ignore_case": True, "offset": 6},
+        {"tail": True, "limit": 3},
+        {"offset": 10, "limit": 3},
         {"pattern": "nonexistent-needle"},
     )
 
     assert not lit.is_error
     assert lit.text().splitlines() == [
-        "4-line-004 payload",
         "5:line-005 ERROR: failed on item[0]",
-        "6-line-006 payload",
-        "--",
-        "19-line-019 payload",
         "20:line-020 error: second item[0] failure",
-        "21-line-021 payload",
     ]
-    assert lit.details["matches"] == 2 and lit.details["truncated"] is False
+    assert lit.details["matches"] == 2 and lit.details["next_offset"] is None
 
     assert not first_hit.is_error
     assert "5:line-005 ERROR" in first_hit.text()
-    assert first_hit.details["truncated"] is True
-    assert first_hit.details["next_line_offset"] == 20
+    assert "offset=20" in first_hit.text()
+    assert first_hit.details["next_offset"] == 20
 
     assert not second_hit.is_error
     assert second_hit.text() == "20:line-020 error: second item[0] failure"
-    assert second_hit.details["truncated"] is False
+    assert second_hit.details["next_offset"] is None
 
     assert not tail_res.is_error
     assert tail_res.text().startswith("23|line-023 payload\n24|line-024 payload\n25|line-025 payload\n")
     assert "23-25 of 25" in tail_res.text()
-    assert tail_res.details["lines"] == [23, 25]
 
     assert not page_res.is_error
     assert page_res.text().startswith("10|line-010 payload\n11|line-011 payload\n12|line-012 warning: retry later\n")
-    assert page_res.details["next_line_offset"] == 13
+    assert page_res.details["next_offset"] == 13
 
     assert not miss.is_error and miss.text() == "(no matches)"
-
-
-def test_read_output_tail_bytes_aligns_utf8_and_validates_conflicts(saved_queries):
-    payload = "开头" + ("中文测试🚀" * 100)
-    query = saved_queries(payload, persist=True, extensions=False, refresh_models=False)
-    tail_bytes, bad_pat, bad_off, bad_tail, bad_flags = query(
-        {"tail": True, "byte_limit": 17},
-        {"pattern": "测试", "tail": True},
-        {"byte_offset": 0, "tail": True},
-        {"tail": True, "line_offset": 2},
-        {"ignore_case": True},
-    )
-
-    assert not tail_bytes.is_error
-    assert "\ufffd" not in tail_bytes.text()
-    assert payload.endswith(tail_bytes.content[-1].text) and tail_bytes.details["tail"] is True
-    assert bad_pat.is_error and "pattern" in bad_pat.text()
-    assert bad_off.is_error and "offset" in bad_off.text()
-    assert bad_tail.is_error and "tail" in bad_tail.text()
-    assert bad_flags.is_error and "pattern" in bad_flags.text()
 
 
 def test_file_tool_schemas_keep_english_descriptions_in_chinese_ui(broker_session):
@@ -514,23 +382,6 @@ def test_file_tool_schemas_keep_english_descriptions_in_chinese_ui(broker_sessio
                 assert schema["description"] == english(f"tools.{name}.parameters.properties.{prop}.description")
 
 
-@pytest.mark.parametrize("payload,query,error,details", [
-    pytest.param("a" * (MAX_BYTES - 4) + "\nsecond line\n", {"line_limit": 1}, True, {}, id="lines"),
-    pytest.param("match-" + "x" * 180 + "\nmatch-second\n", {"pattern": "match", "byte_limit": 200},
-                 False, {"truncated": True}, id="search"),
-    pytest.param("first line\n" + "b" * 180 + "\n", {"tail": True, "line_limit": 1, "byte_limit": 200},
-                 False, {"lines": [2, 2]}, id="tail"),
-])
-def test_read_output_strict_byte_budget_on_first_line_across_modes(saved_queries, payload, query, error, details):
-    read = saved_queries(payload, persist=True, extensions=False, refresh_models=False)
-    result, = read(query)
-    assert result.is_error is error
-    assert len(result.text().encode("utf-8")) <= query.get("limit", MAX_BYTES)
-    assert "Output truncated:" not in result.text()
-    for key, value in details.items():
-        assert result.details[key] == value
-
-
 def test_read_output_line_paging_eof_and_single_near_limit_line(make_session, project):
     session = make_session(session="new", extensions=False, refresh_models=False)
     rec_nl = save_output("a\nb\nc\n", project, "nl", execution_context=session.main.execution_context)
@@ -538,16 +389,16 @@ def test_read_output_line_paging_eof_and_single_near_limit_line(make_session, pr
     rec_exact = save_output("a" * (MAX_BYTES - 4), project, "exact", execution_context=session.main.execution_context)
     past_nl, past_nonl, last_nonl, exact_one = read_outputs(
         session,
-        {"output_id": str(rec_nl), "line_offset": 4},
-        {"output_id": str(rec_nonl), "line_offset": 4},
-        {"output_id": str(rec_nonl), "line_offset": 3},
-        {"output_id": str(rec_exact), "line_limit": 1},
+        {"output_id": str(rec_nl), "offset": 4},
+        {"output_id": str(rec_nonl), "offset": 4},
+        {"output_id": str(rec_nonl), "offset": 3},
+        {"output_id": str(rec_exact), "limit": 1},
     )
 
     assert past_nl.is_error and "(3 lines)" in past_nl.text()
     assert past_nonl.is_error and "(3 lines)" in past_nonl.text()
-    assert not last_nonl.is_error and last_nonl.text() == "3|c" and last_nonl.details["next_line_offset"] is None
-    assert not exact_one.is_error and len(exact_one.text().encode("utf-8")) == MAX_BYTES - 2
+    assert not last_nonl.is_error and last_nonl.text() == "3|c" and last_nonl.details["next_offset"] is None
+    assert not exact_one.is_error and exact_one.text().startswith("1|" + "a" * 4000 + " ... [+")
 
 
 def test_read_output_tail_lines_bounds_memory_on_wide_lines(make_session, project):
@@ -563,43 +414,19 @@ def test_read_output_tail_lines_bounds_memory_on_wide_lines(make_session, projec
 
     tracemalloc.start()
     try:
-        res, = read_outputs(session, {"output_id": str(record), "tail": True, "line_limit": 16})
+        res, = read_outputs(session, {"output_id": str(record), "tail": True, "limit": 16})
         _, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
 
     assert not res.is_error
     assert len(res.text().encode("utf-8")) <= MAX_BYTES
-    assert res.details["total_lines"] == 16
+    assert "of 16" in res.text()
     assert peak < 4 * 1024 * 1024, f"Tail line scan retained too much memory: {peak} bytes"
 
 
-def test_read_output_tail_lines_seeks_directly_above_large_threshold(make_session, project, monkeypatch):
-    from virgo.tools import read_output as read_output_mod
-
-    monkeypatch.setattr(read_output_mod, "_TAIL_EXACT_COUNT_MAX_BYTES", 1024)
-    session = make_session(session="new", extensions=False, refresh_models=False)
-    payload = "".join(f"row-{i}\n" for i in range(1, 500))
-    record = save_output(payload, project, "big", execution_context=session.main.execution_context)
-    res, = read_outputs(session, {"output_id": str(record), "tail": True, "line_limit": 3, "byte_limit": 200})
-    assert not res.is_error
-    assert "row-499" in res.text() and "row-498" in res.text()
-    assert res.details["total_lines"] is None
-
-
-@pytest.mark.parametrize("mode", [{}, {"tail": True}, {"line_limit": 1}])
-def test_read_output_accepts_explicit_search_defaults(saved_queries, mode):
-    query = saved_queries("first\nlast\n", extensions=False, refresh_models=False)
-    implicit, explicit = query(mode, {**mode, "fixed_strings": False, "ignore_case": False,
-                                      "context": 0, "max_matches": 100})
-    assert not explicit.is_error, explicit.text()
-    assert explicit.text() == implicit.text()
-    for key in ("total_bytes", "next_offset", "next_line_offset", "lines"):
-        assert explicit.details.get(key) == implicit.details.get(key)
-
-
 @pytest.mark.parametrize("options", [
-    {"fixed_strings": True}, {"ignore_case": True}, {"context": 1}, {"max_matches": 1},
+    {"ignore_case": True}, {"ignore_case": False},
 ])
 def test_read_output_still_requires_pattern_for_search_options(saved_queries, options):
     result, = saved_queries("row\n", extensions=False, refresh_models=False)(options)
@@ -609,7 +436,7 @@ def test_read_output_still_requires_pattern_for_search_options(saved_queries, op
 @pytest.mark.parametrize("options", [{}, {"pattern": "^last$"}])
 def test_saved_output_past_last_line_names_usable_parameter(saved_queries, options):
     query = saved_queries("first\nlast", extensions=False, refresh_models=False)
-    past, last = query({**options, "line_offset": 3}, {**options, "line_offset": 2})
+    past, last = query({**options, "offset": 3}, {**options, "offset": 2})
     assert past.is_error
-    assert "line_offset" in past.text() and "3" in past.text() and "(2 lines)" in past.text()
+    assert "offset" in past.text() and "3" in past.text() and "(2 lines)" in past.text()
     assert not last.is_error and "last" in last.text()

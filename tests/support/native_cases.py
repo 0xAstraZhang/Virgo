@@ -226,7 +226,7 @@ Path('reader-observed').write_text(source.read_text())
     job = list(jobs.jobs.values())[-1]
     try:
         wait_until((project / "reader-ready").exists, timeout=15)
-        arguments = {"path": "watched.txt", "edits": [{"old_text": "before", "new_text": "after"}]}
+        arguments = {"path": "watched.txt", "edits": [{"start": "1:ae", "content": "after"}]}
         edited = run_tool(native, "Save the edit while the reader is running", "edit", arguments)
         assert not edited.is_error, edited.text()
         assert source.read_text() == "after"

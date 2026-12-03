@@ -333,9 +333,9 @@ def test_portable_compaction_reloads_image_in_kept_tail(make_session, pixel_png)
     summary, user, assistant, result, _ = restored
     assert summary.kind == "summary" and user.text().startswith("Inspect the image.")
     assert assistant.tool_calls()[0].id == result.tool_call_id == "read-1"
-    assert result.content == [TextContent("Image: pixel.png (image/png, 67 bytes, 1x1)"), ImageContent(pixel_png, "image/png")]
+    assert result.content == [TextContent("Image: pixel.png (image/png, 67 bytes)"), ImageContent(pixel_png, "image/png")]
     assert responses.convert_messages(restored)[-2]["output"] == [
-        {"type": "input_text", "text": "Image: pixel.png (image/png, 67 bytes, 1x1)"},
+        {"type": "input_text", "text": "Image: pixel.png (image/png, 67 bytes)"},
         {"type": "input_image", "image_url": f"data:image/png;base64,{pixel_png}", "detail": "auto"},
     ]
 
@@ -964,7 +964,7 @@ def test_length_then_tool_turn_bounds_recovery(make_session, monkeypatch, projec
     session.prompt("Original task")
     original = list(rt.messages)
     tool_turn = AssistantMessage([ToolCall("read-spec", "read", {"path": "spec"})], stop_reason="tool_use",
-                                usage=Usage(input=main_input, output=after - main_input - 1))
+                                usage=Usage(input=main_input, output=after - main_input - 2))
     overflow = AssistantMessage(stop_reason="error", error_kind="overflow", error_message="context is too long")
     replies = iter([tool_turn, overflow])
     requests, instructions, model_contexts = [], [], []
@@ -992,7 +992,7 @@ def test_length_then_tool_turn_bounds_recovery(make_session, monkeypatch, projec
     assert model_contexts[0][:-1] == original
     assert model_contexts[1][:-2] == model_contexts[0]
     call, result = model_contexts[1][-2:]
-    assert call.tool_calls()[0].id == result.tool_call_id == "read-spec" and result.text() == "1|fact"
+    assert call.tool_calls()[0].id == result.tool_call_id == "read-spec" and result.text() == "1:95|fact"
     assert rt.messages == [*model_contexts[1], overflow]
     restored, ids = SessionStore.load(session.store.path).build_context()
     assert ids == rt.ids and restored[:-2] == rt.messages[:-2] and restored[-1] == overflow

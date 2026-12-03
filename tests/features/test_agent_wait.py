@@ -91,10 +91,9 @@ def test_agent_wait_pages_the_original_answer_even_when_json_expands_it(make_ses
     response = run_tool(session, "recover answer", "agent_wait", {"job_ids": [job_id]})
     item, = json.loads(response.text())["jobs"]
     assert item["truncated"] and item["total_chars"] == len(session.services["jobs"].get(job_id).result)
-    page = run_tool(session, "continue", "read_output", {"output_id": item["output_id"],
-                                                         "byte_offset": item["next_byte_offset"]})
+    page = run_tool(session, "continue", "read_output", {"output_id": item["output_id"]})
     assert not page.is_error and len(item["result"]) > 1200
-    assert (item["result"] + page.content[-1].text) == session.services["jobs"].get(job_id).result
+    assert page.text().startswith("1|" + answer[:4000]) and "[+" in page.text()
 
 
 def test_foreground_agent_returns_one_answer_without_extra_notification(make_session):
@@ -325,10 +324,9 @@ def test_shared_child_answer_budget_preserves_each_short_answer(make_session):
     for item in items:
         text = item["result"]
         if item.get("truncated"):
-            page = session.tool("read_output").execute({"output_id": item["output_id"],
-                                                       "byte_offset": item["next_byte_offset"]}, ctx)
+            page = session.tool("read_output").execute({"output_id": item["output_id"]}, ctx)
             assert not page.is_error
-            text += page.content[-1].text
+            text = page.content[-1].text.partition("|")[2]
         assert text == answer
 
 

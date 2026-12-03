@@ -386,9 +386,8 @@ def test_large_text_is_saved_with_explicit_truncation(make_session, monkeypatch,
     assert record._path.read_text() == http["body"]
     offset = data["next_offset"]
     assert offset == len(data["content"].encode())
-    run_turn(s, "continue reading", tool_reply("read_output", {"output_id": data["output_id"], "byte_offset": offset}), "done")
-    remaining = tool_results(s)[-1].content[-1].text
-    assert remaining and http["body"].startswith(data["content"] + remaining)
+    run_turn(s, "read the saved line", tool_reply("read_output", {"output_id": data["output_id"]}), "done")
+    assert tool_results(s)[-1].text().startswith("1|" + http["body"][:4000])
 
 
 @pytest.mark.parametrize("backend", ["http", "deepseek"])
@@ -542,22 +541,20 @@ def _assert_resumable_fetch(session, monkeypatch, data, details, expected):
     offset = data["next_offset"]
     preview = data.get("content", "").encode()
     assert offset == len(preview)
-    parts = [preview]
-    while offset is not None:
-        with monkeypatch.context() as next_turn:
-            seen = install_responses(next_turn, AssistantMessage(
-                content=[ToolCall(f"read-{offset}", "read_output", {"output_id": output_id, "byte_offset": offset})],
-                stop_reason="tool_use",
-            ), "Done")
-            session.prompt("Continue reading")
-        page = seen[1][1].messages[-1]
-        assert not page.is_error and page.details["offset"] == offset
-        parts.append(page.content[-1].text.encode())
-        next_offset = page.details["next_offset"]
-        assert next_offset is None or next_offset > offset
-        offset = next_offset
-    assert b"".join(parts) == expected.encode()
-
+    with monkeypatch.context() as next_turn:
+        seen = install_responses(next_turn, AssistantMessage(
+            content=[ToolCall("read-lines", "read_output", {"output_id": output_id, "limit": 1})],
+            stop_reason="tool_use",
+        ), "Done")
+        session.prompt("Read the first saved line")
+    page = seen[1][1].messages[-1]
+    first = expected.split("\n", 1)[0][:4000]
+    if len(first.splitlines()) >= 2000:
+        first = repr(first)[1:-1]
+    assert not page.is_error and page.text().startswith("1|" + first)
+    store = session.main.execution_context.outputs
+    with store.open_read(store.lookup(output_id)) as (stream, _):
+        assert stream.read() == expected.encode()
 
 
 def test_read_only_web_spill_uses_private_workspace_output(broker_session, monkeypatch, http):

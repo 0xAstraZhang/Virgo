@@ -145,9 +145,7 @@ def test_search_review_matches_actual_ignored_and_filtered_files(broker_session,
     results = tool_results(session)
     assert not results[0].is_error and not results[1].is_error
     assert "linked-directory" not in results[1].text()
-    assert not results[2].is_error and results[2].details["unreadable_files"] == 1
-    assert "Skipped (unreadable): secret.txt" in results[2].text().splitlines()
-    assert "(no matches)" in results[2].text().splitlines()
+    assert not results[2].is_error and results[2].text() == "(no matches)"
     assert "OUTSIDE_SECRET" not in repr(results)
     assert not session.ui.questions
 
@@ -168,11 +166,10 @@ def test_search_review_selects_the_same_files_as_the_glob_tools(broker_session, 
     results = tool_results(session)
     assert not results[0].is_error
     assert {Path(line) for line in results[0].text().splitlines()} == {
-        Path("src/link.py"), Path("src/pkg/inside.py"),
+        Path("src/pkg/inside.py"),
     }
-    assert not results[1].is_error and results[1].details["unreadable_files"] == 1
-    assert f"Skipped (unreadable): {Path('src/link.py')}" in results[1].text().splitlines()
-    assert f"{Path('src/pkg/inside.py')}:1:value = 1" in results[1].text().splitlines()
+    assert not results[1].is_error and "link.py" not in results[1].text()
+    assert f"{Path('src/pkg/inside.py')}:1:6f|value = 1" in results[1].text().splitlines()
     assert not results[2].is_error
     assert {Path(line) for line in results[2].text().splitlines()} == {Path("src/pkg/inside.py")}
     assert not results[3].is_error and "value = 1" in results[3].text()
