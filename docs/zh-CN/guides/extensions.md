@@ -184,6 +184,8 @@ URL 指纹由规范化的传输类型、完整配置地址（含查询字符串�
 
 另见：[权限模式与审批](permissions.md) · [架构概览](../development/architecture.md) · [决策 004](../decisions/004-untrusted-project-config-isolation.md)
 
+在同一条模型回复中，同一配置服务的两个工具都声明 `readOnlyHint: true` 时可以并发。资源读取和列表查询也按所选服务的只读调用处理。写入工具或未明确声明只读的工具会等待同服务之前的调用，返回后该服务的后续调用才能开始。不同服务的调用可以并发。
+
 声明 MCP resources 能力的服务器提供 `list_mcp_resources`、`list_mcp_resource_templates` 和 `read_mcp_resource`。每次调用都指定服务器，将返回的 nextCursor 作为 cursor 获取下一页，并在同一服务器读取 URI。支持仅提供资源的服务器。大响应沿用普通输出预算，可用 `read_output` 分页读取。
 
 设置 `extensions.mcp.deferTools` 为 `true` 可在有 MCP 工具时启用 `tool_search`。每次按服务器、名称或描述搜索，最多可将五个匹配的工具加入后续模型请求。关键词支持子串匹配，每个运行时保留最近选中的 20 个不同工具。回执给出匹配总数，有后续页时提供偏移量。没有匹配项时保留先前的选择。服务器重连或完成启动后，目录中仍存在的已选工具使用最新定义，已下线工具从选择中移除。主 Agent 和每个子 Agent 各自在其运行时存续期间维护选择。工具发现控制模型可见的定义，调用仍遵循现有权限和配置指纹审批规则。默认直接提供所有已配置工具。

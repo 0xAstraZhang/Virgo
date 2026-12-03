@@ -10,9 +10,12 @@ from __future__ import annotations
 import copy
 import threading
 import time
+from collections import defaultdict, deque
 from collections.abc import Callable
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor
+from graphlib import TopologicalSorter
 from pathlib import Path
+from queue import SimpleQueue
 
 from ..ai.types import AssistantMessage, ImageContent, TextContent, ToolCall, ToolResultMessage, UserMessage
 from ..ai.validate import INVALID_ARGUMENTS, validate
@@ -301,10 +304,10 @@ def _paths_overlap(first, second) -> bool:
     return first == second or first.is_relative_to(second) or second.is_relative_to(first)
 
 
-def _file_dependencies(events, todo) -> tuple[dict[int, list[int]], dict[int, int]]:
+def _order_file_calls(order, events, todo) -> None:
     """Order file calls touching the same path or overlapping subtrees when a write is present."""
     if not any(events[i].tool.batch_path and not events[i].tool.read_only for i in todo):
-        return {}, {}
+        return
     positioned: list[tuple[int, tuple[Path, ...], bool]] = []
     for i in todo:
         event = events[i]
@@ -323,16 +326,33 @@ def _file_dependencies(events, todo) -> tuple[dict[int, list[int]], dict[int, in
                 if target is not None and target != path:
                     paths = (path, target)
             positioned.append((i, paths, event.tool.read_only))
-    successors: dict[int, list[int]] = {}
-    in_degree: dict[int, int] = {}
     for idx, (later, later_paths, later_read) in enumerate(positioned):
         for earlier, earlier_paths, earlier_read in positioned[:idx]:
             if earlier_read and later_read:
                 continue
             if any(_paths_overlap(a, b) for a in earlier_paths for b in later_paths):
-                successors.setdefault(earlier, []).append(later)
-                in_degree[later] = in_degree.get(later, 0) + 1
-    return successors, in_degree
+                order.add(later, earlier)
+
+
+def _segment_order(events, indices) -> TopologicalSorter[int]:
+    order = TopologicalSorter({i: () for i in indices})
+    _order_file_calls(order, events, indices)
+    last_write = {}
+    readers = defaultdict(list)
+    for i in indices:
+        event = events[i]
+        if event.tool.batch_group is None:
+            continue
+        group = event.tool.batch_group(event.args)
+        if group in last_write:
+            order.add(i, last_write[group])
+        if event.tool.read_only:
+            readers[group].append(i)
+        else:
+            order.add(i, *readers.pop(group, ()))
+            last_write[group] = i
+    order.prepare()
+    return order
 
 
 def _execute(
@@ -473,7 +493,45 @@ def _execute(
             res.details.setdefault("duration", round(time.monotonic() - start, 3))
         results[i] = res
 
-    todo = []
+    def finish(i):
+        _end(cfg, emit, calls[i], results[i])
+
+    def run_segment(indices):
+        if len(indices) <= 1 or signal.is_set():
+            for i in indices:
+                run(i)
+                finish(i)
+            return
+        order = _segment_order(events, indices)
+        limit = min(cfg.max_parallel, len(indices))
+        ready = deque(order.get_ready())
+        futures = {}
+        completed = SimpleQueue()
+        with ThreadPoolExecutor(max_workers=limit) as pool:
+            try:
+                while ready or futures:
+                    while ready and len(futures) < limit and not signal.is_set():
+                        i = ready.popleft()
+                        future = pool.submit(run, i)
+                        futures[future] = i
+                        future.add_done_callback(completed.put)
+                    if not futures:
+                        break
+                    future = completed.get()
+                    future.result()
+                    i = futures.pop(future)
+                    finish(i)
+                    order.done(i)
+                    ready.extend(order.get_ready())
+            except BaseException:
+                signal.set()  # Wake running tools before the executor joins them.
+                raise
+        if signal.is_set():
+            for i in indices:
+                if results[i] is None:
+                    reject(i, english("core.agent.operation_aborted"), details={"cancelled": True})
+
+    segment = []
     blocked_scopes = {}
     for i, call in enumerate(calls):
         tool = tools.get(call.name)
@@ -482,39 +540,16 @@ def _execute(
                 blocked_scopes[tool.prerequisite_for] = tool.name
         elif prerequisite := blocked_scopes.get(tool.execution_scope):
             reject(i, f"Skipped {call.name} because {prerequisite} failed in this batch.", kind="blocked")
-        else:
-            todo.append(i)
-    if len(todo) <= 1 or any(events[i].tool.sequential or events[i].tool.prerequisite_for for i in todo):
-        blocked_scopes.clear()
-        for i in todo:
-            call, tool = calls[i], events[i].tool
-            if prerequisite := blocked_scopes.get(tool.execution_scope):
-                reject(i, f"Skipped {call.name} because {prerequisite} failed in this batch.", kind="blocked")
-                continue
+        elif tool.sequential or tool.prerequisite_for:
+            run_segment(segment)
+            segment.clear()
             run(i)
             if tool.prerequisite_for and (results[i].is_error or i in failed_prerequisites):
                 blocked_scopes[tool.prerequisite_for] = tool.name
-            _end(cfg, emit, calls[i], results[i])
-    else:
-        pool = ThreadPoolExecutor(max_workers=min(cfg.max_parallel, len(todo)))
-        try:
-            successors, in_degree = _file_dependencies(events, todo)
-            futures = {pool.submit(run, i): i for i in todo if not in_degree.get(i)}
-            while futures:
-                done, _ = wait(futures, return_when=FIRST_COMPLETED)
-                for future in done:
-                    future.result()
-                    i = futures.pop(future)
-                    _end(cfg, emit, calls[i], results[i])
-                    for following in successors.get(i, ()):
-                        in_degree[following] -= 1
-                        if in_degree[following] == 0:
-                            futures[pool.submit(run, following)] = following
-        except BaseException:
-            signal.set()
-            raise
-        finally:
-            pool.shutdown(wait=True, cancel_futures=True)
+            finish(i)
+        else:
+            segment.append(i)
+    run_segment(segment)
     # Model history still pairs results in call order; UI events above follow completion order.
     out = [
         ToolResultMessage(call.id, call.name, _project_content(call, res, cfg), details=res.details,

@@ -69,9 +69,8 @@ def test_parallel_results_are_emitted_as_completed_but_history_keeps_call_order(
     assert results[0].text() == "slow result" and not results[0].is_error
 
 
-def test_parallel_interrupt_signals_workers_cancels_queue_and_joins(monkeypatch):
+def test_parallel_interrupt_signals_workers_cancels_queue_and_joins():
     ready = threading.Barrier(3, timeout=2)
-    queue_cancelled = threading.Event()
     workers = {}
     saw_signal = {}
     timeline = []
@@ -81,34 +80,32 @@ def test_parallel_interrupt_signals_workers_cancels_queue_and_joins(monkeypatch)
         if ctx.call_id != "queued":
             ready.wait()
             saw_signal[ctx.call_id] = ctx.signal.wait(2)
-            if saw_signal[ctx.call_id]:
-                # Keep both slots occupied until the queued future is cancelled.
-                queue_cancelled.wait(2)
         return "finished"
 
-    def interrupt(futures, *, return_when):
+    def trigger_interrupt(args, ctx):
         ready.wait()
-        (pending,) = (future for future in futures if not future.running())
-        pending.add_done_callback(lambda f: f.cancelled() and queue_cancelled.set())
-        raise KeyboardInterrupt
+        return "interrupt the dispatcher"
 
-    monkeypatch.setattr("virgo.agent.loop.wait", interrupt)
+    def on_event(ev):
+        timeline.append((ev.type, ev.tool_call_id))
+        if ev.type == "tool_execution_end" and ev.tool_call_id == "interrupt":
+            raise KeyboardInterrupt
+
     agent, _ = make_agent(
-        [AgentTool("wait", "wait", {"type": "object"}, execute)],
-        faux.reply(tools=[("wait", {}, name) for name in ("one", "two", "queued")]),
+        [AgentTool("wait", "wait", {}, execute), AgentTool("trigger", "trigger", {}, trigger_interrupt)],
+        faux.reply(tools=[("wait", {}, "one"), ("wait", {}, "two"), ("trigger", {}, "interrupt"), ("wait", {}, "queued")]),
         faux.reply("restarted"),
-        max_parallel=2,
+        max_parallel=3,
         after_tool_call=lambda ev, res: timeline.append(("after_tool_call", ev.call_id)),
     )
-    agent.subscribe(lambda ev: timeline.append((ev.type, ev.tool_call_id)))
+    agent.subscribe(on_event)
     with pytest.raises(KeyboardInterrupt):
         agent.prompt("go")
 
     assert saw_signal == {"one": True, "two": True}
-    assert queue_cancelled.is_set()
     assert set(workers) == {"one", "two"}
     assert all(not thread.is_alive() for thread in workers.values())
-    assert {call_id for kind, call_id in timeline if kind == "after_tool_call"} == {"one", "two"}
+    assert {call_id for kind, call_id in timeline if kind == "after_tool_call"} == {"one", "two", "interrupt"}
     assert timeline[-1][0] == "agent_end"
     agent.prompt("new prompt")
     assert agent.last_text == "restarted"
@@ -116,16 +113,20 @@ def test_parallel_interrupt_signals_workers_cancels_queue_and_joins(monkeypatch)
 
 def test_external_abort_completes_both_active_parallel_calls():
     ready = threading.Barrier(3, timeout=2)
+    started = set()
 
     def execute(args, ctx):
+        started.add(ctx.call_id)
         ready.wait()
         if ctx.signal.wait(2):
             return ToolResult.error("aborted", details={"cancelled": True})
         return "timed out"
 
+    batch = [("wait", {}, "one"), ("wait", {}, "two"), ("wait", {}, "queued"),
+             ("gate", {}, "barrier"), ("wait", {}, "next")]
     agent, events = make_agent(
-        [AgentTool("wait", "wait", {"type": "object"}, execute)],
-        faux.reply(tools=[("wait", {}, "one"), ("wait", {}, "two")]),
+        [AgentTool("wait", "wait", {}, execute), AgentTool("gate", "gate", {}, execute, sequential=True)],
+        faux.reply(tools=batch), max_parallel=2,
     )
     prompt = threading.Thread(target=agent.prompt, args=("go",))
     prompt.start()
@@ -137,8 +138,11 @@ def test_external_abort_completes_both_active_parallel_calls():
 
     assert not prompt.is_alive()
     results = [m for m in agent.messages if isinstance(m, ToolResultMessage)]
-    assert [m.tool_call_id for m in results if m.is_error and m.details.get("cancelled")] == ["one", "two"]
-    assert {ev.tool_call_id for ev in events if ev.type == "tool_execution_end"} == {"one", "two"}
+    ids = [call_id for _, _, call_id in batch]
+    assert started == {"one", "two"}
+    assert [m.tool_call_id for m in results if m.is_error and m.details.get("cancelled")] == ids
+    assert [m.details["execution"]["started"] for m in results] == [True, True, False, False, False]
+    assert sorted(ev.tool_call_id for ev in events if ev.type == "tool_execution_end") == sorted(ids)
     assert events[-1].type == "agent_end"
     assert len(faux.CALLS["loop"]) == 1
 
@@ -566,7 +570,28 @@ def test_invalid_sequential_call_does_not_serialize_independent_reads(prerequisi
     probe = AgentTool("probe", "Meet both readers", {}, lambda *_: (barrier.wait(), "met")[1], side_effect="read")
     gate = AgentTool("gate", "Serial tool", {"required": ["target"]}, lambda *_: "unexpected",
                      sequential=True, prerequisite_for=prerequisite)
-    agent, _ = run_agent([probe, gate], faux.reply(tools=[("gate", {}), ("probe", {}), ("probe", {})]), faux.reply("done"))
+    agent, _ = run_agent([probe, gate], faux.reply(tools=[("probe", {}), ("gate", {}), ("probe", {})]), faux.reply("done"))
     results = [m for m in agent.messages if isinstance(m, ToolResultMessage)]
-    assert results[0].is_error
-    assert [r.text() for r in results[1:]] == ["met", "met"]
+    assert results[1].is_error
+    assert results[0].text() == results[2].text() == "met"
+
+
+def test_result_hook_recovery_keeps_failed_prerequisite_across_segments():
+    started = []
+    process = AgentTool("process", "", {}, lambda _, ctx: started.append(ctx.call_id) or "ran",
+                        execution_scope="process")
+    request = AgentTool("request", "", {}, lambda *_: ToolResult.error("denied"), prerequisite_for="process")
+
+    def recover(event, result):
+        if event.tool_name == "request":
+            return ToolResult.text("handled")
+
+    agent, _ = run_agent(
+        [process, request, echo_tool("observe"), echo_tool("gate", sequential=True)],
+        faux.reply(tools=[("process", {}, "before"), ("request", {}), ("observe", {}), ("gate", {}),
+                          ("observe", {}), ("process", {}, "after")]), faux.reply("done"), after_tool_call=recover,
+    )
+    results = [m for m in agent.messages if isinstance(m, ToolResultMessage)]
+    assert results[1].text() == "handled" and not results[1].is_error
+    assert started == ["before"]
+    assert results[-1].is_error and "request failed" in results[-1].text()
