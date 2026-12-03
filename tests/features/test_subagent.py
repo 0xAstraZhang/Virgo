@@ -186,10 +186,11 @@ def test_failed_child_reports_only_applied_operations_in_failed_batch(make_sessi
 
 @pytest.mark.parametrize("long_error", [False, True], ids=["short-error", "long-error"])
 def test_failed_child_does_not_claim_move_whose_source_could_not_be_removed(
-    make_session, project, monkeypatch, long_error,
+    make_session, project, monkeypatch, force_cross_device_move, long_error,
 ):
     source = project / "old.txt"
     source.write_text("moved", encoding="utf-8")
+    force_cross_device_move(source)
     unlink = Path.unlink
     secret = "sk-fakefailure0000"
 

@@ -1,7 +1,8 @@
 """Concurrent editor saves and recovery through the session's file tools."""
 
-import errno
 import os
+import stat
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -56,8 +57,48 @@ def test_edit_preserves_atomic_save_while_staging(broker_session, monkeypatch):
     assert source.read_bytes() == b"merged"
 
 
-@pytest.mark.parametrize("interruption", ["save_after_link", "save_after_copy_publication", "unlink_denied"])
-def test_published_move_preserves_both_files_and_reports_recovery(broker_session, monkeypatch, interruption):
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows file sharing")
+def test_windows_move_can_retry_after_reader_closes(broker_session):
+    session = broker_session(approval="never")
+    source, destination = session.cwd / "source", session.cwd / "destination"
+    source.write_bytes(b"data")
+    changes = [{"op": "move", "path": source.name, "destination": destination.name}]
+
+    with source.open("rb"):
+        result = run_tool(session, "move", "file_changes", {"changes": changes})
+        assert result.is_error and source.read_bytes() == b"data"
+        assert not destination.exists()
+        assert "partial_move" not in result.details and result.details["retry_from_index"] == 0
+
+    retry = run_tool(session, "retry move", "file_changes", {"changes": changes})
+    assert not retry.is_error and not source.exists() and destination.read_bytes() == b"data"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows read-only attribute")
+def test_windows_move_preserves_readonly_attribute(broker_session):
+    session = broker_session(approval="never")
+    source, destination = session.cwd / "source", session.cwd / "destination"
+    source.write_bytes(b"data")
+    source.chmod(stat.S_IREAD)
+    changes = [{"op": "move", "path": source.name, "destination": destination.name}]
+    try:
+        result = run_tool(session, "move", "file_changes", {"changes": changes})
+        assert not result.is_error, result.text()
+        assert not source.exists() and destination.read_bytes() == b"data"
+        assert destination.stat().st_file_attributes & stat.FILE_ATTRIBUTE_READONLY
+    finally:
+        for path in (source, destination):
+            if path.exists():
+                path.chmod(stat.S_IWRITE)
+
+
+@pytest.mark.parametrize("interruption", [
+    pytest.param("save_after_link", marks=pytest.mark.skipif(sys.platform == "win32", reason="POSIX hard-link move")),
+    "save_after_copy_publication", "unlink_denied",
+])
+def test_published_move_preserves_both_files_and_reports_recovery(
+    broker_session, monkeypatch, force_cross_device_move, interruption,
+):
     session = broker_session(approval="never")
     source, destination = session.cwd / "source", session.cwd / "destination"
     source.write_bytes(b"old")
@@ -66,8 +107,6 @@ def test_published_move_preserves_both_files_and_reports_recovery(broker_session
     link, unlink = os.link, Path.unlink
 
     def publish(src, dst, **kwargs):
-        if dst == destination and src == source and interruption == "save_after_copy_publication":
-            raise OSError(errno.EXDEV, "cross-device link")
         link(src, dst, **kwargs)
         if dst == destination and interruption != "unlink_denied":
             saved.replace(source)
@@ -78,6 +117,8 @@ def test_published_move_preserves_both_files_and_reports_recovery(broker_session
         return unlink(path, *args, **kwargs)
 
     monkeypatch.setattr(os, "link", publish)
+    if interruption == "save_after_copy_publication" or sys.platform == "win32":
+        force_cross_device_move(source)
     monkeypatch.setattr(Path, "unlink", remove)
     changes = [{"op": "create", "path": "first", "content": "done"},
                {"op": "move", "path": "source", "destination": "destination"},
@@ -101,17 +142,31 @@ def test_published_move_preserves_both_files_and_reports_recovery(broker_session
     assert not resumed.is_error and (session.cwd / "last").read_bytes() == b"next"
 
 
-def test_move_to_existing_destination_can_resume_with_unused_name(broker_session):
+@pytest.mark.parametrize("late_creation", [False, True], ids=["already-exists", "created-after-check"])
+def test_move_to_existing_destination_can_resume_with_unused_name(broker_session, monkeypatch, late_creation):
     session = broker_session(approval="never")
     source = session.cwd / "source"
     source.write_bytes(b"old")
     destination = session.cwd / "taken"
-    destination.write_bytes(b"keep")
+    if late_creation:
+        operation = "rename" if sys.platform == "win32" else "link"
+        publish = getattr(os, operation)
+
+        def create_then_publish(src, dst, *args, **kwargs):
+            if dst == destination:
+                destination.write_bytes(b"keep")
+            return publish(src, dst, *args, **kwargs)
+
+        monkeypatch.setattr(os, operation, create_then_publish)
+    else:
+        destination.write_bytes(b"keep")
     changes = [{"op": "create", "path": "first", "content": "done"},
                {"op": "move", "path": "source", "destination": "taken"}]
     result = run_tool(session, "move", "file_changes", {"changes": changes})
 
-    assert result.is_error and "already exists" in result.text().lower()
+    assert result.is_error
+    if not late_creation:
+        assert "already exists" in result.text().lower()
     assert source.read_bytes() == b"old" and destination.read_bytes() == b"keep"
     assert result.details["unexecuted"] == 1 and result.details["retry_from_index"] == 1
     assert "partial_move" not in result.details
