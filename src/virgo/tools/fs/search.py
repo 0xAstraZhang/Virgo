@@ -110,14 +110,24 @@ def _walk(base, args, access, ctx, notices, dirs=False):
     ignored = args.get("include_ignored", False)
     maximum = get_max_walk_files()
     paths = access.walk_files(base, {".git"} if ignored else IGNORE_DIRS, max_files=maximum + 1,
-                              max_depth=args.get("max_depth"), need_stat=False, include_directories=dirs,
+                              max_depth=args.get("max_depth"), need_stat="entry", include_directories=dirs,
                               respect_gitignore=not ignored, signal=ctx.signal,
                               on_directory_error=lambda _: notices.update(["directories"]))
-    for i, (path, _) in enumerate(paths):
+    for i, (path, entry) in enumerate(paths):
         if i >= maximum:
             notices["limit"] = maximum
             break
-        if not path.is_symlink():
+        try:
+            if entry is not None:
+                regular = entry.is_file(follow_symlinks=False)
+                directory = dirs and entry.is_dir(follow_symlinks=False)
+            else:
+                mode = path.lstat().st_mode
+                regular = stat.S_ISREG(mode)
+                directory = dirs and stat.S_ISDIR(mode)
+        except OSError:
+            continue
+        if regular or directory:
             yield path
 
 
