@@ -970,20 +970,26 @@ def test_shell_launch_wait_releases_for_parent_input(make_session, python_comman
     shell = selected(session)
     marker = session.cwd / "waiting"
     release = session.cwd / "release"
+    command = python_command("from pathlib import Path; import time; Path('waiting').touch(); "
+                             "exec(\"while not Path('release').exists(): time.sleep(0.02)\")", shell=shell)
+    parent_calls = {
+        "delegate": tool_reply("agent", {"prompt": "ask", "description": "ask", "background": True}),
+        "launch": tool_reply(shell.tool_name, {"command": command, "yield_time": 8}),
+    }
 
     def answer(ctx):
-        if "You are a Virgo sub-agent" in ctx.system and not any(m.role == "toolResult" for m in ctx.messages):
-            wait_until(marker.exists)
-            return tool_reply("agent_send", {"agent_id": "parent", "kind": "question", "message": "Which file?"})
+        if "You are a Virgo sub-agent" in ctx.system:
+            if not any(m.role == "toolResult" for m in ctx.messages):
+                wait_until(marker.exists)
+                return tool_reply("agent_send", {"agent_id": "parent", "kind": "question", "message": "Which file?"})
+        elif ctx.messages[-1].role == "user" and ctx.messages[-1].text() in parent_calls:
+            return parent_calls[ctx.messages[-1].text()]
         return faux.reply("done")
 
     faux.handler("test", answer)
     if interrupt == "question":
-        run_turn(session, "delegate", ("agent", {"prompt": "ask", "description": "ask", "background": True}))
-    command = python_command("from pathlib import Path; import time; Path('waiting').touch(); "
-                             "exec(\"while not Path('release').exists(): time.sleep(0.02)\")", shell=shell)
-    runner = threading.Thread(target=run_turn, args=(session, "launch", (shell.tool_name,
-                             {"command": command, "yield_time": 8})))
+        session.prompt("delegate")
+    runner = threading.Thread(target=session.prompt, args=("launch",))
     runner.start()
     try:
         wait_until(marker.exists)
@@ -996,8 +1002,9 @@ def test_shell_launch_wait_releases_for_parent_input(make_session, python_comman
         assert not session.services["jobs"].get(receipt.details["job_id"]).done.is_set()
         if interrupt == "question":
             question, = receipt.details["questions"]
-            run_turn(session, "reply", ("agent_send", {"agent_id": question["agent_id"], "message": "README",
-                                                       "reply_to": question["message_id"]}))
+            parent_calls["reply"] = tool_reply("agent_send", {"agent_id": question["agent_id"], "message": "README",
+                                                              "reply_to": question["message_id"]})
+            session.prompt("reply")
     finally:
         release.touch()
         runner.join(6)
