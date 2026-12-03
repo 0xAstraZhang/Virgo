@@ -470,16 +470,12 @@ def _bounded(value, minimum, maximum, *, default):
 
 
 def make_reader(resolve_context):
-    def prepare(args):
-        if "offset" in args or "limit" in args:
-            raise ValueError("Use byte_offset/byte_limit for bytes or line_offset/line_limit for lines.")
-        return args
-
     def execute(args, ctx):
         try:
             if ctx.signal.is_set():
                 raise _ScanCancelled
-            prepare(args)
+            if "offset" in args or "limit" in args:
+                return ToolResult.error("Use byte_offset/byte_limit for bytes or line_offset/line_limit for lines.")
             access = resolve_context(ctx)
             record = access.outputs.lookup(args["output_id"])
             limit = _bounded(args.get("byte_limit"), 1, MAX_BYTES, default=MAX_BYTES)
@@ -510,7 +506,7 @@ def make_reader(resolve_context):
             "context": {"type": "integer", "minimum": 0, "maximum": MAX_OUTPUT_CONTEXT},
             "max_matches": {"type": "integer", "minimum": 1, "maximum": MAX_OUTPUT_MATCHES},
         },
-        required=["output_id"], prepare_arguments=prepare,
+        required=["output_id"],
         additional_properties=False,
         execution_scope="broker",
         side_effect="read",

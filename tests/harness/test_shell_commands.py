@@ -309,7 +309,8 @@ def test_powershell_failure_and_permission_boundaries(session):
 def test_powershell_native_exit_and_background(session):
     import sys
     exe = sys.executable.replace("'", "''")
-    assert invoke(session, f"& '{exe}' -c 'import sys; sys.exit(9)'").is_error
+    res = invoke(session, f"& '{exe}' -c 'import sys; sys.exit(9)'")
+    assert res.is_error and res.details["exit_code"] == 9
     invoke(session, "Start-Sleep -Milliseconds 100; Write-Output '后台完成'", background=True)
     job = next(iter(session.services["jobs"].jobs.values()))
     assert session.ui.woken.wait(8)
@@ -362,7 +363,24 @@ def test_modern_powershell_native_failure_stops_following_write(session):
         pytest.skip("native fail-fast requires 7.4+")
     exe = sys.executable.replace("'", "''")
     res = invoke(session, f"& '{exe}' -c 'import sys; sys.exit(9)'; Set-Content unexpected bad")
-    assert res.is_error and not (session.cwd / "unexpected").exists()
+    assert res.is_error and res.details["exit_code"] == 9 and not (session.cwd / "unexpected").exists()
+
+
+def test_powershell_argv_preserves_native_exit_code():
+    import base64
+
+    from virgo.tools.shell_env import Shell
+
+    argv = Shell("pwsh", "/usr/bin/pwsh", "7.4.0").argv("python -c 'import sys; sys.exit(9)'")
+    script = base64.b64decode(argv[argv.index("-EncodedCommand") + 1]).decode("utf-16-le")
+    try_body, _, catch_body = script.partition("} catch {")
+    assert catch_body
+    # Non-throwing native failure (PS 5.1 / opt-out) must preserve $LASTEXITCODE before falling back to exit 1.
+    assert try_body.index("$LASTEXITCODE -ne 0") < try_body.index("exit 1")
+    # Throwing native failure (PS 7.4+) must propagate NativeCommandExitException.ExitCode without PS 5.1 type literal.
+    assert "System.Management.Automation.NativeCommandExitException" in catch_body
+    assert "exit $_.Exception.ExitCode" in catch_body
+    assert "[System.Management.Automation.NativeCommandExitException]" not in catch_body
 
 
 @pytest.mark.parametrize("name", SHELLS)

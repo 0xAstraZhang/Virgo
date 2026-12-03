@@ -451,6 +451,30 @@ def test_interrupt_or_switch_clears_only_that_sessions_question(make_session, ac
     assert second_id in answer.text() and "SQLite" in answer.text()
 
 
+def test_async_question_clears_when_user_replies_in_normal_chat(make_session):
+    ui = AskingUI(picks=[1])
+    session = make_session(("ask_user", {**ASK, "async": True}), "waiting", ui=ui, first_prompt="Choose storage")
+    other = make_session(("ask_user", {**ASK, "async": True}), "waiting", ui=AskingUI(), first_prompt="Choose storage")
+    other_id = ask_results(other)[0].details["question_id"]
+
+    # Notification-only wakeups keep the pending question open.
+    faux.script("test", faux.reply(tools=[("ask_user", {"question": "Still pending?"})]), faux.reply("noted"))
+    session.notify("background job finished", source="job")
+    assert session.run_pending()
+    assert ask_results(session)[-1].is_error and "still pending" in ask_results(session)[-1].text().lower()
+
+    # A normal user chat turn supersedes the stale pending question so ask_user is not locked out.
+    faux.script("test", faux.reply(tools=[("ask_user", ASK)]), faux.reply("confirmed"))
+    session.prompt("Use SQLite")
+    follow_up = ask_results(session)[-1]
+    assert not follow_up.is_error and follow_up.details["answered"] is True
+    assert follow_up.details["answer"] == "SQLite"
+
+    # Another session's pending question remains unaffected.
+    other.prompt(f"/answer {other_id} B")
+    assert len(other.wakeups) == 1 and other_id in other.wakeups[0].text()
+
+
 @pytest.mark.parametrize("same_session", [False, True], ids=["separate-sessions", "retained-runtime"])
 def test_other_main_run_preserves_unattended_deadline(make_session, same_session):
     ui = AskingUI(picks=[0, 0])

@@ -152,6 +152,18 @@ def test_direct_reader_rejects_ambiguous_offsets(make_session):
     assert result.is_error and "line_offset/line_limit" in result.as_text()
 
 
+def test_read_output_legacy_offset_arg_is_inline_validation_error_not_fatal(make_session, project):
+    from tests.support.diagnostics import session_records
+
+    session = make_session(persist=True)
+    record = save_output_bytes(b"hello world\n", project, "fixture", execution_context=session.main.execution_context)
+    result = run_tool(session, "read with legacy offset", "read_output", {"output_id": record.id, "offset": 2})
+    assert result.is_error
+    assert "error" not in result.details
+    assert "byte_offset" in result.text()
+    assert not session_records(session)
+
+
 @pytest.mark.parametrize("tool", ["read", "read_output"])
 def test_unknown_final_line_hint_recovers_actual_tail(make_session, project, monkeypatch, tool):
     from virgo.tools import read_output

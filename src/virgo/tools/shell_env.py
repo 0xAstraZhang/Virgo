@@ -68,9 +68,15 @@ class Shell:
                 "$PSNativeCommandUseErrorActionPreference = $true\n"
                 "$LASTEXITCODE = 0\n"
                 "try {\n" + command + "\n"
-                "if (-not $?) { exit 1 }\n"
+                "if (-not $?) { if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; exit 1 }\n"
                 "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n"
-                "} catch { [Console]::Error.WriteLine($_.ToString()); exit 1 }\n"
+                "} catch {\n"
+                "[Console]::Error.WriteLine($_.ToString())\n"
+                "if ($null -ne $_.Exception -and $_.Exception.GetType().FullName -eq "
+                "'System.Management.Automation.NativeCommandExitException' -and $_.Exception.ExitCode -ne 0) "
+                "{ exit $_.Exception.ExitCode }\n"
+                "exit 1\n"
+                "}\n"
             )
             encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
             argv = [

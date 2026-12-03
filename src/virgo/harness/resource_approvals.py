@@ -21,6 +21,7 @@ from ..execution_policy import (
 from ..file_access import resolve_read_path, resolve_write_path
 from ..i18n import english
 from ..tools.file_changes import change_paths
+from ..tools.shell import ShellTool
 from .origin_context import source_for
 from .resource_rules import ResourceRules, external_tool_target
 
@@ -225,6 +226,19 @@ class ResourceApprovals:
                 dimension, target, reason = missing[0]
                 result = self._denial(policy, reason, dimension, target, escalatable=True)
                 result.details["boundary"]["missing_resources"] = list(dict.fromkeys((d, t) for d, t, _ in missing))
+                return result
+        if scope == "process" and isinstance(event.tool, ShellTool) and "workdir" in event.args:
+            cwd = Path(event.cwd).resolve()
+            if policy.private_path(cwd):
+                return self._denial(policy, f"Working directory is inside private Virgo storage: {cwd}",
+                                    "protected_path", cwd, reason="protected_path")
+            try:
+                policy.check_read(cwd)
+            except FileAccessDenied as error:
+                if error.dimension == "protected_path":
+                    return self._denial(policy, error, error.dimension, error.target, reason="protected_path")
+                result = self._denial(policy, error, error.dimension, error.target, escalatable=True)
+                result.details["boundary"]["missing_resources"] = [(error.dimension, str(error.target))]
                 return result
         return None
 

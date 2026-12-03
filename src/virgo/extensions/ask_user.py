@@ -69,7 +69,13 @@ def setup(api: ExtensionAPI) -> None:
             pending.pop(runtime.origin, None)
 
     def run_started(rt, prompts) -> None:
-        if rt.role == "main" and prompts and all(getattr(p, "kind", None) == "notification" for p in prompts):
+        if rt.role != "main" or not prompts:
+            return
+        if any(getattr(p, "kind", None) is None for p in prompts):
+            with api.selected_runtime():
+                pending.pop(rt.origin, None)
+            return
+        if all(getattr(p, "kind", None) == "notification" for p in prompts):
             with api.selected_runtime():
                 if not rt.agent.has_pending_user_input():
                     unattended.add(rt)

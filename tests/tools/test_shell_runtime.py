@@ -648,3 +648,69 @@ def test_workdir_does_not_hide_boundary_failure(broker_session, monkeypatch, met
     assert receipt.is_error and receipt.details["status"] == "execution_unavailable"
     assert receipt.details["error"]["phase"] == f"permission.{method}"
     assert receipt.details["boundary"]["payload_started"] is False and not started and not session.ui.questions
+
+
+def test_sandbox_outside_workdir_is_resource_denied_and_supports_approval(broker_session, tmp_path, monkeypatch):
+    from tests.support.diagnostics import session_records
+    from tests.support.harness import RecordingUI
+
+    outside = tmp_path / "outside-workdir"
+    outside.mkdir()
+    other = tmp_path / "other-workdir"
+    other.mkdir()
+
+    # 1. Declining inline prompt returns blocked resource_denied (never fatal, no payload start).
+    ui_decline = RecordingUI(["n"])
+    session = broker_session(ui=ui_decline, persist=True)
+    started = []
+    monkeypatch.setattr("virgo.tools.bash.spawn", lambda *a, **kw: started.append(True))
+    denied = invoke(session, "echo ready", workdir=str(outside))
+    assert denied.is_error and denied.details["status"] == "resource_denied"
+    assert denied.details["boundary"]["dimension"] == "read_paths"
+    assert denied.details["boundary"]["reason"] == "user_declined"
+    assert denied.details["boundary"]["payload_started"] is False
+    assert denied.details["error"]["kind"] == "blocked"
+    assert denied.details["error"]["error_id"] not in ui_decline.text
+    assert all(r["kind"] == "blocked" for r in session_records(session))
+    assert len(ui_decline.questions) == 1 and not started
+
+    # 2. Protected path workdir is hard-denied without prompting and never escalates to fatal.
+    protected = invoke(session, "echo secret", workdir=str(session.paths.user))
+    assert protected.is_error and protected.details["status"] == "resource_denied"
+    assert protected.details["boundary"]["dimension"] == "protected_path"
+    assert protected.details["boundary"]["reason"] == "protected_path"
+    assert protected.details["boundary"]["escalation_available"] is False
+    assert protected.details["error"]["kind"] == "blocked"
+    assert all(r["kind"] == "blocked" for r in session_records(session))
+    assert len(ui_decline.questions) == 1
+
+    # 3. Non-interactive / approval=never returns blocked resource_denied (not fatal).
+    no_ask = broker_session(approval="never", persist=True)
+    blocked = invoke(no_ask, "echo ready", workdir=str(outside))
+    assert blocked.is_error and blocked.details["status"] == "resource_denied"
+    assert blocked.details["boundary"]["reason"] == "approval_disabled"
+    assert blocked.details["error"]["kind"] == "blocked"
+    assert all(r["kind"] == "blocked" for r in session_records(no_ask))
+
+    # 4. Approving grants read_paths and admits execution; a second ungranted workdir still prompts cleanly
+    # instead of crashing inside before_execute when prior grants exist.
+    ui_allow = RecordingUI(["y", "n"])
+    approved_session = broker_session(ui=ui_allow, persist=True)
+    shell = approved_session.tool(selected(approved_session).tool_name)
+    seen = []
+
+    def fake_execute(args, ctx):
+        policy = approved_session.services["execution"].for_context(ctx)
+        policy.check_read(outside)
+        seen.append((args["workdir"], policy.policy.allows(outside, "read")))
+        return "admitted"
+
+    monkeypatch.setattr(shell, "execute", fake_execute)
+    ok = invoke(approved_session, "echo ready", workdir=str(outside))
+    assert not ok.is_error and seen == [(str(outside.resolve()), True)]
+    second = invoke(approved_session, "echo ready", workdir=str(other))
+    assert second.is_error and second.details["status"] == "resource_denied"
+    assert second.details["boundary"]["reason"] == "user_declined"
+    assert second.details["error"]["kind"] == "blocked"
+    assert all(r["kind"] == "blocked" for r in session_records(approved_session))
+    assert len(ui_allow.questions) == 2

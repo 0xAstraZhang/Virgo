@@ -237,10 +237,75 @@ def _check_recursive_delete(tokens: list[str], segment: str, cwd: Path, workspac
     return None
 
 
+_DEPLOY_VALUE_FLAGS: dict[str, frozenset[str]] = {
+    "kubectl": frozenset({
+        "-n", "--namespace", "--context", "--kubeconfig", "--cluster", "--user",
+        "-s", "--server", "--as", "--as-group", "--as-uid", "--token", "--request-timeout",
+        "-f", "--filename", "-o", "--output", "-l", "--selector", "-c", "--container",
+    }),
+    "helm": frozenset({
+        "-n", "--namespace", "--kube-context", "--kubeconfig", "--kube-apiserver",
+        "--kube-token", "--kube-as-user", "--kube-as-group", "--kube-ca-file",
+        "-f", "--values", "-o", "--output", "--repo", "--version",
+    }),
+    "terraform": frozenset({"-chdir", "-var", "-var-file", "-target", "-out", "-state"}),
+    "pulumi": frozenset({"-C", "--cwd", "-s", "--stack", "-c", "--config"}),
+    "docker": frozenset({"-H", "--host", "-c", "--context", "--config", "-l", "--log-level"}),
+    "podman": frozenset({"-H", "--host", "-c", "--connection", "--url", "--identity", "--root", "--runroot"}),
+    "npm": frozenset({"-C", "--prefix", "-w", "--workspace", "--registry", "--userconfig"}),
+    "yarn": frozenset({"--cwd"}),
+    "pnpm": frozenset({"-C", "--dir", "-F", "--filter"}),
+    "cargo": frozenset({"-C", "--config", "--manifest-path", "-p", "--package"}),
+    "uv": frozenset({"--directory", "--project", "--config-file", "--cache-dir"}),
+    "poetry": frozenset({"-C", "--directory", "-P", "--project"}),
+    "fly": frozenset({"-a", "--app", "-c", "--config", "-o", "--org", "-r", "--region"}),
+    "flyctl": frozenset({"-a", "--app", "-c", "--config", "-o", "--org", "-r", "--region"}),
+    "gh": frozenset({"-R", "--repo", "--hostname"}),
+    "aws": frozenset({
+        "--profile", "--region", "--endpoint-url", "--output", "--color",
+        "--ca-bundle", "--cli-connect-timeout", "--cli-read-timeout", "--query",
+    }),
+    "gcloud": frozenset({
+        "--project", "--account", "--configuration", "--format", "--impersonate-service-account",
+        "--verbosity", "--billing-project", "--zone", "--region", "--filter",
+    }),
+    "az": frozenset({"--subscription", "-g", "--resource-group", "-n", "--name", "--query", "-o", "--output"}),
+    "gsutil": frozenset({"-o", "-h", "-u"}),
+    "s3cmd": frozenset({"-c", "--config", "--access_key", "--secret_key", "--region"}),
+}
+_CLOUD_READ_VERBS = frozenset({"describe", "list", "get", "show", "ls", "cat", "info", "status", "ssh", "scp"})
+
+
+def _split_cli_args(tokens: list[str], value_flags: frozenset[str]) -> tuple[list[str], list[str]]:
+    rest, flags = [], []
+    i = 1
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--":
+            rest.extend(tokens[i + 1 :])
+            break
+        if tok.startswith("-"):
+            flags.append(tok)
+            i += 2 if tok in value_flags else 1
+            continue
+        rest.append(tok)
+        i += 1
+    return rest, flags
+
+
+def _cloud_action_matches(args: list[str], actions: set[str]) -> bool:
+    for tok in args:
+        word = tok.lower()
+        if word in _CLOUD_READ_VERBS:
+            return False
+        if word in actions:
+            return True
+    return False
+
+
 def _check_deploy_or_remote(tokens: list[str], segment: str) -> HighRiskMatch | None:
     cmd = Path(tokens[0]).name.lower().removesuffix(".exe")
-    rest = [t for t in tokens[1:] if not t.startswith("-")]
-    flags = [t for t in tokens[1:] if t.startswith("-")]
+    rest, flags = _split_cli_args(tokens, _DEPLOY_VALUE_FLAGS.get(cmd, frozenset()))
     sub = rest[0].lower() if rest else ""
     sub2 = rest[1].lower() if len(rest) > 1 else ""
 
@@ -260,20 +325,19 @@ def _check_deploy_or_remote(tokens: list[str], segment: str) -> HighRiskMatch | 
         return HighRiskMatch("publish_or_deploy", "twine upload publishes a package to PyPI.", segment)
     if cmd in {"fly", "flyctl"} and sub in {"deploy", "destroy", "apps"} and (sub != "apps" or sub2 == "destroy"):
         return HighRiskMatch("publish_or_deploy", f"{cmd} {sub} deploys or destroys remote apps.", segment)
-    if cmd == "vercel" and ("--prod" in flags or sub == "deploy" and "--prod" in flags):
+    if cmd == "vercel" and "--prod" in flags:
         return HighRiskMatch("publish_or_deploy", "vercel --prod deploys to production.", segment)
     if cmd == "netlify" and sub == "deploy" and "--prod" in flags:
         return HighRiskMatch("publish_or_deploy", "netlify deploy --prod deploys to production.", segment)
     if cmd == "gh" and ((sub == "release" and sub2 in {"create", "delete"}) or (sub == "repo" and sub2 == "delete")):
         return HighRiskMatch("remote_mutation", f"gh {sub} {sub2} mutates remote GitHub state.", segment)
-    if cmd == "aws" and any(
-        t.startswith(("delete-", "terminate-", "remove-", "purge-", "destroy-")) or t in {"rm", "rb"}
-        for t in rest[1:]
+    if cmd == "aws" and (
+        sub2.startswith(("delete-", "terminate-", "remove-", "purge-", "destroy-")) or sub2 in {"rm", "rb"}
     ):
         return HighRiskMatch("cloud_resource_delete", "AWS CLI command deletes or terminates cloud resources.", segment)
-    if cmd == "gcloud" and any(t in {"delete", "destroy"} for t in rest[1:]):
+    if cmd == "gcloud" and _cloud_action_matches(rest[1:], {"delete", "destroy"}):
         return HighRiskMatch("cloud_resource_delete", "gcloud command deletes cloud resources.", segment)
-    if cmd == "az" and any(t in {"delete", "purge"} for t in rest[1:]):
+    if cmd == "az" and _cloud_action_matches(rest[1:], {"delete", "purge"}):
         return HighRiskMatch("cloud_resource_delete", "Azure CLI command deletes cloud resources.", segment)
     if cmd in {"gsutil", "s3cmd"} and sub in {"rm", "rb", "del"}:
         return HighRiskMatch("cloud_resource_delete", f"{cmd} {sub} deletes remote storage objects.", segment)

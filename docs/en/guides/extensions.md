@@ -49,7 +49,7 @@ In **Workspace-Edit** and **Read-Only**, private user skills under `VIRGO_HOME` 
 
 ## Questions for the user
 
-In interactive sessions, `ask_user` accepts `async: true` to display a question and continue independent work. Reply with `/answer <id> <text or option letter>`. Use `/answer` to see the pending question and `/answer cancel <id>` to withdraw it. While a question is pending, another `ask_user` call returns its ID and leaves it open for your reply. Interrupting or switching the conversation clears it. The lead agent sees `ask_user` only when the interface can accept answers. The tool description explains when to ask for clarification.
+In interactive sessions, `ask_user` accepts `async: true` to display a question and continue independent work. Reply with `/answer <id> <text or option letter>`. Use `/answer` to see the pending question and `/answer cancel <id>` to withdraw it. While a question is pending, another `ask_user` call returns its ID and leaves it open for your reply. Interrupting, switching the conversation, or sending a new message clears it. The lead agent sees `ask_user` only when the interface can accept answers. The tool description explains when to ask for clarification.
 
 ## Choose which extensions load
 

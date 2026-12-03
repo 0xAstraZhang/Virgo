@@ -64,8 +64,15 @@ def shell_workdir(native, project):
     outside.mkdir()
     rejected = run(native, command, workdir=str(outside))
     assert rejected.is_error and not (outside / "started").exists()
+    assert rejected.details["status"] == "resource_denied"
     assert rejected.details["boundary"]["payload_started"] is False
     assert not (project / "started").exists()
+    (outside / "readme.txt").write_text("from outside")
+    native.ui.answers.append("y")
+    read_cmd = python_command(native, "from pathlib import Path; print(Path('readme.txt').read_text())")
+    admitted = run(native, read_cmd, workdir=str(outside))
+    assert not admitted.is_error and "from outside" in admitted.text(), admitted.text()
+    assert not (outside / "started").exists()
 
 
 def interactive_job_input(native, project):
