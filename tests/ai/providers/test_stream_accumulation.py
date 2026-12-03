@@ -1,10 +1,11 @@
 """Long streams through the provider parsers, without network or SDK decoding time."""
 
 import copy
+import sys
 from functools import partial
 from itertools import chain, repeat
 from statistics import median
-from time import perf_counter
+from time import thread_time
 from types import SimpleNamespace
 
 import pytest
@@ -79,20 +80,25 @@ def test_streamed_offsets_count_characters_across_parts_on_interruption():
     assert out.content[0].citations == [{"start_index": 4, "end_index": 10}]
 
 
-def parse_duration(parse, field, count):
-    start = perf_counter()
-    for event in parse():
-        last = event
-    value = getattr(last.partial.content[0], field)
-    elapsed = perf_counter() - start
-    assert last.type == "done" and len(value) == len(PIECE) * count
-    return elapsed
+def batch_cpu_time(parse, field, count, repeats):
+    start = thread_time()
+    for _ in range(repeats):
+        for event in parse():
+            last = event
+        value = getattr(last.partial.content[0], field)
+        assert last.type == "done" and len(value) == len(PIECE) * count
+    return thread_time() - start
 
 
 @pytest.mark.parametrize("provider,field", CASES)
 def test_long_stream_accumulation_scales_with_text(provider, field):
-    small, large = [partial(parse_duration, parser(provider, field, n), field, n) for n in (5_000, 20_000)]
-    pairs = [(small(), large()) for _ in range(7)]
+    small, large = [partial(batch_cpu_time, parser(provider, field, n), field, n) for n in (5_000, 20_000)]
+    # Each arm handles the same number of deltas. Windows thread CPU ticks can span a short stream.
+    batches = 1
+    if sys.platform == "win32":
+        while small(4 * batches) < 0.1:
+            batches *= 2
+    pairs = [(small(4 * batches) / (4 * batches), large(batches) / batches) for _ in range(7)]
     short, long = [median(times) for times in zip(*pairs, strict=True)]
-    print(f"{provider} {field}: {short * 1000:.3f} / {long * 1000:.3f} ms")
+    print(f"{provider} {field}: {short * 1000:.3f} / {long * 1000:.3f} ms CPU per stream")
     assert long / short <= 6
