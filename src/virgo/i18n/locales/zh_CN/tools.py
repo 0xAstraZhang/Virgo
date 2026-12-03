@@ -9,7 +9,7 @@ MESSAGES = {
     "tools.file_changes.label": "跨文件修改",
     "tools.file_changes.description": "按顺序修改普通文件。每项提供 op 和 path，edit 还需 edits，create 需要 content，"
     "move 需要尚不存在的 destination，delete 会删除文件。执行前检查权限。编辑回执列出替换次数、原文行号和变更示例。"
-    "失败时回执标明操作和从 0 开始的索引。重试时仅提交尚未完成的修改。",
+    "根据 failed_index 修正失败项，从 retry_from_index 重试（索引从 0 开始）。出现 partial_move 时，先检查两个路径并处理已发布的目标，再继续下一项。",
     "tools.agent_list.label": "列出子代理",
     "tools.history_search.parameters.properties.agent_id.description": "省略时访问本代理的历史。主代理可指定 agent_list 列出的子代理，子代理只可读取自身历史。",
     "tools.history_search.label": "搜索对话",

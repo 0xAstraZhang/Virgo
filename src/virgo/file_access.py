@@ -170,6 +170,10 @@ def read_bytes(path: Path, policy: PermissionPolicy, *,
         return stream.read() if max_bytes is None else stream.read(max_bytes + 1)
 
 
+def file_version(info: os.stat_result) -> tuple[int, ...]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 @contextmanager
 def open_mutation(path: Path, policy: PermissionPolicy, *, create: bool,
                   max_read_bytes: int | None = None):
@@ -199,6 +203,7 @@ def open_mutation(path: Path, policy: PermissionPolicy, *, create: bool,
 
     existed = False
     existing_mode: int | None = None
+    edit_version = None
     initial = b""
 
     open_flags = (os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
@@ -225,6 +230,7 @@ def open_mutation(path: Path, policy: PermissionPolicy, *, create: bool,
             existed = True
             existing_mode = stat.S_IMODE(info.st_mode)
             if not create:
+                edit_version = file_version(info)
                 if max_read_bytes is not None and info.st_size > max_read_bytes:
                     raise ValueError(f"File exceeds maximum editable size ({max_read_bytes} bytes): {target}")
                 initial = source.read() if max_read_bytes is None else source.read(max_read_bytes + 1)
@@ -277,6 +283,13 @@ def open_mutation(path: Path, policy: PermissionPolicy, *, create: bool,
                 # Publishing a new name must not overwrite a concurrent creator.
                 os.link(tmp_path, destination)
             else:
+                if edit_version is not None:
+                    try:
+                        current = file_version(destination.lstat())
+                    except FileNotFoundError:
+                        current = None
+                    if current != edit_version:
+                        raise ValueError(f"File changed during edit: {target}. Read its current contents before retrying.")
                 os.replace(tmp_path, destination)
                 tmp_path = None
         finally:

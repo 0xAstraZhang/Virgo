@@ -7,7 +7,7 @@ MESSAGES = {
     "tools.file_changes.parameters.properties.changes.items.properties.destination.description": "Unused destination path in an existing directory.",
     "tools.file_changes.parameters.properties.changes.items.properties.content.description": "For create, the entire new file contents, including intended trailing newline.",
     "tools.file_changes.label": "File changes",
-    "tools.file_changes.description": "Apply ordered regular-file changes. Preflight checks all paths and rejects symlinks in every mode. Create requires an absent file. Edit receipts show counts, source lines and samples. On failure correct failed_index, then resume at retry_from_index (both zero-based).",
+    "tools.file_changes.description": "Apply ordered regular-file changes. Preflight checks all paths and rejects symlinks in every mode. Create requires an absent file. Edit receipts show counts, source lines and samples. Correct failed_index and resume at retry_from_index (zero-based). For partial_move, inspect both paths and reconcile the move before continuing with the next change.",
     "tools.agent_list.label": "List sub-agents",
     "tools.agent_list.description": "List reusable conversations. Their statuses are running, done, error, aborted or incomplete. Job tools report execution states running, completed, failed or killed. Includes descriptions, read_only mode, turns, latest job IDs and open questions. Use agent_send with the question's message_id to reply.",
     "tools.history_search.parameters.properties.agent_id.description": "Omit for own history. A lead may select a child ID from agent_list.",

@@ -242,7 +242,10 @@ def _edit(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
         stream.seek(0)
         stream.write(final.encode("utf-8", errors="replace"))
         stream.truncate()
-        commit()
+        try:
+            commit()
+        except ValueError as error:
+            return ToolResult.error(str(error))
     locations = ", ".join(f"{first}-{last}" if first != last else str(first)
                           for _, _, _, _, first, last in spans[:20])
     if len(spans) > 20:
