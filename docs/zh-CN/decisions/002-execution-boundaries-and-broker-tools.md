@@ -10,8 +10,8 @@
 
 ## 决策
 
-- **单一 deny 优先策略模型**：`virgo.execution_policy.PermissionPolicy` 是 Broker 文件工具与原生 Shell 沙箱共用的唯一不可变策略模型，覆盖三种显式模式（`read-only`、`workspace-edit`、`no-limit`）。已退役的旧策略配置键与 CLI 参数直接报错，不做静默迁移。
-- **Broker 直连文件工具**：内置文件工具（`virgo.tools.fs` + `virgo.file_access` 中的 `read`、`write`、`edit`、`glob`、`grep`、`present_file`）直接在 Broker 内按 `PermissionPolicy` 校验，配合末级组件 `O_NOFOLLOW` 和临时文件原子 `os.replace`，不引入独立的 OS 沙箱辅助进程。 Broker 按该策略打开 `grep` 的目标。遇到一般正则表达式或较长的大小写不敏感字面量时，它将模式和已读入的数据交给短生命周期的 Python 匹配进程。该进程确认启动和接收输入。匹配被取消、超时或失败会结束调用，Broker 在返回前回收进程。区分大小写的普通字面量在 Broker 内匹配。
+- **共享执行策略。** `virgo.execution_policy.PermissionPolicy` 定义 `read-only`、`workspace-edit` 和 `no-limit` 模式下 Broker 文件访问及原生 Shell 执行使用的拒绝优先规则。
+- **Broker 文件访问。** `read`、`write`、`edit`、`glob`、`grep` 和 `present_file` 使用执行上下文的文件操作。Broker 直接校验权限，在目标目录准备临时文件并以 `os.replace` 原子替换。只查文件的 `glob` 和搜索目录的 `grep` 在搜索根目录下没有禁止读取的路径时可使用系统 `rg`。需要逐路径检查权限时使用进程内的 Python 实现；`rg` 不可用或报告搜索错误时也走该路径。
 - **仅 Shell 进入 OS 沙箱**：模型派生的任意命令统一经 `SandboxExecutor.run_process(ProcessRequest, context, cancellation)`（`virgo.execution`）执行，在 **Read-Only** 与 **Workspace-Edit** 下编译到平台原生沙箱。
 - **可信集成运行在 Host**：受信任的 Python 扩展、命令 hooks 及 MCP 客户端/stdio 服务器（`HostContext.unrestricted`）运行在 Host 上，信任边界在安装或显式信任项目时建立。
 - **任务级不可变上下文捕获**：每次任务启动时捕获原始 `HostContext` 或 `SandboxContext` 以及 `ExecutionOrigin`；子 Agent 与后台任务始终沿用该快照，不受后续切换模式、分支或 UI 会话的影响。
@@ -19,7 +19,7 @@
 
 ## 取舍与约束
 
-- **常数级文件工具延迟**：省去文件工具沙箱辅助进程使 Broker `read` 在不同仓库规模下保持 O(1) 延迟，也让越界文件审批在解析符号链接并获批后即可当场执行。
+- **读取开销。** Broker 的单文件 `read` 直接打开获准的目标。读取成本取决于该文件，无需扫描整个仓库或启动沙箱。
 - **执行层不可破坏的不变量**：修改 `virgo.execution` 或 `virgo.sandbox` 时，必须保持启动确认、取消、进程树清理和禁止自动重放语义。
 - **硬拒绝不可提权**：高敏凭据路径不能通过 `request_permissions` 或持久授权放行。
 

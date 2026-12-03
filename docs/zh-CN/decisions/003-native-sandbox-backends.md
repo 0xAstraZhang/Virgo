@@ -12,8 +12,8 @@ Linux、macOS 与 Windows 提供的进程和文件系统隔离原语存在本质
 
 Virgo 在四个**一级支持**平台上均选用最简可靠的原生机制，并如实记录平台差异：
 
-- **Linux（`bubblewrap`）**：使用 `bwrap --unshare-all --unshare-user --disable-userns --cap-drop ALL`，通过 `--info-fd` 完成启动确认且不依赖 `libseccomp`。以 `--ro-bind / /` 挂载只读宿主和真实 `$HOME` 使各类开发工具链、`AF_UNIX`、`AF_NETLINK` 和 `io_uring` 正常工作，仅遮蔽高敏凭据路径（`--perms 000 --tmpfs` 或空只读文件）并对工作区、会话缓存和单命令 `TMPDIR` 挂载可写层。
-- **macOS（Seatbelt + `HostProcess`）**：每个执行器启动时探测一次 `/usr/bin/sandbox-exec`，直接在独立 POSIX 进程组中拉起子进程（`HostProcess` 通过 `waitid(WNOWAIT)` / `kqueue` + `os.killpg` 回收），不维护后台 launchd 托管进程。放行只读宿主访问与工作区/缓存/`TMPDIR` 写入，硬拒绝私有凭据路径，并对 `.virgo`（无论是否已存在）实施写拒绝。
+- **Linux（`bubblewrap`）**：使用 `bwrap --unshare-all --unshare-user --disable-userns --cap-drop ALL`，通过 `--info-fd` 完成启动确认且不依赖 `libseccomp`。以 `--ro-bind / /` 挂载只读宿主和真实 `$HOME` 使各类开发工具链、`AF_UNIX`、`AF_NETLINK` 和 `io_uring` 正常工作，仅遮蔽高敏凭据路径（`--perms 000 --tmpfs` 或空只读文件），并为会话缓存和单命令 `TMPDIR` 提供可写挂载。工作区挂载在生效策略授予工作区写权限时可写。
+- **macOS（Seatbelt + `HostProcess`）**：每个执行器启动时探测一次 `/usr/bin/sandbox-exec`，直接在独立 POSIX 进程组中拉起子进程（`HostProcess` 通过 `waitid(WNOWAIT)` / `kqueue` + `os.killpg` 回收），不维护后台 launchd 托管进程。允许只读访问宿主及写入缓存和 `TMPDIR`，工作区写入遵守生效的写权限策略，硬拒绝私有凭据路径，并对 `.virgo`（无论是否已存在）实施写拒绝。
 - **原生 Windows 11（非提权标准 AppContainer `windows-appcontainer`）**：无需管理员权限，以 `null.sys` Feature `60692039`（`\Device\Null` 授予 `ALL APPLICATION PACKAGES` `S-1-15-2-1`）为前提。同一 `(workspace, mode)` 会话复用单个 AppContainer 配置与 SID，通过单次 `SetNamedSecurityInfoW` OS 传播可继承 ACE，对已存在且未获批的 `.virgo` 调用 `protect_readonly_path()`（`SE_DACL_PROTECTED` + 显式 `ALLOW RX`），自动为 `.venv` 底层 Python 及用户自有 `PATH` 工具链授予只读 ACE，在祖先目录缺少 `S-1-15-2-1` 时映射会话内 `DefineDosDeviceW` 虚拟盘符，在 `%LOCALAPPDATA%\Virgo\sandbox-sessions\` 维护原子预写 JSON 租约日志用于启动崩溃恢复，并直接通过 `CreateProcessW` + 关闭即终止的 Job Object（`WindowsProcess`）托管子进程。
 - **Windows + WSL2**：在 WSL2 中直接使用 Linux `bubblewrap` 后端，与原生 Windows 11 并列为一级支持路径。
 
