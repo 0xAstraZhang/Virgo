@@ -10,6 +10,7 @@ import sys
 from functools import lru_cache
 
 from .types import (
+    JSON_IMAGES_OMITTED,
     AssistantMessage,
     ImageContent,
     Model,
@@ -49,19 +50,26 @@ def _observed_result(
     content = message.content
     details = message.details
     if (
-        call.name == "web_fetch" and isinstance(details, dict) and details.get("result_format") == "json"
-        and len(content) == 1 and isinstance(content[0], TextContent)
+        call.name in {"web_fetch", "web_search", "read_mcp_resource"}
+        and isinstance(details, dict) and details.get("result_format") == "json"
+        and content and isinstance(content[0], TextContent)
+        and (len(content) == 1 or call.name == "read_mcp_resource" and all(isinstance(b, ImageContent) for b in content[1:]))
         and content[0].text.startswith("{") and content[0].text.endswith("}")
     ):
         if not message.is_error:
+            if len(content) > 1 and not model.vision:
+                # Keep the receipt parseable on protocols that join text blocks. Its producer reserves the space.
+                message = copy.copy(message)
+                message.content = [TextContent(content[0].text[:-1] + "," + JSON_IMAGES_OMITTED + "}")]
             return message
-        # Keep a bounded fetch error intact only when the model can see the failure inside it.
-        try:
-            reason = json.loads(content[0].text).get("error")
-        except (ValueError, RecursionError):
-            reason = None
-        if isinstance(reason, str) and reason.strip():
-            return message
+        if call.name == "web_fetch":
+            # Keep a bounded fetch error intact only when the model can see the failure inside it.
+            try:
+                reason = json.loads(content[0].text).get("error")
+            except (ValueError, RecursionError):
+                reason = None
+            if isinstance(reason, str) and reason.strip():
+                return message
     if not message.is_error and len(content) == 1 and isinstance(block := content[0], TextContent):
         if len(block.text) >= 512 and not block.native and not block.citations:
             key = (call.name, block.text)

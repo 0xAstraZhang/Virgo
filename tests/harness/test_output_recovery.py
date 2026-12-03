@@ -12,26 +12,9 @@ from virgo.harness.compaction import PRUNE_PREFIX, prune_tool_results
 from virgo.tools.output import MAX_BYTES, MAX_LINES, save_output
 
 from tests.support import SUPPORT
-from tests.support.harness import run_tool, tool_results, wait_until
+from tests.support.harness import read_all_output, run_tool, tool_results, wait_until
 
 _OUTPUT_ID = r"\bout_[0-9a-f]+\b"
-
-
-def _read_all(session, identifier):
-    pieces = []
-    offset = 0
-    while offset is not None:
-        page = run_tool(session, "Read saved bytes", "read_output",
-                        {"output_id": identifier, "byte_offset": offset, "byte_limit": 16_384})
-        assert not page.is_error, page.text()
-        metadata, chunk = page.content
-        cursor = re.search(r"\bnext_offset=(\d+|null)\b", metadata.text)
-        assert cursor, metadata.text
-        pieces.append(chunk.text)
-        next_offset = None if cursor[1] == "null" else int(cursor[1])
-        assert next_offset is None or next_offset > offset
-        offset = next_offset
-    return "".join(pieces)
 
 
 def _lookup(session, name, query):
@@ -68,7 +51,7 @@ def test_recover_oversized_grep_after_l1_and_reopen(make_session, project):
     assert f"read_output(output_id={identifier!r})" in stub
     hit = _lookup(session, "grep", "needle 001")
     assert hit["output_id"] == identifier and "output_ids" not in hit
-    assert _read_all(session, identifier) == "\n".join(f"matches.txt:{n}:{line}" for n, line in enumerate(lines, 1))
+    assert read_all_output(session, identifier) == "\n".join(f"matches.txt:{n}:{line}" for n, line in enumerate(lines, 1))
 
     foreign = make_session()
     assert run_tool(foreign, "Try another session's output", "read_output", {"output_id": identifier}).is_error
@@ -119,10 +102,10 @@ def test_recover_mcp_blocks_and_resource_after_l1_and_reopen(make_session, proje
     resource_hit = _lookup(session, "read_mcp_resource", uri)
     assert resource_hit["output_id"] == resource_id and "output_ids" not in resource_hit
 
-    full_resource = json.loads(_read_all(session, resource_hit["output_id"]))
+    full_resource = json.loads(read_all_output(session, resource_hit["output_id"]))
     assert full_resource["contents"] == [{"uri": uri, "text": "payload" * 40_000}]
-    assert _read_all(session, first_id) == first.replace(secret, "[redacted]")
-    assert _read_all(session, second_id) == second
+    assert read_all_output(session, first_id) == first.replace(secret, "[redacted]")
+    assert read_all_output(session, second_id) == second
 
 
 @pytest.mark.parametrize(("text", "spills"), [
@@ -183,7 +166,7 @@ def test_oversized_history_index_stays_recoverable_through_read_output(make_sess
         assert not result.is_error and len(result.text().encode()) <= MAX_BYTES
         pointer = re.search(f"Full output ID: ({_OUTPUT_ID})", result.text())
         assert pointer, "The original history JSON needs a readable pointer."
-        original = json.loads(_read_all(session, pointer[1]))
+        original = json.loads(read_all_output(session, pointer[1]))
         assert (original["matches"][0] if is_search else original)["output_ids"] == identifiers
 
 
@@ -219,7 +202,7 @@ def test_failed_spill_reports_actual_execution_without_retry(make_session, monke
     if keep_first:
         [record] = records
         assert result.details["output_id"] == record.stem
-        assert _read_all(session, record.stem) == first
+        assert read_all_output(session, record.stem) == first
     else:
         assert not records
 
@@ -234,4 +217,4 @@ def test_many_small_text_blocks_share_one_recoverable_preview(make_session):
     assert not result.is_error
     assert len(result.text().encode()) <= MAX_BYTES
     [record] = re.findall(_OUTPUT_ID, result.text())
-    assert _read_all(session, record) == "\n".join(blocks)
+    assert read_all_output(session, record) == "\n".join(blocks)

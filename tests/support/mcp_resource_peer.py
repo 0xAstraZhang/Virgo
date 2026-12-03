@@ -2,6 +2,7 @@
 
 import json
 import sys
+from pathlib import Path
 
 from mcp_echo_server import reply
 
@@ -23,6 +24,11 @@ for line in sys.stdin:
         case "resources/templates/list":
             reply(rid, {"resourceTemplates": [{"name": "schema", "uriTemplate": "schema://local/{version}"}]})
         case "resources/read":
+            if params["uri"].endswith("/fixture"):
+                with Path("resource-reads").open("a", encoding="utf-8") as log:
+                    log.write(params["uri"] + "\n")
+                reply(rid, json.loads(Path("resource.json").read_text(encoding="utf-8")))
+                continue
             if params["uri"].endswith("/disconnect"):
                 sys.exit()
             if params["uri"].endswith("/binary"):

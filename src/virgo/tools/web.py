@@ -17,6 +17,7 @@ from urllib.parse import parse_qs, urlsplit
 from ..agent.types import AgentTool, ToolContext, ToolResult
 from ..i18n import english
 from ._http_status import http_failure_status
+from .output_json import json_items_result
 
 MAX_BYTES = 1_048_576
 MAX_RESULTS = 10
@@ -216,12 +217,14 @@ def make_web_search(
     resolve_backend: Callable[[ToolContext], str] | None = None,
     resolve_api_key: Callable[[ToolContext], str] | None = None,
     before_search: Callable[[ToolContext], None] | None = None,
+    execution_context=None,
 ) -> AgentTool:
     """Create a search tool; resolve the backend and credentials at each execution."""
 
     def execute(args: dict, ctx: ToolContext) -> ToolResult:
         import httpx
 
+        started = time.monotonic()
         try:
             _check_cancelled(ctx)
             query = args.get("query")
@@ -270,9 +273,9 @@ def make_web_search(
                 "retrieved_at": datetime.now(UTC).isoformat(),
                 "results": rows,
             }
-            return ToolResult.text(
-                json.dumps(result, ensure_ascii=False), details={"count": len(rows), "backend": backend}
-            )
+            return json_items_result(result, "results", ctx.cwd, "web_search",
+                                     execution_context(ctx) if execution_context else None,
+                                     details={"count": len(rows), "backend": backend}, duration=time.monotonic() - started)
         except httpx.TimeoutException as error:
             # Exception text may contain the request URL or credentials. The
             # transport class still distinguishes read, connect and pool timeouts.

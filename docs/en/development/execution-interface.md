@@ -58,7 +58,7 @@ Successful client-side HTTP and DeepSeek `web_fetch` results are complete JSON o
 
 Invalid URLs, network failures and HTTP errors also return a JSON error. If saving the full text fails after retrieval, `web_fetch` returns a JSON error identifying the local storage failure. It omits the output ID and cursor and does not fetch the page again.
 
-Client-side `web_search` accepts a nonblank query of up to 2,000 characters with DuckDuckGo or 128 with DeepSeek, and a result `limit` from 1 to 10 inclusive.
+Client-side `web_search` accepts a nonblank query of up to 2,000 characters with DuckDuckGo or 128 with DeepSeek, and a result `limit` from 1 to 10 inclusive. Its successful JSON receipt fits within 51,200 UTF-8 bytes and 2,000 lines. If the results exceed that budget, `results` contains complete entries in source order. `shown_count` gives the number displayed, `total_count` gives the number retrieved, and `truncated` is true. To recover all entries and their search metadata, pass the top-level `output_id` to `read_output` with `byte_offset=0`, then follow each page's `next_offset`.
 
 Foreground shell calls take an optional `preview_kib` (1–50 KiB). A shortened preview identifies the source byte range, displayed line count and `output_id` for the full capture. On the same ID, any of these `read_output` arguments can be used:
 

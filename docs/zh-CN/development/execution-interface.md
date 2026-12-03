@@ -62,7 +62,7 @@ Virgo 按提交顺序预检调用，钩子修改参数后会再次校验。通�
 
 网页已取回但完整正文保存失败时，`web_fetch` 返回说明本地存储失败的 JSON 错误，省略输出 ID 和续读偏移，也不会再次抓取该页。
 
-客户端 `web_search` 接受非空白查询，DuckDuckGo 最多 2,000 个字符，DeepSeek 最多 128 个字符。结果条数 `limit` 可设为 1 至 10。
+客户端 `web_search` 接受非空白查询，DuckDuckGo 最多 2,000 个字符，DeepSeek 最多 128 个字符。结果条数 `limit` 可设为 1 至 10。成功回执是完整的 JSON 对象，最多占 51,200 个 UTF-8 字节和 2,000 行。结果超出预算时，`results` 按原顺序展示完整条目，`shown_count` 是实际展示条数，`total_count` 是本次检索取得的条数，`truncated` 为 true。要读取全部条目及其搜索元数据，将顶层 `output_id` 传给 `read_output`，从 `byte_offset=0` 开始，之后按每页的 `next_offset` 续读。
 
 前台 Shell 调用可用 `preview_kib`（1–50 KiB）选择首屏大小。预览缩短时会附上完整输出的 `output_id`。在同一个 ID 上，`read_output` 支持以下读取方式。
 

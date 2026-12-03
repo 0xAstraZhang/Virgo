@@ -39,6 +39,7 @@ from virgo.ai.types import ImageContent, TextContent
 from virgo.diagnostics import capture_error, safe_text
 from virgo.file_access import same_directory
 from virgo.tools.output import add_output_records, budget_result_text, save_output
+from virgo.tools.output_json import json_items_result
 
 from .config import CALL_TIMEOUT as CALL_TIMEOUT
 from .config import MCPCallCancelled, MCPConnectionError, _json_object, _norm, _secrets, tool_name
@@ -195,27 +196,30 @@ def _resource_tools(api, connections):
             if connection is None or runtime is None:
                 return ToolResult.error("MCP resource server or calling runtime unavailable.")
             try:
-                images = []
-                records = []
+                started = time.monotonic()
                 result = connection.resource(name, args, ctx.signal)
                 if name == "read_mcp_resource":
+                    images = []
+                    records = []
                     data = result.model_dump(mode="json", by_alias=True, exclude_none=True)
                     for item in data["contents"]:
                         if "blob" in item:
                             blob = item.pop("blob")
                             item.update(_blob_metadata(blob, item.get("mimeType"), images, records, ctx.cwd,
                                                        name, runtime.execution_context))
-                    payload = json.dumps(data, ensure_ascii=False)
-                else:
-                    payload = result.model_dump_json(by_alias=True, exclude_none=True)
+                    converted = json_items_result(data, "contents", ctx.cwd, name, runtime.execution_context,
+                                                  images=images, secrets=connection._secrets,
+                                                  duration=time.monotonic() - started)
+                    converted.details = add_output_records(converted.details, records)
+                    return converted
+                payload = result.model_dump_json(by_alias=True, exclude_none=True)
             except MCPCallCancelled as error:
                 return ToolResult.error(str(error), details={"status": "aborted", "cancelled": True})
             except Exception as error:
                 return ToolResult.error(f"{connection.name}: {safe_text(error, secrets=connection._secrets)}")
-            converted = ToolResult([TextContent(payload), *images])
+            converted = ToolResult.text(payload)
             if failure := budget_result_text(converted, ctx.cwd, name, runtime.execution_context, remember=True):
                 converted.details = {"error": capture_error(failure, phase="tool.execute", secrets=connection._secrets)}
-            converted.details = add_output_records(converted.details, records)
             return converted
 
         field_usage = ("Exact resource URI obtained from this server's resource list or template."
