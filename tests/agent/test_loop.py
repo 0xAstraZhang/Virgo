@@ -8,7 +8,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from virgo.agent import Agent, AgentTool, Block, Continue, ToolResult
+from virgo import ai
+from virgo.agent import Agent, AgentConfig, AgentTool, Block, Continue, ToolResult
 from virgo.ai.providers import faux
 from virgo.ai.types import AssistantMessage, ToolResultMessage, UserMessage
 from virgo.ai.validate import INVALID_ARGUMENTS
@@ -162,6 +163,27 @@ def test_preflight_failures_are_emitted_before_preparing_the_next_call():
     results = [message for message in agent.messages if isinstance(message, ToolResultMessage)]
     assert [message.tool_call_id for message in results] == ["bad-id", "valid-id"]
     assert results[0].is_error and not results[1].is_error
+
+
+def test_ai_stream_dispatch_uses_declarations_of_the_request():
+    first, second = echo_tool("first"), echo_tool("second")
+    offered = [first.spec()]
+    model = ai.resolve_model("faux/loop")
+
+    def call(messages, signal):
+        return ai.stream(model, ai.Context("sys", messages, offered), ai.StreamOptions(signal=signal))
+
+    def respond(ctx):
+        assert [tool.name for tool in ctx.tools] == ["first"]
+        return faux.reply(tools=[("first", {}), ("second", {})])
+
+    faux.script("loop", respond, faux.reply("done"))
+    agent = Agent(AgentConfig([first, second], call))
+    agent.prompt("Read the preview")
+    ok, hidden = [m for m in agent.messages if isinstance(m, ToolResultMessage)]
+    assert ok.text() == "first:"
+    assert hidden.is_error and not hidden.details["execution"]["started"]
+    assert hidden.text() == "Unknown tool: second. Available: first"
 
 
 def test_errors_become_tool_results():

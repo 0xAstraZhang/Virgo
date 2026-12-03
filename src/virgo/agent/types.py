@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import copy
 import threading
-from collections.abc import Callable
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 from ..ai.stream import EventStream, StreamEvent
-from ..ai.types import ImageContent, TextContent, ToolCall, ToolResultMessage, ToolSpec
+from ..ai.types import AssistantMessage, ImageContent, TextContent, ToolCall, ToolResultMessage, ToolSpec
 from ..i18n.locales.en.tools import MESSAGES as ENGLISH_TOOL_TEXT
 
 
@@ -123,6 +123,32 @@ class AgentTool:
 
 
 @dataclass
+class RequestTools:
+    """Keep the advertised schemas and their original implementations.
+
+    The catalog retains scheduling metadata for hidden or withdrawn prerequisites.
+    """
+
+    catalog: dict[str, AgentTool] = field(default_factory=dict)
+    schemas: dict[str, dict] = field(default_factory=dict)
+    withdrawn: set[str] = field(default_factory=set)
+
+    def for_dispatch(self, current_tools: list[AgentTool]) -> RequestTools:
+        current = {t.name: t for t in current_tools}
+        withdrawn = {name for name in self.schemas if current.get(name) is not self.catalog.get(name)}
+        return replace(self, withdrawn=withdrawn)
+
+
+class AgentStream(EventStream):
+    """Resolve the responding attempt's tool declarations once at batch admission."""
+
+    def __init__(self, events: Iterator[StreamEvent], fallback: AssistantMessage,
+                 request_tools: Callable[[], RequestTools]):
+        super().__init__(events, fallback)
+        self.request_tools = request_tools
+
+
+@dataclass
 class ToolCallEvent:
     call_id: str
     tool_name: str
@@ -188,6 +214,13 @@ class AgentConfig:
     project_tool_result: Callable[[ToolCall, ToolResult], list] | None = None
     # Optional upper-layer classifier mapping a returned error ToolResult to a diagnostic kind ("fatal" | "blocked" | None).
     classify_tool_error: Callable[[ToolResult, str | None], str | None] | None = None
+
+    def tool_snapshot(self, specs: list[ToolSpec] | None = None) -> RequestTools:
+        """Custom streams without declarations use the configured tool set."""
+        catalog = {t.name: t for t in self.tools}
+        schemas = ({s.name: s.parameters for s in specs} if specs is not None else
+                   {name: self.request_schemas.get(name, tool.parameters) for name, tool in catalog.items()})
+        return RequestTools(catalog, copy.deepcopy(schemas))
 
 
 def image_result(data: str, mime: str, note: str = "") -> ToolResult:

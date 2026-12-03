@@ -160,7 +160,8 @@ def stream(model: Model, context: Context, options: StreamOptions | None = None)
                 if request_id is not None:
                     finish_observation(terminal, last)
 
-    return EventStream(events(), AssistantMessage(api=model.api, provider=model.provider, model=model.id))
+    return EventStream(events(), AssistantMessage(api=model.api, provider=model.provider, model=model.id),
+                       tool_specs=context.tools)
 
 
 REASONING_HEADROOM = 4096

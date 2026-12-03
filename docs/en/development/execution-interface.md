@@ -35,7 +35,9 @@ On POSIX, `yes sample | head -n 1` can print the requested line and still return
 
 ## Scheduling calls from one model reply
 
-Virgo preflights calls in submission order, including schema validation after hooks modify arguments. Each admitted sequential or prerequisite tool, such as Shell, `job_input`, `file_changes`, `ask_user` or `request_permissions`, waits for earlier calls to finish and runs alone. Later calls can start when it returns. For a background launch this is the startup receipt. A sequential call rejected in preflight leaves independent reads on either side free to overlap.
+Each model attempt captures its prepared tool names and parameter schemas. A retry or fallback prepares a fresh set. Virgo dispatches calls from the responding attempt and lists its declared names in unknown-tool errors. If the implementation was removed or replaced before batch admission, Virgo rejects the call before starting it. Once admitted, the batch keeps its tool bindings.
+
+Virgo preflights calls in submission order. It checks arguments against the tool implementation and the request schema, and repeats validation after call hooks modify arguments. Each admitted sequential or prerequisite tool, such as Shell, `job_input`, `file_changes`, `ask_user` or `request_permissions`, waits for earlier calls to finish and runs alone. Later calls can start when it returns. For a background launch this is the startup receipt. A sequential call rejected in preflight leaves independent reads on either side free to overlap.
 
 Between these calls, Virgo dispatches ready work as slots open. `AgentConfig.max_parallel` defaults to 8 and limits active calls per batch. A reply can submit more calls than that limit. File conflicts and calls to the same MCP server can add dependencies within a segment. The UI receives each tool result on completion. The next model request receives all results together in submission order.
 

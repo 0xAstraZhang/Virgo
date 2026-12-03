@@ -21,6 +21,7 @@ MESSAGES = {
     "be truncated. Re-issue the call (split large content into smaller "
     "steps).",
     "core.agent.turn_limit": "[Stopped: reached the {turns}-turn limit.]",
+    "core.agent.tool_unavailable": "Tool {name} is no longer available for this request.",
     "core.agent.unknown_tool": "Unknown tool: {name}. Available: {tools}",
     "language.description": "show or change the interface language",
     "language.usage": "Usage: /language [{languages}]",

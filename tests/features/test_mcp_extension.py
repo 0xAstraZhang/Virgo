@@ -21,13 +21,15 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from virgo.agent import ToolContext
+from virgo.agent import AgentTool, ToolContext
 from virgo.ai.providers import faux
 from virgo.ai.types import Context, ImageContent, Model, StreamOptions, TextContent, ToolResultMessage
 from virgo.diagnostics import safe_text
 from virgo.execution import HostContext
 from virgo.extensions import mcp as mcp_ext
 from virgo.extensions.mcp import transport
+from virgo.extensions.mcp.discovery import ToolDiscovery
+from virgo.harness.extensions import ExtensionAPI
 from virgo.output_store import OutputPipe
 from virgo.tools.output import MAX_BYTES, MAX_LINES
 
@@ -1274,6 +1276,81 @@ def test_resource_only_servers_route_overlapping_uris_and_paginate(make_session,
     failed = tool_results(session)[-1]
     assert failed.is_error and "reconnect" in failed.text().lower()
     assert invoke("read_mcp_resource", server="second", uri=uri)["contents"][0]["text"] == "two"
+
+
+@pytest.fixture
+def deferred_catalog(make_session):
+    session = make_session(refresh_models=False, extensions=False)
+    api = ExtensionAPI(session, "fixture")
+    discovery = ToolDiscovery(api)
+    executed = []
+
+    def publish(*names):
+        entries = [(AgentTool(name, "Fixture operation", {}, lambda _, ctx: executed.append(ctx.agent) or "ok"),
+                    ("main", "subagent")) for name in names]
+        discovery.publish(entries, dict.fromkeys(names, "demo"))
+        api.replace_tools("demo", entries)
+
+    return session, publish, executed
+
+
+def test_unpublishing_during_prepare_keeps_deferred_definition_hidden(deferred_catalog):
+    session, publish, executed = deferred_catalog
+    name = "mcp__demo__list_reports"
+    publish(name)
+    api = ExtensionAPI(session, "publisher")
+    api.add_request_preparer("disconnect", lambda *_: publish(), order=0)
+    run_turn(session, "Show reports", (name, {}), "done", reset=True)
+    assert {name, "tool_search"}.isdisjoint(calls()[0]["tools"])
+    result, = tool_results(session)
+    assert result.is_error and not result.details["execution"]["started"] and executed == []
+
+
+def test_deferred_dispatch_begins_on_next_request_of_selecting_runtime(deferred_catalog):
+    session, publish, executed = deferred_catalog
+    name = "mcp__demo__list_reports"
+    publish(name)
+    run_turn(session, "Show reports", faux.reply(tools=[("tool_search", {"query": "reports"}), (name, {})]),
+             (name, {}), "done", reset=True)
+    search, early, ready = tool_results(session)
+    first, second, _ = calls()
+    assert name in search.text() and name not in first["tools"] and name in second["tools"]
+    assert early.is_error and early.text().endswith("Available: " + ", ".join(sorted(first["tools"])))
+    assert not early.details["execution"]["started"] and ready.text() == "ok"
+    child = session.create_runtime("reader", "subagent", parent=session.main)
+    try:
+        faux.script("test", faux.reply(tools=[(name, {})]), faux.reply("done"))
+        child.agent.prompt("Show reports")
+        result, = [m for m in child.messages if isinstance(m, ToolResultMessage)]
+        assert name not in calls()[0]["tools"] and result.is_error and not result.details["execution"]["started"]
+    finally:
+        session.release_runtime(child)
+    assert executed == ["main"]
+
+
+@pytest.mark.parametrize(("tool", "query"), [
+    ("list_reports", "listReports"), ("list_reports", "ListReports"),
+    ("listReports", "list_reports"), ("ListReports", "list reports"),
+    ("get_http_status", "getHTTPStatus"),
+])
+def test_search_matches_identifier_word_boundaries(deferred_catalog, tool, query):
+    session, publish, executed = deferred_catalog
+    name = "mcp__demo__" + tool
+    publish(name)
+    run_turn(session, "Find the operation", ("tool_search", {"query": query}), "done", reset=True)
+    result, = tool_results(session)
+    assert result.text().splitlines() == [name, "Total matches: 1."]
+    assert name in calls()[-1]["tools"] and executed == []
+
+
+def test_search_ranks_all_identifier_words_ahead_of_partial_matches(deferred_catalog):
+    session, publish, executed = deferred_catalog
+    name = "mcp__demo__listReports"
+    publish(name, *(f"mcp__demo__archived_reports_{i}" for i in range(5)))
+    run_turn(session, "Find reports", ("tool_search", {"query": "list reports"}), "done", reset=True)
+    result, = tool_results(session)
+    assert result.text().splitlines()[0] == name
+    assert name in calls()[-1]["tools"] and executed == []
 
 
 def test_opt_in_discovery_selects_mcp_tools_for_only_the_calling_runtime(make_session, project):

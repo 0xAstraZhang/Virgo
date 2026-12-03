@@ -219,7 +219,7 @@ def test_copy_failure_keeps_success_and_control_flags():
     reports = []
     cfg = AgentConfig([tool], lambda *_: None, project_tool_result=project_tool_result, on_error=reports.append)
     call = ToolCall("id", "opaque", {})
-    messages, terminate = _execute([call], AssistantMessage([call]), {"opaque": tool}, cfg,
+    messages, terminate = _execute([call], AssistantMessage([call]), cfg.tool_snapshot(), cfg,
                                    lambda _: None, threading.Event())
     assert terminate and messages[0].text() == "done" and not messages[0].is_error
     assert len(reports) == 1 and reports[0]["phase"] == "tool.projection"

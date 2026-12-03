@@ -117,10 +117,29 @@ def test_too_many_options_are_rejected_before_asking(make_session):
     assert ui.asks == [] and ask_results(s)[0].is_error
 
 
-def test_noninteractive_sessions_report_no_answer_without_a_prompt(make_session):
+def test_noninteractive_sessions_reject_undeclared_question_without_a_prompt(make_session):
     ui = RecordingUI()
     s = make_session(("ask_user", ASK), "ok", ui=ui, first_prompt="set up storage")
     (result,) = ask_results(s)
+    names = calls()[0]["tools"]
+    assert "ask_user" not in names and not ui.questions
+    assert result.is_error and not result.details["execution"]["started"]
+    assert result.text() == "Unknown tool: ask_user. Available: " + ", ".join(sorted(names))
+    assert "choice" not in result.details and "answer" not in result.details
+
+
+def test_noninteractive_sessions_report_no_answer_without_a_prompt(make_session):
+    ui = AskingUI()
+    session = make_session(ui=ui)
+
+    def detach(_ctx):
+        session.detach_ui()
+        return faux.reply(tools=[("ask_user", ASK)])
+
+    faux.script("test", detach, faux.reply("done"))
+    session.prompt("Set up storage")
+    result, = ask_results(session)
+    assert "ask_user" in calls()[0]["tools"] and ui.asks == []
     assert not result.is_error and "not interactive" in result.text()
     assert result.details["answered"] is False
     assert "choice" not in result.details and "answer" not in result.details
