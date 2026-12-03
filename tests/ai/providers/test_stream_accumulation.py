@@ -64,17 +64,19 @@ def test_partial_is_current_during_each_delta(provider, field):
 
 def test_streamed_offsets_count_characters_across_parts_on_interruption():
     wire = [
-        {"type": "response.output_text.delta", "content_index": 0, "delta": "🌍"},
+        {"type": "response.output_text.delta", "content_index": 0, "delta": "🌍\r\n"},
         {"type": "response.output_text.delta", "content_index": 0, "delta": "！"},
         {"type": "response.output_text.delta", "content_index": 1, "delta": "source"},
         {"type": "response.output_text.annotation.added", "content_index": 1,
          "annotation": {"start_index": 0, "end_index": 6}},
     ]
     out = AssistantMessage()
-    events = list(responses.parse_events(wire, Model("fixture", "fixture", "openai-responses"), out, StreamOptions()))
-    assert events[-1].type == "error" and out.error_kind == "retryable"
-    assert out.text() == "🌍！source"
-    assert out.content[0].citations == [{"start_index": 2, "end_index": 8}]
+    events = responses.parse_events(wire, Model("fixture", "fixture", "openai-responses"), out, StreamOptions())
+    first_delta = next(event for event in events if event.type == "text_delta")
+    assert first_delta.partial.text() == "🌍\r\n"
+    assert list(events)[-1].type == "error" and out.error_kind == "retryable"
+    assert out.text() == "🌍\r\n！source"
+    assert out.content[0].citations == [{"start_index": 4, "end_index": 10}]
 
 
 def parse_duration(parse, field, count):
