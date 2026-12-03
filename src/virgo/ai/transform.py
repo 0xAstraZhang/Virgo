@@ -21,6 +21,7 @@ from .types import (
     ToolResultMessage,
     UserMessage,
 )
+from .validate import INVALID_ARGUMENTS, json_equal
 
 _ID_RE = re.compile(r"[^a-zA-Z0-9_-]")
 
@@ -44,7 +45,7 @@ _recent_foreign_tool_id = lru_cache(maxsize=2048)(_foreign_tool_id)
 
 
 def _observed_result(
-    message: ToolResultMessage, call: ToolCall, seen: dict[tuple[str, str], ToolCall], model: Model,
+    message: ToolResultMessage, call: ToolCall, seen: dict[tuple[str, tuple[str, ...]], ToolCall], model: Model,
 ) -> ToolResultMessage:
     """Refer only to a full text result still present in this provider request."""
     content = message.content
@@ -70,11 +71,12 @@ def _observed_result(
                 reason = None
             if isinstance(reason, str) and reason.strip():
                 return message
-    if not message.is_error and len(content) == 1 and isinstance(block := content[0], TextContent):
-        if len(block.text) >= 512 and not block.native and not block.citations:
-            key = (call.name, block.text)
+    if not message.is_error and all(isinstance(b, TextContent) and b.native is None and not b.citations for b in content):
+        texts = tuple(b.text for b in content)
+        if sum(map(len, texts)) >= 512:
+            key = (call.name, texts)
             previous = seen.get(key)
-            if previous and previous.id != call.id and previous.arguments == call.arguments:
+            if previous and previous.id != call.id and json_equal(previous.arguments, call.arguments):
                 ref = previous.id.partition("|")[0] if model.api in ("openai-responses", "openai-codex") else previous.id
                 content = [TextContent(f"[This call returned the same text as {call.name} call {ref}.]")]
             else:
@@ -124,7 +126,7 @@ def normalize(messages: list, model: Model) -> list:
     """
     out: list = []
     open_calls: dict[str, ToolCall] = {}
-    seen_results: dict[tuple[str, str], ToolCall] = {}
+    seen_results: dict[tuple[str, tuple[str, ...]], ToolCall] = {}
     requires_portable_ids = model.api in ("anthropic", "openai")
 
     def close_open():
@@ -167,6 +169,10 @@ def normalize(messages: list, model: Model) -> list:
                 elif isinstance(b, ToolCall):
                     if interrupted:
                         continue
+                    # Older journals may contain a non-object or the complete malformed JSON string.
+                    if not isinstance(b.arguments, dict) or isinstance(b.arguments.get(INVALID_ARGUMENTS), str):
+                        b = copy.copy(b)
+                        b.arguments = {INVALID_ARGUMENTS: None}
                     source_id = b.id
                     if requires_portable_ids and not same_provider:
                         convert = _recent_foreign_tool_id if len(source_id) <= 64 else _foreign_tool_id

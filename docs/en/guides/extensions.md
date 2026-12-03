@@ -93,6 +93,8 @@ Set `ToolResult.is_error` when an extension tool fails, including when it return
 
 Tool callbacks receive a Python `int` for integer parameters, including integral JSON values such as `1.0`. Enumeration matching distinguishes booleans from numbers. An optional field that accepts `null` receives `None` when the caller supplies it. Omitting the field leaves the key absent. For an optional, nonnullable declared field, a null placeholder is removed. Extended MCP schemas also normalize numeric strings for declared numbers and validate the result against the full schema.
 
+String parameters such as paths require string input. Array parameters accept arrays or strings encoding JSON arrays. To accept a single item as a shorthand, declare that input form in the schema or normalize it in the tool’s `prepare_arguments` callback. If a provider sends malformed JSON arguments, the tool stays unstarted. The error reports the decoder’s line and column when available and omits the argument text.
+
 ## Todos (`todo`)
 
 Enabled by default as a built-in extension. It works directly in **Read-Only**

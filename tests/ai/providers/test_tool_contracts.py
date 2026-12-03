@@ -71,6 +71,23 @@ def wire_receipts(wire, api):
     return [item["output"] for item in wire["input"] if item.get("type") == "function_call_output"]
 
 
+@pytest.mark.parametrize("api", PROVIDER_APIS)
+def test_repeated_saved_output_page_on_wire(make_session, server, api):
+    session = make_session(refresh_models=False)
+    record = save_output("a page of plain text\n" * 400, session.cwd, "fixture",
+                         execution_context=session.main.execution_context)
+    args = {"output_id": record.id, "byte_offset": 0, "byte_limit": 4096}
+    run_turn(session, "Read the same page twice",
+             faux.reply(tools=[("read_output", args, "page1"), ("read_output", args, "page2")]), "done")
+    first, repeated = tool_results(session)
+    assert len(first.content) == 2 and first.content == repeated.content
+    assert "next_offset=4096" in first.content[0].text
+    wire = capture_request(server, api, session.main.request_context(session.main.messages[:-1]))
+    page, reference = wire_receipts(wire, api)
+    assert first.content[0].text in page and first.content[1].text in page
+    assert "page1" in reference and len(reference.encode()) < 128
+
+
 def oversized_receipt(session, server, api, result):
     assert not result.is_error, result.text()
     wire = capture_request(server, api, session.main.request_context(session.main.messages[:-1]))

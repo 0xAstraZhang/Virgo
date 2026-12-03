@@ -399,7 +399,12 @@ def _execute(
             reject(i, english("core.agent.unknown_tool", name=call.name, tools=", ".join(sorted(tools))))
             continue
         if not isinstance(call.arguments, dict) or INVALID_ARGUMENTS in call.arguments:
-            reject(i, english("core.agent.invalid_json"))
+            location = call.arguments.get(INVALID_ARGUMENTS) if isinstance(call.arguments, dict) else None
+            if isinstance(location, dict) and all(type(location.get(k)) is int and location[k] > 0
+                                                  for k in ("line", "column")):
+                reject(i, english("core.agent.invalid_json_location", line=location["line"], column=location["column"]))
+            else:
+                reject(i, english("core.agent.invalid_json"))
             continue
         args = dict(call.arguments)
         try:

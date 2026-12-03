@@ -172,7 +172,7 @@ def test_errors_become_tool_results():
     )
     results = [m for m in agent.messages if isinstance(m, ToolResultMessage)]
     assert results[0].is_error and "Unknown tool" in results[0].text()
-    assert not results[1].is_error and results[1].text() == "a:5"  # number coerced to string
+    assert results[1].is_error and "$.x: expected string" in results[1].text()
     assert results[2].is_error and "ZeroDivisionError" in results[2].text()
     assert results[3].is_error and "Invalid arguments" in results[3].text()
     assert agent.last_text == "recovered"
@@ -186,6 +186,47 @@ def test_non_object_tool_arguments_become_an_error_result():
     res = next(m for m in agent.messages if isinstance(m, ToolResultMessage))
     assert res.is_error and "JSON object" in res.text()
     assert agent.last_text == "recovered"
+
+
+@pytest.mark.parametrize("draft", [False, True])
+def test_preflight_rejects_implicit_targets_before_tool_execution(draft):
+    from virgo.tools.file_changes import FILE_CHANGES
+    from virgo.tools.fs import READ
+
+    called = []
+
+    def inert(tool):
+        schema = dict(tool.parameters)
+        if draft:
+            schema["$schema"] = "https://json-schema.org/draft/2020-12/schema"
+        return replace(tool, parameters=schema, execute=lambda args, ctx: called.append(args) or "accepted")
+
+    change = {"op": "create", "path": "notes.txt", "content": "draft"}
+    agent, _ = run_agent(
+        [inert(READ), inert(FILE_CHANGES)],
+        faux.reply(tools=[("read", {"path": 23}), ("file_changes", {"changes": change}),
+                          ("read", {"path": "23", "byte_offset": "0"})]),
+        faux.reply("done"),
+    )
+    results = [m for m in agent.messages if isinstance(m, ToolResultMessage)]
+    assert called == [{"path": "23", "byte_offset": 0}]
+    assert [(r.is_error, r.details["execution"]["started"]) for r in results] == [
+        (True, False), (True, False), (False, True),
+    ]
+
+
+def test_malformed_tool_arguments_report_location_without_the_payload():
+    from virgo.ai.validate import parse_tool_arguments
+
+    marker = "private-fixture-" * 150
+    raw = '{\n  "x": "' + marker + '", "value":\n  }'
+    tool = echo_tool()
+    tool.execute = Mock(return_value="unexpected")
+    agent, _ = run_agent([tool], faux.reply(tools=[("echo", parse_tool_arguments(raw))]), faux.reply("done"))
+    result, = (m for m in agent.messages if isinstance(m, ToolResultMessage))
+    assert result.is_error and "line 3, column 3" in result.text()
+    assert marker not in str(faux.CALLS["loop"][-1]["messages"])
+    tool.execute.assert_not_called()
 
 
 def test_length_stop_rejects_possibly_truncated_tool_calls():

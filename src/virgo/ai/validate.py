@@ -63,18 +63,18 @@ def _is(value: Any, t: str) -> bool:
     return isinstance(value, _PY.get(t, object))
 
 
-def _json_equal(left: Any, right: Any) -> bool:
+def json_equal(left: Any, right: Any) -> bool:
     """JSON numbers compare by value, and booleans belong to a separate type."""
     if isinstance(left, dict):
         return (isinstance(right, dict) and left.keys() == right.keys()
-                and all(_json_equal(value, right[key]) for key, value in left.items()))
+                and all(json_equal(value, right[key]) for key, value in left.items()))
     if isinstance(left, list):
         return (isinstance(right, list) and len(left) == len(right)
-                and all(_json_equal(a, b) for a, b in zip(left, right, strict=True)))
+                and all(json_equal(a, b) for a, b in zip(left, right, strict=True)))
     return isinstance(left, bool) == isinstance(right, bool) and left == right
 
 
-def _coerce(value: Any, t: str, *, allow_ambiguous: bool = True) -> Any:
+def _coerce(value: Any, t: str) -> Any:
     if isinstance(value, str):
         s = value.strip()
         if t in ("integer", "number"):
@@ -99,14 +99,44 @@ def _coerce(value: Any, t: str, *, allow_ambiguous: bool = True) -> Any:
                 return value
         if t == "null" and s.lower() in ("null", "none", ""):
             return None
-    if allow_ambiguous and t == "string" and isinstance(value, (int, float)) and not isinstance(value, bool):
-        return str(value) if not isinstance(value, float) or math.isfinite(value) else value
-    if allow_ambiguous and t == "array" and not isinstance(value, list) and value is not None:
-        return [value]
     return value
 
 
-def _validate(value: Any, schema: dict, path: str, *, allow_coercion: bool, allow_ambiguous: bool) -> tuple[Any, list[str]]:
+def _union_diagnostic(value, branches, path):
+    """Explain a failed typed union or identify the branch selected by a required tag."""
+    if not branches or not all(isinstance(branch, dict) for branch in branches):
+        return None, None
+    if all("type" in branch for branch in branches):
+        names = dict.fromkeys(name for branch in branches for name in (
+            branch["type"] if isinstance(branch["type"], list) else [branch["type"]]
+        ))
+        if not any(_is(value, name) for name in names):
+            return f"{path}: expected {'/'.join(names)}, got {type(value).__name__}", None
+    if isinstance(value, dict):
+        for key in branches[0].get("required", ()):
+            choices = []
+            for branch in branches:
+                prop = branch.get("properties", {}).get(key)
+                if key not in branch.get("required", ()) or not isinstance(prop, dict):
+                    break
+                if "const" in prop:
+                    choices.append(prop["const"])
+                elif len(prop.get("enum", ())) == 1:
+                    choices.append(prop["enum"][0])
+                else:
+                    break
+            else:
+                if key not in value:
+                    return f"{path}.{key}: required, must be one of {choices}", None
+                matches = [i for i, tag in enumerate(choices) if json_equal(value[key], tag)]
+                if not matches:
+                    return f"{path}.{key}: must be one of {choices}", None
+                if len(matches) == 1:
+                    return None, matches[0]
+    return None, None
+
+
+def _validate(value: Any, schema: dict, path: str, *, allow_coercion: bool) -> tuple[Any, list[str]]:
     if schema is False:
         return value, [f"{path}: value is forbidden by the schema"]
     if schema is True or not schema:
@@ -119,7 +149,7 @@ def _validate(value: Any, schema: dict, path: str, *, allow_coercion: bool, allo
         for coerce_pass in ((False, True) if allow_coercion else (False,)):
             for branch in branches:
                 coerced, branch_errors = _validate(
-                    value, branch, path, allow_coercion=coerce_pass, allow_ambiguous=False
+                    value, branch, path, allow_coercion=coerce_pass
                 )
                 if not branch_errors:
                     value = coerced
@@ -128,24 +158,15 @@ def _validate(value: Any, schema: dict, path: str, *, allow_coercion: bool, allo
                 continue
             break
         else:
-            # Tagged object variants can report the selected operation's own field errors.
-            if isinstance(value, dict):
-                tagged = [branch for branch in branches if any(
-                    isinstance(prop, dict) and key in value and len(prop.get("enum", [])) == 1 and _json_equal(value[key], prop["enum"][0])
-                    for key, prop in (branch.get("properties", {}) if isinstance(branch, dict) else {}).items()
-                )]
-                if len(tagged) == 1:
-                    return _validate(value, tagged[0], path, allow_coercion=allow_coercion, allow_ambiguous=False)
-                for key in value:
-                    tags = [branch.get("properties", {}).get(key, {}) if isinstance(branch, dict) else {}
-                            for branch in branches]
-                    if all(isinstance(tag, dict) and len(tag.get("enum", [])) == 1 for tag in tags):
-                        return value, [f"{path}.{key}: must be one of {[tag['enum'][0] for tag in tags]}"]
+            hint, selected = _union_diagnostic(value, branches, path)
+            if hint:
+                return value, [hint]
+            if selected is not None:
+                return _validate(value, branches[selected], path, allow_coercion=allow_coercion)
             matching = [branch for branch in branches if isinstance(branch, dict)
                         and isinstance(branch.get("type"), str) and _is(value, branch["type"])]
             if matching:
-                errors_by_branch = [_validate(value, branch, path, allow_coercion=allow_coercion,
-                                              allow_ambiguous=False)[1] for branch in matching]
+                errors_by_branch = [_validate(value, branch, path, allow_coercion=allow_coercion)[1] for branch in matching]
                 return value, min(errors_by_branch, key=len)
             return value, [f"{path}: value does not match any allowed schema"]
 
@@ -158,7 +179,7 @@ def _validate(value: Any, schema: dict, path: str, *, allow_coercion: bool, allo
                 value = int(value)
         elif allow_coercion:
             for t in names:
-                coerced = _coerce(value, t, allow_ambiguous=allow_ambiguous)
+                coerced = _coerce(value, t)
                 if _is(coerced, t):
                     value = coerced
                     break
@@ -167,9 +188,9 @@ def _validate(value: Any, schema: dict, path: str, *, allow_coercion: bool, allo
         else:
             return value, [f"{path}: expected {'/'.join(names)}, got {type(value).__name__}"]
 
-    if "const" in schema and not _json_equal(value, schema["const"]):
+    if "const" in schema and not json_equal(value, schema["const"]):
         errors.append(f"{path}: must equal {schema['const']!r}")
-    if "enum" in schema and not any(_json_equal(value, option) for option in schema["enum"]):
+    if "enum" in schema and not any(json_equal(value, option) for option in schema["enum"]):
         errors.append(f"{path}: must be one of {schema['enum']}")
 
     if isinstance(value, str):
@@ -202,7 +223,7 @@ def _validate(value: Any, schema: dict, path: str, *, allow_coercion: bool, allo
             out = list(value)
             for i, (item, sub) in enumerate(zip(value, schemas, strict=False)):
                 out[i], errs = _validate(
-                    item, sub, f"{path}[{i}]", allow_coercion=allow_coercion, allow_ambiguous=allow_ambiguous
+                    item, sub, f"{path}[{i}]", allow_coercion=allow_coercion
                 )
                 errors.extend(errs)
             value = out
@@ -218,7 +239,7 @@ def _validate(value: Any, schema: dict, path: str, *, allow_coercion: bool, allo
             if key not in props:
                 continue
             out[key], errs = _validate(
-                item, props[key], f"{path}.{key}", allow_coercion=allow_coercion, allow_ambiguous=allow_ambiguous
+                item, props[key], f"{path}.{key}", allow_coercion=allow_coercion
             )
             if errs:
                 if item is None and key not in required:
@@ -240,26 +261,26 @@ def _validate(value: Any, schema: dict, path: str, *, allow_coercion: bool, allo
     return value, errors
 
 
-def _standard_candidate(value, validator, depth=0, *, ambiguous=True):
+def _standard_candidate(value, validator, depth=0):
     """Normalize declared fields, then let the full validator decide the result."""
     schema = validator.schema
     if depth > 64 or not isinstance(schema, dict):
         return value
 
-    def child(item, subschema, *, allow_ambiguous=ambiguous):
-        return _standard_candidate(item, validator.evolve(schema=subschema), depth + 1, ambiguous=allow_ambiguous)
+    def child(item, subschema):
+        return _standard_candidate(item, validator.evolve(schema=subschema), depth + 1)
 
     if "$ref" in schema:
         resolved = validator._resolver.lookup(schema["$ref"])
         value = _standard_candidate(value, validator.evolve(schema=resolved.contents, _resolver=resolved.resolver),
-                                    depth + 1, ambiguous=ambiguous)
+                                    depth + 1)
     for branch in schema.get("allOf", []):
         value = child(value, branch)
     branches = schema.get("anyOf", schema.get("oneOf", []))
     # Prefer a branch which already accepts the input before trying alternative conversions.
     exact = next((b for b in branches if validator.evolve(schema=b).is_valid(value)), None)
     for branch in [exact] if exact is not None else branches:
-        candidate = child(value, branch, allow_ambiguous=False)
+        candidate = child(value, branch)
         if validator.evolve(schema=branch).is_valid(candidate):
             value = candidate
             break
@@ -269,7 +290,7 @@ def _standard_candidate(value, validator, depth=0, *, ambiguous=True):
         value = int(value)
     if types and not any(_is(value, t) for t in types):
         for t in types:
-            candidate = _coerce(value, t, allow_ambiguous=ambiguous)
+            candidate = _coerce(value, t)
             if _is(candidate, t):
                 value = candidate
                 break
@@ -305,6 +326,13 @@ def validate(value: Any, schema: dict, path: str = "$") -> tuple[Any, list[str]]
             candidate = _standard_candidate(value, validator)
             errors = []
             for error in validator.iter_errors(candidate):
+                if error.validator == "anyOf":
+                    hint, selected = _union_diagnostic(error.instance, error.validator_value, error.json_path)
+                    if hint:
+                        errors.append(hint)
+                        continue
+                    if selected is not None:
+                        error = best_match([child for child in error.context if child.schema_path[0] == selected])
                 detail = best_match([error]) if error.context else error
                 errors.append(f"{detail.json_path}: {detail.message}")
             if errors and validator.is_valid(value):
@@ -312,7 +340,7 @@ def validate(value: Any, schema: dict, path: str = "$") -> tuple[Any, list[str]]
             return candidate, errors
         except (Unresolvable, RecursionError) as error:
             return value, [f"{path}: cannot resolve schema: {error}"]
-    return _validate(value, schema, path, allow_coercion=True, allow_ambiguous=True)
+    return _validate(value, schema, path, allow_coercion=True)
 
 
 _SIMPLE_KEYS = frozenset(("type", "anyOf", "properties", "required", "items", "enum", "const", "additionalProperties",
@@ -399,11 +427,13 @@ INVALID_ARGUMENTS = "__invalid_json__"
 def parse_tool_arguments(raw: str) -> dict:
     """Decode the JSON arguments of a tool call, which must be an object.
 
-    Anything else (malformed JSON, ``null``, an array, a bare string) is returned under
-    ``INVALID_ARGUMENTS``, so the agent loop reports it to the model instead of running the tool.
+    Mark invalid input for preflight. Keep decoder coordinates without copying
+    the model's raw arguments into the assistant message or the next request.
     """
     try:
         parsed = json.loads(raw) if raw.strip() else {}
+    except json.JSONDecodeError as error:
+        return {INVALID_ARGUMENTS: {"line": error.lineno, "column": error.colno}}
     except ValueError:
-        return {INVALID_ARGUMENTS: raw}
-    return parsed if isinstance(parsed, dict) else {INVALID_ARGUMENTS: raw}
+        return {INVALID_ARGUMENTS: None}
+    return parsed if isinstance(parsed, dict) else {INVALID_ARGUMENTS: None}

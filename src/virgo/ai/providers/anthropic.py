@@ -32,7 +32,7 @@ from ..types import (
     Usage,
     UserMessage,
 )
-from ..validate import parse_tool_arguments
+from ..validate import INVALID_ARGUMENTS, parse_tool_arguments
 from ..web import declarations, is_web_unsupported
 from ._errors import attach_error
 from ._http import ProviderError, sdk_stream
@@ -280,7 +280,8 @@ def _events(items, out: AssistantMessage):
                 out.content.append(ThinkingContent("", signature=b.data, redacted=True))
                 kind = "thinking_start"
             elif b.type == "tool_use":
-                out.content.append(ToolCall(b.id, b.name, b.input or {}))
+                arguments = b.input if isinstance(b.input, dict) else {INVALID_ARGUMENTS: None}
+                out.content.append(ToolCall(b.id, b.name, arguments))
                 argument_json[ev.index] = StringIO()
                 kind = "toolcall_start"
             else:  # fallback / server blocks: echo back verbatim
