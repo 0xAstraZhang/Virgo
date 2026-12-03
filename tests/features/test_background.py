@@ -808,6 +808,34 @@ def test_yield_time_delivers_once(make_session, python_command, seconds):
     assert (session.cwd / "runs").read_text() == "x"
 
 
+@pytest.mark.parametrize(("launch", "expected_timeout"), [
+    ({"yield_time": 0}, 0.5),
+    ({"background": True}, None),
+    ({"yield_time": 0.05, "timeout": 1}, 1),
+    ({"background": True, "timeout": 1}, 1),
+])
+def test_shell_job_runtime_deadline(make_session, python_command, monkeypatch, launch, expected_timeout):
+    # Shorten the foreground default so expiry is observable on a real process in CI.
+    monkeypatch.setattr("virgo.tools.bash.DEFAULT_TIMEOUT", 0.5)
+    session = make_session()
+    shell = selected(session)
+    command = python_command("import time; time.sleep(60)", shell=shell)
+    receipt = run_tool(session, "launch", shell.tool_name, {"command": command, **launch})
+    assert not receipt.is_error, receipt.text()
+    assert receipt.details["boundary"]["payload_started"] is True
+    job_id = receipt.details["job_id"]
+    result = run_tool(session, "observe deadline", "job_output", {"id": job_id, "wait": 3})
+    if expected_timeout is None:
+        assert result.details["status"] == "running"
+        stopped = run_tool(session, "stop", "job_kill", {"id": job_id})
+        assert not stopped.is_error, stopped.text()
+    else:
+        assert result.details["status"] == "failed", result.text()
+        error = result.details["error"]
+        assert error["code"] == "BACKGROUND_TIMEOUT"
+        assert error["context"]["timeout_seconds"] == expected_timeout
+
+
 def test_job_list_scopes_to_current_task_and_job_input_supports_close_stdin(make_session, python_command):
     session = make_session()
     shell = selected(session)
@@ -852,6 +880,9 @@ def test_process_receipts_reassemble_partial_utf8_and_recover_truncated_output(m
     assert start.details["output_start"] == 0 and start.details["output_end"] == 6
     assert start.details["output_bytes"] == 7 and start.text().endswith("begin:")
     assert "output_end=6" in start.text()
+    tail = run_tool(session, "inspect tail", "job_output", {"id": job_id})
+    assert tail.details["truncated"] and tail.details["output_id"] == start.details["output_id"]
+    assert "bytes [0, 6)" in tail.text() and tail.text().endswith("begin:")
     finish = run_tool(session, "send x", "job_input", {"id": job_id, "chars": "x", "yield_time": 5})
     assert not finish.is_error and finish.details["status"] == "completed"
     assert finish.details["output_id"] == start.details["output_id"]
@@ -860,6 +891,7 @@ def test_process_receipts_reassemble_partial_utf8_and_recover_truncated_output(m
     assert end < finish.details["output_bytes"] == 24009
     raw = ("界" + "end" * 8000).encode()
     assert finish.text().endswith(raw[:end - 6].decode())
+    assert len(finish.text().encode()) <= 8192
     assert "\ufffd" not in start.text() + finish.text()
     saved = run_tool(session, "read the rest", "read_output", {"output_id": finish.details["output_id"], "byte_offset": end})
     assert saved.content[-1].text.encode() == raw[end - 6:]
@@ -938,20 +970,26 @@ def test_shell_launch_wait_releases_for_parent_input(make_session, python_comman
     shell = selected(session)
     marker = session.cwd / "waiting"
     release = session.cwd / "release"
+    command = python_command("from pathlib import Path; import time; Path('waiting').touch(); "
+                             "exec(\"while not Path('release').exists(): time.sleep(0.02)\")", shell=shell)
+    parent_calls = {
+        "delegate": tool_reply("agent", {"prompt": "ask", "description": "ask", "background": True}),
+        "launch": tool_reply(shell.tool_name, {"command": command, "yield_time": 8}),
+    }
 
     def answer(ctx):
-        if "You are a Virgo sub-agent" in ctx.system and not any(m.role == "toolResult" for m in ctx.messages):
-            wait_until(marker.exists)
-            return tool_reply("agent_send", {"agent_id": "parent", "kind": "question", "message": "Which file?"})
+        if "You are a Virgo sub-agent" in ctx.system:
+            if not any(m.role == "toolResult" for m in ctx.messages):
+                wait_until(marker.exists)
+                return tool_reply("agent_send", {"agent_id": "parent", "kind": "question", "message": "Which file?"})
+        elif ctx.messages[-1].role == "user" and ctx.messages[-1].text() in parent_calls:
+            return parent_calls[ctx.messages[-1].text()]
         return faux.reply("done")
 
     faux.handler("test", answer)
     if interrupt == "question":
-        run_turn(session, "delegate", ("agent", {"prompt": "ask", "description": "ask", "background": True}))
-    command = python_command("from pathlib import Path; import time; Path('waiting').touch(); "
-                             "exec(\"while not Path('release').exists(): time.sleep(0.02)\")", shell=shell)
-    runner = threading.Thread(target=run_turn, args=(session, "launch", (shell.tool_name,
-                             {"command": command, "yield_time": 8})))
+        session.prompt("delegate")
+    runner = threading.Thread(target=session.prompt, args=("launch",))
     runner.start()
     try:
         wait_until(marker.exists)
@@ -964,8 +1002,9 @@ def test_shell_launch_wait_releases_for_parent_input(make_session, python_comman
         assert not session.services["jobs"].get(receipt.details["job_id"]).done.is_set()
         if interrupt == "question":
             question, = receipt.details["questions"]
-            run_turn(session, "reply", ("agent_send", {"agent_id": question["agent_id"], "message": "README",
-                                                       "reply_to": question["message_id"]}))
+            parent_calls["reply"] = tool_reply("agent_send", {"agent_id": question["agent_id"], "message": "README",
+                                                              "reply_to": question["message_id"]})
+            session.prompt("reply")
     finally:
         release.touch()
         runner.join(6)

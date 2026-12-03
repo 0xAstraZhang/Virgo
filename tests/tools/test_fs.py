@@ -5,6 +5,9 @@ from __future__ import annotations
 import os
 import re
 import stat
+import subprocess
+import sys
+import textwrap
 import threading
 import time
 from pathlib import Path, PurePosixPath
@@ -18,6 +21,7 @@ from virgo.tools import EDIT, GLOB, GREP, READ, WRITE
 from virgo.tools.fs import _prepare_edit, glob_match, make_file_tool
 from virgo.tools.output import MAX_LINES, make_read_output_tool, save_output
 
+from tests.support import REPO_ROOT
 from tests.support.execution import file_policy
 
 
@@ -209,20 +213,36 @@ def test_write_creates_parents(project):
     assert not r.is_error and (project / "a/b/c.txt").read_text() == "hi"
 
 
-def test_write_new_file_mode_follows_workspace_visibility(project):
-    if os.name == "nt":
-        pytest.skip("POSIX file modes are not available on Windows")
-    public = project / "public"
-    public.mkdir()
-    public.chmod(0o755)
-    assert not WRITE.execute({"path": "public/new.txt", "content": "hi"}, ctx(project)).is_error
-    assert stat.S_IMODE((public / "new.txt").stat().st_mode) == 0o644
+@pytest.mark.skipif(os.name != "posix", reason="POSIX creation modes")
+@pytest.mark.parametrize("mask,parent_mode,expected", [
+    (0o022, 0o755, "0644"),
+    (0o077, 0o755, "0600"),
+    (0o027, 0o777, "0640"),
+    (0o000, 0o700, "0600"),
+    (0o000, 0o777, "0664"),
+], ids=["usual", "strict", "group-read", "private-parent", "world-writable-parent"])
+def test_write_new_file_mode_follows_workspace_visibility(project, mask, parent_mode, expected):
+    parent = project / "files"
+    parent.mkdir()
+    parent.chmod(parent_mode)
+    script = textwrap.dedent("""
+        import sys
+        from tests.support.execution import profile_session, sandbox_config
+        from tests.support.harness import run_tool
 
-    private = project / "private"
-    private.mkdir()
-    private.chmod(0o700)
-    assert not WRITE.execute({"path": "private/new.txt", "content": "hi"}, ctx(project)).is_error
-    assert stat.S_IMODE((private / "new.txt").stat().st_mode) == 0o600
+        with profile_session(sys.argv[1], settings=sandbox_config(), approval_policy="never") as session:
+            for tool in ("write", "file_changes"):
+                args = {"path": f"files/{tool}", "content": "payload"}
+                if tool == "file_changes":
+                    args = {"changes": [{"op": "create", **args}]}
+                result = run_tool(session, "create file", tool, args)
+                assert not result.is_error, result.text()
+    """)
+    subprocess.run([sys.executable, "-c", script, str(project)], cwd=REPO_ROOT,
+                   umask=mask, check=True, timeout=30)
+    modes = {path.name: f"{stat.S_IMODE(path.stat().st_mode):04o}" for path in parent.iterdir()}
+    assert modes == {"write": expected, "file_changes": expected}
+    assert all(path.read_bytes() == b"payload" for path in parent.iterdir())
 
 
 def test_write_preserves_existing_file_mode(project):
@@ -563,7 +583,6 @@ def test_gitignore_posix_classes_match_only_filename_characters(pattern, ignored
 def test_gitignore_matches_git_for_nested_scopes_info_exclude_and_parent_pruning(tmp_path):
     """Differential check against ``git check-ignore`` and ``git status`` across scopes."""
     import shutil
-    import subprocess
 
     from virgo._gitignore import load_ancestor_scopes, matches_scopes
     from virgo.execution_policy import HOST_MODE

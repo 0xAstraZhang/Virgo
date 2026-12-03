@@ -17,6 +17,7 @@ from urllib.parse import parse_qs, urlsplit
 from ..agent.types import AgentTool, ToolContext, ToolResult
 from ..i18n import english
 from ._http_status import http_failure_status
+from .output_json import json_items_result
 
 MAX_BYTES = 1_048_576
 MAX_RESULTS = 10
@@ -211,17 +212,19 @@ def _fetch(
 
 
 def make_web_search(
-    settings: dict,
+    settings: dict | Callable[[], dict],
     *,
     resolve_backend: Callable[[ToolContext], str] | None = None,
     resolve_api_key: Callable[[ToolContext], str] | None = None,
     before_search: Callable[[ToolContext], None] | None = None,
+    execution_context=None,
 ) -> AgentTool:
-    """Create a search tool; resolve the backend and credentials at each execution."""
+    """Resolve search settings, backend and credentials for each call."""
 
     def execute(args: dict, ctx: ToolContext) -> ToolResult:
         import httpx
 
+        started = time.monotonic()
         try:
             _check_cancelled(ctx)
             query = args.get("query")
@@ -230,11 +233,12 @@ def make_web_search(
                 raise SearchError(english("tools.search.query"))
             if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_RESULTS:
                 raise SearchError(english("tools.search.limit"))
-            timeout = float(settings.get("timeout", 15))
+            config = settings() if callable(settings) else settings
+            timeout = float(config.get("timeout", 15))
             if not math.isfinite(timeout) or timeout <= 0:
                 raise SearchError(english("tools.search.timeout_config"))
             timeout = min(timeout, 30)
-            backend = resolve_backend(ctx) if resolve_backend else settings.get("backend", "duckduckgo")
+            backend = resolve_backend(ctx) if resolve_backend else config.get("backend", "duckduckgo")
             headers = {"User-Agent": "Virgo/0.3 (web search)", "Accept": "text/html"}
             json_body = None
             if backend == "duckduckgo":
@@ -242,7 +246,7 @@ def make_web_search(
             elif backend == "deepseek":
                 if len(query.strip()) > 128:
                     raise SearchError(english("tools.search.deepseek_query"))
-                env_name = settings.get("apiKeyEnv", "DEEPSEEK_API_KEY")
+                env_name = config.get("apiKeyEnv", "DEEPSEEK_API_KEY")
                 key = (
                     resolve_api_key(ctx)
                     if resolve_api_key
@@ -270,9 +274,9 @@ def make_web_search(
                 "retrieved_at": datetime.now(UTC).isoformat(),
                 "results": rows,
             }
-            return ToolResult.text(
-                json.dumps(result, ensure_ascii=False), details={"count": len(rows), "backend": backend}
-            )
+            return json_items_result(result, "results", ctx.cwd, "web_search",
+                                     execution_context(ctx) if execution_context else None,
+                                     details={"count": len(rows), "backend": backend}, duration=time.monotonic() - started)
         except httpx.TimeoutException as error:
             # Exception text may contain the request URL or credentials. The
             # transport class still distinguishes read, connect and pool timeouts.

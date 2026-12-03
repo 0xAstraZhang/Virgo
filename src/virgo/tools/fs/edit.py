@@ -5,8 +5,9 @@ from __future__ import annotations
 import difflib
 import json
 import re
+from collections.abc import Iterator
 from contextlib import ExitStack
-from itertools import pairwise
+from itertools import chain, islice, pairwise
 from pathlib import Path
 
 from ...agent.types import AgentTool, ToolContext, ToolResult
@@ -27,14 +28,10 @@ _CHAR_MAP = str.maketrans({
 })
 
 
-def _matching_spans(text: str, needle: str, *, allow_overlap: bool = True) -> list[tuple[int, int]]:
-    spans = []
-    step = 1 if allow_overlap else max(1, len(needle))
-    start = text.find(needle)
+def _matching_spans(text: str, needle: str, start: int, step: int) -> Iterator[tuple[int, int]]:
     while start >= 0:
-        spans.append((start, start + len(needle)))
+        yield start, start + len(needle)
         start = text.find(needle, start + step)
-    return spans
 
 
 class _EditView:
@@ -63,19 +60,23 @@ class _EditView:
         return self._ws_index
 
 
-def _locate(view: _EditView, old: str, *, allow_overlap: bool = True) -> tuple[list[tuple[int, int]], str]:
-    """Find spans of ``old`` in ``view.content``. Exact first, then tolerant matching."""
-    spans = _matching_spans(view.content, old, allow_overlap=allow_overlap)
-    if spans:
-        return spans, "exact"
+def _locate(view: _EditView, old: str, *, allow_overlap: bool) -> tuple[Iterator[tuple[int, int]], str]:
+    """Use the first matching tier and stream its spans in source order."""
+    step = 1 if allow_overlap else len(old)
+    start = view.content.find(old)
+    if start >= 0:
+        return _matching_spans(view.content, old, start, step), "exact"
     if not old.strip():
         # Trimming a whitespace-only needle could otherwise match an empty line or EOF.
-        return [], ""
-    # 1:1 character normalization keeps offsets aligned.
+        return iter(()), ""
     no = old.translate(_CHAR_MAP)
-    spans = _matching_spans(view.normalized, no, allow_overlap=allow_overlap)
-    if spans:
-        return spans, "normalized"
+    start = view.normalized.find(no)
+    if start >= 0:
+        return _matching_spans(view.normalized, no, start, step), "normalized"
+    return _whitespace_spans(view, no, allow_overlap), "whitespace"
+
+
+def _whitespace_spans(view: _EditView, no: str, allow_overlap: bool) -> Iterator[tuple[int, int]]:
     # Line-based match ignoring trailing whitespace.
     c_lines, starts, norm = view.ws_index
     ends_with_newline = no.endswith("\n")
@@ -87,11 +88,10 @@ def _locate(view: _EditView, old: str, *, allow_overlap: bool = True) -> tuple[l
             end = starts[i + len(key)] - 1  # the newline ending the last matched line, or end of file
             if ends_with_newline and end < len(view.content):
                 end += 1  # old_text covered that newline too; new_text supplies its own
-            spans.append((starts[i], end))
+            yield starts[i], end
             i += 1 if allow_overlap else max(1, len(key))
         else:
             i += 1
-    return spans, "whitespace" if spans else ""
 
 
 def _prepare_edit(args: dict) -> dict:
@@ -179,7 +179,8 @@ def _edit(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
             if not old:
                 return ToolResult.error(english("tools.fs.edit_empty", index=n))
             found, how = _locate(view, old, allow_overlap=not replace_all)
-            if not found:
+            sample = list(islice(found, 1 if replace_all else 5))
+            if not sample:
                 hint = " Read the target lines, including their indentation."
                 for anchor in sorted((line.strip() for line in old.split("\n", 4)[:4]), key=len, reverse=True):
                     if len(anchor) >= 4 and (pos := content.find(anchor)) >= 0 and content.find(anchor, pos + 1) < 0:
@@ -187,21 +188,22 @@ def _edit(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
                         hint = f" Part of old_text occurs on line {line}. Check the surrounding text and indentation."
                         break
                 return ToolResult.error(english("tools.fs.edit_missing", index=n, path=args["path"]) + hint)
-            if not replace_all and len(found) > 1:
-                lines = [str(_breaks(content, 0, start) + 1) for start, _ in found[:5]]
-                if len(found) > len(lines):
+            if not replace_all and len(sample) > 1:
+                lines = [str(_breaks(content, 0, start) + 1) for start, _ in sample]
+                count = len(sample) + sum(1 for _ in found)
+                if count > len(lines):
                     lines.append("…")
                 return ToolResult.error(
                     english(
                         "tools.fs.edit_ambiguous",
                         index=n,
-                        count=len(found),
+                        count=count,
                         path=args["path"],
                         lines=", ".join(lines),
                     )
                 )
             previous_start, first = 0, 1
-            for start, end in found:
+            for start, end in chain(sample, found):
                 first += _breaks(content, previous_start, start)
                 previous_start = start
                 last = first + _breaks(content, start, end - 1)
@@ -242,7 +244,10 @@ def _edit(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
         stream.seek(0)
         stream.write(final.encode("utf-8", errors="replace"))
         stream.truncate()
-        commit()
+        try:
+            commit()
+        except ValueError as error:
+            return ToolResult.error(str(error))
     locations = ", ".join(f"{first}-{last}" if first != last else str(first)
                           for _, _, _, _, first, last in spans[:20])
     if len(spans) > 20:

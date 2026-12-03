@@ -7,7 +7,7 @@ MESSAGES = {
     "tools.file_changes.parameters.properties.changes.items.properties.destination.description": "Unused destination path in an existing directory.",
     "tools.file_changes.parameters.properties.changes.items.properties.content.description": "For create, the entire new file contents, including intended trailing newline.",
     "tools.file_changes.label": "File changes",
-    "tools.file_changes.description": "Apply ordered regular-file changes. Preflight checks all paths and rejects symlinks in every mode. Create requires an absent file. Edit receipts show counts, source lines and samples. On failure correct failed_index, then resume at retry_from_index (both zero-based).",
+    "tools.file_changes.description": "Apply ordered regular-file changes. Preflight checks all paths and rejects symlinks in every mode. Create requires an absent file. Edit receipts show counts, source lines and samples. Correct failed_index and resume at retry_from_index (zero-based). For partial_move, inspect both paths and reconcile the move before continuing with the next change.",
     "tools.agent_list.label": "List sub-agents",
     "tools.agent_list.description": "List reusable conversations. Their statuses are running, done, error, aborted or incomplete. Job tools report execution states running, completed, failed or killed. Includes descriptions, read_only mode, turns, latest job IDs and open questions. Use agent_send with the question's message_id to reply.",
     "tools.history_search.parameters.properties.agent_id.description": "Omit for own history. A lead may select a child ID from agent_list.",
@@ -54,7 +54,7 @@ MESSAGES = {
     "wait again as needed. Use agent_list to find known runs.",
     "tools.agent_wait.parameters.properties.job_ids.description": "List of 1–64 job_id values "
     "from agent receipts. Each job_id identifies one run of a reusable agent_id.",
-    "tools.agent_wait.parameters.properties.timeout.description": "Optional wait in seconds (0–600). Defaults to 600. Jobs continue after timeout.",
+    "tools.agent_wait.parameters.properties.timeout.description": "Seconds for this call (0–600, default 600). With mode all, omit timeout to require the selected results for print-mode completion. An explicit timeout checks progress. Jobs continue after timeout.",
     "tools.agent_wait.parameters.properties.mode.description": "all (default) waits for every listed run; any returns "
     "when at least one listed run ends. Failure or cancellation also counts as a terminal result.",
     "tools.agent.background": " background=true immediately returns job_id for this run and agent_id for follow-up. "
@@ -152,6 +152,7 @@ MESSAGES = {
     "tools.fetch.url_size": "url must be a nonempty HTTP(S) URL of at most 8192 characters.",
     "tools.fs.binary": "{path} looks like a binary file.",
     "tools.fs.byte_page": "\n[Showing bytes {start}-{end} of {total}. Use byte_offset={next_offset} to continue.]",
+    "tools.fs.read_cancelled": "File read cancelled.",
     "tools.fs.cancelled": "File search cancelled.",
     "tools.fs.conflict_byte_slice": "byte_offset and byte_limit cannot be combined with offset, limit, or tail.",
     "tools.fs.conflict_tail": "tail cannot be combined with offset.",
@@ -179,6 +180,7 @@ MESSAGES = {
     "tools.fs.grep_row_too_large": "The first matching row exceeds the search output budget.",
     "tools.fs.grep_skipped_large": "[Files skipped for size (over {mib} MiB): {count}]",
     "tools.fs.grep_file_large": "{path} exceeds the {mib} MiB grep limit. Use read with a line or byte range to inspect it.",
+    "tools.fs.grep_unsupported_target": "grep requires a regular file or directory: {path}",
     "tools.fs.grep_skipped_binary": "[Binary files skipped: {count}]",
     "tools.fs.grep_unreadable": "[Search incomplete. Files that could not be read: {count}]",
     "tools.fs.invalid_mode": "Invalid grep mode: {mode}. Use 'content', 'files', or 'count'.",
@@ -211,7 +213,7 @@ MESSAGES = {
     "tools.glob.parameters.properties.max_depth.description": "Maximum directory traversal depth (1 = base directory only)",
     "tools.glob.parameters.properties.path.description": "Directory to search",
     "tools.glob.parameters.properties.type.description": "Entry types to return: 'files' (default), 'directories', or 'all'",
-    "tools.grep.description": "Search text files. Match and context excerpts show about 500 characters per line. Directory scans respect .gitignore and report skipped binary or >5 MiB files. Targeting such a file directly fails. "
+    "tools.grep.description": "Search text files. Match and context excerpts show about 500 characters per line. Directory scans skip .git, respect .gitignore by default and report skipped unreadable, binary or >5 MiB files. Direct file targets must be regular, readable text files within the size limit. "
     "Returns path:line:text, paths, or path:count. Use the displayed cursor to resume without rereading earlier files.",
     "tools.grep.parameters.properties.pattern.description": "Search expression, interpreted as a Python regular expression unless fixed_strings=true.",
     "tools.grep.parameters.properties.ignore_case.description": "Match without regard to case (default false).",
@@ -312,7 +314,7 @@ MESSAGES = {
     "tools.read_output.parameters.properties.pattern.description": "Search output lines with a Python regular expression (or literal string with fixed_strings=true).",
     "tools.read_output.parameters.properties.tail.description": "Read from the end of the output (last byte_limit bytes, or last line_limit lines).",
     "tools.read_output.pattern_required": "fixed_strings, ignore_case, context, and max_matches require pattern.",
-    "tools.read_output.search_more": "... stopped after {count} matches (at line {line}); use line_offset={next_line} to continue or refine pattern",
+    "tools.read_output.search_more": "[matches={count} line_offset={next_line}]",
     "tools.read_output.tail_lines": "\n[Showing last lines {start}-{end} of {total}.]",
     "tools.read_output.tail_lines_partial": "\n[Showing last {count} lines (byte tail of {total_bytes}-byte output).]",
     "tools.request_permissions.description": "Request session or persistent read/write path or network access "
@@ -383,8 +385,8 @@ MESSAGES = {
     "tools.shell.param_preview_kib": "Foreground output preview size in KiB. Longer output is available through read_output.",
     "tools.shell.param_timeout": "Command time limit in seconds (foreground default {default}, maximum {maximum}).",
     "tools.shell.param_workdir": "Directory for this command only. Relative paths start at the task working directory.",
-    "tools.shell.param_yield_time": "Wait this many seconds after launch. Returns incremental output, byte offsets, status and the job_id. "
-    "Without timeout the job has no runtime limit. Reads up to 8 KiB from the forward cursor shared with job_input. job_output inspects the tail independently.",
+    "tools.shell.param_yield_time": "Seconds to wait for the first receipt. The command keeps the foreground timeout. "
+    "Returns incremental output, byte offsets, status and the job_id. Reads up to 8 KiB from the forward cursor shared with job_input. job_output inspects the tail independently.",
     "tools.shell.powershell_version": "PowerShell requires Windows PowerShell 5.1 or PowerShell 7+.",
     "tools.shell.probe_failed_details": "Shell unavailable: {executable} ({reason}; exit_code={code}; "
     "stdout={stdout}; stderr={stderr})",

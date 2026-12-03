@@ -18,7 +18,6 @@ from .output_text import (
     MAX_OUTPUT_CONTEXT,
     MAX_OUTPUT_MATCHES,
     SearchContext,
-    _cut_bytes,
     _encode,
     compile_search,
     truncate_tail,
@@ -114,15 +113,9 @@ class _SavedOutput:
         except re.error as error:
             return ToolResult.error(english("tools.fs.regex", error=error))
 
-        footer_reserve = len(
-            _encode(
-                english("tools.read_output.search_more", count=max_matches, line=999_999_999, next_line=1_000_000_000)
-            )
-        ) + 2
-        body_budget = self.byte_limit - footer_reserve if self.byte_limit > footer_reserve else self.byte_limit
-
+        context_notice = "[Context omitted.]"
         out: list[str] = []
-        out_bytes = 0
+        out_bytes = out_lines = 0
         matches = 0
         last_emitted = 0
         context = SearchContext(context_lines)
@@ -130,23 +123,37 @@ class _SavedOutput:
         gap = None
         context_omitted = False
 
+        def continuation(count: int, line: int, *, compact=False) -> str:
+            if compact:
+                return f"line_offset={line}"
+            return english("tools.read_output.search_more", count=count, next_line=line)
+
         def try_emit(lineno: int, sep: str, text: str) -> bool:
-            nonlocal out_bytes, last_emitted
+            nonlocal out_bytes, out_lines, last_emitted
             row = f"{lineno}{sep}{text}"
             if out and context_lines and lineno > last_emitted + 1:
                 row = "--\n" + row
             size = len(_encode(row)) + bool(out)
-            if out and out_bytes + size > body_budget:
+            height = len((row + "\n").splitlines())
+            if out_bytes + size > body_budget or out_lines + height > line_budget:
                 return False
-            if size > body_budget:
-                row = _cut_bytes(row, max(1, body_budget), from_end=False)
-                size = len(_encode(row))
             out.append(row)
             out_bytes += size
+            out_lines += height
             last_emitted = lineno
             return True
 
         with self.store.open_read(self.record) as (raw_stream, total_bytes):
+            # At most one source row per byte. Reserve space for both possible notices.
+            last_line = total_bytes + 1
+            # Even tiny pages keep their recovery cursor. Allow a row label and one UTF-8 scalar.
+            minimum_row = len(str(last_line)) + 1 + 4
+            context_reserve = len(_encode(context_notice)) + 1 if context_lines else 0
+            available = self.byte_limit - context_reserve - 1
+            compact_cursor = available - len(_encode(continuation(max_matches, last_line))) < minimum_row
+            cursor_width = len(_encode(continuation(max_matches, last_line, compact=compact_cursor)))
+            body_budget = min(self.byte_limit, max(minimum_row, available - cursor_width))
+            line_budget = MAX_LINES - 1 - bool(context_lines)
             eof = _skip_to_line(raw_stream, start_line, self.ctx.signal, total_bytes)
             if eof is not None:
                 return ToolResult.error(english("tools.fs.offset", offset=start_line, total=eof))
@@ -158,7 +165,10 @@ class _SavedOutput:
                     notice = english("tools.read_output.search_gap", line=lineno, start=start, end=end)
                     if more is not None:
                         notice += f" line_offset={more}"
-                    if out and out_bytes + 1 + len(_encode(notice)) > self.byte_limit:
+                    notice_size = 1 + len(_encode(notice))
+                    if context_omitted:
+                        notice_size += 1 + len(_encode(context_notice))
+                    if out and out_bytes + notice_size > self.byte_limit:
                         next_line = lineno
                         break
                     out.append(notice)
@@ -183,14 +193,14 @@ class _SavedOutput:
                             next_line = lineno + 1 if end < total_bytes else None
                         break
                 rows = list(context.rows(lineno, line, match, max_bytes=row_budget))
-                checkpoint = len(out), out_bytes, last_emitted
+                checkpoint = len(out), out_bytes, out_lines, last_emitted
                 for row in rows:
                     if try_emit(*row):
                         continue
                     if match is None:
                         context_omitted = True
                     else:
-                        length, out_bytes, last_emitted = checkpoint
+                        length, out_bytes, out_lines, last_emitted = checkpoint
                         del out[length:]
                         if try_emit(*rows[-1]):
                             context_omitted |= len(rows) > 1
@@ -203,9 +213,9 @@ class _SavedOutput:
                     matches += 1
 
         if context_omitted:
-            out.append("[Context omitted for the page budget. Read surrounding rows with line_offset and line_limit.]")
+            out.append(context_notice)
         if next_line is not None and gap is None:
-            out.append(english("tools.read_output.search_more", count=matches, line=next_line - 1, next_line=next_line))
+            out.append(continuation(matches, next_line, compact=compact_cursor))
         return ToolResult.text(
             "\n".join(out) or english("tools.fs.no_matches"),
             details={

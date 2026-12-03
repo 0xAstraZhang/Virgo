@@ -6,7 +6,6 @@ import base64
 import codecs
 import re
 import struct
-from functools import partial
 from itertools import chain
 from pathlib import Path
 
@@ -92,7 +91,25 @@ def _read_byte_slice(stream, file_size: int, p: Path, raw_path: str, byte_offset
     return result
 
 
-def _read_tail(stream, file_size: int, p: Path, raw_path: str, limit: int) -> ToolResult:
+class _ReadCancelled(Exception):
+    pass
+
+
+def _read_blocks(stream, signal, remaining: int | None = None):
+    while remaining is None or remaining > 0:
+        if signal.is_set():
+            raise _ReadCancelled
+        block = stream.read(64 * 1024 if remaining is None else min(64 * 1024, remaining))
+        if signal.is_set():
+            raise _ReadCancelled
+        if not block:
+            break
+        yield block
+        if remaining is not None:
+            remaining -= len(block)
+
+
+def _read_tail(stream, file_size: int, p: Path, raw_path: str, limit: int, signal) -> ToolResult:
     head = stream.read(8192)
     if b"\x00" in head:
         return ToolResult.error(english("tools.fs.binary", path=raw_path))
@@ -105,8 +122,7 @@ def _read_tail(stream, file_size: int, p: Path, raw_path: str, limit: int) -> To
     if exact_numbers and tail_start:
         # Count with the forward reader's Unicode and split-CRLF rules, within the observed extent.
         stream.seek(0)
-        block_size = 64 * 1024
-        blocks = (stream.read(min(block_size, file_size - pos)) for pos in range(0, file_size, block_size))
+        blocks = _read_blocks(stream, signal, file_size)
         total_lines, _ = _line_window(codecs.iterdecode(blocks, "utf-8", errors="replace"), 1, 0)
     stream.seek(max(0, tail_start - 1))
     partial_first = tail_start > 0 and stream.read(1) != b"\n"
@@ -205,6 +221,18 @@ def _image_dimensions(raw):
 
 
 def _read(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
+    if not ctx.signal.is_set():
+        try:
+            result = _read_file(args, ctx, access)
+        except _ReadCancelled:
+            pass
+        else:
+            if not ctx.signal.is_set():
+                return result
+    return ToolResult.error(english("tools.fs.read_cancelled"), details={"cancelled": True})
+
+
+def _read_file(args, ctx, access):
     access = access or HostContext(ctx.cwd)
     try:
         p = resolve_read_path(args["path"], ctx.cwd)
@@ -249,18 +277,20 @@ def _read(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
         if tail:
             limit = max(1, min(int(args.get("limit") or MAX_LINES), MAX_LINES))
             with access.open_read(p) as (stream, file_size):
-                return _read_tail(stream, file_size, p, args["path"], limit)
+                return _read_tail(stream, file_size, p, args["path"], limit, ctx.signal)
 
         offset = max(1, int(args.get("offset") or 1))
         limit = min(int(args.get("limit") or MAX_LINES), MAX_LINES)
         with access.open_read(p) as (stream, file_size):
             first = stream.read(8192)
+            if ctx.signal.is_set():
+                raise _ReadCancelled
             if b"\x00" in first:
                 return ToolResult.error(english("tools.fs.binary", path=args["path"]))
             if len(first) < 8192:
                 total, lines, line_start = file_line_page(first, offset)
             else:
-                blocks = chain((first,), iter(partial(stream.read, 64 * 1024), b""))
+                blocks = chain((first,), _read_blocks(stream, ctx.signal))
                 total, lines, line_start = file_line_page(blocks, offset, limit if limit > 0 else None)
     except FileNotFoundError:
         return ToolResult.error(english("tools.fs.file_missing", path=args["path"]))

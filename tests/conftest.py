@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import errno
 import os
 import shlex
 import subprocess
@@ -47,6 +48,22 @@ def project(tmp_path) -> Path:
     p = tmp_path / "proj"
     p.mkdir()
     return p
+
+
+@pytest.fixture
+def force_cross_device_move(monkeypatch):
+    def force(source):
+        operation = "rename" if sys.platform == "win32" else "link"
+        original = getattr(os, operation)
+
+        def across_devices(src, dst, *args, **kwargs):
+            if src == source:
+                raise OSError(errno.EXDEV, "cross-device move")
+            return original(src, dst, *args, **kwargs)
+
+        monkeypatch.setattr(os, operation, across_devices)
+
+    return force
 
 
 @pytest.fixture

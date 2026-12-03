@@ -12,7 +12,8 @@ from contextlib import ExitStack
 from ..agent.types import AgentTool, ToolResult
 from ..diagnostics import safe_text
 from ..execution import FileAccessDenied, HostContext
-from ..file_access import resolve_write_path
+from ..execution_policy import is_native_windows
+from ..file_access import current_file_version, file_version, resolve_write_path
 from ..paths import file_lock
 from .fs import EDIT, _edit, _write
 
@@ -37,8 +38,51 @@ def change_paths(args, cwd):
         yield "write", path
 
 
-def _file_version(info):
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+class _PartialMoveError(OSError):
+    """The move published its destination but did not finish removing the source."""
+
+
+def _move(path, destination, access):
+    access.check_read(path)
+    if os.path.lexists(destination):
+        raise FileExistsError(f"Move destination already exists: {destination}. Choose an unused destination.")
+    copied_version = None
+    published = False
+    try:
+        with ExitStack() as staging:
+            try:
+                if is_native_windows():
+                    os.rename(path, destination)
+                    return
+                os.link(path, destination)
+            except OSError as error:
+                if error.errno != errno.EXDEV:
+                    raise
+                fd, temporary = tempfile.mkstemp(dir=destination.parent)
+                staging.callback(os.unlink, temporary)
+                with os.fdopen(fd, "wb") as out, access.open_read(path) as (source, _):
+                    copied_version = file_version(os.fstat(source.fileno()))
+                    shutil.copyfileobj(source, out)
+                shutil.copystat(path, temporary)
+                if current_file_version(path) != copied_version:
+                    raise ValueError(f"Source changed during move: {path}") from None
+                os.link(temporary, destination)
+            published = True
+        if copied_version is None:
+            # Creating the hard link can change ctime. Both names must still refer to one file.
+            matches = os.path.samestat(destination.lstat(), path.lstat())
+        else:
+            matches = current_file_version(path) == copied_version
+        if not matches:
+            raise ValueError("File changed during move")
+        path.unlink()
+    except (OSError, ValueError) as error:
+        if published:
+            raise _PartialMoveError(
+                f"Published destination {destination} but did not remove source {path}: {error}. "
+                "Inspect both paths and reconcile their contents before continuing."
+            ) from error
+        raise
 
 
 def _relocate_or_delete(path, destination, access):
@@ -52,33 +96,7 @@ def _relocate_or_delete(path, destination, access):
         if destination is None:
             path.unlink()
         else:
-            access.check_read(path)
-            if os.path.lexists(destination):
-                raise FileExistsError(f"Move destination already exists: {destination}")
-            # Exclusive publication also protects against other processes creating the target.
-            copied_version = None
-            try:
-                os.link(path, destination)
-            except OSError as error:
-                if error.errno != errno.EXDEV:
-                    raise
-                fd, temporary = tempfile.mkstemp(dir=destination.parent)
-                try:
-                    with os.fdopen(fd, "wb") as out, access.open_read(path) as (source, _):
-                        copied_version = _file_version(os.fstat(source.fileno()))
-                        shutil.copyfileobj(source, out)
-                    shutil.copystat(path, temporary)
-                    if _file_version(path.lstat()) != copied_version:
-                        raise ValueError(f"Source changed during move: {path}")
-                    os.link(temporary, destination)
-                finally:
-                    os.unlink(temporary)
-            try:
-                if copied_version is not None and _file_version(path.lstat()) != copied_version:
-                    raise ValueError(f"Destination {destination} created. Changed source {path} was retained.")
-                path.unlink()
-            except OSError as error:
-                raise OSError(f"Destination {destination} created; source {path} could not be removed: {error}") from error
+            _move(path, destination, access)
 
 
 def _changes(args, ctx, *, access=None):
@@ -117,12 +135,21 @@ def _changes(args, ctx, *, access=None):
     except (OSError, ValueError) as error:
         if isinstance(error, FileAccessDenied) and not completed:
             raise
-        failure = {"failed_index": _index, "failed_op": change["op"], "failed_path": change["path"],
-                   "retry_from_index": len(completed), "unexecuted": len(args["changes"]) - len(completed),
-                   **({"cancelled": True} if isinstance(error, InterruptedError) else {})}
+        reason = str(error)
+        failure = {"failed_index": _index, "failed_op": change["op"], "failed_path": change["path"]}
+        if isinstance(error, _PartialMoveError):
+            failure["partial_move"] = {"path": change["path"], "destination": change["destination"],
+                                       "destination_published": True, "source_removed": False}
+            failure["unexecuted"] = len(args["changes"]) - _index - 1
+            if failure["unexecuted"]:
+                reason += f" After reconciling the move, resume at index {_index + 1}."
+        else:
+            failure.update(retry_from_index=len(completed), unexecuted=len(args["changes"]) - len(completed))
+        if isinstance(error, InterruptedError):
+            failure["cancelled"] = True
         return ToolResult.error(
-            f"{json.dumps(failure, ensure_ascii=False)}. Stopped: {error}. Applied: {json.dumps(completed, ensure_ascii=False)}",
-            details={**failure, "applied": completed, "stopped_reason": safe_text(error)},
+            f"{json.dumps(failure, ensure_ascii=False)}. Stopped: {reason}. Applied: {json.dumps(completed, ensure_ascii=False)}",
+            details={**failure, "applied": completed, "stopped_reason": safe_text(reason)},
         )
     summary = [f"Applied all {len(completed)} changes."]
     summary.extend(change["receipt"] for change in completed if "receipt" in change)

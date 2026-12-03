@@ -10,7 +10,7 @@ from virgo.agent.types import ToolContext
 from virgo.ai.providers import faux
 from virgo.ai.types import ToolResultMessage
 
-from tests.support.harness import RecordingUI, run_turn, tool_reply, tool_results, wait_until
+from tests.support.harness import RecordingUI, run_tool, run_turn, tool_reply, tool_results, wait_until
 from tests.support.shell import selected
 
 
@@ -256,3 +256,64 @@ def test_foreground_question_interrupts_parallel_process_wait(make_session, pyth
         assert not session.services["jobs"].get(job_id).done.is_set()
     finally:
         session.abort()
+
+
+@pytest.mark.parametrize("question_before_write", [True, False], ids=["already-announced", "after-write"])
+def test_background_question_interrupts_same_batch_job_input(make_session, python_command, question_before_write):
+    session = make_session()
+    shell = selected(session)
+    received = session.cwd / "received"
+    command = python_command(
+        "from pathlib import Path\nimport sys\np = Path('received')\n"
+        "p.write_bytes(sys.stdin.buffer.read(3))\n"
+        "with p.open('ab') as f: f.write(sys.stdin.buffer.read())", shell=shell,
+    )
+    launch = run_tool(session, "Start reader.", shell.tool_name, {
+        "command": command, "background": True, "interactive": True,
+    })
+    job_id = launch.details["job_id"]
+    announced_before_write = threading.Event()
+    if question_before_write:
+        def await_question(event, runtime):
+            if runtime is session.main and event.type == "tool_execution_end" and event.tool_name == "agent":
+                wait_until(lambda: session.services["agent_messages"].questions(runtime.origin.root, announced_only=True))
+                announced_before_write.set()
+
+        session.bus.on("agent_event", await_question)
+
+    def respond(ctx):
+        if "You are a Virgo sub-agent" in ctx.system:
+            if receipts(ctx, "agent_send"):
+                return faux.reply("Region resolved.")
+            if not question_before_write:
+                wait_until(received.exists)
+            return tool_reply("agent_send", {"agent_id": "parent", "kind": "question", "message": "Which region?"})
+        return faux.reply("Checking the reader.")
+
+    faux.handler("test", respond)
+    run_turn(session, "Delegate and send input.", faux.reply(tools=[
+        ("agent", {"description": "Region", "prompt": "Choose region.", "background": True}),
+        ("job_input", {"id": job_id, "chars": "界", "yield_time": 5}),
+    ]))
+    assert announced_before_write.is_set() == question_before_write
+    child, sent = tool_results(session)[-2:]
+    assert sent.details.get("wait_ended") == "needs_reply", sent.text()
+    assert sent.details["duration"] < 4 and "Sent 3 bytes." in sent.text()
+    question, = sent.details["questions"]
+    assert question["job_id"] == child.details["job_id"] and question["message"] == "Which region?"
+    assert question["message_id"] in sent.text()
+    # A later batch can finish the lookup the child is asking about.
+    eof = run_tool(session, "Finish the reader.", "job_input", {"id": job_id, "close_stdin": True, "yield_time": 5})
+    assert not eof.is_error, eof.text()
+    assert eof.details["exit_code"] == 0 and received.read_bytes() == "界".encode()
+    assert "questions" not in eof.details
+    run_turn(session, "Answer the question.", ("agent_send", {
+        "agent_id": question["agent_id"], "reply_to": question["message_id"], "message": "Taipei",
+    }))
+    reply = tool_results(session)[-1]
+    assert not reply.is_error and reply.details["status"] == "answered"
+    assert session.wait_idle(5)
+    notes = [m.text() for m in session.main.messages if getattr(m, "kind", None) == "notification"]
+    for completed_id in (job_id, child.details["job_id"]):
+        assert sum(completed_id in n and 'source="jobs"' in n for n in notes) == 1
+    assert sum(question["message_id"] in n for n in notes) <= 1

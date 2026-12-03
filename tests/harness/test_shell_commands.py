@@ -23,6 +23,7 @@ from virgo.cli.console import ConsoleBroker, TerminalUI
 from virgo.cli.tui.app import VirgoApp
 from virgo.cli.tui.bridge import FullscreenUI
 from virgo.harness.session import Runtime
+from virgo.tools.shell import probe_shell
 
 from tests.support.harness import calls, run_turn, tool_reply, wait_until
 from tests.support.shell import invoke, python_command, result, selected
@@ -38,6 +39,42 @@ def selected_shell_session(make_session, name):
     session = make_session(first_prompt=f"/shell {name}")
     assert selected(session) is not None and selected(session).kind == name, session.ui.text
     return session
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX auto selection")
+@pytest.mark.parametrize(("name", "tool", "command"), [
+    ("dash", "bash", "printf 'auto-dash'"),
+    ("pwsh", "powershell", "Write-Output 'auto-pwsh'"),
+])
+def test_auto_selects_only_available_posix_shell(make_session, name, tool, command):
+    if not shutil.which(name):
+        pytest.skip(f"{name} is not installed")
+    candidate = probe_shell(name, execute=False)
+    session = make_session(shell_catalog=(candidate,))
+    shell = selected(session)
+    assert shell is not None, session.ui.text
+    assert shell.executable == candidate.executable and shell.tool_name == tool
+    receipt = invoke(session, command)
+    assert not receipt.is_error and receipt.text().strip() == f"auto-{name}"
+    assert receipt.details["boundary"]["payload_started"] is True
+
+
+@pytest.mark.skipif(os.name == "nt", reason="uses a POSIX executable fixture")
+def test_auto_selects_pwsh_when_command_startup_exceeds_probe_timeout(make_session, tmp_path):
+    candidate = tmp_path / "pwsh"
+    candidate.write_text(
+        "#!/bin/sh\n"
+        "case \"$1\" in\n"
+        "  -Version|--version|-v) echo 'PowerShell 7.5.0-preview.1' ;;\n"
+        "  *) exec sleep 10 ;;\n"
+        "esac\n",
+        encoding="utf-8",
+    )
+    candidate.chmod(0o755)
+    session = make_session(shell_catalog=(probe_shell(str(candidate), execute=False),))
+    shell = selected(session)
+    assert shell is not None, session.ui.text
+    assert shell.executable == str(candidate) and shell.version == "7.5.0-preview.1"
 
 
 @pytest.mark.skipif(os.name == "nt", reason="uses a POSIX executable fixture")

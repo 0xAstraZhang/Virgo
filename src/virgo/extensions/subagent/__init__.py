@@ -599,7 +599,7 @@ def setup(api: ExtensionAPI) -> None:
         try:
             job = jobs.start_callable(
                 f"{handle.id}: {desc}", run_child, store=origin_parent.root, agent=ctx.agent,
-                tool_call_id=ctx.call_id, cwd=ctx.cwd, on_created=bind_job,
+                tool_call_id=ctx.call_id, cwd=ctx.cwd, on_created=bind_job, batch=ctx.batch,
             )
         except BaseException:
             if inbox is not None:

@@ -52,10 +52,10 @@ def save_output(text: str, cwd: Path, prefix: str, *, execution_context=None) ->
     return record
 
 
-def bound(text: str, cwd: Path, prefix: str, keep: str = "head", *, max_bytes: int = MAX_BYTES,
+def bound(text: str, cwd: Path, prefix: str, keep: str = "head", *, max_bytes: int = MAX_BYTES, max_lines: int = MAX_LINES,
           execution_context=None) -> CommandOutput:
     """Bound in-memory text, spilling the full text to private storage when it is cut."""
-    shown, cut = (truncate_tail if keep == "tail" else truncate_head)(text, max_bytes=max_bytes)
+    shown, cut = (truncate_tail if keep == "tail" else truncate_head)(text, max_bytes=max_bytes, max_lines=max_lines)
     record = save_output(text, cwd, prefix, execution_context=execution_context) if cut else None
     size = len(text) if text.isascii() else sum(len(_encode(block)) for block in _blocks(text))
     return CommandOutput(shown, record, cut, size)
@@ -210,11 +210,13 @@ def read_output(record: OutputRecord, *, max_bytes: int = MAX_BYTES, max_lines: 
     text, cut = truncate_tail(
         data.decode("utf-8", errors="replace"), max_bytes=max_bytes, max_lines=max_lines
     )
-    return CommandOutput(text, record, start > 0 or cut, total, source_tail=data, tail_end=start + len(data))
+    end = start + len(data)
+    return CommandOutput(text, record, start > 0 or end < total or cut, total, source_tail=data, tail_end=end)
 
 
-def display_output(output: CommandOutput, *, max_bytes: int = MAX_BYTES, reserved_bytes: int = 0) -> str:
-    """Render within the total preview budget, allowing for caller-supplied text."""
+def display_output(output: CommandOutput, *, max_bytes: int = MAX_BYTES, reserved_bytes: int = 0,
+                   reserved_lines: int = 3) -> str:
+    """Render within the total preview budget. By default leave three lines for foreground status."""
     available = max(0, max_bytes - reserved_bytes)
     text = output.text.rstrip() or english("tools.output.empty")
     if not output.truncated and len(_encode(text)) <= available:
@@ -233,7 +235,8 @@ def display_output(output: CommandOutput, *, max_bytes: int = MAX_BYTES, reserve
     body_bytes = available - len(_encode(header))
     if body_bytes <= 0:
         return _encode(header)[:available].decode("utf-8", errors="ignore")
-    window = visible_byte_window(raw, tail=True, max_bytes=body_bytes, max_lines=MAX_LINES - 4)
+    window = visible_byte_window(raw, tail=True, max_bytes=body_bytes,
+                                 max_lines=MAX_LINES - reserved_lines - len(header.splitlines()))
     text = window.decode("utf-8", errors="replace")
     return header_for(end - len(window), end, len(text.splitlines())) + text
 

@@ -40,6 +40,7 @@ def session_with_history(make_session, project, provider, url, window):
     [
         pytest.param(("overflow", "success"), 64_000, id="prune-only"),
         pytest.param(("overflow", "overflow", "summary", "success"), 64_000, id="prune-retry-overflow"),
+        pytest.param(("overflow", "overflow", "summary", "success"), 0, id="unknown-window"),
         pytest.param(("overflow", "summary", "success"), 2_048, id="still-over-budget-after-prune"),
         pytest.param(("overflow", "overflow", "summary", "overflow"), 64_000, id="bounded-after-summary"),
     ],
@@ -62,6 +63,8 @@ def test_provider_overflow_recovery(make_session, project, monkeypatch, provider
     }
     with fake_api(replies=[replies[exchange] for exchange in exchanges]) as server:
         session = session_with_history(make_session, project, provider, server["url"], window)
+        if window == 0:
+            session.settings.set("compaction.enabled", True)
         session.prompt("Finish the original task.")
 
     requests = server["requests"]

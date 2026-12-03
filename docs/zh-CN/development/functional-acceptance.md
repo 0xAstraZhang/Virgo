@@ -18,6 +18,7 @@
 | [test_search.py](../../../tests/features/test_search.py)：`test_modes_offer_exactly_one_search_path`、`test_started_native_search_is_not_replayed_or_downgraded` | 搜索能力选择及已启动工作的重放限制 |
 | [test_web_capabilities.py](../../../tests/features/test_web_capabilities.py)：`test_combination_fallback_is_cached_and_no_duplicate_tools`、`test_native_fetch_started_disables_model_retry` | 组合能力回退及托管工作重放限制 |
 | [test_fetch.py](../../../tests/features/test_fetch.py)：`test_shared_web_budget_spans_search_and_fetch_and_resets_on_user_request` | 共享 Web 调用上限及重置行为 |
+| [网页工具超时](../../../tests/features/test_web_timeouts.py) | 保存的搜索超时在当前会话和新会话中生效。使用回环 HTTP 和虚拟时钟验证抓取的剩余预算、超时和取消。 |
 | [test_fetch.py](../../../tests/features/test_fetch.py)：`test_fetch_result_reaches_model_and_persisted_history` | 内容获取与持久化 |
 | [权限模式](../../../tests/harness/test_permission_modes_e2e.py)：`test_changed_arguments_cannot_consume_another_path_permission`、`test_deny_and_noninteractive_policy_prevent_escalation`；[扩展边界](../../../tests/harness/test_extensions_e2e.py)：`test_project_extensions_require_trust_outside_the_project` | Broker 准入、确认与项目信任；原生保证需单独主机套件 |
 | [Shell 信任](../../../tests/harness/test_sandbox_e2e.py)：`test_untrusted_project_shell_is_stripped_in_no_limit_mode`；[网页工具信任](../../../tests/harness/test_guardrails.py)：`test_untrusted_project_cannot_hijack_web_api_key_env_or_backend` | 项目信任保护所选 Shell 可执行文件、网页工具后端和 API 密钥来源 |
@@ -31,13 +32,14 @@
 | [扩展加载](../../../tests/harness/test_extensions_e2e.py)：`test_request_fallback_cannot_replay_started_hosted_work` | 扩展请求回退不能重放已经启动的失败托管工作；启动前仍可正常回退 |
 | [子代理](../../../tests/features/test_subagent.py)：`test_subagent_reuse_survives_session_resume`；[后台工作](../../../tests/features/test_background.py)：`test_job_tools_cannot_borrow_another_conversations_resources`；[核心契约](../../../tests/harness/test_extensions_e2e.py)：`test_children_share_budget_permission_ceiling_and_cancellation` | 可隔离复用的子状态、任务归属及继承上限 |
 | [等待子任务](../../../tests/features/test_agent_wait.py) · [子代理通信](../../../tests/features/test_agent_messages.py) | 前台回执、等待任一或全部子任务、消息交付给所属主代理 |
-| [委派对话](../../../tests/features/test_delegated_dialogues.py) · [打印模式收尾](../../../tests/cli/test_delegated_completion.py) | 并行前台委派中的提问与答复、取消后迟到的答复、必需任务超出空闲期限时的 CLI 行为 |
+| [委派对话](../../../tests/features/test_delegated_dialogues.py) · [打印模式收尾](../../../tests/cli/test_delegated_completion.py) | 前台委派和交互进程输入期间的提问、取消后迟到的答复、子任务等待被打断或问题未获回答时的打印模式收尾 |
 | [子代理历史](../../../tests/harness/test_subagent_history.py) | 压缩和会话恢复后找回原文和保留的工具输出，只读子代理也能查阅自身历史 |
 | [工具契约](../../../tests/ai/providers/test_tool_contracts.py) | 内置工具参数说明及模型请求中的实际回执 |
 | [Todos](../../../tests/features/test_todo.py)：`test_incomplete_todos_survive_compaction_and_resume`、`test_invalid_todos_leave_previous_state_intact` | 跨压缩/恢复的有效清单状态及被拒更新 |
 | [会话](../../../tests/harness/test_session.py)：`test_session_persists_and_resumes`、`test_resume_modes_recover_torn_tail`；[恢复生命周期](../../../tests/harness/test_recovery_lifecycle.py)：`test_background_failure_targets_original_runtime_after_switch` | 持久恢复，以及 UI 切换会话后的异步归属 |
 | [提示组装](../../../tests/harness/test_prompt.py)：`test_user_system_and_project_context_survive_for_their_roles`、`test_permission_switch_updates_requests_and_restores_the_original_prefix` | 适用指令及受权限影响的请求前缀 |
 | [模型请求压缩](../../../tests/harness/test_requested_compaction.py) | 并行工具批次落盘后执行压缩，保留用户追加输入、清单状态与只读权限，并可恢复会话 |
+| [自动压缩](../../../tests/harness/test_compaction.py) · `test_first_turn_auto_compaction`、`test_unknown_window_pruning_of_old_read_results` | 通过提供方调用和落盘检查点验证窗口比例阈值与显式 token 阈值，覆盖窗口未知的情况 |
 | [压缩](../../../tests/harness/test_compaction.py)：`test_manual_compaction_keeps_recent_and_strips_thinking`、`test_cancelled_compaction_ends_run_without_retry`；[提供商恢复](../../../tests/harness/test_compaction_protocols.py)：`test_provider_overflow_recovery` | 结构/历史完整性、取消与协议超限恢复；不证明任意语义保留 |
 | [技能](../../../tests/features/test_skills.py)：`test_skills_listed_and_forced`；[MCP](../../../tests/features/test_mcp_extension.py)：`test_mcp_extension_reports_unavailable_servers_without_stopping`、`test_mcp_each_large_block_uses_originating_subagent_store` | 指令选择、外部服务失败隔离与结果归属 |
 | [test_observability.py](../../../tests/harness/test_observability.py)：`test_main_request_header_is_persisted_before_dispatch_on_change` | 分派前记录有效配置 |

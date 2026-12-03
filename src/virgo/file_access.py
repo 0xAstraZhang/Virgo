@@ -15,7 +15,7 @@ import io
 import os
 import stat
 import tempfile
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Literal
 
@@ -25,7 +25,7 @@ from ._gitignore import (
     matches_scopes,
     read_gitignore_rules,
 )
-from .execution_policy import PermissionPolicy, lexical_path
+from .execution_policy import PermissionPolicy, is_native_windows, lexical_path
 from .execution_types import FileAccessDenied
 
 MAX_WALK_FILES = 100_000
@@ -170,6 +170,52 @@ def read_bytes(path: Path, policy: PermissionPolicy, *,
         return stream.read() if max_bytes is None else stream.read(max_bytes + 1)
 
 
+def file_version(info: os.stat_result) -> tuple[int, ...]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def current_file_version(path: Path) -> tuple[int, ...]:
+    """Sample the final entry without following it, for comparison with the source fd."""
+    if not is_native_windows():
+        return file_version(path.lstat())
+
+    import msvcrt
+
+    import ntsecuritycon
+    import win32file
+
+    from ._win32 import win32_call
+
+    # Windows path stat and fstat can report different ctimes for the same file.
+    # Use fstat at both ends, opening only for metadata and allowing other users to save.
+    share = win32file.FILE_SHARE_READ | win32file.FILE_SHARE_WRITE | win32file.FILE_SHARE_DELETE
+    flags = win32file.FILE_FLAG_OPEN_REPARSE_POINT | win32file.FILE_FLAG_BACKUP_SEMANTICS
+    handle = win32_call(win32file.CreateFile, str(path), ntsecuritycon.FILE_READ_ATTRIBUTES,
+                        share, None, win32file.OPEN_EXISTING, flags, None)
+    with closing(handle):
+        fd = msvcrt.open_osfhandle(int(handle), os.O_RDONLY)
+        handle.Detach()  # The descriptor now owns the handle.
+    try:
+        return file_version(os.fstat(fd))
+    finally:
+        os.close(fd)
+
+
+def _new_file_mode(staged: Path) -> int:
+    if os.name != "posix":
+        return 0o600  # Windows chmod only controls the read-only attribute.
+    requested = 0o600 | (staged.parent.stat().st_mode & 0o064)
+    # An empty sibling gets the filesystem's creation mode, including the umask.
+    # Keep the payload private while staging and leave the process-wide umask alone.
+    probe = staged.with_suffix(".mode")
+    fd = os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL, requested)
+    try:
+        probe.unlink()
+        return os.fstat(fd).st_mode & requested
+    finally:
+        os.close(fd)
+
+
 @contextmanager
 def open_mutation(path: Path, policy: PermissionPolicy, *, create: bool,
                   max_read_bytes: int | None = None):
@@ -199,6 +245,7 @@ def open_mutation(path: Path, policy: PermissionPolicy, *, create: bool,
 
     existed = False
     existing_mode: int | None = None
+    edit_version = None
     initial = b""
 
     open_flags = (os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
@@ -225,11 +272,14 @@ def open_mutation(path: Path, policy: PermissionPolicy, *, create: bool,
             existed = True
             existing_mode = stat.S_IMODE(info.st_mode)
             if not create:
+                edit_version = file_version(info)
                 if max_read_bytes is not None and info.st_size > max_read_bytes:
                     raise ValueError(f"File exceeds maximum editable size ({max_read_bytes} bytes): {target}")
-                initial = source.read() if max_read_bytes is None else source.read(max_read_bytes + 1)
+                initial = source.read() if max_read_bytes is None else source.read(info.st_size + 1)
                 if max_read_bytes is not None and len(initial) > max_read_bytes:
                     raise ValueError(f"File exceeds maximum editable size ({max_read_bytes} bytes): {target}")
+                if max_read_bytes is not None and len(initial) != info.st_size:
+                    raise ValueError(f"File changed during edit: {target}. Read its current contents before retrying.")
 
     buffer = io.BytesIO(initial)
 
@@ -256,19 +306,7 @@ def open_mutation(path: Path, policy: PermissionPolicy, *, create: bool,
             with os.fdopen(fd_tmp, "wb") as handle:
                 handle.write(data)
                 handle.flush()
-            if existing_mode is None:
-                # mkstemp creates 0600 to protect the temporary file. A newly
-                # created workspace file should instead have the visibility of
-                # its workspace: mirror the parent directory's read/write bits
-                # (0755 -> 0644, 0700 -> 0600) while keeping the owner able to
-                # read and write it and avoiding a world-writable result.
-                try:
-                    parent_mode = stat.S_IMODE(os.stat(destination.parent).st_mode)
-                except OSError:
-                    parent_mode = 0o755
-                file_mode = ((0o666 & parent_mode) | 0o600) & ~0o002
-            else:
-                file_mode = existing_mode
+            file_mode = existing_mode if existing_mode is not None else _new_file_mode(tmp_path)
             try:
                 os.chmod(tmp_path, file_mode)
             except OSError:
@@ -277,6 +315,13 @@ def open_mutation(path: Path, policy: PermissionPolicy, *, create: bool,
                 # Publishing a new name must not overwrite a concurrent creator.
                 os.link(tmp_path, destination)
             else:
+                if edit_version is not None:
+                    try:
+                        current = current_file_version(destination)
+                    except FileNotFoundError:
+                        current = None
+                    if current != edit_version:
+                        raise ValueError(f"File changed during edit: {target}. Read its current contents before retrying.")
                 os.replace(tmp_path, destination)
                 tmp_path = None
         finally:
@@ -349,6 +394,9 @@ def walk_files(path: Path, policy: PermissionPolicy, ignore: set[str], *,
         has_local_gitignore = False
         for entry in entries:
             name = entry.name
+            # A linked worktree's .git is a file. Other ignored names apply only to directories.
+            if name == ".git" and name in ignore:
+                continue
             try:
                 is_symlink = entry.is_symlink() or (hasattr(entry, "is_junction") and entry.is_junction())
                 if is_symlink:

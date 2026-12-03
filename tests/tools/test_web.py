@@ -191,10 +191,11 @@ def test_cancel_during_stream_closes_response(context, transport):
     assert stream.closed
 
 
-def test_deepseek_post_credentials_and_source_results(context, transport, monkeypatch):
+@pytest.mark.parametrize("summary", ["Full summary", "Escaped UTF-16 surrogate \ud800"])
+def test_deepseek_post_credentials_and_source_results(context, transport, monkeypatch, summary):
     monkeypatch.setenv("SEARCH_TEST_TOKEN", "private-token")
     transport["body"] = json.dumps({"results": [
-        {"title": "Source", "url": "https://example.com/article", "summary": "Full summary", "snippet": "Short"},
+        {"title": "Source", "url": "https://example.com/article", "summary": summary, "snippet": "Short"},
         {"title": "Same", "url": "https://example.com/article"},
         {"title": "Invalid", "url": "javascript:alert(1)"},
         {"title": "Second", "url": "https://example.org/", "summary": "", "snippet": "Fallback summary"},
@@ -202,8 +203,8 @@ def test_deepseek_post_credentials_and_source_results(context, transport, monkey
     ]})
     result = search(context, {"backend": "deepseek", "apiKeyEnv": "SEARCH_TEST_TOKEN"}, query="  Python 中文 docs  ", limit=2)
     assert not result.is_error
-    assert json.loads(result.as_text())["results"] == [
-        {"title": "Source", "url": "https://example.com/article", "snippet": "Full summary"},
+    assert json.loads(result.as_text().encode("utf-8"))["results"] == [
+        {"title": "Source", "url": "https://example.com/article", "snippet": summary},
         {"title": "Second", "url": "https://example.org/", "snippet": "Fallback summary"},
     ]
     request = transport["requests"][0]
@@ -211,7 +212,7 @@ def test_deepseek_post_credentials_and_source_results(context, transport, monkey
     assert request.headers["Authorization"] == "Bearer private-token"
     assert request.headers["Content-Type"] == "application/json"
     assert json.loads(request.content) == {"query": "Python 中文 docs", "count": 2, "need_content": False}
-    assert result.details == {"count": 2, "backend": "deepseek"}
+    assert result.details == {"count": 2, "backend": "deepseek", "result_format": "json"}
     assert "private-token" not in result.as_text()
 
 

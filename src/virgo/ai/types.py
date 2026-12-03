@@ -9,6 +9,9 @@ from io import StringIO
 from pathlib import Path
 from typing import Any, Literal
 
+# Reserved in a structured resource receipt for providers that cannot accept its image blocks.
+JSON_IMAGES_OMITTED = '"images_omitted":true'
+
 # ---------------------------------------------------------------------------
 # Content blocks
 # ---------------------------------------------------------------------------

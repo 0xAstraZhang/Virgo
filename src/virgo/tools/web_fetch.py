@@ -48,10 +48,13 @@ class FetchError(ValueError):
 
 
 def _check(ctx, deadline):
+    """Return the remaining seconds or raise on cancellation or expiry."""
     if ctx.signal.is_set():
         raise FetchError(english("tools.fetch.cancelled"), cancelled=True)
-    if time.monotonic() >= deadline:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
         raise FetchError(english("tools.fetch.timeout"))
+    return remaining
 
 
 def _wait(call, ctx, deadline):
@@ -73,9 +76,9 @@ def _wait(call, ctx, deadline):
     threading.Thread(target=run, name="virgo-web-fetch", daemon=True).start()
     try:
         while True:
-            _check(ctx, deadline)
+            remaining = _check(ctx, deadline)
             try:
-                ok, value = results.get(timeout=0.05)
+                ok, value = results.get(timeout=min(0.05, remaining))
             except queue.Empty:
                 continue
             _check(ctx, deadline)
@@ -143,47 +146,70 @@ def _addresses(host, port, ctx, deadline):
     return list(dict.fromkeys(row[4][0] for row in records))
 
 
-def _body(response, maximum, ctx, deadline):
-    encoding = response.headers.get("content-encoding", "identity").lower().strip()
-    if encoding not in {"identity", "gzip", "deflate", ""}:
-        raise FetchError(english("tools.fetch.encoding"))
-    if encoding == "gzip":
-        decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
-    elif encoding == "deflate":
-        decoder = zlib.decompressobj(zlib.MAX_WBITS)
-    else:
-        decoder = None
-    data = bytearray()
+def _bounded_chunks(response, maximum, ctx, deadline):
     raw_size = 0
-    raw_first = True
     for chunk in response.iter_raw():
         _check(ctx, deadline)
         raw_size += len(chunk)
         if raw_size > maximum:
             raise FetchError(english("tools.fetch.large"))
-        if decoder:
-            try:
-                decompressed = decoder.decompress(chunk, maximum - len(data) + 1)
-            except zlib.error:
-                # RFC 9110 servers occasionally send raw deflate without a zlib header.
-                if encoding == "deflate" and raw_first:
-                    decoder = zlib.decompressobj(-zlib.MAX_WBITS)
-                    decompressed = decoder.decompress(chunk, maximum - len(data) + 1)
-                else:
-                    raise
-            raw_first = False
-            chunk = decompressed
-        data.extend(chunk)
-        if len(data) > maximum:
-            raise FetchError(english("tools.fetch.large_decoded"))
-    if decoder:
-        tail = decoder.flush(maximum - len(data) + 1)
-        data.extend(tail)
-        if len(data) > maximum:
-            raise FetchError(english("tools.fetch.large_decoded"))
-        if not decoder.eof or decoder.unused_data:
-            raise FetchError(english("tools.fetch.incomplete"))
+        yield chunk
     _check(ctx, deadline)
+
+
+def _inflate_into(decoder, chunk, data, maximum):
+    data.extend(decoder.decompress(chunk, maximum - len(data) + 1))
+    if len(data) > maximum:
+        raise FetchError(english("tools.fetch.large_decoded"))
+
+
+def _deflate_body(chunks, maximum):
+    # A raw stream can start with a valid zlib header. Keep each interpretation
+    # only while it fits the limit and the bytes still form a single stream.
+    candidates = [(zlib.decompressobj(bits), bytearray()) for bits in (zlib.MAX_WBITS, -zlib.MAX_WBITS)]
+    oversized = False
+    for chunk in chunks:
+        for candidate in candidates.copy():
+            decoder, data = candidate
+            try:
+                _inflate_into(decoder, chunk, data, maximum)
+                if decoder.unused_data:
+                    raise FetchError(english("tools.fetch.incomplete"))
+            except (zlib.error, FetchError):
+                oversized = oversized or len(data) > maximum
+                candidates.remove(candidate)
+                if not candidates:
+                    if oversized:
+                        raise FetchError(english("tools.fetch.large_decoded")) from None
+                    raise
+    for decoder, data in candidates:
+        if decoder.eof:
+            return bytes(data)
+    raise FetchError(english("tools.fetch.large_decoded" if oversized else "tools.fetch.incomplete"))
+
+
+def _body(response, maximum, ctx, deadline):
+    encoding = response.headers.get("content-encoding", "identity").lower().strip()
+    chunks = _bounded_chunks(response, maximum, ctx, deadline)
+    if encoding == "deflate":
+        return _deflate_body(chunks, maximum)
+    data = bytearray()
+    if encoding == "gzip":
+        decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        for chunk in chunks:
+            while chunk:
+                if decoder.eof:
+                    _check(ctx, deadline)
+                    decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                _inflate_into(decoder, chunk, data, maximum)
+                chunk = decoder.unused_data
+        if not decoder.eof:
+            raise FetchError(english("tools.fetch.incomplete"))
+    elif encoding in {"identity", ""}:
+        for chunk in chunks:
+            data.extend(chunk)
+    else:
+        raise FetchError(english("tools.fetch.encoding"))
     return bytes(data)
 
 
@@ -280,10 +306,10 @@ class _Page(HTMLParser):
             (self.title if self.in_title else self.parts).append(data)
 
 
-def _http(url, maximum, timeout, ctx, deadline, review):
+def _http(url, maximum, ctx, deadline, review):
     import httpx
 
-    with httpx.Client(timeout=timeout, follow_redirects=False, trust_env=False) as client:
+    with httpx.Client(follow_redirects=False, trust_env=False) as client:
         for redirect in range(6):
             _check(ctx, deadline)
             url = validate_url(url)
@@ -304,17 +330,15 @@ def _http(url, maximum, timeout, ctx, deadline, review):
             }
             next_url = None
             for idx, address in enumerate(addresses):
-                _check(ctx, deadline)
                 # Connect to exactly the validated address. HTTP Host and TLS SNI/certificate
                 # verification retain the original hostname; no second DNS resolution or proxy.
                 pinned = parsed.copy_with(host=address)
-                req_timeout = min(timeout, max(0.001, deadline - time.monotonic()))
                 try:
                     with client.stream(
                         "GET",
                         pinned,
                         headers=headers,
-                        timeout=req_timeout,
+                        timeout=_check(ctx, deadline),
                         extensions={"sni_hostname": parsed.host},
                     ) as response:
                         _check(ctx, deadline)
@@ -474,17 +498,16 @@ def make_web_fetch(settings, *, resolve_backend, resolve_api_key, before_fetch=N
             if before_fetch:
                 before_fetch(ctx)
             backend = resolve_backend(ctx)
-            used_backend = backend
-            can_fallback_http = backend == "deepseek" and config.get("mode", "auto") == "auto"
 
             def retrieve_deepseek(call_ctx):
                 key = resolve_api_key(ctx)
                 if not key:
                     raise FetchError(english("tools.fetch.key"), allow_fallback=False)
-                with httpx.Client(timeout=timeout, follow_redirects=False, trust_env=False) as client:
+                with httpx.Client(follow_redirects=False, trust_env=False) as client:
                     with client.stream(
                         "POST",
                         DEEPSEEK_URL,
+                        timeout=_check(call_ctx, deadline),
                         headers={"Authorization": f"Bearer {key}", "Accept-Encoding": "gzip"},
                         json={"url": url},
                     ) as response:
@@ -506,18 +529,16 @@ def make_web_fetch(settings, *, resolve_backend, resolve_api_key, before_fetch=N
                     raise FetchError(english("tools.fetch.empty"))
                 return data["title"], data["content"], "markdown", None
 
-            def retrieve_http(call_ctx, active_deadline):
-                title, content, fmt, final = _http(
-                    url, maximum, timeout, call_ctx, active_deadline, review_redirect
-                )
+            def retrieve_http(call_ctx):
+                title, content, fmt, final = _http(url, maximum, call_ctx, deadline, review_redirect)
                 if not content.strip():
                     raise FetchError(english("tools.fetch.empty"))
                 return title, content, fmt, final
 
             if backend == "deepseek":
+                can_fallback_http = config.get("mode", "auto") == "auto"
                 try:
                     title, content, fmt, final = _wait(retrieve_deepseek, ctx, deadline)
-                    _check(ctx, deadline)
                 except (httpx.HTTPError, OSError, ValueError, TypeError, zlib.error) as error:
                     if (
                         not can_fallback_http
@@ -526,26 +547,19 @@ def make_web_fetch(settings, *, resolve_backend, resolve_api_key, before_fetch=N
                         or getattr(error, "allow_fallback", True) is False
                     ):
                         raise
-                    used_backend = "http"
-                    fallback_deadline = time.monotonic() + timeout
-                    title, content, fmt, final = _wait(
-                        lambda call_ctx: retrieve_http(call_ctx, fallback_deadline), ctx, fallback_deadline
-                    )
-                    _check(ctx, fallback_deadline)
-            elif backend == "http":
-                title, content, fmt, final = _wait(
-                    lambda call_ctx: retrieve_http(call_ctx, deadline), ctx, deadline
-                )
-                _check(ctx, deadline)
-            else:
+                    backend = "http"
+            elif backend != "http":
                 raise FetchError(english("tools.fetch.backend"))
+            if backend == "http":
+                title, content, fmt, final = _wait(retrieve_http, ctx, deadline)
+            _check(ctx, deadline)
 
             metadata = {
                 "url": url,
                 "final_url": final,
                 "title": title,
                 "format": fmt,
-                "backend": used_backend,
+                "backend": backend,
                 "retrieved_at": datetime.now(UTC).isoformat(),
             }
             duration = time.monotonic() - started

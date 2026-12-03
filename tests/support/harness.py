@@ -6,6 +6,7 @@ import copy
 import json
 import os
 import queue
+import re
 import threading
 import time
 from pathlib import Path
@@ -123,6 +124,23 @@ def run_tool(session, prompt, tool, arguments, *, reset=True):
     """Dispatch a tool through the session and return its most recent result."""
     run_turn(session, prompt, (tool, arguments), "done", reset=reset)
     return tool_results(session)[-1]
+
+
+def read_all_output(session, identifier):
+    pieces = []
+    offset = 0
+    while offset is not None:
+        page = run_tool(session, "Read saved bytes", "read_output",
+                        {"output_id": identifier, "byte_offset": offset, "byte_limit": 16_384})
+        assert not page.is_error, page.text()
+        metadata, chunk = page.content
+        cursor = re.search(r"\bnext_offset=(\d+|null)\b", metadata.text)
+        assert cursor, metadata.text
+        pieces.append(chunk.text)
+        next_offset = None if cursor[1] == "null" else int(cursor[1])
+        assert next_offset is None or next_offset > offset
+        offset = next_offset
+    return "".join(pieces)
 
 
 def last_message_text(request: dict) -> str:
