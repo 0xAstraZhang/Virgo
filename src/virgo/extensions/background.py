@@ -12,14 +12,41 @@ import os
 from dataclasses import replace
 
 from ..agent.types import AgentTool, ToolContext, ToolResult
+from ..ai.types import TextContent
 from ..diagnostics import error_summary
-from ..execution import FileAccessDenied
+from ..execution import FileAccessDenied, HostContext, SandboxContext
 from ..harness.diagnostic_view import MAX_DIAGNOSTIC_BYTES, failed_job_capsules
 from ..harness.extensions import ExtensionAPI
 from ..harness.jobs import JOB_OUTPUT_PREVIEW_BYTES, Job, JobManager
 from ..i18n import english
 from ..tools.output import bound, display_output, read_output
 from ..tools.output_text import MAX_LINES, exceeds_budget
+
+
+def _permits_input(job: Job, current: HostContext | SandboxContext) -> bool:
+    launched = job.execution_context
+    if not isinstance(current, (HostContext, SandboxContext)) or type(current) is not type(launched):
+        return False
+    # These session-owned capabilities are excluded from dataclass equality.
+    if current.executor is not launched.executor or current.outputs is not launched.outputs:
+        return False
+    if isinstance(current, SandboxContext) and job.boundary and job.boundary.get("backend") != current.executor.backend:
+        return False
+    if current == launched:
+        return True
+    if not isinstance(current, SandboxContext):
+        return False
+
+    before, after = launched.policy, current.policy
+    # Only the effective grants may differ. Keep mode, snapshot, workspace and private paths bound to launch.
+    if replace(current, resources=replace(current.resources, policy=before)) != launched:
+        return False
+    if before.unrestricted != after.unrestricted or (before.network_allowed and not after.network_allowed):
+        return False
+    old_rules, new_rules = set(before.filesystem), set(after.filesystem)
+    # Granting a write can also lift a confirmable write denial.
+    return (all(rule.effect == "allow" for rule in new_rules - old_rules)
+            and all(rule.effect == "deny" and rule.access == "write" for rule in old_rules - new_rules))
 
 
 def setup(api: ExtensionAPI) -> None:
@@ -45,13 +72,13 @@ def setup(api: ExtensionAPI) -> None:
             )
         )
 
-    def observe(selected, seconds, ctx):
+    def observe(selected, seconds, ctx, *, observed_output_bytes=None):
         runtime = api.runtime_for_context(ctx)
         messages = api.services.get("agent_messages")
         return jobs.wait_for_jobs(
             selected, all_jobs=False, signal=ctx.signal, pending_input=runtime.agent.has_pending_user_input,
             questions=lambda ids: messages.questions(runtime.origin.root, ids, announced_only=True) if messages else [],
-            batch=ctx.batch, timeout=seconds,
+            batch=ctx.batch, timeout=seconds, observed_output_bytes=observed_output_bytes,
         )
 
     def output(args: dict, ctx: ToolContext) -> ToolResult:
@@ -63,9 +90,13 @@ def setup(api: ExtensionAPI) -> None:
             if isinstance(job, ToolResult):
                 return job
             selected.append(job)
-        runtime = api.runtime_for_context(ctx)
         wait = min(float(args.get("wait") or 0), 600)
         ended, questions = observe(selected, wait, ctx)
+        interrupted = ended in ("user_input", "needs_reply", "cancelled")
+        if not grouped and not interrupted:
+            result = single_output(selected[0], ctx)
+            result.details["wait_ended"] = ended
+            return result
         completed, pending = [], []
         for job in selected:
             destination = completed if job.done.is_set() else pending
@@ -75,18 +106,22 @@ def setup(api: ExtensionAPI) -> None:
             if job.log:
                 item["output_id"] = str(job.log)
             destination.append(item)
-        if ended in ("user_input", "needs_reply", "cancelled"):
-            notice = {"wait_ended": ended, "completed": completed}
-            if questions:
-                notice["questions"] = questions
-            if ended == "cancelled":
-                notice["cancelled"] = True
-            return ToolResult.text(json.dumps(notice, ensure_ascii=False), notice, is_error=ended == "cancelled")
+        notice = {"completed": completed, "pending": pending, "wait_ended": ended}
+        if questions:
+            notice["questions"] = questions
+        if ended == "cancelled":
+            notice["cancelled"] = True
+        summary = json.dumps(notice, ensure_ascii=False)
         if grouped:
-            notice = {"completed": completed, "wait_ended": ended,
-                      "pending": pending}
-            return ToolResult.text(json.dumps(notice, ensure_ascii=False), notice)
-        job = selected[0]
+            return ToolResult.text(summary, notice, is_error=ended == "cancelled")
+        result = single_output(selected[0], ctx, wait_notice=summary)
+        result.content.append(TextContent(summary))
+        result.details.update(notice)
+        result.is_error = result.is_error or ended == "cancelled"
+        return result
+
+    def single_output(job, ctx, *, wait_notice=""):
+        runtime = api.runtime_for_context(ctx)
         status = job.status
         label = job.label if len(job.label) <= 300 else job.label[:300] + "…"
         head = f"{job.id} [{english('features.jobs.state.' + status)}] {english('features.jobs.kind.' + job.kind)}: {label} ({job.elapsed()})"
@@ -130,7 +165,7 @@ def setup(api: ExtensionAPI) -> None:
                     added = captured.total_bytes - previous_bytes
                     details["new_output_bytes"] = added
                     head += " " + english("features.jobs.output_change", count=added)
-                    if added == 0:
+                    if added == 0 and not wait_notice:
                         return ToolResult.text(
                             head + "\n" + english("features.jobs.captured", count=captured.total_bytes, output_id=str(job.log)),
                             {**details, "output_id": str(job.log), "output_bytes": captured.total_bytes,
@@ -141,9 +176,11 @@ def setup(api: ExtensionAPI) -> None:
         full_head = f"{head}\n{capsule_text}" if capsule_text else head
         heading = full_head.encode("utf-8")
         # A long diagnostic can use any space left after the output ID and tail are rendered.
-        reserved_bytes = min(len(heading) + 1, JOB_OUTPUT_PREVIEW_BYTES // 2)
-        body_bytes = JOB_OUTPUT_PREVIEW_BYTES - reserved_bytes
-        reserved_lines = len((full_head + "\n").splitlines())
+        notice_bytes = len(wait_notice.encode("utf-8")) + 1 if wait_notice else 0
+        preview_bytes = max(0, JOB_OUTPUT_PREVIEW_BYTES - notice_bytes)
+        reserved_bytes = min(len(heading) + 1, preview_bytes // 2)
+        body_bytes = preview_bytes - reserved_bytes
+        reserved_lines = len((full_head + "\n").splitlines()) + len(wait_notice.splitlines())
         body_lines = MAX_LINES - reserved_lines
         if captured is None:
             captured = bound(
@@ -156,10 +193,10 @@ def setup(api: ExtensionAPI) -> None:
             displayed = captured.text or english("features.jobs.no_output" if job.kind == "agent" else "tools.output.empty")
         else:
             displayed = display_output(
-                captured, max_bytes=JOB_OUTPUT_PREVIEW_BYTES, reserved_bytes=reserved_bytes,
+                captured, max_bytes=JOB_OUTPUT_PREVIEW_BYTES, reserved_bytes=reserved_bytes + notice_bytes,
                 reserved_lines=reserved_lines,
             )
-        heading_limit = JOB_OUTPUT_PREVIEW_BYTES - len(displayed.encode("utf-8")) - 1
+        heading_limit = preview_bytes - len(displayed.encode("utf-8")) - 1
         heading_cut = len(heading) > heading_limit
         if not heading_cut:
             head = full_head
@@ -202,21 +239,37 @@ def setup(api: ExtensionAPI) -> None:
         job = find(args, ctx)
         if isinstance(job, ToolResult):
             return job
-        if api.services["execution"].for_context(ctx) != job.execution_context:
-            return ToolResult.error("The process was launched with different permissions.")
+        if ctx.origin.runtime is not ctx.origin.root_runtime or ctx.agent != job.agent:
+            return ToolResult.error("Process input requires its originating runtime.")
+        if not _permits_input(job, api.services["execution"].for_context(ctx)):
+            return ToolResult.error("The process was launched with different permissions. Inspect it with job_output.")
         chars = args.get("chars")
         close_stdin = bool(args.get("close_stdin"))
         if not chars and not close_stdin:
             return ToolResult.error("Provide chars and/or close_stdin=true.")
         payload = (chars or "").encode("utf-8")
+        seconds = args.get("yield_time", 0)
         with job.input_lock:
-            if job.input_fd is None or job.signal.is_set() or ctx.signal.is_set():
-                return ToolResult.error("This job is not accepting input.")
+            if ctx.signal.is_set():
+                return ToolResult.error("Input was cancelled before writing.", {"cancelled": True})
+            if job.kind == "agent":
+                return ToolResult.error("Child agent jobs have no stdin. Use agent_send to contact the child.")
+            if job.exit_code is not None or job.status != "running":
+                return ToolResult.error("The process has exited. Inspect its result with job_output.")
+            if job.signal.is_set():
+                return ToolResult.error("The process is stopping. Inspect its status with job_output.")
+            if job.interactive_output is None:
+                return ToolResult.error("This job was started without interactive=true, so it has no input pipe.")
+            if job.input_fd is None:
+                return ToolResult.error("Process stdin is already closed. Inspect its output with job_output.")
+            observed_output_bytes = job.interactive_output.captured_bytes if seconds else None
             if payload:
                 try:
                     written = os.write(job.input_fd, payload)
                 except BlockingIOError:
                     return ToolResult.error("Process input is full; inspect the job output.")
+                except BrokenPipeError:
+                    return ToolResult.error("The process is no longer reading stdin. Inspect its status with job_output.")
                 except OSError as error:
                     return ToolResult.error(f"Process input failed: {error}")
                 if written != len(payload):
@@ -235,9 +288,8 @@ def setup(api: ExtensionAPI) -> None:
                 except OSError as error:
                     return ToolResult.error(f"Sent {len(payload)} bytes, but closing stdin failed: {error}")
         message = f"Sent {len(payload)} bytes" + (" and closed stdin." if close_stdin else ".")
-        ended, questions = observe([job], args.get("yield_time", 0), ctx)
-        interrupt = ended if ended in ("user_input", "needs_reply", "cancelled") else None
-        return jobs.process_receipt(job, message, wait_ended=interrupt, questions=questions)
+        ended, questions = observe([job], seconds, ctx, observed_output_bytes=observed_output_bytes)
+        return jobs.process_receipt(job, message, wait_ended=ended, questions=questions)
 
     api.register_tool(AgentTool.builtin(
         "job_input",

@@ -222,7 +222,9 @@ def test_timed_job_output_returns_live_child_question(make_session):
     try:
         result = session.tool("job_output").execute({"id": job_id, "wait": 5}, context)
         assert '"needs_reply"' in result.as_text()
-        (question,) = json.loads(result.as_text())["questions"]
+        assert result.details["pending"] == [{"job_id": job_id, "status": "running"}]
+        assert "Tool results returned" in result.as_text()
+        (question,) = json.loads(result.content[-1].text)["questions"]
         assert question["job_id"] == job_id and question["message"] == "Which region?"
         assert not session.services["jobs"].get(job_id).done.is_set()
     finally:

@@ -98,6 +98,7 @@ class OutputPipe:
     def __init__(self, destination):
         self._input, self._output = os.pipe()
         self._destination = destination
+        self.captured_bytes = 0
         self._error: OSError | None = None
         self.closed = False
         self._reader = threading.Thread(target=self._drain, name="virgo-output", daemon=True)
@@ -113,6 +114,7 @@ class OutputPipe:
                             written = target.write(pending)
                             if not written:
                                 raise OSError("Output capture target stopped accepting bytes")
+                            self.captured_bytes += written
                             pending = pending[written:]
                     except OSError as error:
                         # Continue draining so the child cannot block forever

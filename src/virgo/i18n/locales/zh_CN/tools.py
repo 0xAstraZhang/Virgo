@@ -2,7 +2,7 @@
 
 MESSAGES = {
     "tools.agent_wait.label": "等待子代理",
-    "tools.agent_wait.description": "等待本会话的子代理执行。返回每项作业状态、答复或输出引用以及等待结束原因。收到子代理提问或用户输入时返回，进行中的作业继续执行。通过 agent_send 回复问题后可再次等待。",
+    "tools.agent_wait.description": "等待子代理并交付答复，答复共用 50 KiB 预算。等待期间完成的任务由回执消费完成通知。默认 all 模式下省略 timeout 会将结果列为打印模式交付所需。仅查看状态可用批量 job_output。子代理提问或用户输入可提前结束等待。",
     "tools.agent_wait.parameters.properties.job_ids.description": "使用 agent 回执中的 job_id，每次可等待 1 到 64 个作业。",
     "tools.agent_wait.parameters.properties.timeout.description": "单次等待秒数（0–600，默认 600）。all 模式下省略 timeout 时，所选结果是打印模式交付所需。显式指定 timeout 可限时检查进度，超时后任务继续运行。",
     "tools.agent_wait.parameters.properties.mode.description": "all（默认）等待列出的全部作业；any 在至少一个作业结束时返回。失败或取消也属于终态。",

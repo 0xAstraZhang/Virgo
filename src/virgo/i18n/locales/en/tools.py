@@ -46,15 +46,14 @@ MESSAGES = {
     "tools.job_input.label": "Send process input",
     "tools.job_input.description": "Send exact UTF-8 characters and/or close stdin for an interactive shell job in this task. Returns new output and byte offsets after an optional wait, up to 8 KiB from the forward cursor shared with the launch receipt.",
     "tools.job_input.parameters.properties.close_stdin.description": "Close the process's stdin pipe (send EOF) after writing chars, if provided.",
-    "tools.job_input.parameters.properties.yield_time.description": "Seconds to wait after writing (0–60, default 0). User input or a child question in this tool batch ends the wait early. Check the bytes-sent receipt before sending more input.",
-    "tools.job_input.parameters.properties.chars.description": "UTF-8 characters to send verbatim. Include a newline to submit a line. Optional when close_stdin=true.",
+    "tools.job_input.parameters.properties.yield_time.description": "Maximum seconds after writing (0–60, default 0). Returns early on process exit, a quiet interval after fresh output, cancellation, user input or a child question in this tool batch. Check the bytes sent before sending more.",
+    "tools.job_input.parameters.properties.chars.description": "Send up to 4096 Unicode code points verbatim as UTF-8. Include a newline to submit a line. Optional when close_stdin=true.",
     "tools.job_list.label": "List background jobs",
     "tools.job_list.description": "List active jobs and retained completions for this task: job_id, agent_id, kind, status, label, elapsed, interactive (stdin writable), exit_code and output_id. The supervisor retains its latest 256 finished jobs.",
     "tools.agent_wait.label": "Wait for child agents",
-    "tools.agent_wait.description": "Wait for child runs without model polling. Returns immediately for completed runs. "
-    "Reports child answers within a shared 50 KiB budget and consumes completion notifications for children finishing during the wait. A child question or new user input "
-    "returns control while remaining jobs continue. Answer a question with agent_send and its message_id, then "
-    "wait again as needed. Use agent_list to find known runs.",
+    "tools.agent_wait.description": "Wait for child runs and deliver their answers within a shared 50 KiB budget. The wait claims completion notifications for runs finishing during it. "
+    "Default all mode with no timeout marks the results required for print-mode completion. Use grouped job_output for status only. "
+    "A child question or user input interrupts the wait. Reply with agent_send and the message_id.",
     "tools.agent_wait.parameters.properties.job_ids.description": "List of 1–64 job_id values "
     "from agent receipts. Each job_id identifies one run of a reusable agent_id.",
     "tools.agent_wait.parameters.properties.timeout.description": "Seconds for this call (0–600, default 600). With mode all, omit timeout to require the selected results for print-mode completion. An explicit timeout checks progress. Jobs continue after timeout.",
@@ -242,7 +241,8 @@ MESSAGES = {
     "tools.job_kill.label": "Stop job",
     "tools.job_output.description": "Inspect a background job. Running Shell jobs report captured bytes, changes since the last inspection, and an output_id for read_output. "
     "Running sub-agents report tool activity. Their answer or failure becomes available at completion. "
-    "The default returns immediately. Shell previews are capped at 8 KiB. List mode returns statuses and available exit codes/output IDs without answer bodies and preserves async completion notifications.",
+    "The default returns immediately. Shell previews are capped at 8 KiB. List mode waits for any completion and reports statuses, exit codes and output IDs. "
+    "It preserves completion notifications and print-mode requirements. Use agent_wait to collect child answers.",
     "tools.job_output.label": "Background output",
     "tools.job_output.parameters.properties.id.description": "One job_id for output, or a list of up to 64 job IDs to wait for any completion. A list returns completed and pending jobs and the reason the wait ended.",
     "tools.job_output.parameters.properties.wait.description": "Seconds to wait for completion (default 0, capped at 600). User input or a question from a child awaited in this tool batch ends the wait early (user_input or needs_reply). Use agent_send to answer a returned question. Jobs keep running.",
