@@ -174,6 +174,21 @@ def file_version(info: os.stat_result) -> tuple[int, ...]:
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
+def _new_file_mode(staged: Path) -> int:
+    if os.name != "posix":
+        return 0o600  # Windows chmod only controls the read-only attribute.
+    requested = 0o600 | (staged.parent.stat().st_mode & 0o064)
+    # An empty sibling gets the filesystem's creation mode, including the umask.
+    # Keep the payload private while staging and leave the process-wide umask alone.
+    probe = staged.with_suffix(".mode")
+    fd = os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL, requested)
+    try:
+        probe.unlink()
+        return os.fstat(fd).st_mode & requested
+    finally:
+        os.close(fd)
+
+
 @contextmanager
 def open_mutation(path: Path, policy: PermissionPolicy, *, create: bool,
                   max_read_bytes: int | None = None):
@@ -262,19 +277,7 @@ def open_mutation(path: Path, policy: PermissionPolicy, *, create: bool,
             with os.fdopen(fd_tmp, "wb") as handle:
                 handle.write(data)
                 handle.flush()
-            if existing_mode is None:
-                # mkstemp creates 0600 to protect the temporary file. A newly
-                # created workspace file should instead have the visibility of
-                # its workspace: mirror the parent directory's read/write bits
-                # (0755 -> 0644, 0700 -> 0600) while keeping the owner able to
-                # read and write it and avoiding a world-writable result.
-                try:
-                    parent_mode = stat.S_IMODE(os.stat(destination.parent).st_mode)
-                except OSError:
-                    parent_mode = 0o755
-                file_mode = ((0o666 & parent_mode) | 0o600) & ~0o002
-            else:
-                file_mode = existing_mode
+            file_mode = existing_mode if existing_mode is not None else _new_file_mode(tmp_path)
             try:
                 os.chmod(tmp_path, file_mode)
             except OSError:
