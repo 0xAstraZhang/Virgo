@@ -56,12 +56,9 @@ MESSAGES = {
     "features.jobs.kind.command": "command",
     "features.jobs.kind.powershell": "powershell",
     "features.jobs.last_output": "Last output",
-    "features.jobs.missing": "No job {id}. Known: {known}",
     "features.jobs.more": "\n"
     "[{total} {unit} total — job_output id={id} retrieves the job output]",
-    "features.jobs.no_output": "(no output yet)",
     "features.jobs.no_shell": "No shell is available; use /shell to select one.",
-    "features.jobs.none": "none",
     "features.jobs.notification": "Background job {id} ({kind}: {label}) {status}{code} after {elapsed}.\n"
     "{heading}:\n"
     "{output}",

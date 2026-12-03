@@ -20,8 +20,8 @@ def test_all_builtin_tools_reject_unknown_arguments(make_session):
     expected = {
         "read", "write", "edit", "glob", "grep", "present_file", "read_output",
         "compact_context",
-        "ask_user", "job_output", "job_kill", "job_input", "job_list", "agent", "agent_send",
-        "agent_list", "todo_write", "web_search", "web_fetch",
+        "ask_user", "job_output", "job_kill", "job_list", "agent",
+        "todo_write", "web_search", "web_fetch",
     }
     shell_names = {n for n in ("bash", "powershell") if n in tools}
     assert shell_names
@@ -237,7 +237,7 @@ def test_process_order_and_failed_permission_prerequisite(broker_session, monkey
     assert bool(session.ui.questions) == (not invalid)
     assert request.is_error and not create.is_error and "done" in read.text()
     assert command.is_error and "request_permissions failed" in command.text() and not started
-    assert shell.sequential and session.tool("job_input").sequential
+    assert shell.sequential
 
 
 def test_explicit_saved_byte_units_and_preview_budget(make_session, project):
@@ -300,15 +300,10 @@ def test_large_tail_and_image_metadata_are_visible(make_session, project):
 
 
 def test_child_contract_is_local_to_its_own_conversation(make_session):
-    from virgo.ai.validate import validate
-
     tools = {tool.name: tool for tool in make_session().tools_for("subagent")}
-    assert {"agent", "agent_list", "agent_wait", "job_output", "job_input", "job_kill"}.isdisjoint(tools)
-    send = tools["agent_send"]
-    assert validate({"agent_id": "sibling", "message": "work"}, send.parameters)[1]
-    assert "agent_list" not in str(send.spec())
+    assert {"agent", "job_list", "job_output", "job_kill"}.isdisjoint(tools)
     for name in {"bash", "powershell"} & tools.keys():
-        assert "yield_time" not in str(tools[name].spec())
+        assert set(tools[name].parameters["properties"]) == {"command", "timeout", "workdir"}
 
 
 def test_invalid_image_and_malformed_byte_page(project):
@@ -334,8 +329,8 @@ def test_new_bounds_and_job_receipt_schema(make_session):
     from virgo.ai.validate import validate
 
     tools = {tool.name: tool for tool in make_session().tools_for("main")}
-    for name, args in (("job_input", {"id": "some", "chars": ""}), ("grep", {"pattern": "q", "context": 999999}),
+    for name, args in (("job_output", {"id": []}), ("grep", {"pattern": "q", "context": 999999}),
                        ("glob", {"pattern": "*", "path": ""}),
                        ("todo_write", {"todos": [{"content": "x" * 8000, "status": "pending"}]})):
         assert validate(args, tools[name].parameters)[1]
-    assert not validate({"job_ids": ["job"], "timeout": 0.01}, tools["agent_wait"].parameters)[1]
+    assert not validate({"id": ["job"], "wait": 0.01}, tools["job_output"].parameters)[1]

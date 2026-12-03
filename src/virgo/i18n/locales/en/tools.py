@@ -1,52 +1,15 @@
 """English tools messages."""
 
 MESSAGES = {
-    "tools.agent_list.label": "List sub-agents",
-    "tools.agent_list.description": "List reusable conversations. Their statuses are running, done, error, aborted or incomplete. Job tools report execution states running, completed, failed or killed. Includes descriptions, read_only mode, turns, latest job IDs and open questions. Use agent_send with the question's message_id to reply.",
-    "tools.agent_send.label": "Message agent",
-    "tools.agent_send.description": (
-        "Communicate with your parent or an active child in this conversation. Use inform for progress or guidance, "
-        "question when a decision is needed, and reply_to to answer a specific question. A child's progress enters "
-        "the parent's next regular turn. A child's question wakes its parent and pauses that child until answered "
-        "or cancelled. Queued messages may not have reached the recipient yet. Use agent to continue an idle child."
-    ),
-    "tools.agent_send.parameters.properties.agent_id.description": "Child ID from agent_list, or parent when sent by a child.",
-    "tools.agent_send.parameters.properties.message.description": "Information, a question, or the answer to the identified question.",
-    "tools.agent_send.parameters.properties.kind.description": "Defaults to inform. With reply_to, omit kind or set it to reply.",
-    "tools.agent_send.parameters.properties.reply_to.description": "Exact message_id of the still-open question being answered.",
-    "tools.job_input.parameters.properties.id.description": "job_id of an interactive Shell job from this task.",
-    "tools.job_input.label": "Send process input",
-    "tools.job_input.description": "Send exact UTF-8 characters and/or close stdin for an interactive shell job in this task. Returns new output and byte offsets after an optional wait, up to 8 KiB from the forward cursor shared with the launch receipt.",
-    "tools.job_input.parameters.properties.close_stdin.description": "Close the process's stdin pipe (send EOF) after writing chars, if provided.",
-    "tools.job_input.parameters.properties.yield_time.description": "Maximum seconds after writing (0–60, default 0). Returns early on process exit, a quiet interval after fresh output, cancellation, user input or a child question in this tool batch. Check the bytes sent before sending more.",
-    "tools.job_input.parameters.properties.chars.description": "Send up to 4096 Unicode code points verbatim as UTF-8. Include a newline to submit a line. Optional when close_stdin=true.",
     "tools.job_list.label": "List background jobs",
-    "tools.job_list.description": "List active jobs and retained completions for this task: job_id, agent_id, kind, status, label, elapsed, interactive (stdin writable), exit_code and output_id. The supervisor retains its latest 256 finished jobs.",
-    "tools.agent_wait.label": "Wait for child agents",
-    "tools.agent_wait.description": "Wait for child runs and deliver their answers within a shared 50 KiB budget. The wait claims completion notifications for runs finishing during it. "
-    "Default all mode with no timeout marks the results required for print-mode completion. Use grouped job_output for status only. "
-    "A child question or user input interrupts the wait. Reply with agent_send and the message_id.",
-    "tools.agent_wait.parameters.properties.job_ids.description": "List of 1–64 job_id values "
-    "from agent receipts. Each job_id identifies one run of a reusable agent_id.",
-    "tools.agent_wait.parameters.properties.timeout.description": "Seconds for this call (0–600, default 600). With mode all, omit timeout to require the selected results for print-mode completion. An explicit timeout checks progress. Jobs continue after timeout.",
-    "tools.agent_wait.parameters.properties.mode.description": "all (default) waits for every listed run; any returns "
-    "when at least one listed run ends. Failure or cancellation also counts as a terminal result.",
+    "tools.job_list.description": "List running jobs and retained completions for this conversation, including their job IDs and output IDs.",
     "tools.agent.background": " background=true immediately returns job_id for this run and agent_id for follow-up. "
     "job_output shows tool activity while the child works. Completion sends its result.",
-    "tools.agent.description": "Delegate a self-contained task to a sub-agent. Omit agent_id to start a fresh "
-    "context, or pass a previously returned agent_id from this session to reuse that sub-agent with its prior "
-    "context. The child sees its delegated prompt, its own history, and a bounded read-only copy of the "
-    "originating user instructions for constraint compliance. Its final answer returns to the caller. "
-    "It shares the caller's working directory, execution permissions, and available sub-agent tools "
-    "(including file changes, shell, web, and MCP tools). Pass read_only=true to restrict the child to "
-    "read-only tools without shell access. Independent foreground calls can run together. "
-    "Returns JSON with agent_id, job_id and status. Foreground completions include result; inspect truncated answers with read_output using output_id. Child questions or user input may instead return a live job_id during "
-    "the batch. Answer a question using agent_send with reply_to, then agent_wait on the returned runs.{background}",
+    "tools.agent.description": "Delegate a focused task. Independent foreground calls run concurrently and return answers with reusable agent_id values. The child inherits execution permissions and a bounded excerpt of the user instructions. Use read_only=true to restrict its tools.{background}",
     "tools.agent.label": "Agent",
     "tools.agent.parameters.properties.agent_id.description": "Optional existing sub-agent ID from this session to "
     "reuse with its prior context.",
-    "tools.agent.parameters.properties.background.description": "Run in the background; job_output/job_kill "
-    "inspect or stop the job. Use agent_wait to wait for its completion.",
+    "tools.agent.parameters.properties.background.description": "Start a job and receive its completion notification. Use job_output to wait or inspect, job_list to list, and job_kill to stop.",
     "tools.agent.parameters.properties.description.description": "Short description of the deliverable this child owns.",
     "tools.agent.parameters.properties.prompt.description": "Write a self-contained delegation using this template. "
     "Omit Constraints if none apply.\n\n"
@@ -155,13 +118,10 @@ MESSAGES = {
     "tools.job_kill.description": "Request that a background job stop. For a sub-agent, the receipt identifies its retained history and reports when it can resume.",
     "tools.job_kill.parameters.properties.id.description": "job_id of the particular execution to stop. Use job_list to locate it.",
     "tools.job_kill.label": "Stop job",
-    "tools.job_output.description": "Inspect a background job. Running Shell jobs report captured bytes, changes since the last inspection, and an output_id for read_output. "
-    "Running sub-agents report tool activity. Their answer or failure becomes available at completion. "
-    "The default returns immediately. Shell previews are capped at 8 KiB. List mode waits for any completion and reports statuses, exit codes and output IDs. "
-    "It preserves completion notifications and print-mode requirements. Use agent_wait to collect child answers.",
+    "tools.job_output.description": "Inspect up to 8 KiB of output or running child tool activity. Returns immediately by default. With a list of IDs, wait for any completion and return completed and pending jobs.",
     "tools.job_output.label": "Background output",
     "tools.job_output.parameters.properties.id.description": "One job_id for output, or a list of up to 64 job IDs to wait for any completion. A list returns completed and pending jobs and the reason the wait ended.",
-    "tools.job_output.parameters.properties.wait.description": "Seconds to wait for completion (default 0, capped at 600). User input or a question from a child awaited in this tool batch ends the wait early (user_input or needs_reply). Use agent_send to answer a returned question. Jobs keep running.",
+    "tools.job_output.parameters.properties.wait.description": "Wait up to 600 seconds for completion. Defaults to 0. User input or cancellation interrupts the wait.",
     "tools.output.aborted": "{text}\n\n[Command aborted]",
     "tools.output.budget": "{shown}\n\n[Output truncated: showing the {where} {count} of {total} lines. Full output ID: {path}. Use read_output to page or search.]",
     "tools.output.empty": "(no output)",
@@ -260,7 +220,7 @@ MESSAGES = {
     "tools.shell.background": " background=true returns a job_id and a live output_id for read_output. "
     "job_output shows status and captured output. Completion sends a notification. Omitting timeout leaves the background command without a time limit.",
     "tools.shell.description": "Run {syntax} commands, pipelines, scripts and project CLIs in the working directory.\n"
-    "{errors} stdout and stderr share one stream. Noninteractive stdin is the null device. Foreground results report the shell exit code. Output defaults to the last {max_lines} lines / {max_kb} KiB. Longer "
+    "{errors} stdout and stderr share one stream. Stdin is the null device. Foreground results report the shell exit code. Output shows up to the last {max_lines} lines / {max_kb} KiB. Longer "
     "output is saved with an output_id for read_output.{background}",
     "tools.shell.environment": "Command tool: {tool}\n"
     "Shell: {kind} {version}\n"
@@ -283,13 +243,9 @@ MESSAGES = {
     "tools.shell.none_available": "No supported shell is available; install PowerShell 7 or Bash and use "
     "/shell.",
     "tools.shell.param_command": "Command text to run using the Shell syntax named in this tool.",
-    "tools.shell.param_background": "Run in the background. Choose either background=true or yield_time. Use job_output/job_kill/job_list to manage the job.",
-    "tools.shell.param_interactive": "Enable UTF-8 input through a pipe with job_input. Requires background=true or yield_time.",
-    "tools.shell.param_preview_kib": "Foreground output preview size in KiB. Longer output is available through read_output.",
+    "tools.shell.param_background": "Start a background job. Use job_output, job_list and job_kill to manage it.",
     "tools.shell.param_timeout": "Command time limit in seconds (foreground default {default}, maximum {maximum}).",
     "tools.shell.param_workdir": "Directory for this command only. Relative paths start at the task working directory.",
-    "tools.shell.param_yield_time": "Seconds to wait for the first receipt. The command keeps the foreground timeout. "
-    "Returns incremental output, byte offsets, status and the job_id. Reads up to 8 KiB from the forward cursor shared with job_input. job_output inspects the tail independently.",
     "tools.shell.powershell_version": "PowerShell requires Windows PowerShell 5.1 or PowerShell 7+.",
     "tools.shell.probe_failed_details": "Shell unavailable: {executable} ({reason}; exit_code={code}; "
     "stdout={stdout}; stderr={stderr})",

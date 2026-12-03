@@ -15,7 +15,6 @@ from ..execution_types import ExecutionFailed, ProcessRequest, cleanup_process
 from ..i18n import english
 from .output import (
     MAX_BYTES,
-    MAX_LINES,
     CommandOutput,
     display_output,
     open_deferred_output,
@@ -28,7 +27,6 @@ from .shell_env import shell_environment
 
 DEFAULT_TIMEOUT = 300
 MAX_TIMEOUT = 3600
-DEFAULT_PREVIEW_KIB = MAX_BYTES // 1024
 _STATUS_RESERVE = 256
 
 BASH_PARAMS = {
@@ -36,15 +34,10 @@ BASH_PARAMS = {
     "properties": {
         "command": {"type": "string", "minLength": 1, "description": english("tools.shell.param_command")},
         "workdir": {"type": "string", "minLength": 1, "description": english("tools.shell.param_workdir")},
-        "preview_kib": {
-            "type": "integer",
-            "minimum": 1,
-            "maximum": MAX_BYTES // 1024,
-            "default": DEFAULT_PREVIEW_KIB,
-            "description": english("tools.shell.param_preview_kib"),
-        },
         "timeout": {
             "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": MAX_TIMEOUT,
             "description": english("tools.shell.param_timeout", default=DEFAULT_TIMEOUT, maximum=MAX_TIMEOUT),
         },
     },
@@ -53,13 +46,12 @@ BASH_PARAMS = {
 }
 
 
-def spawn(command: str, cwd: Path, stdout=subprocess.PIPE, *, interpreter, execution_context, cancellation=None,
-          stdin=subprocess.DEVNULL):
+def spawn(command: str, cwd: Path, stdout=subprocess.PIPE, *, interpreter, execution_context, cancellation=None):
     if interpreter is None or execution_context is None:
         raise ValueError("Managed execution requires both an explicit interpreter and execution_context")
     env = shell_environment()
     argv = interpreter.argv(command)
-    request = ProcessRequest(tuple(argv), cwd, env, stdout=stdout, stdin=stdin)
+    request = ProcessRequest(tuple(argv), cwd, env, stdout=stdout)
     return execution_context.run_process(request, cancellation)
 
 
@@ -94,6 +86,16 @@ def wait_for_command(proc, signal: threading.Event, timeout: float | None) -> st
     return status
 
 
+def finish_process(proc):
+    """Reap the process and always release its native execution boundary."""
+    try:
+        if proc.poll() is None:
+            kill_tree(proc)
+            proc.wait(timeout=5)
+    finally:
+        cleanup_process(proc)
+
+
 def _finish_foreground(proc, signal, timeout, execution_context):
     status = "ok"
     failure = None
@@ -101,12 +103,7 @@ def _finish_foreground(proc, signal, timeout, execution_context):
         try:
             status = wait_for_command(proc, signal, timeout)
         finally:
-            try:
-                if proc.poll() is None:
-                    kill_tree(proc)
-                    proc.wait(timeout=5)
-            finally:
-                cleanup_process(proc)
+            finish_process(proc)
     except (subprocess.TimeoutExpired, ExecutionFailed) as error:
         failure = str(error)
         status = "execution_failed"
@@ -121,13 +118,12 @@ def _finish_foreground(proc, signal, timeout, execution_context):
 
 def run_command(
     command: str, cwd: Path, timeout: float, signal: threading.Event, *, interpreter, execution_context,
-    preview_bytes: int = MAX_BYTES,
 ) -> tuple[CommandOutput, int | None, str]:
     """Capture stdout/stderr via a pipe; spill to disk only when output exceeds the inline budget."""
     if signal.is_set():
         return CommandOutput(""), None, "aborted"
     prefix = interpreter.tool_name
-    deferred = open_deferred_output(cwd, prefix, spill_after=preview_bytes, execution_context=execution_context)
+    deferred = open_deferred_output(cwd, prefix, execution_context=execution_context)
     if deferred is not None:
         with deferred:
             try:
@@ -142,15 +138,15 @@ def run_command(
                 raise
             status, boundary = _finish_foreground(proc, signal, timeout, execution_context)
         if deferred.record is not None:
-            captured = read_output(deferred.record, max_bytes=preview_bytes, execution_context=execution_context)
+            captured = read_output(deferred.record, execution_context=execution_context)
             return replace(captured, truncated=True, boundary=boundary), proc.returncode, status
         raw = deferred.data
         text = raw.decode("utf-8", errors="replace")
-        shown, cut = truncate_tail(text, max_bytes=preview_bytes, max_lines=MAX_LINES)
+        shown, cut = truncate_tail(text)
         truncated = (
             cut
-            or len(raw) > preview_bytes
-            or len(shown.rstrip().encode("utf-8", errors="replace")) > preview_bytes - _STATUS_RESERVE
+            or len(raw) > MAX_BYTES
+            or len(shown.rstrip().encode("utf-8", errors="replace")) > MAX_BYTES - _STATUS_RESERVE
         )
         record = None
         if truncated or status == "execution_failed":
@@ -169,12 +165,12 @@ def run_command(
             record.unlink(missing_ok=True)
             raise
         status, boundary = _finish_foreground(proc, signal, timeout, execution_context)
-    captured = read_output(record, max_bytes=preview_bytes, execution_context=execution_context)
+    captured = read_output(record, execution_context=execution_context)
     # Normal un-truncated foreground commands must not leak spool files on disk.
     truncated = (
         captured.truncated
-        or captured.total_bytes > preview_bytes
-        or len(captured.text.rstrip().encode("utf-8", errors="replace")) > preview_bytes - _STATUS_RESERVE
+        or captured.total_bytes > MAX_BYTES
+        or len(captured.text.rstrip().encode("utf-8", errors="replace")) > MAX_BYTES - _STATUS_RESERVE
     )
     if not truncated and status != "execution_failed":
         record.unlink(missing_ok=True)
@@ -201,15 +197,12 @@ def format_output(
     output: CommandOutput,
     code: int | None,
     status: str,
-    cwd: Path,
     timeout: float,
     *,
-    prefix="bash",
     command: str = "",
     shell_kind: str | None = None,
-    preview_bytes: int = MAX_BYTES,
 ) -> ToolResult:
-    text = display_output(output, max_bytes=preview_bytes, reserved_bytes=_STATUS_RESERVE)
+    text = display_output(output, reserved_bytes=_STATUS_RESERVE)
     details = {
         "exit_code": code,
         "status": status,

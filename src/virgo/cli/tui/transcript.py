@@ -403,7 +403,7 @@ class ToolView(EventView):
             live
             and not is_error
             and self.tool_name == "agent"
-            and self.details.get("background") is True
+            and bool(self.details.get("job_id"))
         )
         resolved_bg = background_status or self.background_final_status
         if is_bg_started and resolved_bg is None:

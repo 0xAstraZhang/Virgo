@@ -32,29 +32,16 @@ def _stub(session, name):
     return text
 
 
-def test_recover_truncated_child_answers_from_pruned_wait(make_session):
+def test_recover_foreground_child_answer_from_pruned_result(make_session):
     session = make_session(persist=True)
-    answers = ["First report. " * 2700, "Second report. " * 2600, "Complete short report."]
-    jobs = []
-    for i, answer in enumerate(answers):
-        run_turn(session, "Delegate", ("agent", {"prompt": f"Inspect item {i}", "description": "Review"}),
-                 answer, "Acknowledged")
-        jobs.append(tool_results(session)[-1].details["job_id"])
-    full = run_tool(session, "Collect reports", "agent_wait", {"job_ids": jobs})
-    items = json.loads(full.text())["jobs"]
-    assert [item.get("truncated", False) for item in items] == [True, True, False]
-    first, second = [item["output_id"] for item in items if item.get("truncated")]
-    assert items[-1]["result"] == answers[-1]
+    answer = "First report. " * 5000
+    run_turn(session, "Delegate", ("agent", {"prompt": "Inspect", "description": "Review"}), answer, "Acknowledged")
+    result, = tool_results(session)
+    identifier = result.details["output_id"]
+    assert identifier in result.text() and result.text().endswith("[agent_id: subagent-1]")
     session = _prune_and_reopen(session, make_session)
-
-    stub = _stub(session, "agent_wait")
-    match = re.search(r"read_output\(output_id='(out_[0-9a-f]+)'\)", stub)
-    assert match and match[1] == first
-    assert full.details["output_id"] == first and full.details["output_ids"] == [first, second]
-    assert read_all_output(session, match[1]) == answers[0]
-    [wait] = [result for result in tool_results(session) if result.tool_name == "agent_wait"]
-    assert wait.details["output_ids"] == [first, second]
-    assert read_all_output(session, second) == answers[1]
+    assert identifier in _stub(session, "agent")
+    assert read_all_output(session, identifier) == answer
 
 
 def test_recover_oversized_grep_after_l1_and_reopen(make_session, project):

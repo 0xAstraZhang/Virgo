@@ -28,15 +28,7 @@ class BackgroundLauncher(Protocol):
         tool_call_id: str | None = None,
         execution_context: Any = None,
         cancellation: Any = None,
-        interactive: bool = False,
-        await_receipt: bool = False,
     ) -> Any: ...
-
-    def await_receipt(self, job: Any, seconds: float, ctx: Any) -> tuple[str, list]: ...
-
-    def process_receipt(self, job: Any, message: str, *, wait_ended: str | None = None, questions=()) -> Any: ...
-
-    def kill(self, job: Any) -> None: ...
 
 
 class PromptRuntime(Protocol):
@@ -90,7 +82,6 @@ class RuntimeHost(Protocol):
 class JobHost(Protocol):
     """Narrow session contract consumed by ``virgo.harness.jobs``."""
 
-    services: dict
     state_lock: threading.RLock
     store: Any
     bus: Any

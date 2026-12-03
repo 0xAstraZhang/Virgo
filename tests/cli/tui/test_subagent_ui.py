@@ -157,7 +157,7 @@ async def test_background_subagent_completion_before_and_after_ack_stays_termina
         view.on_subagent_started({"agent_id": "subagent-1", "parent_tool_call_id": "call-bg"})
         view.on_subagent_finished({"agent_id": "subagent-1", "parent_tool_call_id": "call-bg"}, status="done")
 
-        ack_details = {"agent_id": "subagent-1", "job_id": "job1", "background": True}
+        ack_details = {"agent_id": "subagent-1", "job_id": "job1", "status": "running"}
         await deliver(
             view, "tool_execution_end",
             tool_call_id="call-bg", tool_name="agent",

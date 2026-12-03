@@ -301,7 +301,7 @@ def test_extension_receipt_reaches_provider_without_opaque_metadata(make_session
 
 
 @pytest.mark.parametrize("api", PROVIDER_APIS)
-def test_provider_receipts_distinguish_live_stopping_undelivered_and_paged(
+def test_provider_receipts_distinguish_live_stopping_and_paged(
     make_session, server, api, monkeypatch, project,
 ):
     session = make_session(refresh_models=False)
@@ -322,17 +322,15 @@ def test_provider_receipts_distinguish_live_stopping_undelivered_and_paged(
         child, job = started.details["agent_id"], started.details["job_id"]
         assert cleanup_started.wait(5)
         run_tool(session, "Stop", "job_kill", {"id": job})
-        run_tool(session, "Reply", "agent_send", {"agent_id": child, "reply_to": "closed-question", "message": "Yes"})
         run_tool(session, "Page", "read", {"path": "existing.txt", "limit": 1})
         history = list(session.main.messages)
     finally:
         release_child.set()
 
     wire = capture_request(server, api, Context("", history))
-    started, stopping, undelivered, page = wire_receipts(wire, api)
+    started, stopping, page = wire_receipts(wire, api)
     assert child in started and job in started
     assert job in stopping and "stop requested" in stopping.lower() and "release" in stopping.lower()
-    assert "not_delivered" in undelivered and "closed" in undelivered.lower()
     assert (project / "existing.txt").read_text() == "retained\nfixture text"
     assert "retained" in page and "offset=2" in page
 

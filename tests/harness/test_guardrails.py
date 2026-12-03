@@ -214,7 +214,8 @@ def test_high_risk_command_prompts_in_workspace_edit_and_no_limit(broker_session
         assert boundary["effective"] == "host operating-system authority"
 
 
-def test_high_risk_denial_after_external_read_grant(broker_session, project, monkeypatch):
+@pytest.mark.parametrize("background", [False, True])
+def test_high_risk_denial_after_external_read_grant(broker_session, project, monkeypatch, background):
     approved = project.parent / "outside-approved.txt"
     content = "approved before the denial\n"
     approved.write_bytes(content.encode())
@@ -224,7 +225,7 @@ def test_high_risk_denial_after_external_read_grant(broker_session, project, mon
     dispatched = []
     monkeypatch.setattr(session.tool(shell), "execute", lambda args, ctx: dispatched.append(args))
     read = faux.reply(tools=[("read", {"path": str(approved)})])
-    faux.script("test", read, faux.reply(tools=[(shell, {"command": "git reset --hard"})]),
+    faux.script("test", read, faux.reply(tools=[(shell, {"command": "git reset --hard", "background": background})]),
                 faux.reply("done"), read, faux.reply("done"))
     session.prompt("Read the external file, then reset the repository")
     delivered = faux.CALLS["test"][-1]["messages"][-1]
@@ -235,7 +236,7 @@ def test_high_risk_denial_after_external_read_grant(broker_session, project, mon
     assert len(ui.questions) == 2
     assert f"Read access: {approved.resolve()}" in ui.questions[0].splitlines()
     assert "git_reset_hard" in ui.questions[1]
-    assert not dispatched
+    assert not dispatched and not session.services["jobs"].snapshot()
     assert denied.is_error and denied.details["status"] == "high_risk_denied"
     assert denied.details["category"] == "git_reset_hard"
     boundary = denied.details["boundary"]

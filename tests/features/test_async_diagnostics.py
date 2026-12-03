@@ -38,7 +38,7 @@ def test_background_failure_and_failed_notification_keep_original_session(make_s
     finally:
         release.set()
     assert job.done.wait(5)
-    assert job.status == "failed" and job.reported and not jobs.unreported()
+    assert job.status == "failed" and job.done.is_set() and not jobs.unreported()
     root = job.error_details
     assert root["phase"] == "background.callable"
     assert root["context"]["session_id"] == owner.id != session.store.id
@@ -102,7 +102,7 @@ def test_command_watcher_failures_finish_and_report(make_session, monkeypatch, p
     jobs = session.services["jobs"]
     job = jobs.start_command("private command", project)
     assert job.done.wait(5)
-    assert job.reported and job.status == "failed" and not jobs.unreported()
+    assert job.done.is_set() and job.status == "failed" and not jobs.unreported()
     assert job.error_details["phase"] == phase
     assert failure + " unavailable" in job.error_details["message"]
     assert job.error_details["context"]["job_id"] == job.id
@@ -150,7 +150,7 @@ def test_cancelled_callable_is_killed_without_a_fatal_error(make_session):
     assert entered.wait(5)
     jobs.kill(job)
     assert job.done.wait(5)
-    assert job.status == "killed" and job.reported
+    assert job.status == "killed" and job.done.is_set()
     assert job.error_details["kind"] == "aborted"
     assert not any(record["kind"] == "fatal" for record in session_records(session))
 

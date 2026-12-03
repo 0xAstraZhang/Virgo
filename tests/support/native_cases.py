@@ -75,70 +75,30 @@ def shell_workdir(native, project):
     assert not (outside / "started").exists()
 
 
-def interactive_job_input(native, project):
-    outside = project.parent / "interactive-grant"
-    outside.mkdir()
-    native.ui.answers.append("y")
-    grant = run_tool(native, "Grant output access", "request_permissions", {
-        "reason": "Write the response outside the workspace", "permissions": {"write_paths": [str(outside)]},
-    })
-    assert not grant.is_error, grant.text()
-    extra = project.parent / "unrelated-grant"
-    extra.mkdir()
-    later_file = extra / "note.txt"
-    later_file.write_text("original")
-    source = f"""import sys
+def background_job_keeps_launch_permissions(native, project):
+    outside = project.parent / "later-grant.txt"
+    outside.write_text("original")
+    source = f"""import sys, time
 from pathlib import Path
-print('waiting for characters', flush=True)
-value = sys.stdin.buffer.read(5)
-Path({str(outside / 'echo')!r}).write_bytes(value)
-print('received-' + value.decode(), flush=True)
-if sys.stdin.buffer.read(1) == b'x':
-    try: Path({str(later_file)!r}).write_text('updated')
-    except OSError: print('launch permissions retained', flush=True)
-    else: raise AssertionError('running process acquired the later grant')
-sys.stdin.buffer.read(1)
+assert sys.stdin.read() == ''
+while not Path('proceed').exists(): time.sleep(0.02)
+try: Path({str(outside)!r}).write_text('updated')
+except OSError: print('launch permissions retained')
+else: raise AssertionError('running process acquired the later grant')
 """
-    command = python_command(native, source)
-    response = run(native, command, yield_time=2, interactive=True)
-    assert not response.is_error, response.text()
-    job = native.services["jobs"].get(response.details["job_id"])
+    launch = run(native, python_command(native, source), background=True)
+    assert not launch.is_error and launch.details["boundary"]["provider"] == "sandbox", launch.text()
+    native.ui.answers.append("y")
     try:
-        assert response.details["boundary"]["provider"] == "sandbox"
-        assert response.details["output_start"] == 0
-        assert response.details["output_end"] == response.details["output_bytes"] > 0
-        assert not response.details["truncated"] and "waiting for characters" in response.text()
-        native.ui.answers.append("y")
-        granted = run_tool(native, "Read an unrelated directory", "request_permissions", {
-            "reason": "Inspect an unrelated directory", "permissions": {"read_paths": [str(extra)]},
+        grant = run_tool(native, "Grant access for future work", "request_permissions", {
+            "reason": "Update the note in a later operation", "permissions": {"write_paths": [str(outside)]},
         })
-        assert not granted.is_error and granted.details["grants"] == [
-            {"resource": "read_paths", "target": str(extra.resolve())}
-        ], granted.text()
-        assert str(extra.resolve()) not in job.execution_context.resources.read_paths
-        result = run_tool(native, "Send five characters", "job_input", {"id": job.id, "chars": "hello", "yield_time": 2})
-        assert not result.is_error, result.text()
-        assert result.details["output_id"] == response.details["output_id"]
-        assert result.details["output_start"] == response.details["output_end"]
-        assert result.details["output_start"] < result.details["output_end"] == result.details["output_bytes"]
-        assert not result.details["truncated"] and "received-hello" in result.text()
-        assert result.details["boundary"]["effective"]["native_process"] == response.details["boundary"]["effective"]["native_process"]
-        assert result.details["wait_ended"] == "output_quiet"
-        assert (outside / "echo").read_bytes() == b"hello"
-        native.ui.answers.append("y")
-        granted = run_tool(native, "Grant write access for future work", "request_permissions", {
-            "reason": "Update the note in a later operation", "permissions": {"write_paths": [str(later_file)]},
-        })
-        assert not granted.is_error, granted.text()
-        check = run_tool(native, "Check the running process", "job_input", {"id": job.id, "chars": "x", "yield_time": 2})
-        assert not check.is_error and "launch permissions retained" in check.text(), check.text()
-        assert later_file.read_text() == "original"
-        native.services["execution"].revoke()
-        rejected = run_tool(native, "Send after revoke", "job_input", {"id": job.id, "chars": "again"})
-        assert rejected.is_error and "different permissions" in rejected.text()
+        assert not grant.is_error, grant.text()
     finally:
-        if not job.done.is_set():
-            native.services["jobs"].kill(job)
+        (project / "proceed").touch()
+    result = run_tool(native, "Inspect the job", "job_output", {"id": launch.details["job_id"], "wait": 10})
+    assert result.details["status"] == "completed" and "launch permissions retained" in result.text()
+    assert result.details["output_id"] == launch.details["output_id"] and outside.read_text() == "original"
 
 
 def workspace_write_and_indirect_escape(native, project):
@@ -298,6 +258,6 @@ def failure_and_timeout_are_not_reclassified(native):
 
 # Every native backend runs these same workspace contracts with its real session fixture.
 WORKSPACE_CASES = (
-    generic_process_stdio, shell_workdir, interactive_job_input, live_workspace_reader_observes_edit, readonly_including_child_shell,
+    generic_process_stdio, shell_workdir, background_job_keeps_launch_permissions, live_workspace_reader_observes_edit, readonly_including_child_shell,
     readonly_shell_grant_writes_one_existing_file, partial_execution_preserves_denied_file,
 )

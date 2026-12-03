@@ -641,24 +641,21 @@ def test_unknown_powershell_version_describes_both_native_exit_behaviors():
     assert "7.4" in description and "$LASTEXITCODE" in description
 
 
-@pytest.mark.parametrize("job_args", [{"background": True}, {"yield_time": 0}])
-def test_jobs_accept_the_schema_preview_default(project, job_args):
-    from types import SimpleNamespace
+@pytest.mark.parametrize("kind", ["bash", "pwsh"])
+def test_shell_schema_exposes_only_supported_parameters(kind):
+    from virgo.ai.validate import validate
 
-    from virgo.agent import ToolResult
-
-    starts = []
-    job = SimpleNamespace(id="job", log="log", boundary={})
-    jobs = SimpleNamespace(start_command=lambda *a, **kw: starts.append(1) or job,
-                           await_receipt=lambda *_: ("completed", []),
-                           process_receipt=lambda *a, **kw: ToolResult.text("completed"))
-    tool = make_shell_tool(Shell("bash", "bash", "unknown"), jobs)
-    default = tool.spec().parameters["properties"]["preview_kib"]["default"]
-    assert default == 50
-    for preview in ({}, {"preview_kib": default}):
-        assert not tool.execute({"command": "echo ready", **job_args, **preview}, ctx(project)).is_error
-    assert tool.execute({"command": "echo ready", **job_args, "preview_kib": 1}, ctx(project)).is_error
-    assert starts == [1, 1]
+    shell = Shell(kind, kind, "unknown")
+    for jobs in (None, object()):
+        schema = make_shell_tool(shell, jobs).spec().parameters
+        expected = {"command", "timeout", "workdir"}
+        if jobs is not None:
+            expected.add("background")
+        assert set(schema["properties"]) == expected and schema["required"] == ["command"]
+        for timeout in (0, -1, 3600.1):
+            assert validate({"command": "echo ok", "timeout": timeout}, schema)[1]
+        for timeout in (0.1, 3600):
+            assert not validate({"command": "echo ok", "timeout": timeout}, schema)[1]
 
 
 @pytest.mark.parametrize(("command", "diagnostic"), [

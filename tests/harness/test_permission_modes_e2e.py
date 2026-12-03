@@ -265,21 +265,23 @@ def test_queued_child_uses_submitting_runs_approval_and_resources(broker_session
     import threading
 
     from virgo.agent.types import ToolContext
-    from virgo.extensions.subagent import Subagents
 
     session = broker_session(ui=RecordingUI(["n"]), preset="read-only", approval="never")
     owner = session.main
     release, waiting = threading.Event(), threading.Event()
-    run = Subagents.run
+    jobs = session.services["jobs"]
+    start_callable = jobs.start_callable
     captured = []
     session.bus.on("runtime_created", lambda rt: captured.append(rt) if rt.role == "subagent" else None)
 
-    def delayed(self, *args, **kwargs):
-        waiting.set()
-        assert release.wait(10)
-        return run(self, *args, **kwargs)
+    def delay_worker(label, fn, **options):
+        def delayed(signal):
+            waiting.set()
+            assert release.wait(10)
+            return fn(signal)
+        return start_callable(label, delayed, **options)
 
-    monkeypatch.setattr(Subagents, "run", delayed)
+    monkeypatch.setattr(jobs, "start_callable", delay_worker)
     ctx = ToolContext("queued", session.cwd, threading.Event(), origin=owner.origin)
     session.tool("agent").execute({"description": "inspect", "prompt": "inspect", "background": True}, ctx)
     job = next(iter(session.services["jobs"].jobs.values()))

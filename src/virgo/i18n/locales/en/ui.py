@@ -80,7 +80,6 @@ MESSAGES = {
     "ui.cli.permission_mode": "initial permission mode for this conversation (see /permissions list)",
     "ui.cli.print": "run the prompt non-interactively and print the answer",
     "ui.cli.print_length_error": "virgo: The response is incomplete because the model reached its output token limit.",
-    "ui.cli.print_child_reply_missing": "virgo: The parent stopped with unanswered child questions ({ids}). The task is incomplete.",
     "ui.cli.print_pending_error": "virgo: Timed out waiting for pending work to finish.",
     "ui.cli.print_prompt_error": "virgo: -p needs a prompt (argument or stdin)",
     "ui.cli.prompt": "initial prompt",

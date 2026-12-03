@@ -17,7 +17,7 @@ from virgo.agent import ToolContext
 from virgo.ai.providers import faux
 from virgo.harness.store import SessionSaveError, SessionStore
 
-from tests.support.harness import calls, wait_until
+from tests.support.harness import calls
 from tests.support.persistence import fail_session_write
 
 
@@ -45,7 +45,7 @@ def test_late_background_save_failure_cannot_be_bypassed(make_session, monkeypat
         healthy = s.main
         with fail_session_write(monkeypatch, path):
             release.set()
-            wait_until(lambda: job.reported)
+            assert job.done.wait(5)
         saved = path.read_bytes()
         assert original.store.save_error is not None
         s.prompt("healthy question")

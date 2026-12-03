@@ -230,8 +230,6 @@ def _forbidden_literals(rel):
         if rel == "harness/shell_commands.py":
             services.append("jobs")
             yield from ('"background_capability_changed"', "'background_capability_changed'")
-        if rel == "harness/execution.py":
-            yield from ('"job_input"', "'job_input'")
         if rel == "harness/jobs.py":
             services.append("shell")
         for service in services:
