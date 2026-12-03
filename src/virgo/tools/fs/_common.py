@@ -15,13 +15,6 @@ from ...paths import file_lock as _default_file_lock
 BOM = "\ufeff"
 MAX_GREP_FILE_BYTES = 5 * 1024 * 1024
 MAX_EDIT_BYTES = 20 * 1024 * 1024
-IMAGE_TYPES = {
-    ".png": "image/png",
-    ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".gif": "image/gif",
-    ".webp": "image/webp",
-}
 
 
 def display_path(p: Path, cwd: Path) -> str:

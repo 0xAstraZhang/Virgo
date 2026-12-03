@@ -15,8 +15,9 @@ from ...execution import FileAccessDenied, HostContext
 from ...file_access import resolve_read_path, resolve_write_path
 from ...i18n import english
 from ...output_store import seek_utf8_boundary
+from ..images import IMAGE_TYPES, MAX_IMAGE_BYTES
 from ..output_text import MAX_BYTES, MAX_LINES, _line_window, file_line_page, visible_byte_window
-from ._common import IMAGE_TYPES, display_path, file_errors, get_file_lock
+from ._common import display_path, file_errors, get_file_lock
 
 _TAIL_EXACT_COUNT_MAX_BYTES = 10 * 1024 * 1024
 _UTF8_CONT_RE = re.compile(rb"[\x80-\xbf]*")
@@ -256,9 +257,8 @@ def _read_file(args, ctx, access):
             if has_line_args or tail or byte_offset is not None or byte_limit is not None:
                 access.check_read(p)
                 return ToolResult.error("Image reads return the whole image. Call read with only its path.")
-            limit = 5 * 1024 * 1024
-            raw = access.read_bytes(p, max_bytes=limit)
-            if raw is None or len(raw) > limit:
+            raw = access.read_bytes(p, max_bytes=MAX_IMAGE_BYTES)
+            if raw is None or len(raw) > MAX_IMAGE_BYTES:
                 return ToolResult.error(english("tools.fs.large_image"))
             dimensions = _image_dimensions(raw)
             signature = {"image/png": b"\x89PNG", "image/jpeg": b"\xff\xd8", "image/gif": b"GIF",

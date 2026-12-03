@@ -200,7 +200,9 @@ after context compaction or session resume. MCP error text is redacted before it
 `/mcp reconnect` reloads `mcp.json` and `settings.json` (a failed reload keeps
 the previous connections and tools). `mcp_status` is exposed to the model
 dynamically whenever at least one server is configured (hidden otherwise to
-save tool schema tokens) and lists tools skipped for invalid input schemas. Resource receipts retain URI and MIME metadata. Binary resources returned by a tool or resource read identify inline images with `image_index`. Other blobs provide `encoding="base64"` and a saved `output_id`.
+save tool schema tokens) and lists tools skipped for invalid input schemas. A missing root `"type": "object"` fails SDK validation of the server's tool list. Check the server error in `/mcp` if none of its tools appear.
+
+MCP tools and resource reads can return PNG, JPEG, GIF and WebP images inline up to 5 MiB per decoded image. Other image formats and larger images retain their MIME type and provide `encoding="base64"` and an `output_id` for the original data, as do other binary resource blobs. Resource descriptors also retain the URI and identify each inline image by its `image_index`. If an attachment write fails, the result identifies the failed attachment and retains the other available content and saved IDs. When a stdio server writes to stderr before disconnecting during a tool or resource request, its redacted stderr tail is available in the error and its diagnostic record.
 
 See also: [Permissions & approvals](permissions.md) · [Architecture](../development/architecture.md) · [ADR 004](../decisions/004-untrusted-project-config-isolation.md)
 

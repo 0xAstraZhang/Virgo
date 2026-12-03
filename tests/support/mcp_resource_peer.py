@@ -1,6 +1,7 @@
 """Resource-only MCP peer. Identical URIs on separate peers return different text."""
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -30,6 +31,7 @@ for line in sys.stdin:
                 reply(rid, json.loads(Path("resource.json").read_text(encoding="utf-8")))
                 continue
             if params["uri"].endswith("/disconnect"):
+                print("resource peer closed", os.environ.get("FIXTURE_MARKER", ""), file=sys.stderr, flush=True)
                 sys.exit()
             if params["uri"].endswith("/binary"):
                 reply(rid, {"contents": [{"uri": params["uri"], "mimeType": "application/octet-stream",
