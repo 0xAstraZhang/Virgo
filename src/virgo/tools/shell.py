@@ -220,6 +220,7 @@ def make_shell_tool(shell: Shell, jobs=None, *, execution=None, on_unavailable=N
             if hint is not None:
                 boundary = dict(result.details.get("boundary") or {})
                 boundary["hint"] = hint.to_dict()
+                result.content[0].text += "\n" + hint.message
                 result.details["boundary"] = boundary
         return result
 

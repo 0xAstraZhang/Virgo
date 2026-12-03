@@ -1486,6 +1486,22 @@ def serialized_requests(ctx):
         yield api, adapter.build_params(Model(api, "fixture", api), ctx, StreamOptions())
 
 
+def test_mcp_validates_simple_fields_and_dispatches_extended_schema_to_server(mcp_peer, make_session):
+    schema = {"type": "object", "$defs": {"tag": {"oneOf": [{"const": "a"}, {"const": "b"}]}},
+              "properties": {"tag": {"$ref": "#/$defs/tag"}, "count": {"type": "integer", "minimum": 1}},
+              "required": ["tag", "count"]}
+    mcp_peer.tools = [{"name": "update", "inputSchema": schema, "annotations": {"readOnlyHint": True}}]
+    session = make_session(settings={"mcpServers": {"remote": mcp_peer.config("http")}})
+    tool = session.tool("mcp__remote__update")
+    assert tool.spec().parameters == schema
+    run_turn(session, "Use the tool", tool_reply(tool.name, {"tag": "a", "count": 0}), "Done")
+    assert tool_results(session)[-1].is_error and not mcp_peer.call_started.is_set()
+    mcp_peer.mode, mcp_peer.error_message = "tool-error", "Server rejected tag"
+    run_turn(session, "Try another tag", tool_reply(tool.name, {"tag": "outside", "count": "2"}), "Done")
+    result = tool_results(session)[-1]
+    assert mcp_peer.call_started.is_set() and result.is_error and "Server rejected tag" in result.text()
+
+
 def test_mcp_missing_root_type_is_rejected_before_provider_requests(mcp_peer, make_session):
     schema = {"properties": {"city": {"type": "string"}}, "required": ["city"], "additionalProperties": False}
     mcp_peer.tools = [{"name": "update", "inputSchema": schema}, {"name": "good", "inputSchema": {"type": "object"}}]

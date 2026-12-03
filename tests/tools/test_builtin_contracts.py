@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import threading
+from dataclasses import asdict
 
 import pytest
 
@@ -12,6 +14,20 @@ from virgo.ai.providers import faux
 from virgo.tools.output import MAX_LINES
 
 from tests.support.harness import run_turn, tool_reply, tool_results
+
+
+def test_default_main_tool_schema_budget(make_session):
+    session = make_session(settings={"execution": {}})  # Use the product default mode.
+    shell = session.services["shell"].current.tool_name
+    assert shell in {"bash", "powershell"}
+    tools = session.tools_for("main")
+    assert len(tools) == 18
+    assert {t.name for t in tools} == {
+        "read", "write", "edit", "glob", "grep", "present_file", "read_output",
+        "compact_context", "request_permissions", shell,
+        "ask_user", "job_output", "job_kill", "job_list", "agent", "todo_write", "web_search", "web_fetch",
+    }
+    assert len(json.dumps([asdict(t.spec()) for t in tools], ensure_ascii=False)) <= 12_500
 
 
 def test_all_builtin_tools_reject_unknown_arguments(make_session):

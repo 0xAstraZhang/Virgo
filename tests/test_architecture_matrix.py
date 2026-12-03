@@ -198,7 +198,7 @@ def _peer_group(mod: str):
         return ("integration", tuple(parts[:3])) if len(parts) >= 3 else None
     if package in {"virgo.file_access", "virgo.output_store", "virgo.sandbox"}:
         return "execution", package
-    tools = {"fs": "fs", "web": "web", "web_fetch": "web_fetch",
+    tools = {"fs": "fs", "web": "web", "web_fetch": "web_fetch", "_web_page": "web_fetch",
              "shell": "shell", "shell_env": "shell", "shell_diagnostics": "shell", "bash": "shell"}
     providers = {"anthropic": "anthropic", "faux": "faux",
                  "codex": "openai", "openai": "openai", "responses": "openai"}

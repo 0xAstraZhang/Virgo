@@ -11,8 +11,6 @@ dependencies = [
     "anyio>=4.16.0",
     "httpx>=0.28.1",
     "httpx2>=2.16.0",
-    "jsonschema>=4.26.0",
-    "referencing>=0.37.0",
     "mcp>=2.3.0,<3",
     "openai>=3.48.0",
     "pywin32>=312; sys_platform == 'win32'",

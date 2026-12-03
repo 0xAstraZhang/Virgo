@@ -1379,6 +1379,7 @@ def test_native_write_denial_reports_actionable_hint(native, project, mode, frag
     hint = result.details["boundary"]["hint"]
     assert hint["code"] == code and hint["dimension"] == "write_paths"
     assert hint["message_key"] == message_key
+    assert text.endswith("\n" + hint["message"])
 
 
 @pytest.mark.native
