@@ -558,3 +558,15 @@ def test_tool_receives_validated_integer_and_nullable_arguments():
     assert [result.is_error for result in results] == [False, True]
     assert calls == [{"count": 1, "note": None, "option": 1}]
     assert type(calls[0]["count"]) is int
+
+
+@pytest.mark.parametrize("prerequisite", [None, "process"])
+def test_invalid_sequential_call_does_not_serialize_independent_reads(prerequisite):
+    barrier = threading.Barrier(2, timeout=1)
+    probe = AgentTool("probe", "Meet both readers", {}, lambda *_: (barrier.wait(), "met")[1], side_effect="read")
+    gate = AgentTool("gate", "Serial tool", {"required": ["target"]}, lambda *_: "unexpected",
+                     sequential=True, prerequisite_for=prerequisite)
+    agent, _ = run_agent([probe, gate], faux.reply(tools=[("gate", {}), ("probe", {}), ("probe", {})]), faux.reply("done"))
+    results = [m for m in agent.messages if isinstance(m, ToolResultMessage)]
+    assert results[0].is_error
+    assert [r.text() for r in results[1:]] == ["met", "met"]

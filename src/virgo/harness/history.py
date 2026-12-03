@@ -156,6 +156,7 @@ def install_history_tools(session):
         if isinstance(entries, ToolResult):
             return entries
         offset = args.get("offset", 0)
+        tool_calls = args.get("scope") is None and next(messages(entries, "tool_calls", entry_id=args["id"]), None)
         for fields, text in messages(entries, args.get("scope"), entry_id=args["id"]):
             if offset > len(text):
                 return ToolResult.error(f"Character offset {offset} exceeds total_chars={len(text)}.")
@@ -164,11 +165,14 @@ def install_history_tools(session):
                 _history_json(
                     {
                         **fields,
+                        **({"tool_calls_scope": "Use scope=tool_calls to read the recorded calls."} if tool_calls else {}),
                         "text": text[offset:end], "total_chars": len(text),
                         "next_offset": end if end < len(text) else None,
                     },
                 )
             )
+        if tool_calls or args.get("scope") == "conversation" and any(messages(entries, "tool_calls", entry_id=args["id"])):
+            return ToolResult.error('This entry contains tool calls. Read it with scope="tool_calls".')
         return ToolResult.error("Message unavailable on this branch.")
 
     for name, execute, fields, required in (
@@ -195,15 +199,12 @@ def install_history_tools(session):
             "id",
         ),
     ):
-        session.register_tool(
-            AgentTool.builtin(
-                name,
-                execute,
-                {**fields, "agent_id": {"type": "string", "minLength": 1}},
-                required=[required],
-                additional_properties=False,
-                side_effect="read",
-                execution_scope="broker",
-            ),
-            roles=("main", "subagent"), owner="core",
-        )
+        variants = []
+        for role in ("main", "subagent"):
+            properties = dict(fields)
+            if role == "main":
+                properties["agent_id"] = {"type": "string", "minLength": 1}
+            variants.append((AgentTool.builtin(name, execute, properties, required=[required],
+                                               additional_properties=False, side_effect="read",
+                                               execution_scope="broker"), (role,)))
+        session.replace_tools(name, variants, owner="core")

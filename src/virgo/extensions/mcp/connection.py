@@ -243,7 +243,7 @@ class _Connection:
                 unavailable = None
             if unavailable is not None:
                 raise MCPConnectionError(
-                    f"{self.name}: {unavailable}. Run /mcp reconnect to restart it.",
+                    f"{self.name}: {unavailable}. Ask the user to run /mcp reconnect to restart it.",
                     stderr=self.stderr_tail(), boundary=self.boundary,
                 )
             if self.retired:
@@ -266,7 +266,7 @@ class _Connection:
                         self.error = error
                         self.retired = True
                 raise MCPConnectionError(
-                    f"{self.name}: transport closed. Run /mcp reconnect to restart it.",
+                    f"{self.name}: transport closed. Ask the user to run /mcp reconnect to restart it.",
                     stderr=self.stderr_tail(),
                     boundary=self.boundary,
                 ) from error
@@ -280,7 +280,7 @@ class _Connection:
                 except FutureTimeout:
                     if self._done.is_set():
                         transport_failed = True
-                        raise MCPConnectionError(f"{self.name}: connection closed. Run /mcp reconnect.") from None
+                        raise MCPConnectionError(f"{self.name}: connection closed. Ask the user to run /mcp reconnect.") from None
                     if time.monotonic() >= deadline:
                         future.cancel()
                         raise MCPConnectionError(
@@ -296,7 +296,7 @@ class _Connection:
                                 self.error = error
                             self.retired = True
                         raise MCPConnectionError(
-                            f"{safe_text(self.error or error, secrets=self._secrets)}. Run /mcp reconnect."
+                            f"{safe_text(self.error or error, secrets=self._secrets)}. Ask the user to run /mcp reconnect."
                         ) from error
                     raise
         finally:

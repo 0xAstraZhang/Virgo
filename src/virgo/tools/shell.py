@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, replace
 
 from ..agent.types import AgentTool, ToolResult
+from ..ai.types import TextContent
 from ..execution_types import ExecutionCancelled, ExecutionFailed, ExecutionUnavailable
 from ..file_access import resolve_read_path
 from ..i18n import english
@@ -82,7 +84,7 @@ def make_shell_tool(shell: Shell, jobs=None, *, execution=None, on_unavailable=N
         ):
             message = (
                 f"{message}\n"
-                "To run without the native sandbox, switch with `/permissions no-limit` "
+                "To run without the native sandbox, ask the user to switch with `/permissions no-limit` "
                 "or start with `--permission no-limit`."
             )
         return ToolResult.error(
@@ -189,11 +191,15 @@ def make_shell_tool(shell: Shell, jobs=None, *, execution=None, on_unavailable=N
                 "tools.shell.job_started", id=job.id, kind=shell.kind, version=shell.version, output_id=str(job.log),
             )
             if yield_time is not None:
-                claimed = jobs.await_receipt(job, yield_time, ctx.signal)
+                ended, questions = jobs.await_receipt(job, yield_time, ctx)
                 if ctx.signal.is_set():
                     jobs.kill(job)
                     return ToolResult.error(f"Cancelled job {job.id}.", details={"job_id": job.id, "cancelled": True})
-                return jobs.process_receipt(job, "" if claimed else started)
+                receipt = jobs.process_receipt(job, "" if ended == "completed" else started, wait_ended=ended)
+                if questions:
+                    receipt.details["questions"] = questions
+                    receipt.content.append(TextContent(json.dumps({"questions": questions}, ensure_ascii=False)))
+                return receipt
             return ToolResult.text(
                 started, details={"job_id": job.id, "output_id": str(job.log), "boundary": dict(job.boundary or {})},
             )
@@ -216,7 +222,14 @@ def make_shell_tool(shell: Shell, jobs=None, *, execution=None, on_unavailable=N
             result.details["boundary"] = dict(out.boundary)
         if status == "ok" and code:
             effective_boundary = {**(policy.describe() if policy is not None else {}), **(out.boundary or {})}
-            hint = sandbox_failure_details(args["command"], out.text, effective_boundary)
+            evidence = out.text
+            if effective_boundary.get("provider") == "sandbox" and out.truncated and out.path and policy is not None:
+                try:
+                    prefix, _, _ = policy.outputs.read(out.path, limit=8192)
+                except OSError:
+                    prefix = b""
+                evidence = prefix.decode("utf-8", errors="replace") + "\n" + evidence
+            hint = sandbox_failure_details(args["command"], evidence, effective_boundary)
             if hint is not None:
                 boundary = dict(result.details.get("boundary") or {})
                 boundary["hint"] = hint.to_dict()

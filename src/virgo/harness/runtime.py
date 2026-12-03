@@ -510,7 +510,8 @@ class Runtime:
         filter_tools = getattr(execution_provider, "filter_tools", None)
         visible_tools = filter_tools(self, self.tools) if callable(filter_tools) else self.tools
         interactive = getattr(s.ui, "interactive", False)
-        tools = [tool.spec() for tool in visible_tools if interactive or not tool.requires_interactive_ui]
+        tools = [tool.spec() for tool in visible_tools if (interactive or not tool.requires_interactive_ui)
+                 and (tool.name != "compact_context" or self.compaction and s.settings.get("compaction.enabled", True))]
         if instructions := execution_provider.instructions(self):
             system += "\n\n" + instructions
         for _order, _name, section in sorted(s.request_sections, key=lambda item: item[0]):
@@ -596,6 +597,9 @@ class Runtime:
                 yield aborted_event(AssistantMessage())
                 return
             ctx = self.request_context(messages, model)
+            declared = {spec.name: spec.parameters for spec in ctx.tools}
+            self.agent.cfg.request_schemas = {tool.name: declared[tool.name] for tool in self.tools
+                                              if tool.name in declared and declared[tool.name] != tool.parameters}
             opts = StreamOptions(
                 signal=signal, max_tokens=s.settings.get("maxTokens"), effort=self.effort_for(model),
                 prompt_cache_key=self.diagnostic_id, io_bridge=s.io_bridge,

@@ -100,8 +100,10 @@ def _public(address, *, error_key="tools.fetch.public_only"):
 def validate_url(url):
     import httpx
 
-    if not isinstance(url, str) or not url or len(url) > 8192 or any(c.isspace() or ord(c) < 32 for c in url):
+    if not isinstance(url, str) or not url or len(url) > 8192:
         raise FetchError(english("tools.fetch.url_size"))
+    if any(c.isspace() or ord(c) < 32 or 127 <= ord(c) <= 159 for c in url):
+        raise FetchError("URL contains whitespace or control characters.")
     try:
         parts = urlsplit(url)
         if (
@@ -196,6 +198,7 @@ class _Page(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.url, self.parts, self.title = url, [], []
         self.skip: list[str] = []
+        self.article_depth = 0
         self.in_title = False
         self.in_pre = False
         self.in_code = False
@@ -207,7 +210,9 @@ class _Page(HTMLParser):
         # Defend against malformed HTML with unclosed <nav>/<header>/<footer> swallowing <main>/<article>.
         if tag in {"main", "article"} and self.skip and all(t in self.layout_ignored for t in self.skip):
             self.skip.clear()
-        if tag in self.ignored:
+        if tag == "article" and not self.skip:
+            self.article_depth += 1
+        if tag in self.ignored and not (tag == "header" and self.article_depth):
             self.skip.append(tag)
         if self.skip:
             return
@@ -245,6 +250,8 @@ class _Page(HTMLParser):
             if tag in self.skip:
                 self.skip = self.skip[: self.skip.index(tag)]
             return
+        if tag == "article":
+            self.article_depth = max(0, self.article_depth - 1)
         if tag == "title":
             self.in_title = False
         elif tag == "tr":
@@ -446,6 +453,10 @@ def _fetch_receipt(metadata, body, save_body):
 
 def make_web_fetch(settings, *, resolve_backend, resolve_api_key, before_fetch=None, review_redirect=None,
                    execution_context=None):
+    def failure(message, *, cancelled=False):
+        return ToolResult.error(json.dumps({"error": message}, ensure_ascii=False),
+                                {"result_format": "json", **({"cancelled": True} if cancelled else {})})
+
     def execute(args, ctx):
         import httpx
 
@@ -550,13 +561,11 @@ def make_web_fetch(settings, *, resolve_backend, resolve_api_key, before_fetch=N
             return result
         except httpx.TimeoutException as error:
             # Do not expose raw transport exceptions: they can embed query secrets.
-            return ToolResult.error(f"{english('tools.fetch.timeout')} ({type(error).__name__})")
+            return failure(f"{english('tools.fetch.timeout')} ({type(error).__name__})")
         except (httpx.HTTPError, OSError) as error:
-            return ToolResult.error(f"{english('tools.fetch.network')} ({type(error).__name__})")
+            return failure(f"{english('tools.fetch.network')} ({type(error).__name__})")
         except (ValueError, TypeError, zlib.error) as error:
-            return ToolResult.error(
-                str(error), details={"cancelled": True} if getattr(error, "cancelled", False) else None
-            )
+            return failure(str(error), cancelled=getattr(error, "cancelled", False))
 
     return AgentTool.builtin(
         "web_fetch", execute,

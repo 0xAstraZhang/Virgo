@@ -21,7 +21,7 @@ class ToolDiscovery:
         self.lock = threading.Lock()
         self.tool = AgentTool(
             "tool_search", "Find MCP tools by server, tool name or description. Each search adds up to five "
-            "matching definitions to future requests from this agent while the tools remain available.",
+            "matching definitions to future requests from this agent. The latest 20 distinct selections are retained.",
             {
                 "type": "object",
                 "properties": {"query": {
@@ -40,7 +40,8 @@ class ToolDiscovery:
         with self.lock:
             self.catalog = catalog
             for selected in self.selected.values():
-                selected.intersection_update(catalog)
+                for name in selected.keys() - catalog.keys():
+                    del selected[name]
         if catalog:
             entries.append((self.tool, ("main", "subagent")))
 
@@ -51,7 +52,7 @@ class ToolDiscovery:
         query = args["query"]
         terms = _terms(query)
         def score_terms(words):
-            return sum(2 if term in words else int(any(word.startswith(term) for word in words)) for term in terms)
+            return sum(2 if term in words else int(any(term in word for word in words)) for term in terms)
 
         ranked = []
         servers = set()
@@ -68,8 +69,13 @@ class ToolDiscovery:
                     ranked.append((tool.name != query, -score, tool.name))
             names = [name for _, _, name in sorted(ranked)[offset:offset + 5]]
             if names:
-                self.selected.setdefault(runtime, set()).update(names)
-        message = "\n".join(names) or "No matching MCP tools."
+                selected = self.selected.setdefault(runtime, {})
+                for name in names:
+                    selected.pop(name, None)
+                    selected[name] = None
+                while len(selected) > 20:
+                    del selected[next(iter(selected))]
+        message = "\n".join(names) or ("Offset is past the last match." if ranked else "No matching MCP tools.")
         message += f"\nTotal matches: {len(ranked)}."
         if offset + len(names) < len(ranked):
             message += f" next_offset={offset + len(names)}"

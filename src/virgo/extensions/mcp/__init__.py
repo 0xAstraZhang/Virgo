@@ -38,8 +38,7 @@ from virgo.agent import AgentTool, ToolResult
 from virgo.ai.types import ImageContent, TextContent
 from virgo.diagnostics import capture_error, safe_text
 from virgo.file_access import same_directory
-from virgo.i18n import english
-from virgo.tools.output import add_output_records, budget_result_text, budget_with_record, save_output
+from virgo.tools.output import add_output_records, budget_result_text, save_output
 
 from .config import CALL_TIMEOUT as CALL_TIMEOUT
 from .config import MCPCallCancelled, MCPConnectionError, _json_object, _norm, _secrets, tool_name
@@ -55,6 +54,20 @@ if TYPE_CHECKING:
 STARTUP_WAIT = 2.0
 
 
+def _blob_metadata(blob, mime, images, records, cwd, name, execution_context):
+    metadata = {"base64_chars": len(blob)}
+    if mime and mime.startswith("image/"):
+        metadata["image_index"] = len(images)
+        images.append(ImageContent(blob, mime))
+    else:
+        if execution_context is None:
+            raise ValueError("Saving an embedded resource requires its originating runtime.")
+        record = save_output(blob, cwd, name, execution_context=execution_context)
+        records.append(record)
+        metadata.update(encoding="base64", output_id=record.id)
+    return metadata
+
+
 def _content(result: types.CallToolResult, cwd: Path, name: str, *, execution_context, secrets, details) -> ToolResult:
     converted = ToolResult([], details=details, is_error=bool(result.is_error))
     sensitive = diagnostics._secrets(secrets) if result.is_error else ()
@@ -68,18 +81,25 @@ def _content(result: types.CallToolResult, cwd: Path, name: str, *, execution_co
                 text = "[text unavailable: diagnostic redaction failed]"
         converted.content.append(TextContent(text))
 
+    records = []
+    images = []
     for item in result.content:
         if item.type == "text":
             add_text(item.text)
         elif item.type == "image":
-            converted.content.append(ImageContent(item.data, item.mime_type))
+            image = ImageContent(item.data, item.mime_type)
+            images.append(image)
+            converted.content.append(image)
         elif item.type == "audio":
             add_text(f"[audio {item.mime_type}]")
         elif item.type == "resource":
             resource = item.resource
             metadata = {"uri": str(resource.uri), "mime_type": resource.mime_type}
             if getattr(resource, "blob", None) is not None:
-                metadata["base64_chars"] = len(resource.blob)
+                metadata.update(_blob_metadata(resource.blob, resource.mime_type, images, records,
+                                               cwd, name, execution_context))
+                if "image_index" in metadata:
+                    converted.content.append(images[-1])
             add_text(json.dumps(metadata, ensure_ascii=False) + "\n" + (getattr(resource, "text", "") or ""))
         elif item.type == "resource_link":
             add_text(json.dumps(item.model_dump(mode="json", by_alias=True, exclude_none=True), ensure_ascii=False))
@@ -104,7 +124,8 @@ def _content(result: types.CallToolResult, cwd: Path, name: str, *, execution_co
             add_text(structured)
     if not converted.content:
         add_text("(no content)")
-    if failure := budget_result_text(converted, cwd, name, execution_context):
+    converted.details = add_output_records(converted.details, records)
+    if failure := budget_result_text(converted, cwd, name, execution_context, remember=True):
         converted.details["error"] = capture_error(failure, phase="tool.execute", secrets=secrets)
     return converted
 
@@ -181,14 +202,8 @@ def _resource_tools(api, connections):
                     for item in data["contents"]:
                         if "blob" in item:
                             blob = item.pop("blob")
-                            item["base64_chars"] = len(blob)
-                            if item.get("mimeType", "").startswith("image/"):
-                                item["image_index"] = len(images)
-                                images.append(ImageContent(blob, item["mimeType"]))
-                            else:
-                                record = save_output(blob, ctx.cwd, name, execution_context=runtime.execution_context)
-                                records.append(record)
-                                item.update(encoding="base64", output_id=record.id)
+                            item.update(_blob_metadata(blob, item.get("mimeType"), images, records, ctx.cwd,
+                                                       name, runtime.execution_context))
                     payload = json.dumps(data, ensure_ascii=False)
                 else:
                     payload = result.model_dump_json(by_alias=True, exclude_none=True)
@@ -196,15 +211,11 @@ def _resource_tools(api, connections):
                 return ToolResult.error(str(error), details={"status": "aborted", "cancelled": True})
             except Exception as error:
                 return ToolResult.error(f"{connection.name}: {safe_text(error, secrets=connection._secrets)}")
-            try:
-                preview, record = budget_with_record(payload, ctx.cwd, name, execution_context=runtime.execution_context)
-            except Exception as error:
-                return ToolResult.error(english("tools.output.store_failed"), details={
-                    "error": capture_error(error, phase="tool.execute", secrets=connection._secrets),
-                })
-            if record is not None:
-                records.insert(0, record)
-            return ToolResult([TextContent(preview), *images], add_output_records(None, records))
+            converted = ToolResult([TextContent(payload), *images])
+            if failure := budget_result_text(converted, ctx.cwd, name, runtime.execution_context, remember=True):
+                converted.details = {"error": capture_error(failure, phase="tool.execute", secrets=connection._secrets)}
+            converted.details = add_output_records(converted.details, records)
+            return converted
 
         field_usage = ("Exact resource URI obtained from this server's resource list or template."
                        if field == "uri" else "Opaque nextCursor from this server's previous page. Omit to start.")
@@ -219,9 +230,9 @@ def _resource_tools(api, connections):
         }
         return AgentTool(name, description, schema, execute, side_effect="read", execution_scope="broker")
 
-    return [build("list_mcp_resources", "List one page of resources on a configured MCP server.", "cursor"),
-            build("list_mcp_resource_templates", "List one page of URI templates on a configured MCP server.", "cursor"),
-            build("read_mcp_resource", "Read the supplied resource URI through the named MCP server.", "uri")]
+    return [build("list_mcp_resources", "Return resources with URI and metadata, plus nextCursor when another page exists.", "cursor"),
+            build("list_mcp_resource_templates", "Return resourceTemplates with uriTemplate and metadata, plus nextCursor when another page exists.", "cursor"),
+            build("read_mcp_resource", "Read a resource. JSON contents contain text, zero-based image_index into returned images, or output_id with encoding=base64 for binary data.", "uri")]
 
 
 class _Manager:

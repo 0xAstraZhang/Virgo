@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import threading
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from weakref import WeakKeyDictionary
 
 from ...agent.types import AgentTool, ToolResult
@@ -52,7 +52,13 @@ class AgentMessages:
                 "reply_to": {"type": "string", "minLength": 1},
             }, required=["agent_id", "message"], additional_properties=False,
             execution_scope="delegate", side_effect="read")
-        self.api.register_tool(tool, roles=("main", "subagent"))
+        child_parameters = tool.spec().parameters
+        child_parameters["properties"]["agent_id"] = {"type": "string", "const": "parent",
+                                                      "description": "Send to your originating parent."}
+        child = replace(tool, parameters=child_parameters, sequential=True,
+                        description="Send progress to your parent, ask a question and wait for the answer, "
+                                    "or reply to its open question using reply_to.")
+        self.api.replace_tools("agent_send", [(tool, ("main",)), (child, ("subagent",))])
         self.api.on("agent_event", self._on_event)
 
     def questions(self, owner, job_ids=None, *, announced_only=False):
@@ -148,7 +154,7 @@ class AgentMessages:
             if sent.is_error:
                 return sent
             return _receipt("queued", message_id=message_id, agent_id=child_id, job_id=question.job_id,
-                            delivery="Awaiting child response; consult agent_wait or job_output for the execution.")
+                            delivery="The reply arrives on your next regular model turn. Job waits observe execution completion.")
         finally:
             # A question not enqueued cannot be answered by a future run.
             if sent is None or sent.is_error:

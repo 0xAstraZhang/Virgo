@@ -128,6 +128,7 @@ class _SavedOutput:
         context = SearchContext(context_lines)
         next_line = None
         gap = None
+        context_omitted = False
 
         def try_emit(lineno: int, sep: str, text: str) -> bool:
             nonlocal out_bytes, last_emitted
@@ -181,16 +182,28 @@ class _SavedOutput:
                             matches = 1
                             next_line = lineno + 1 if end < total_bytes else None
                         break
-                for number, separator, excerpt in context.rows(lineno, line, match, max_bytes=row_budget):
-                    if not try_emit(number, separator, excerpt):
-                        if match is not None:
+                rows = list(context.rows(lineno, line, match, max_bytes=row_budget))
+                checkpoint = len(out), out_bytes, last_emitted
+                for row in rows:
+                    if try_emit(*row):
+                        continue
+                    if match is None:
+                        context_omitted = True
+                    else:
+                        length, out_bytes, last_emitted = checkpoint
+                        del out[length:]
+                        if try_emit(*rows[-1]):
+                            context_omitted |= len(rows) > 1
+                        else:
                             next_line = lineno
-                        break
+                    break
                 if next_line is not None:
                     break
                 if match is not None:
                     matches += 1
 
+        if context_omitted:
+            out.append("[Context omitted for the page budget. Read surrounding rows with line_offset and line_limit.]")
         if next_line is not None and gap is None:
             out.append(english("tools.read_output.search_more", count=matches, line=next_line - 1, next_line=next_line))
         return ToolResult.text(
@@ -200,7 +213,8 @@ class _SavedOutput:
                 "mode": "search",
                 "matches": matches,
                 "total_bytes": total_bytes,
-                "truncated": next_line is not None or gap is not None,
+                "truncated": next_line is not None or gap is not None or context_omitted,
+                "context_omitted": context_omitted,
                 **({"unsearched_bytes": gap} if gap is not None else {}),
                 "next_line_offset": next_line,
             },
@@ -406,11 +420,15 @@ def _bounded(value, minimum, maximum, *, default):
 
 
 def make_reader(resolve_context):
-    def execute(args, ctx):
+    def prepare(args):
         if "offset" in args or "limit" in args:
-            return ToolResult.error("Use byte_offset/byte_limit for bytes or line_offset/line_limit for lines.")
-        access = resolve_context(ctx)
+            raise ValueError("Use byte_offset/byte_limit for bytes or line_offset/line_limit for lines.")
+        return args
+
+    def execute(args, ctx):
         try:
+            prepare(args)
+            access = resolve_context(ctx)
             record = access.outputs.lookup(args["output_id"])
             limit = _bounded(args.get("byte_limit"), 1, MAX_BYTES, default=MAX_BYTES)
             return _SavedOutput(access.outputs, record, ctx, limit).read(args)
@@ -434,7 +452,7 @@ def make_reader(resolve_context):
             "context": {"type": "integer", "minimum": 0, "maximum": MAX_OUTPUT_CONTEXT},
             "max_matches": {"type": "integer", "minimum": 1, "maximum": MAX_OUTPUT_MATCHES},
         },
-        required=["output_id"],
+        required=["output_id"], prepare_arguments=prepare,
         additional_properties=False,
         execution_scope="broker",
         side_effect="read",

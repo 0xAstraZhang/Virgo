@@ -20,6 +20,7 @@ class ToolResult:
     details: Any = None  # UI / state only, never sent to the model
     is_error: bool = False
     terminate: bool = False
+    _budgeted_blocks: tuple | None = field(default=None, init=False, repr=False, compare=False)
     error_kind: str | None = field(default=None, kw_only=True)  # "fatal" | "blocked" | None
 
     @staticmethod
@@ -169,6 +170,7 @@ class AgentEvent:
 @dataclass
 class AgentConfig:
     tools: list[AgentTool]
+    request_schemas: dict = field(default_factory=dict, kw_only=True)
     call_model: Callable[[list, threading.Event], EventStream]
     name: str = "main"
     cwd: Path = field(default_factory=Path.cwd)

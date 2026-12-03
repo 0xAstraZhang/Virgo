@@ -2,8 +2,6 @@
 
 MESSAGES = {
     "features.agent.aborted": "Sub-agent was aborted.",
-    "features.agent.background": "Started background agent {id} ({description}). job_id={id} for job_output/job_kill; "
-    "agent_id={agent_id} for follow-up after completion. A completion notification will arrive.",
     "features.agent.background_disabled": "Background execution is disabled for this session.",
     "features.agent.busy": "Sub-agent {id} is already running.",
     "features.agent.failed": "Sub-agent failed: {error}",
@@ -25,7 +23,8 @@ MESSAGES = {
     "features.ask_user.minute": "{count} minute",
     "features.ask_user.minutes": "{count} minutes",
     "features.ask_user.no_user": "The question was not answered: this session is not interactive.",
-    "features.ask_user.reply_hint": "Reply with /answer {id} <text or option letter>.",
+    "features.ask_user.none_pending": "No question is pending.",
+    "features.ask_user.reply_hint": "Reply with /answer {id} <text or option letter>, or withdraw it with /answer cancel {id}.",
     "features.ask_user.reply_usage": "Use /answer <pending question ID> <text or option letter>.",
     "features.ask_user.reply_command": "Answer a pending question",
     "features.ask_user.recommended": " (recommended)",

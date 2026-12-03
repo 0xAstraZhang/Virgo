@@ -383,3 +383,15 @@ def test_async_question_allows_work_and_routes_one_explicit_answer(make_session)
     s.prompt(f"/answer {question_id} A")
     assert len(s.wakeups) == 1
     assert question_id in s.wakeups[0].text() and "SQLite" in s.wakeups[0].text()
+
+
+def test_async_user_can_inspect_and_withdraw_the_recommended_choices(make_session):
+    ui = AskingUI()
+    session = make_session(("ask_user", {**ASK, "async": True}), "waiting", ui=ui)
+    session.prompt("choose")
+    question_id = ask_results(session)[0].details["question_id"]
+    assert any("(recommended)" in line for line in ui.lines)
+    session.prompt("/answer")
+    assert question_id in ui.lines[-1]
+    session.prompt(f"/answer cancel {question_id}")
+    assert len(session.wakeups) == 1 and question_id in session.wakeups[0].text()

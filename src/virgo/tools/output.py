@@ -123,8 +123,14 @@ def _text_preview_plan(content):
     return content, MAX_BYTES, MAX_LINES
 
 
-def budget_result_text(result, cwd, name, execution_context, *, page_with_cursor=False):
+def _block_texts(content):
+    return tuple(block.text if isinstance(block, TextContent) else None for block in content)
+
+
+def budget_result_text(result, cwd, name, execution_context, *, page_with_cursor=False, remember=False):
     """Retain original text before shortening it. Return the first storage failure for diagnostics."""
+    if result._budgeted_blocks is not None and result._budgeted_blocks == _block_texts(result.content):
+        return None
     content, max_bytes, max_lines = ((result.content, MAX_BYTES, MAX_LINES) if page_with_cursor
                                      else _text_preview_plan(result.content))
     bounded, records = [], []
@@ -146,6 +152,7 @@ def budget_result_text(result, cwd, name, execution_context, *, page_with_cursor
                     block = TextContent(english("tools.output.store_failed"))
         bounded.append(block)
     result.content = bounded
+    result._budgeted_blocks = _block_texts(bounded) if remember else None
     result.details = add_output_records(result.details, records)
     return failure
 

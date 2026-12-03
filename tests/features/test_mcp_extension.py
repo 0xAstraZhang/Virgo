@@ -1340,3 +1340,41 @@ def test_discovery_prefix_pages_and_server_annotations(mcp_peer, make_session):
     assert len(set(first[:-1] + second[:-1])) == 7
     assert '"idempotentHint": true' in session.tool(first[0]).description
     assert "my-files" in search.execute({"query": "absent"}, ctx).as_text()
+
+
+def test_embedded_binary_resource_is_recoverable(report_session):
+    session = report_session
+    set_report(session, {"type": "resource", "resource": {"uri": "test://blob", "mimeType": "application/octet-stream",
+                                                          "blob": "AQID"}})
+    result = session.tool(REPORT).execute({}, context(session.main))
+    metadata = json.loads(result.as_text())
+    assert metadata["encoding"] == "base64"
+    read = session.tool("read_output").execute({"output_id": metadata["output_id"]}, context(session.main))
+    assert read.content[-1].text == "AQID"
+
+
+def test_mcp_budgets_once_and_rechecks_changed_hook_text(report_session, monkeypatch):
+    from virgo.tools import output
+
+    session = report_session
+    set_report(session, {"type": "text", "text": "small"})
+    planner = output._text_preview_plan
+    inspected = []
+
+    def track(content):
+        inspected.append("".join(block.text for block in content if isinstance(block, TextContent)))
+        return planner(content)
+
+    monkeypatch.setattr(output, "_text_preview_plan", track)
+    run_turn(session, "report", tool_reply(REPORT, {}), "done", reset=True)
+    assert inspected.count("small") == 1
+    replacement = "changed" * MAX_BYTES
+
+    def change(result, event, _session):
+        if event.tool_name == REPORT:
+            result.content[0].text = replacement
+        return result
+
+    session.bus.on("tool_result", change)
+    run_turn(session, "report", tool_reply(REPORT, {}), "done", reset=True)
+    assert replacement in inspected and output_id(tool_results(session)[-1].text())

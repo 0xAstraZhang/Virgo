@@ -134,6 +134,14 @@ def _raw_offsets(raw: str, offsets):
         yield offset + removed
 
 
+_SOURCE_BREAK = re.compile(r"[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]")
+
+
+def _breaks(text, start, end):
+    # Edit matching has already normalized CRLF to LF.
+    return sum(1 for _ in _SOURCE_BREAK.finditer(text, start, end))
+
+
 def _edit(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
     access = access or HostContext(ctx.cwd)
     try:
@@ -163,7 +171,8 @@ def _edit(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
         view = _EditView(content)
         spans: list[tuple[int, int, str, int, int, int]] = []
         fallback_notes = []
-        for n, e in enumerate(args["edits"], 1):
+        fallback_count = 0
+        for n, e in enumerate(args["edits"]):
             old = (e.get("old_text") or "").replace("\r\n", "\n")
             new = e["new_text"].replace("\r\n", "\n")
             replace_all = bool(e.get("replace_all"))
@@ -172,14 +181,14 @@ def _edit(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
             found, how = _locate(view, old, allow_overlap=not replace_all)
             if not found:
                 hint = " Read the target lines, including their indentation."
-                for anchor in old.split("\n", 4)[:4]:
-                    if anchor.strip() and (pos := content.find(anchor.strip())) >= 0:
-                        line = content.count("\n", 0, pos) + 1
+                for anchor in sorted((line.strip() for line in old.split("\n", 4)[:4]), key=len, reverse=True):
+                    if len(anchor) >= 4 and (pos := content.find(anchor)) >= 0 and content.find(anchor, pos + 1) < 0:
+                        line = _breaks(content, 0, pos) + 1
                         hint = f" Part of old_text occurs on line {line}. Check the surrounding text and indentation."
                         break
                 return ToolResult.error(english("tools.fs.edit_missing", index=n, path=args["path"]) + hint)
             if not replace_all and len(found) > 1:
-                lines = [str(content.count("\n", 0, start) + 1) for start, _ in found[:5]]
+                lines = [str(_breaks(content, 0, start) + 1) for start, _ in found[:5]]
                 if len(found) > len(lines):
                     lines.append("…")
                 return ToolResult.error(
@@ -193,16 +202,18 @@ def _edit(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
                 )
             previous_start, first = 0, 1
             for start, end in found:
-                first += content.count("\n", previous_start, start)
+                first += _breaks(content, previous_start, start)
                 previous_start = start
-                last = first + content.count("\n", start, end - 1)
+                last = first + _breaks(content, start, end - 1)
                 if content[start:end] == new:
                     continue
                 if how != "exact":
                     missing_newline = (how == "whitespace" and end == len(content) and old.endswith("\n")
                                        and content.count("\n", start, end) < old.count("\n"))
                     method = "whitespace_eof" if missing_newline else how
-                    fallback_notes.append(english("tools.fs.edit_match_" + method, index=n, first=first, last=last))
+                    fallback_count += 1
+                    if len(fallback_notes) < 20:
+                        fallback_notes.append(english("tools.fs.edit_match_" + method, index=n, first=first, last=last))
                 spans.append((start, end, new, n, first, last))
         spans.sort()
         for left, right in pairwise(spans):
@@ -239,9 +250,14 @@ def _edit(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
     summary = f"Source lines: {locations}. Line break change: {updated.count(chr(10)) - raw.count(chr(10)):+d}."
     samples = []
     for start, end, new, _, first, _ in spans[:4]:
-        old_sample = content[start:min(end, start + 60)] + ("…" if end - start > 60 else "")
-        new_sample = new[:60] + ("…" if len(new) > 60 else "")
+        common = next((i for i, (a, b) in enumerate(zip(content[start:end], new, strict=False)) if a != b), min(end - start, len(new)))
+        offset = max(0, common - 16)
+        prefix = "…" if offset else ""
+        old_sample = prefix + content[start + offset:min(end, start + offset + 60)] + ("…" if end - start > offset + 60 else "")
+        new_sample = prefix + new[offset:offset + 60] + ("…" if len(new) > offset + 60 else "")
         samples.append(f"Line {first}: {old_sample!r} → {new_sample!r}")
+    if fallback_count > len(fallback_notes):
+        fallback_notes.append(f"{fallback_count - len(fallback_notes)} additional tolerant matches.")
     diff = summary
     if max(len(raw), len(updated)) <= 128 * 1024:
         diff = "".join(difflib.unified_diff(raw.splitlines(keepends=True), updated.splitlines(keepends=True),

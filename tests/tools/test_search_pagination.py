@@ -350,3 +350,29 @@ def test_grep_cursor_checks_query_and_boundary_and_keeps_skip_local(project):
     assert GREP.execute({**args, "cursor": cursor}, ctx).as_text() == "b:1:hit 3"
     a.unlink()
     assert "restart" in GREP.execute({**args, "cursor": cursor}, ctx).as_text().lower()
+
+
+def test_single_line_grep_stops_reading_after_page_lookahead(project):
+    from contextlib import contextmanager
+
+    from virgo.execution import HostContext
+
+    data = b"prefix\nhit one\nhit two\n" + b"irrelevant\n" * 200000
+    (project / "rows").write_bytes(data)
+    host = HostContext(project)
+    positions = []
+
+    class Access:
+        policy = host.policy
+        check_read = host.check_read
+
+        @contextmanager
+        def open_read(self, *args, **kwargs):
+            with host.open_read(*args, **kwargs) as (stream, size):
+                yield stream, size
+                positions.append(stream.tell())
+
+    result = GREP.execute({"path": "rows", "pattern": "hit", "limit": 1},
+                          ToolContext("grep", project, threading.Event()), access=Access())
+    assert "hit one" in result.as_text() and result.details["next_cursor"]
+    assert max(positions) < len(data) // 2

@@ -65,7 +65,13 @@ def _read_byte_slice(stream, file_size: int, p: Path, raw_path: str, byte_offset
                     break
                 except UnicodeDecodeError:
                     continue
-    data = visible_byte_window(data)
+    visible = visible_byte_window(data, max_bytes=byte_limit)
+    if data and not visible:
+        first = data.decode("utf-8", errors="surrogateescape")[0]
+        if 0xdc80 <= ord(first) <= 0xdcff:
+            return ToolResult.error("Malformed UTF-8 at this byte position. Use byte_limit of at least 3.")
+        visible = first.encode("utf-8")
+    data = visible
     end = start + len(data)
     next_offset = end if end < file_size else None
     text = data.decode("utf-8", errors="replace")
@@ -146,9 +152,9 @@ def _read_tail(stream, file_size: int, p: Path, raw_path: str, limit: int) -> To
                 english(
                     "tools.fs.long_line",
                     line=total_lines if total_lines is not None else 1,
-                    max_kb=MAX_BYTES // 1024,
+                    max_kb=MAX_BYTES // 1024, max_bytes=MAX_BYTES,
                     path=raw_path,
-                    start=max(0, file_size - 4096),
+                    start=max(0, file_size - MAX_BYTES),
                 )
             )
         selected.append(formatted)
@@ -223,7 +229,11 @@ def _read(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
             if raw is None or len(raw) > limit:
                 return ToolResult.error(english("tools.fs.large_image"))
             dimensions = _image_dimensions(raw)
-            size = f", {dimensions[0]}x{dimensions[1]}" if dimensions else ""
+            signature = {"image/png": b"\x89PNG", "image/jpeg": b"\xff\xd8", "image/gif": b"GIF",
+                         "image/webp": b"RIFF"}[mime]
+            if not dimensions or not all(dimensions) or not raw.startswith(signature):
+                return ToolResult.error(f"Invalid {mime} header in {args['path']}.")
+            size = f", {dimensions[0]}x{dimensions[1]}"
             note = english("tools.fs.image", name=p.name) + f" ({mime}, {len(raw)} bytes{size})"
             result = image_result(base64.b64encode(raw).decode(), mime, note)
             result.details = {"path": str(p), "mime_type": mime, "bytes": len(raw),
@@ -243,7 +253,7 @@ def _read(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
 
         offset = max(1, int(args.get("offset") or 1))
         limit = min(int(args.get("limit") or MAX_LINES), MAX_LINES)
-        with access.open_read(p) as (stream, _):
+        with access.open_read(p) as (stream, file_size):
             first = stream.read(8192)
             if b"\x00" in first:
                 return ToolResult.error(english("tools.fs.binary", path=args["path"]))
@@ -261,7 +271,7 @@ def _read(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
 
     def footer(end: int) -> str:
         key = "tools.fs.page_partial" if total is None else "tools.fs.page"
-        return english(key, offset=offset, end=end, total=total, next_offset=end + 1)
+        return english(key, offset=offset, end=end, total=total, total_bytes=file_size, next_offset=end + 1)
 
     footer_bytes = len(footer(offset + len(lines) - 1).encode("utf-8"))
     chunk, size = [], 0
@@ -278,12 +288,12 @@ def _read(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
         chunk.append(formatted)
     if not chunk and total != 0:
         return ToolResult.error(
-            english("tools.fs.long_line", line=offset, max_kb=MAX_BYTES // 1024, path=args["path"], start=line_start)
+            english("tools.fs.long_line", line=offset, max_kb=MAX_BYTES // 1024, max_bytes=MAX_BYTES, path=args["path"], start=line_start)
         )
     text = "".join(chunk)
     end = offset + len(chunk) - 1
     result = ToolResult.text(
-        text or english("tools.fs.empty"), details={"path": str(p), "lines": [offset, end], "total": total}
+        text or english("tools.fs.empty"), details={"path": str(p), "lines": [offset, end], "total": total, "total_bytes": file_size}
     )
     return _page_footer(result, footer(end)) if total is None or end < total else result
 
@@ -358,6 +368,10 @@ def _write(args: dict, ctx: ToolContext, *, access=None, exclusive: bool = False
                     commit()
         except IsADirectoryError:
             return ToolResult.error(english("tools.fs.is_directory", path=args["path"]))
+        except FileAccessDenied:
+            raise
+        except OSError as error:
+            return ToolResult.error(str(error))
     n = len(data)
     verb = english("tools.fs.overwrite") if existed else english("tools.fs.create")
     return ToolResult.text(

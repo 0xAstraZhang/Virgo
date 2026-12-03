@@ -49,6 +49,13 @@ def setup(api: ExtensionAPI) -> None:
         with api.selected_runtime() as runtime:
             origin = runtime.origin
             entry = pending.get(origin)
+            if not question_id:
+                session.ui.print(f"{entry[0]}: {entry[1]}" if entry else api.t("features.ask_user.none_pending"))
+                return
+            if question_id == "cancel" and entry and reply.strip() == entry[0]:
+                pending.pop(origin)
+                api.notify(f"User withdrew question {entry[0]} ({entry[1]}).", store=origin.root)
+                return
             if entry is None or entry[0] != question_id or not reply.strip():
                 session.ui.print(api.t("features.ask_user.reply_usage"), "error")
                 return
@@ -89,6 +96,10 @@ def setup(api: ExtensionAPI) -> None:
             return ToolResult.text(
                 english("features.ask_user.no_user"), details={"question": question, "answered": False}
             )
+        labels = []
+        for i, option in enumerate(options):
+            label = f"{LETTERS[i]}. {option['label']}" + (api.t("features.ask_user.recommended") if i == 0 else "")
+            labels.append(label + (f" — {option['description']}" if option["description"] else ""))
         if args.get("async"):
             with api.selected_runtime() as runtime:
                 if ctx.origin is None or ctx.origin is not runtime.origin or ctx.signal.is_set():
@@ -96,10 +107,7 @@ def setup(api: ExtensionAPI) -> None:
                 if ctx.origin in pending:
                     return ToolResult.error(f"Question {pending[ctx.origin][0]} is still pending.")
                 question_id = uuid4().hex[:12]
-                choices = "\n".join(
-                    f"{LETTERS[i]}. {option['label']}" + (f" — {option['description']}" if option["description"] else "")
-                    for i, option in enumerate(options)
-                )
+                choices = "\n".join(labels)
                 pending[ctx.origin] = (question_id, question, options)
                 try:
                     ui.print("\n".join(filter(None, [question, choices, api.t("features.ask_user.reply_hint", id=question_id)])))
@@ -108,6 +116,10 @@ def setup(api: ExtensionAPI) -> None:
                     raise
             return ToolResult.text(f"Question {question_id} pending. Continue independent work; wait for the answer "
                                    "before taking dependent actions.", details={"question_id": question_id, "answered": False})
+        if ctx.origin:
+            with api.selected_runtime() as runtime:
+                if ctx.origin is runtime.origin:
+                    pending.pop(ctx.origin, None)
         timeout = _timeout(api) if state["unattended"] else None
         details: dict = {"question": question, "options": [o["label"] for o in options]}
 
@@ -129,12 +141,6 @@ def setup(api: ExtensionAPI) -> None:
             )
 
         if options:
-            labels = []
-            for i, o in enumerate(options):
-                label = f"{LETTERS[i]}. {o['label']}" + (
-                    api.t("features.ask_user.recommended") if i == 0 else ""
-                )
-                labels.append(label + (f" — {o['description']}" if o["description"] else ""))
             custom = api.t("features.ask_user.custom", letter=LETTERS[len(options)])
             picked = ui.select(question, [*labels, custom], timeout=timeout)
             if picked is TIMED_OUT:
@@ -201,6 +207,6 @@ def setup(api: ExtensionAPI) -> None:
     api.on("before_agent_start", run_started)
     api.on("user_steer", user_present)
     api.register_command("answer", answer, concurrent=True, description_key="features.ask_user.reply_command",
-                         argument_hint="<id> <answer>")
+                         argument_hint="[<id> <answer> | cancel <id>]")
     api.on("runtime_abort", clear_for)
     api.on("session_start", lambda _session: pending.clear())

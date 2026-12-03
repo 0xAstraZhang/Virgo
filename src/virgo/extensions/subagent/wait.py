@@ -5,7 +5,7 @@ import json
 
 from ...agent.types import AgentTool, ToolResult
 from ...harness.diagnostic_view import failed_job_capsules
-from ...tools.output import MAX_BYTES
+from ...tools.output import MAX_BYTES, save_output
 
 
 def _wire_json(value):
@@ -27,13 +27,50 @@ def _answer_prefix(text, budget):
     return text[:low]
 
 
-def wait_for_children(api, runtime, selected, ctx, *, all_jobs: bool, foreground: bool = False):
+def answer_receipt(receipt, answers):
+    """Fit child answers into one JSON receipt, reserving continuation fields before allocating previews."""
+    for item, job in answers:
+        item.update(result="", total_chars=len(job.result))
+    size = len(_wire_json(receipt).encode())
+    for _, job in answers:
+        size += len(_wire_json(job.result[:MAX_BYTES + 1]).encode()) - 2
+        if size > MAX_BYTES:
+            break
+    if size <= MAX_BYTES:
+        for item, job in answers:
+            item["result"] = job.result
+        return _wire_json(receipt)
+    for item, job in answers:
+        item["truncated"] = True
+        with job.inspection_lock:
+            if job.log is None:
+                try:
+                    job.log = save_output(job.result, job.cwd, job.id, execution_context=job.execution_context)
+                except OSError:
+                    item["recovery"] = "Use job_output with this individual job_id."
+                    continue
+            item.update(output_id=str(job.log), next_byte_offset=4 * len(job.result))
+    available = max(0, MAX_BYTES - len(_wire_json(receipt).encode()))
+    for i, (item, job) in enumerate(sorted(answers, key=lambda pair: len(pair[1].result))):
+        answer = job.result
+        shown = _answer_prefix(answer, available // (len(answers) - i))
+        item["result"] = shown
+        available -= len(_wire_json(shown).encode()) - 2
+        if len(shown) == len(answer):
+            for key in ("truncated", "next_byte_offset", "output_id"):
+                item.pop(key, None)
+        elif "output_id" in item:
+            item["next_byte_offset"] = len(shown.encode())
+    return _wire_json(receipt)
+
+
+def wait_for_children(api, runtime, selected, ctx, *, all_jobs: bool, foreground: bool = False, timeout=None):
     messages = api.services["agent_messages"]
     return api.services["jobs"].wait_for_jobs(
         selected, all_jobs=all_jobs, signal=ctx.signal,
         pending_input=runtime.agent.has_pending_user_input,
         questions=lambda ids: messages.questions(runtime.origin.root, ids, announced_only=True),
-        batch=ctx.batch, foreground=foreground,
+        batch=ctx.batch, foreground=foreground, timeout=timeout, claim=True,
     )
 
 
@@ -57,39 +94,28 @@ def register_wait(api):
                                         "Check agent_list for its current job_id.")
             selected.append(job)
 
-        ended, questions = wait_for_children(api, runtime, selected, ctx, all_jobs=mode == "all")
+        ended, questions = wait_for_children(api, runtime, selected, ctx, all_jobs=mode == "all",
+                                            timeout=args.get("timeout", 600))
         states, answers = [], []
         for job in selected:
             item = {"job_id": job.id, "agent_id": job.child_agent_id, "status": job.status}
             if job.status != "running":
-                item.update(result="", total_chars=len(job.result), truncated=True)
-                if job.log is not None:
-                    item.update(output_id=str(job.log), next_byte_offset=4 * len(job.result))
                 if capsules := failed_job_capsules(job, item, query_tool=runtime.diagnostic_query_tool_name(),
                                                    budget=min(2048, MAX_BYTES // (4 * len(selected)))):
                     item["diagnostics"] = capsules
-                answers.append((item, job.result))
+                answers.append((item, job))
             states.append(item)
         receipt = {"wait_ended": ended, "jobs": states}
         if questions:
             receipt["questions"] = questions
         if ended == "cancelled":
             receipt["cancelled"] = True
-        available = max(0, MAX_BYTES - len(_wire_json(receipt).encode()))
-        for i, (item, answer) in enumerate(sorted(answers, key=lambda pair: len(pair[1]))):
-            shown = _answer_prefix(answer, available // (len(answers) - i))
-            item["result"] = shown
-            available -= len(_wire_json(shown).encode()) - 2
-            if len(shown) == len(answer):
-                for key in ("truncated", "next_byte_offset", "output_id"):
-                    item.pop(key, None)
-            elif "output_id" in item:
-                item["next_byte_offset"] = len(shown.encode())
-        return ToolResult.text(_wire_json(receipt), receipt, is_error=ended == "cancelled")
+        return ToolResult.text(answer_receipt(receipt, answers), receipt, is_error=ended == "cancelled")
 
     api.register_tool(AgentTool.builtin(
         "agent_wait", wait, {
             "job_ids": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "maxItems": 64},
+            "timeout": {"type": "number", "minimum": 0, "maximum": 600},
             "mode": {"type": "string", "enum": ["any", "all"]},
         }, required=["job_ids"], additional_properties=False, side_effect="read", execution_scope="broker",
     ))

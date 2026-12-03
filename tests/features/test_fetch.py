@@ -87,7 +87,7 @@ def test_cancel_while_dns_is_pending_skips_http(fetch_tool, monkeypatch):
         try:
             assert resolving.wait(2)
             signal.set()
-            assert result.result(timeout=1).details == {"cancelled": True}
+            assert result.result(timeout=1).details["cancelled"] is True
         finally:
             release.set()
     assert finished.wait(1)
@@ -215,7 +215,7 @@ def test_private_ip_or_localhost_rejected_before_dns(fetch_tool, monkeypatch, ht
     result = fetch_tool(url)
     resolve.assert_not_called()
     assert not http["requests"]
-    assert result.is_error and result.as_text() == english("tools.fetch.public_only")
+    assert result.is_error and json.loads(result.as_text())["error"] == english("tools.fetch.public_only")
 
 
 @pytest.mark.parametrize("addresses", [["198.18.2.29"], ["10.0.0.5"], ["93.184.216.34", "127.0.0.1"]])
@@ -226,7 +226,7 @@ def test_private_dns_answer_never_connects(fetch_tool, monkeypatch, http, addres
     message = result.as_text()
     assert all(address not in message for address in addresses)
     assert "non-public address" in message and "DNS" in message and "/fetch deepseek" in message
-    assert message == english("tools.fetch.dns_nonpublic")
+    assert json.loads(message)["error"] == english("tools.fetch.dns_nonpublic")
 
 
 def test_redirect_to_hostname_with_private_dns_answer_stops_at_first_request(make_session, monkeypatch, http):
@@ -236,7 +236,7 @@ def test_redirect_to_hostname_with_private_dns_answer_stops_at_first_request(mak
     session = make_session()
     result, _ = fetch(session, monkeypatch)
     assert [request.headers["host"] for request in http["requests"]] == ["example.com"]
-    assert result.is_error and result.text() == session.t("tools.fetch.dns_nonpublic")
+    assert result.is_error and json.loads(result.text())["error"] == session.t("tools.fetch.dns_nonpublic")
     assert "10.0.0.5" not in result.text()
 
 
@@ -581,3 +581,13 @@ def test_timeout_distinguishes_incomplete_page_from_http_status(make_session, mo
     evidence = seen[1][1].messages[-1].text()
     assert result.is_error and "timed out before a complete page" in evidence
     assert "private request context" not in evidence
+
+
+def test_article_header_is_retained_and_url_character_errors_are_specific():
+    from virgo.tools.web_fetch import FetchError, _Page, validate_url
+
+    page = _Page("https://example.org/")
+    page.feed("<header>site menu</header><article><header><h1>Primary title</h1></header><p>Body</p></article>")
+    assert "Primary title" in "".join(page.parts) and "site menu" not in "".join(page.parts)
+    with pytest.raises(FetchError, match="whitespace|space"):
+        validate_url("https://example.org/a b")

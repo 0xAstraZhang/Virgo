@@ -12,6 +12,8 @@ To select a model for newly created children, set `subagents.model` in your user
 
 Set `subagents.effort` to a reasoning level supported by the child model. The default, `null`, uses the parent’s effort when compatible and otherwise uses the child model’s default. An unsupported explicit effort, unavailable model or missing credentials produces an error on delegation.
 
+Only the main agent can create or resume a child, including in the background. Each child can view its own context usage through `session_info`. When compaction is enabled, it can request `compact_context`.
+
 A subagent has an independent conversation identified by `agent_id`. Use `agent` with that ID to continue the conversation with another task. Use `agent_list` to find children in the current session, including after reopening a saved session. With `--no-session`, a child can be reused while its session remains open. Child turns are uncapped. Remove the retired `subagents.maxTurns` and `subagents.maxTotalTurns` settings from older configurations.
 
 | Task | Tool and receipt |
@@ -19,8 +21,10 @@ A subagent has an independent conversation identified by `agent_id`. Use `agent`
 | Delegate | `agent(description, prompt)` waits in the foreground. Pass `background=true` to receive a launch receipt and continue other work. The `job_id` identifies this execution. The `agent_id` can be reused once the child is idle. |
 | Wait | `agent_wait(job_ids=[…])` waits for all selected child runs. Set `mode="any"` to return when the first one finishes. The runtime handles the wait without polling the parent model. The receipt lists job IDs, observed states, and the reason for returning. A child question or user input can end the wait before completion. |
 | Send an update | Use `agent_send(agent_id, message)` to send information to a running child. From a child, use `agent_id="parent"`. A queued receipt reports acceptance for delivery. A progress update reaches the lead on its next model turn. |
-| Ask and answer | A child sends `kind="question"` to `"parent"`. The parent receives the question and its `message_id`, including during a foreground delegation. Answer with `kind="reply"` and `reply_to=message_id` to let the original execution continue. The parent can also send a question to an active child and receive its reply. A stale question ID produces a delivery error. |
+| Ask and answer | A child sends `kind="question"` to `"parent"`. The parent receives the question and its `message_id`, including during a foreground delegation. Answer with `kind="reply"` and `reply_to=message_id` to let the original execution continue. A reply to a question from the parent arrives on the parent’s next regular model turn. A stale question ID produces a delivery error. |
 | Find earlier evidence | `history_search` and `history_read` access the caller’s original messages and tool receipts across compaction. The parent can pass the child’s `agent_id`. A child can access its own conversation. |
+
+`agent` returns a JSON run receipt. `agent_wait` accepts a timeout of 0–600 seconds (default 600). Completed answers in the receipt share 50 KiB and supply `output_id` and `next_byte_offset` when shortened. A wait claims completion notifications for answers delivered through it. A grouped `job_output` observes shell or child run states, including available exit codes and output IDs. It leaves completion notifications enabled. `job_list` retains active jobs and the supervisor’s last 256 finished jobs. The `agent_list` status describes a reusable conversation, while job status describes an individual execution.
 
 A positive `wait` in `job_output` or a positive `yield_time` in `job_input` can return early for a child question. A `wait_ended="needs_reply"` receipt identifies the question. For `job_input`, the receipt also reports the write already performed. Reply to the question and inspect the job before sending further input.
 
@@ -42,7 +46,7 @@ In **Workspace-Edit** and **Read-Only**, private user skills under `VIRGO_HOME` 
 
 ## Questions for the user
 
-In interactive sessions, `ask_user` accepts `async: true` to display a question and continue independent work. Reply with `/answer <id> <text or option letter>`. Only one question may be pending. Interrupting or switching the conversation clears it. The lead agent sees `ask_user` only when the interface can accept answers. The tool description explains when to ask for clarification.
+In interactive sessions, `ask_user` accepts `async: true` to display a question and continue independent work. Reply with `/answer <id> <text or option letter>`. Use `/answer` to see the pending question and `/answer cancel <id>` to withdraw it. A synchronous question clears the preceding pending question. Only one question may be pending. Interrupting or switching the conversation clears it. The lead agent sees `ask_user` only when the interface can accept answers. The tool description explains when to ask for clarification.
 
 ## Choose which extensions load
 
@@ -85,7 +89,7 @@ Document each tool parameter, including nested fields, the accepted values and t
 
 Set `ToolResult.is_error` when an extension tool fails, including when it returns JSON. Anthropic receives the flag directly. For OpenAI-compatible APIs, Virgo appends a failure marker to the tool output sent to the model.
 
-Tool callbacks receive a Python `int` for integer parameters, including integral JSON values such as `1.0`. Enumeration matching distinguishes booleans from numbers. An optional field that accepts `null` receives `None` when the caller supplies it. Omitting the field leaves the key absent.
+Tool callbacks receive a Python `int` for integer parameters, including integral JSON values such as `1.0`. Enumeration matching distinguishes booleans from numbers. An optional field that accepts `null` receives `None` when the caller supplies it. Omitting the field leaves the key absent. For an optional, nonnullable declared field, a null placeholder is removed. Extended MCP schemas also normalize numeric strings for declared numbers and validate the result against the full schema.
 
 ## Todos (`todo`)
 
@@ -104,7 +108,7 @@ and **Workspace-Edit**, and exposes `todo_write` to the main model (with no
 }
 ```
 
-Each call replaces the full list. `content` and `status` are required; `step` is
+Each call replaces the full list of up to 64 items. Each content string and the explanation can contain up to 2,048 characters. `content` and `status` are required; `step` is
 optional (for phased ordering: `StepA` through `StepZ`, then `StepAA`, `StepAB`,
 and so on), and `explanation` applies to the entire update and is cleared when
 omitted or `null`. A shared step permits parallel work; the tool does not enforce
@@ -194,10 +198,10 @@ after context compaction or session resume. MCP error text is redacted before it
 `/mcp reconnect` reloads `mcp.json` and `settings.json` (a failed reload keeps
 the previous connections and tools). `mcp_status` is exposed to the model
 dynamically whenever at least one server is configured (hidden otherwise to
-save tool schema tokens) and lists tools skipped for invalid input schemas. Resource receipts retain URI and MIME metadata. Binary resource reads return images or a saved base64 output ID.
+save tool schema tokens) and lists tools skipped for invalid input schemas. Resource receipts retain URI and MIME metadata. Binary resources returned by a tool or resource read identify inline images with `image_index`. Other blobs provide `encoding="base64"` and a saved `output_id`.
 
 See also: [Permissions & approvals](permissions.md) · [Architecture](../development/architecture.md) · [ADR 004](../decisions/004-untrusted-project-config-isolation.md)
 
 Servers advertising MCP resources expose `list_mcp_resources`, `list_mcp_resource_templates` and `read_mcp_resource`. Specify the server on each call, pass its opaque nextCursor as cursor for the next page, and read a URI on the same server. Resource-only servers are supported. Large replies use the ordinary output budget and `read_output`.
 
-Set `extensions.mcp.deferTools` to `true` to expose `tool_search` in sessions with MCP tools. Each search by server, name or description adds up to five matches to subsequent model requests. Prefixes match longer terms, and a page gives the total and a continuation offset when more matches exist. A search with no matches keeps earlier selections. When a server reconnects or finishes starting, selected tools still in the catalog use their latest schemas, and removed tools drop out. The main agent and each subagent track their own selections for the lifetime of their runtime. Discovery controls which definitions the model sees. MCP calls still follow the usual permission and config-fingerprint approval rules. The default exposes all configured tools directly.
+Set `extensions.mcp.deferTools` to `true` to expose `tool_search` in sessions with MCP tools. Each search by server, name or description adds up to five matches to subsequent model requests. Keywords match substrings. Each runtime retains its 20 most recently selected tools, and a page gives the total and a continuation offset when more matches exist. A search with no matches keeps earlier selections. When a server reconnects or finishes starting, selected tools still in the catalog use their latest schemas, and removed tools drop out. The main agent and each subagent track their own selections for the lifetime of their runtime. Discovery controls which definitions the model sees. MCP calls still follow the usual permission and config-fingerprint approval rules. The default exposes all configured tools directly.
