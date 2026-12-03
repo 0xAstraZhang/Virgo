@@ -18,6 +18,7 @@
 | [test_search.py](../../../tests/features/test_search.py)：`test_modes_offer_exactly_one_search_path`、`test_started_native_search_is_not_replayed_or_downgraded` | 搜索能力选择及已启动工作的重放限制 |
 | [test_web_capabilities.py](../../../tests/features/test_web_capabilities.py)：`test_combination_fallback_is_cached_and_no_duplicate_tools`、`test_native_fetch_started_disables_model_retry` | 组合能力回退及托管工作重放限制 |
 | [test_fetch.py](../../../tests/features/test_fetch.py)：`test_shared_web_budget_spans_search_and_fetch_and_resets_on_user_request` | 共享 Web 调用上限及重置行为 |
+| [网页工具超时](../../../tests/features/test_web_timeouts.py) | 保存的搜索超时在当前会话和新会话中生效。使用回环 HTTP 和虚拟时钟验证抓取的剩余预算、超时和取消。 |
 | [test_fetch.py](../../../tests/features/test_fetch.py)：`test_fetch_result_reaches_model_and_persisted_history` | 内容获取与持久化 |
 | [权限模式](../../../tests/harness/test_permission_modes_e2e.py)：`test_changed_arguments_cannot_consume_another_path_permission`、`test_deny_and_noninteractive_policy_prevent_escalation`；[扩展边界](../../../tests/harness/test_extensions_e2e.py)：`test_project_extensions_require_trust_outside_the_project` | Broker 准入、确认与项目信任；原生保证需单独主机套件 |
 | [Shell 信任](../../../tests/harness/test_sandbox_e2e.py)：`test_untrusted_project_shell_is_stripped_in_no_limit_mode`；[网页工具信任](../../../tests/harness/test_guardrails.py)：`test_untrusted_project_cannot_hijack_web_api_key_env_or_backend` | 项目信任保护所选 Shell 可执行文件、网页工具后端和 API 密钥来源 |

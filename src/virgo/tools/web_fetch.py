@@ -48,10 +48,13 @@ class FetchError(ValueError):
 
 
 def _check(ctx, deadline):
+    """Return the remaining seconds or raise on cancellation or expiry."""
     if ctx.signal.is_set():
         raise FetchError(english("tools.fetch.cancelled"), cancelled=True)
-    if time.monotonic() >= deadline:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
         raise FetchError(english("tools.fetch.timeout"))
+    return remaining
 
 
 def _wait(call, ctx, deadline):
@@ -73,9 +76,9 @@ def _wait(call, ctx, deadline):
     threading.Thread(target=run, name="virgo-web-fetch", daemon=True).start()
     try:
         while True:
-            _check(ctx, deadline)
+            remaining = _check(ctx, deadline)
             try:
-                ok, value = results.get(timeout=0.05)
+                ok, value = results.get(timeout=min(0.05, remaining))
             except queue.Empty:
                 continue
             _check(ctx, deadline)
@@ -303,10 +306,10 @@ class _Page(HTMLParser):
             (self.title if self.in_title else self.parts).append(data)
 
 
-def _http(url, maximum, timeout, ctx, deadline, review):
+def _http(url, maximum, ctx, deadline, review):
     import httpx
 
-    with httpx.Client(timeout=timeout, follow_redirects=False, trust_env=False) as client:
+    with httpx.Client(follow_redirects=False, trust_env=False) as client:
         for redirect in range(6):
             _check(ctx, deadline)
             url = validate_url(url)
@@ -327,17 +330,15 @@ def _http(url, maximum, timeout, ctx, deadline, review):
             }
             next_url = None
             for idx, address in enumerate(addresses):
-                _check(ctx, deadline)
                 # Connect to exactly the validated address. HTTP Host and TLS SNI/certificate
                 # verification retain the original hostname; no second DNS resolution or proxy.
                 pinned = parsed.copy_with(host=address)
-                req_timeout = min(timeout, max(0.001, deadline - time.monotonic()))
                 try:
                     with client.stream(
                         "GET",
                         pinned,
                         headers=headers,
-                        timeout=req_timeout,
+                        timeout=_check(ctx, deadline),
                         extensions={"sni_hostname": parsed.host},
                     ) as response:
                         _check(ctx, deadline)
@@ -497,17 +498,16 @@ def make_web_fetch(settings, *, resolve_backend, resolve_api_key, before_fetch=N
             if before_fetch:
                 before_fetch(ctx)
             backend = resolve_backend(ctx)
-            used_backend = backend
-            can_fallback_http = backend == "deepseek" and config.get("mode", "auto") == "auto"
 
             def retrieve_deepseek(call_ctx):
                 key = resolve_api_key(ctx)
                 if not key:
                     raise FetchError(english("tools.fetch.key"), allow_fallback=False)
-                with httpx.Client(timeout=timeout, follow_redirects=False, trust_env=False) as client:
+                with httpx.Client(follow_redirects=False, trust_env=False) as client:
                     with client.stream(
                         "POST",
                         DEEPSEEK_URL,
+                        timeout=_check(call_ctx, deadline),
                         headers={"Authorization": f"Bearer {key}", "Accept-Encoding": "gzip"},
                         json={"url": url},
                     ) as response:
@@ -529,18 +529,16 @@ def make_web_fetch(settings, *, resolve_backend, resolve_api_key, before_fetch=N
                     raise FetchError(english("tools.fetch.empty"))
                 return data["title"], data["content"], "markdown", None
 
-            def retrieve_http(call_ctx, active_deadline):
-                title, content, fmt, final = _http(
-                    url, maximum, timeout, call_ctx, active_deadline, review_redirect
-                )
+            def retrieve_http(call_ctx):
+                title, content, fmt, final = _http(url, maximum, call_ctx, deadline, review_redirect)
                 if not content.strip():
                     raise FetchError(english("tools.fetch.empty"))
                 return title, content, fmt, final
 
             if backend == "deepseek":
+                can_fallback_http = config.get("mode", "auto") == "auto"
                 try:
                     title, content, fmt, final = _wait(retrieve_deepseek, ctx, deadline)
-                    _check(ctx, deadline)
                 except (httpx.HTTPError, OSError, ValueError, TypeError, zlib.error) as error:
                     if (
                         not can_fallback_http
@@ -549,26 +547,19 @@ def make_web_fetch(settings, *, resolve_backend, resolve_api_key, before_fetch=N
                         or getattr(error, "allow_fallback", True) is False
                     ):
                         raise
-                    used_backend = "http"
-                    fallback_deadline = time.monotonic() + timeout
-                    title, content, fmt, final = _wait(
-                        lambda call_ctx: retrieve_http(call_ctx, fallback_deadline), ctx, fallback_deadline
-                    )
-                    _check(ctx, fallback_deadline)
-            elif backend == "http":
-                title, content, fmt, final = _wait(
-                    lambda call_ctx: retrieve_http(call_ctx, deadline), ctx, deadline
-                )
-                _check(ctx, deadline)
-            else:
+                    backend = "http"
+            elif backend != "http":
                 raise FetchError(english("tools.fetch.backend"))
+            if backend == "http":
+                title, content, fmt, final = _wait(retrieve_http, ctx, deadline)
+            _check(ctx, deadline)
 
             metadata = {
                 "url": url,
                 "final_url": final,
                 "title": title,
                 "format": fmt,
-                "backend": used_backend,
+                "backend": backend,
                 "retrieved_at": datetime.now(UTC).isoformat(),
             }
             duration = time.monotonic() - started

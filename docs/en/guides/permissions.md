@@ -8,7 +8,11 @@
 | Workspace-Edit | Read and write the live workspace (`.git`, `AGENTS.md`, `CLAUDE.md`, and `.venv` are writable; project `.virgo` confirms on write; private credential paths are hard-denied). | Allowed | Allowed | Native sandbox |
 | No-Limit | Host account rights | Allowed | Allowed | Host |
 
-A direct HTTP 429 from `web_fetch` means the target site rate-limited the request. In `auto` mode, if the DeepSeek page reader fails to retrieve a page (such as HTTP 404, 429, 5xx, invalid response, or timeout), `web_fetch` falls back to direct HTTP; credential/balance errors (HTTP 401/402/403) and explicit `/fetch deepseek` mode report the DeepSeek reader error directly without fallback, leaving the target page status unknown. A timeout means the reader did not receive a complete page. Explicit call budgets (`extensions.web.maxCalls`, or `search.maxUses` / `fetch.maxUses` when a provider's hosted web tool does not expose a matching control) fall back to client `web_search` / `web_fetch` in `auto` mode and fail explicitly in `native` mode.
+Client-side `web_search` reads the effective `search.timeout` on each call (default 15 seconds, capped at 30). If you save a change to this setting, the next search in the current session uses the updated effective value.
+
+Client-side `web_fetch` has one retrieval deadline per call (`fetch.timeout`, default 20 seconds). In `auto` mode, if the DeepSeek reader returns HTTP 404, 429, 5xx, an invalid response, or a transport timeout, direct HTTP can use the remaining time. For example, if the reader takes 19 seconds, direct HTTP has at most 1 second left with the default setting. Cancellation or expiry ends the call with an error. A timeout means the reader did not receive a complete page.
+
+A direct HTTP 429 means the target site rate-limited the request. DeepSeek credential or balance errors (HTTP 401/402/403) and reader errors in explicit `/fetch deepseek` mode return the reader error directly, leaving the target page status unknown. Explicit call budgets (`extensions.web.maxCalls`, or `search.maxUses` / `fetch.maxUses` when a provider's hosted web tool does not expose a matching control) fall back to client `web_search` / `web_fetch` in `auto` mode and fail explicitly in `native` mode.
 
 ## Default mode and selection
 
