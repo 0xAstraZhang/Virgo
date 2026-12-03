@@ -19,7 +19,8 @@ from virgo.i18n import english
 from virgo.output_store import OutputPipe
 from virgo.tools import web_fetch
 
-from tests.support.harness import calls, install_responses, run_turn, tool_reply, tool_results
+from tests.support.harness import calls, install_responses, run_tool, run_turn, tool_reply, tool_results
+from tests.support.http import bypass_proxies
 
 
 @pytest.fixture
@@ -179,6 +180,101 @@ def test_deepseek_explicit_builtin_does_not_fallback_to_http(make_session, monke
     result, _ = fetch(s, monkeypatch)
     assert result.is_error and "404" in result.text()
     assert len(http["requests"]) == 1
+
+
+@pytest.mark.parametrize("no_proxy", ["", "api.deepseek.com"], ids=["proxy", "bypass"])
+def test_deepseek_search_and_fetch_proxy_routing(make_session, monkeypatch, no_proxy):
+    bypass_proxies(monkeypatch)
+    proxy_url = "http://proxy.example:8080"
+    monkeypatch.setenv("HTTPS_PROXY", proxy_url)
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.setenv("NO_PROXY", no_proxy)
+    monkeypatch.setenv("WEB_TEST_KEY", "fixture-key")
+    routes = []
+
+    def transport(*, proxy=None, **kwargs):
+        def handle(request):
+            routes.append((request.url.path, request.url.host, str(proxy.url) if proxy else None))
+            if request.url.path == "/v1/tools/search":
+                return httpx.Response(200, json={"results": []})
+            if request.url.path == "/v1/tools/fetch":
+                return httpx.Response(200, stream=httpx.ByteStream(b'{"title":"Title","content":"Body"}'))
+            assert request.headers["host"] == request.extensions["sni_hostname"] == "example.com"
+            assert "authorization" not in request.headers
+            return httpx.Response(200, headers={"content-type": "text/plain"}, stream=httpx.ByteStream(b"Body"))
+
+        return httpx.MockTransport(handle)
+
+    # Let HTTPX select its route from the environment, then serve it entirely in memory.
+    monkeypatch.setattr("httpx._client.HTTPTransport", transport)
+    monkeypatch.setattr(web_fetch, "_addresses", lambda *args: ["93.184.216.34"])
+    backend = {"mode": "builtin", "backend": "deepseek", "apiKeyEnv": "WEB_TEST_KEY"}
+    session = make_session(refresh_models=False, settings={"search": backend, "fetch": backend})
+    assert not run_tool(session, "Find the guide", "web_search", {"query": "guide"}).is_error
+    page = {"url": "https://example.com/guide"}
+    assert not run_tool(session, "Read the guide", "web_fetch", page).is_error
+    session.services["fetch"].set_selection("http")
+    assert not run_tool(session, "Read the guide directly", "web_fetch", page).is_error
+    reader_route = None if no_proxy else proxy_url
+    assert routes == [
+        ("/v1/tools/search", "api.deepseek.com", reader_route),
+        ("/v1/tools/fetch", "api.deepseek.com", reader_route),
+        ("/guide", "93.184.216.34", None),
+    ]
+
+
+def test_deepseek_proxy_configuration_error_is_actionable(project, monkeypatch):
+    bypass_proxies(monkeypatch)
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.setenv("HTTPS_PROXY", "ftp://fixture-user@proxy.example")
+    reply = httpx.Response(200, stream=httpx.ByteStream(b'{"title":"Guide","content":"Body"}'))
+    monkeypatch.setattr("httpx._client.HTTPTransport", lambda **kw: httpx.MockTransport(lambda _: reply))
+    tool = web_fetch.make_web_fetch({"mode": "builtin"}, resolve_backend=lambda _: "deepseek",
+                                    resolve_api_key=lambda _: "fixture-key")
+    result = tool.execute({"url": "https://example.com/guide"}, ToolContext("fetch", project, threading.Event()))
+    assert result.is_error
+    error = json.loads(result.as_text())["error"]
+    assert "proxy" in error.lower() and "fixture-user" not in error and "proxy.example" not in error
+
+
+@pytest.mark.parametrize(("seconds", "reader_failure", "page_failure"), [
+    (19, 503, 429), (19, "timeout", "connect"), (20, "timeout", None),
+], ids=["statuses", "transport-errors", "deadline-exhausted"])
+def test_auto_fetch_failure_evidence_and_deadline(make_session, monkeypatch, http, seconds, reader_failure, page_failure):
+    elapsed = 0
+    monkeypatch.setattr(web_fetch, "time", SimpleNamespace(monotonic=lambda: elapsed))
+    monkeypatch.setenv("WEB_TEST_KEY", "fixture-key")
+    session = make_session(refresh_models=False, settings={"fetch": {"backend": "deepseek", "apiKeyEnv": "WEB_TEST_KEY"}})
+
+    def reader(_request):
+        nonlocal elapsed
+        elapsed += seconds
+        if reader_failure == "timeout":
+            raise httpx.ReadTimeout("private reader diagnostic")
+        return httpx.Response(reader_failure, headers={"Retry-After": "8"})
+
+    def page(request):
+        assert request.extensions["timeout"]["read"] == 20 - seconds
+        if page_failure == "connect":
+            raise httpx.ConnectError("private page diagnostic")
+        return httpx.Response(page_failure, headers={"Retry-After": "4"})
+
+    http.update(deepseek_handler=reader, http_handler=page)
+    result, seen = fetch(session, monkeypatch, "https://example.com/guide?ticket=private")
+    assert result.is_error
+    evidence = json.loads(seen[1][1].messages[-1].text())
+    assert "private" not in result.text() and "fixture-key" not in result.text()
+    if page_failure is None:
+        assert len(http["requests"]) == 1
+        assert evidence == {"error": english("tools.fetch.timeout")}
+    else:
+        assert [r.method for r in http["requests"]] == ["POST", "GET"]
+        if reader_failure == "timeout":
+            assert "ReadTimeout" in evidence["deepseek_error"]
+            assert "ConnectError" in evidence["error"] and "check network" in evidence["error"]
+        else:
+            assert "503" in evidence["deepseek_error"] and '"Retry-After": "8"' in evidence["deepseek_error"]
+            assert "429" in evidence["error"] and '"Retry-After": "4"' in evidence["error"]
 
 
 @pytest.mark.parametrize(("media_type", "body"), [
@@ -512,6 +608,22 @@ def test_malformed_html_link_does_not_discard_readable_content(make_session, mon
     result, _ = fetch(make_session(), monkeypatch)
     assert not result.is_error
     assert "42" in json.loads(result.text())["content"]
+
+
+@pytest.mark.parametrize(("html", "lines"), [
+    ('<a id="s1">Section <em>One</em></a> and <a href="#s1">jump</a>',
+     ["Section One and [jump](https://example.com/article#s1)"]),
+    ("<header>Site menu</header><main><header><h1>Guide</h1><p>By Ada</p></header>"
+     "<article><header><h2>Chapter</h2></header></article></main><header>Site menu</header>",
+     ["# Guide", "By Ada", "## Chapter"]),
+    ("<main><nav>Menu<nav>Submenu</nav>More menu</nav><p>Body</p></main>", ["Body"]),
+], ids=["named-anchor", "main-header", "nested-nav"])
+def test_fetch_readable_html(fetch_tool, http, html, lines):
+    http["body"] = html
+    result = fetch_tool()
+    assert not result.is_error
+    content = json.loads(result.as_text())["content"]
+    assert [line for line in content.splitlines() if line] == lines
 
 
 def test_client_execution_uses_the_selected_offer_not_adapter_order(make_session, monkeypatch, http):

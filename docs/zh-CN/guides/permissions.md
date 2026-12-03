@@ -10,9 +10,11 @@
 
 客户端 `web_search` 每次调用都读取当前生效的 `search.timeout`，默认 15 秒，上限 30 秒。保存该设置后，当前会话的下一次搜索就会使用最新的有效值。
 
+客户端访问 DeepSeek 官方搜索和网页读取 API 时遵循 `HTTPS_PROXY` 和 `NO_PROXY`。HTTP 直连抓取网页时绕过环境代理，检查 DNS 返回的所有地址，连接其中一个已审查的公网地址，并使用原始主机名设置 Host 和验证 TLS 证书。
+
 客户端 `web_fetch` 每次调用只有一个抓取截止期，由 `fetch.timeout` 指定，默认 20 秒。在 `auto` 模式下，若 DeepSeek 网页读取服务返回 HTTP 404、429、5xx、无效响应或遇到传输超时，HTTP 直连可以使用剩余时间。例如，默认设置下，首路耗时 19 秒后，直连最多还可用 1 秒。调用取消或到达截止期时，工具返回错误。读取超时表示未收到完整页面。
 
-HTTP 直连收到 429 表示目标网站对本次请求限流。DeepSeek 凭据或余额错误（HTTP 401/402/403），以及显式 `/fetch deepseek` 模式下的读取错误，会直接返回读取服务的错误，此时目标页面状态仍未知。显式调用配额（`extensions.web.maxCalls`，以及托管网页工具未提供对应控制项时的 `search.maxUses` / `fetch.maxUses`）在 `auto` 模式下会回退到客户端 `web_search` / `web_fetch` 工具以强制执行限额，在 `native` 模式下则明确报错。
+HTTP 直连收到 429 表示目标网站对本次请求限流。若 DeepSeek 读取服务和直连均失败，JSON 回执的 `error` 给出直连失败原因，`deepseek_error` 给出先前读取服务的失败原因。两处的 HTTP 状态及可能的 `Retry-After` 值各自对应返回它们的服务。DeepSeek 凭据或余额错误（HTTP 401/402/403），以及显式 `/fetch deepseek` 模式下的读取错误，会直接返回读取服务的错误，此时目标页面状态仍未知。显式调用配额（`extensions.web.maxCalls`，以及托管网页工具未提供对应控制项时的 `search.maxUses` / `fetch.maxUses`）在 `auto` 模式下会回退到客户端 `web_search` / `web_fetch` 工具以强制执行限额，在 `native` 模式下则明确报错。
 
 ## 默认模式与选择方式
 

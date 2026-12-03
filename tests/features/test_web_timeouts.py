@@ -46,6 +46,7 @@ def test_search_uses_saved_timeout_in_current_and_new_sessions(make_session, mon
 ], ids=["within-budget", "over-budget", "exhausted", "cancelled"])
 def test_auto_fetch_shares_deadline(make_session, monkeypatch, reader_seconds, page_seconds, outcome):
     elapsed = 0
+    bypass_proxies(monkeypatch)
     monkeypatch.setattr(web_fetch, "time", SimpleNamespace(monotonic=lambda: elapsed))
     monkeypatch.setenv("FETCH_TEST_KEY", "test-key")
     session = make_session(refresh_models=False, settings={"fetch": {"backend": "deepseek", "apiKeyEnv": "FETCH_TEST_KEY"}})

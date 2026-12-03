@@ -10,9 +10,11 @@
 
 Client-side `web_search` reads the effective `search.timeout` on each call (default 15 seconds, capped at 30). If you save a change to this setting, the next search in the current session uses the updated effective value.
 
+Client requests to the official DeepSeek search and page reader APIs honor `HTTPS_PROXY` and `NO_PROXY`. Direct HTTP page fetches bypass environment proxies, check all resolved addresses, and connect to a checked public address using the original hostname for Host and TLS verification.
+
 Client-side `web_fetch` has one retrieval deadline per call (`fetch.timeout`, default 20 seconds). In `auto` mode, if the DeepSeek reader returns HTTP 404, 429, 5xx, an invalid response, or a transport timeout, direct HTTP can use the remaining time. For example, if the reader takes 19 seconds, direct HTTP has at most 1 second left with the default setting. Cancellation or expiry ends the call with an error. A timeout means the reader did not receive a complete page.
 
-A direct HTTP 429 means the target site rate-limited the request. DeepSeek credential or balance errors (HTTP 401/402/403) and reader errors in explicit `/fetch deepseek` mode return the reader error directly, leaving the target page status unknown. Explicit call budgets (`extensions.web.maxCalls`, or `search.maxUses` / `fetch.maxUses` when a provider's hosted web tool does not expose a matching control) fall back to client `web_search` / `web_fetch` in `auto` mode and fail explicitly in `native` mode.
+A direct HTTP 429 means the target site rate-limited the request. If both the DeepSeek reader and direct HTTP fail, the JSON receipt gives the direct failure in `error` and the earlier reader failure in `deepseek_error`. Each HTTP status and any `Retry-After` value belongs to the service that returned it. DeepSeek credential or balance errors (HTTP 401/402/403) and reader errors in explicit `/fetch deepseek` mode return the reader error directly, leaving the target page status unknown. Explicit call budgets (`extensions.web.maxCalls`, or `search.maxUses` / `fetch.maxUses` when a provider's hosted web tool does not expose a matching control) fall back to client `web_search` / `web_fetch` in `auto` mode and fail explicitly in `native` mode.
 
 ## Default mode and selection
 

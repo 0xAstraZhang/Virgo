@@ -47,6 +47,17 @@ class FetchError(ValueError):
         self.allow_fallback = allow_fallback
 
 
+def _failure_message(error):
+    import httpx
+
+    # Transport exceptions can include URLs, credentials, or local paths.
+    if isinstance(error, httpx.TimeoutException):
+        return f"{english('tools.fetch.timeout')} ({type(error).__name__})"
+    if isinstance(error, (httpx.HTTPError, OSError)):
+        return f"{english('tools.fetch.network')} ({type(error).__name__})"
+    return str(error)
+
+
 def _check(ctx, deadline):
     """Return the remaining seconds or raise on cancellation or expiry."""
     if ctx.signal.is_set():
@@ -224,7 +235,7 @@ class _Page(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.url, self.parts, self.title = url, [], []
         self.skip: list[str] = []
-        self.article_depth = 0
+        self.content_depth = 0
         self.in_title = False
         self.in_pre = False
         self.in_code = False
@@ -233,12 +244,13 @@ class _Page(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
-        # Defend against malformed HTML with unclosed <nav>/<header>/<footer> swallowing <main>/<article>.
-        if tag in {"main", "article"} and self.skip and all(t in self.layout_ignored for t in self.skip):
-            self.skip.clear()
-        if tag == "article" and not self.skip:
-            self.article_depth += 1
-        if tag in self.ignored and not (tag == "header" and self.article_depth):
+        if tag in {"main", "article"}:
+            # Recover readable content after an unclosed layout element.
+            if self.skip and all(t in self.layout_ignored for t in self.skip):
+                self.skip.clear()
+            if not self.skip:
+                self.content_depth += 1
+        if tag in self.ignored and not (tag == "header" and self.content_depth):
             self.skip.append(tag)
         if self.skip:
             return
@@ -263,7 +275,7 @@ class _Page(HTMLParser):
             self.parts.append("`")
         elif tag == "a":
             try:
-                target = urljoin(self.url, attrs.get("href", ""))
+                target = urljoin(self.url, attrs["href"]) if "href" in attrs else ""
                 valid = urlsplit(target).scheme in {"http", "https"}
             except ValueError:
                 target, valid = "", False
@@ -273,11 +285,14 @@ class _Page(HTMLParser):
 
     def handle_endtag(self, tag):
         if self.skip:
-            if tag in self.skip:
-                self.skip = self.skip[: self.skip.index(tag)]
+            if tag in self.ignored:
+                for i in range(len(self.skip) - 1, -1, -1):
+                    if self.skip[i] == tag:
+                        del self.skip[i:]
+                        break
             return
-        if tag == "article":
-            self.article_depth = max(0, self.article_depth - 1)
+        if tag in {"main", "article"}:
+            self.content_depth = max(0, self.content_depth - 1)
         if tag == "title":
             self.in_title = False
         elif tag == "tr":
@@ -477,14 +492,11 @@ def _fetch_receipt(metadata, body, save_body):
 
 def make_web_fetch(settings, *, resolve_backend, resolve_api_key, before_fetch=None, review_redirect=None,
                    execution_context=None):
-    def failure(message, *, cancelled=False):
-        return ToolResult.error(json.dumps({"error": message}, ensure_ascii=False),
-                                {"result_format": "json", **({"cancelled": True} if cancelled else {})})
-
     def execute(args, ctx):
         import httpx
 
         started = time.monotonic()
+        deepseek_error = None
         try:
             config = settings() if callable(settings) else settings
             timeout, maximum = float(config.get("timeout", 20)), config.get("maxBytes", 2097152)
@@ -503,7 +515,11 @@ def make_web_fetch(settings, *, resolve_backend, resolve_api_key, before_fetch=N
                 key = resolve_api_key(ctx)
                 if not key:
                     raise FetchError(english("tools.fetch.key"), allow_fallback=False)
-                with httpx.Client(follow_redirects=False, trust_env=False) as client:
+                try:
+                    client = httpx.Client(follow_redirects=False)
+                except (httpx.InvalidURL, ImportError, OSError, ValueError) as error:
+                    raise FetchError(english("tools.fetch.deepseek_client", reason=type(error).__name__)) from error
+                with client:
                     with client.stream(
                         "POST",
                         DEEPSEEK_URL,
@@ -516,7 +532,11 @@ def make_web_fetch(settings, *, resolve_backend, resolve_api_key, before_fetch=N
                                 english("tools.fetch.deepseek_http", status=response.status_code) + " " + http_failure_status(response.status_code, response.headers),
                                 allow_fallback=response.status_code not in _DEEPSEEK_NO_FALLBACK_STATUSES,
                             )
-                        data = json.loads(_body(response, maximum, call_ctx, deadline))
+                        raw = _body(response, maximum, call_ctx, deadline)
+                        try:
+                            data = json.loads(raw)
+                        except ValueError as error:
+                            raise FetchError(english("tools.fetch.deepseek_invalid")) from error
                 if (
                     not isinstance(data, dict)
                     or not isinstance(data.get("title"), str)
@@ -540,13 +560,14 @@ def make_web_fetch(settings, *, resolve_backend, resolve_api_key, before_fetch=N
                 try:
                     title, content, fmt, final = _wait(retrieve_deepseek, ctx, deadline)
                 except (httpx.HTTPError, OSError, ValueError, TypeError, zlib.error) as error:
+                    _check(ctx, deadline)
                     if (
                         not can_fallback_http
-                        or ctx.signal.is_set()
                         or getattr(error, "cancelled", False)
                         or getattr(error, "allow_fallback", True) is False
                     ):
                         raise
+                    deepseek_error = _failure_message(error)
                     backend = "http"
             elif backend != "http":
                 raise FetchError(english("tools.fetch.backend"))
@@ -573,13 +594,14 @@ def make_web_fetch(settings, *, resolve_backend, resolve_api_key, before_fetch=N
             result = _fetch_receipt(metadata, content, save_body)
             result.details["duration"] = time.monotonic() - started
             return result
-        except httpx.TimeoutException as error:
-            # Do not expose raw transport exceptions: they can embed query secrets.
-            return failure(f"{english('tools.fetch.timeout')} ({type(error).__name__})")
-        except (httpx.HTTPError, OSError) as error:
-            return failure(f"{english('tools.fetch.network')} ({type(error).__name__})")
-        except (ValueError, TypeError, zlib.error) as error:
-            return failure(str(error), cancelled=getattr(error, "cancelled", False))
+        except (httpx.HTTPError, OSError, ValueError, TypeError, zlib.error) as error:
+            receipt = {"error": _failure_message(error)}
+            details = {"result_format": "json"}
+            if getattr(error, "cancelled", False):
+                details["cancelled"] = True
+            elif deepseek_error:
+                receipt["deepseek_error"] = deepseek_error
+            return ToolResult.error(json.dumps(receipt, ensure_ascii=False), details)
 
     return AgentTool.builtin(
         "web_fetch", execute,

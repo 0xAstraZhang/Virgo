@@ -120,6 +120,7 @@ MESSAGES = {
     "tools.fetch.backend": "fetch.backend must be http or deepseek.",
     "tools.fetch.cancelled": "Web fetch cancelled.",
     "tools.fetch.content_type": "Unsupported page content type: {type}; HTML, text, Markdown, JSON and XML are supported.",
+    "tools.fetch.deepseek_client": "Could not initialize the DeepSeek page reader connection ({reason}). Check the proxy and CA certificate settings.",
     "tools.fetch.deepseek_http": "The DeepSeek page reader returned HTTP {status}. The target page status is unknown.",
     "tools.fetch.deepseek_invalid": "DeepSeek returned an invalid fetch response.",
     "tools.fetch.dns": "Could not resolve the page hostname.",
