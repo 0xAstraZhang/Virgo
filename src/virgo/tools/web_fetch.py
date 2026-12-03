@@ -143,47 +143,70 @@ def _addresses(host, port, ctx, deadline):
     return list(dict.fromkeys(row[4][0] for row in records))
 
 
-def _body(response, maximum, ctx, deadline):
-    encoding = response.headers.get("content-encoding", "identity").lower().strip()
-    if encoding not in {"identity", "gzip", "deflate", ""}:
-        raise FetchError(english("tools.fetch.encoding"))
-    if encoding == "gzip":
-        decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
-    elif encoding == "deflate":
-        decoder = zlib.decompressobj(zlib.MAX_WBITS)
-    else:
-        decoder = None
-    data = bytearray()
+def _bounded_chunks(response, maximum, ctx, deadline):
     raw_size = 0
-    raw_first = True
     for chunk in response.iter_raw():
         _check(ctx, deadline)
         raw_size += len(chunk)
         if raw_size > maximum:
             raise FetchError(english("tools.fetch.large"))
-        if decoder:
-            try:
-                decompressed = decoder.decompress(chunk, maximum - len(data) + 1)
-            except zlib.error:
-                # RFC 9110 servers occasionally send raw deflate without a zlib header.
-                if encoding == "deflate" and raw_first:
-                    decoder = zlib.decompressobj(-zlib.MAX_WBITS)
-                    decompressed = decoder.decompress(chunk, maximum - len(data) + 1)
-                else:
-                    raise
-            raw_first = False
-            chunk = decompressed
-        data.extend(chunk)
-        if len(data) > maximum:
-            raise FetchError(english("tools.fetch.large_decoded"))
-    if decoder:
-        tail = decoder.flush(maximum - len(data) + 1)
-        data.extend(tail)
-        if len(data) > maximum:
-            raise FetchError(english("tools.fetch.large_decoded"))
-        if not decoder.eof or decoder.unused_data:
-            raise FetchError(english("tools.fetch.incomplete"))
+        yield chunk
     _check(ctx, deadline)
+
+
+def _inflate_into(decoder, chunk, data, maximum):
+    data.extend(decoder.decompress(chunk, maximum - len(data) + 1))
+    if len(data) > maximum:
+        raise FetchError(english("tools.fetch.large_decoded"))
+
+
+def _deflate_body(chunks, maximum):
+    # A raw stream can start with a valid zlib header. Keep each interpretation
+    # only while it fits the limit and the bytes still form a single stream.
+    candidates = [(zlib.decompressobj(bits), bytearray()) for bits in (zlib.MAX_WBITS, -zlib.MAX_WBITS)]
+    oversized = False
+    for chunk in chunks:
+        for candidate in candidates.copy():
+            decoder, data = candidate
+            try:
+                _inflate_into(decoder, chunk, data, maximum)
+                if decoder.unused_data:
+                    raise FetchError(english("tools.fetch.incomplete"))
+            except (zlib.error, FetchError):
+                oversized = oversized or len(data) > maximum
+                candidates.remove(candidate)
+                if not candidates:
+                    if oversized:
+                        raise FetchError(english("tools.fetch.large_decoded")) from None
+                    raise
+    for decoder, data in candidates:
+        if decoder.eof:
+            return bytes(data)
+    raise FetchError(english("tools.fetch.large_decoded" if oversized else "tools.fetch.incomplete"))
+
+
+def _body(response, maximum, ctx, deadline):
+    encoding = response.headers.get("content-encoding", "identity").lower().strip()
+    chunks = _bounded_chunks(response, maximum, ctx, deadline)
+    if encoding == "deflate":
+        return _deflate_body(chunks, maximum)
+    data = bytearray()
+    if encoding == "gzip":
+        decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        for chunk in chunks:
+            while chunk:
+                if decoder.eof:
+                    _check(ctx, deadline)
+                    decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                _inflate_into(decoder, chunk, data, maximum)
+                chunk = decoder.unused_data
+        if not decoder.eof:
+            raise FetchError(english("tools.fetch.incomplete"))
+    elif encoding in {"identity", ""}:
+        for chunk in chunks:
+            data.extend(chunk)
+    else:
+        raise FetchError(english("tools.fetch.encoding"))
     return bytes(data)
 
 

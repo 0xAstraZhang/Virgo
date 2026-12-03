@@ -56,6 +56,8 @@ Virgo 按提交顺序预检调用，钩子修改参数后会再次校验。通�
 
 ## 读取已保存的输出
 
+客户端 `web_fetch` 将连续的 gzip 成员解压后拼成一个响应正文，也支持带 zlib 封装和无封装的 deflate。一个 HTTP 分块可以在压缩头部中间结束，也可以跨越多个 gzip 成员。`fetch.maxBytes` 分别限制整个响应的编码字节数和解压后的字节数。压缩数据损坏或不完整（包括最后一个 gzip 成员被截断）时，抓取会报错。
+
 `web_fetch` 对无效 URL、网络错误和 HTTP 错误也返回 JSON 错误。
 
 客户端 `web_fetch` 的 HTTP 和 DeepSeek 成功结果均为完整的 JSON 对象，最多占 51,200 个 UTF-8 字节和 2,000 行。提取的正文预览最多 32 KiB，并可根据序列化后回执的大小进一步缩短。预览缩短时，`output_id` 指向完整的提取正文，`next_offset` 是预览结束处的 UTF-8 字节偏移。回执也给出提取正文的字符数和 UTF-8 字节数。将 `next_offset` 作为 `read_output` 的 `byte_offset` 即可续读。标题因回执预算缩短时会设置 `title_truncated`。耗时较长时，回执可在同一个 JSON 对象中包含 `duration_seconds`。URL 字段无法放入最小回执时，工具会返回有界的 JSON 错误，内含正文 ID 和 `next_offset=0`。
