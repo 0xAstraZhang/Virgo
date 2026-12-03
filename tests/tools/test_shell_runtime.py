@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import gc
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -23,7 +24,7 @@ import pytest
 from virgo.agent.types import ToolResult
 from virgo.ai.types import ToolResultMessage
 from virgo.diagnostics import capture_error
-from virgo.tools.output import MAX_BYTES
+from virgo.tools.output import MAX_BYTES, MAX_LINES
 
 from tests.support.harness import calls, last_message_text, run_turn, tool_reply, wait_until
 from tests.support.shell import invoke, python_command, result, selected
@@ -126,6 +127,95 @@ def poll_tool(session, name, **args):
     response = result(session)
     assert not response.is_error, response.text()
     return response
+
+
+def launch_log(session, data, *, wait_for_input=False, **args):
+    (session.cwd / "log-fixture").write_bytes(data)
+    command = python_command(selected(session), (
+        "import sys\nfrom pathlib import Path\n"
+        + ("assert sys.stdin.buffer.read(1) == b'x'\n" if wait_for_input else "")
+        + "sys.stdout.buffer.write(Path('log-fixture').read_bytes())"
+    ))
+    return invoke(session, command, **args)
+
+
+@pytest.mark.parametrize("tool", ["yield_time", "job_input"])
+def test_process_receipt_cursor_follows_visible_lines(make_session, tool):
+    session = make_session()
+    data = b"x\n" * 3000 + "界-END!\n".encode()
+    if tool == "yield_time":
+        receipt = launch_log(session, data, yield_time=5)
+    else:
+        launch = launch_log(session, data, background=True, interactive=True, wait_for_input=True)
+        receipt = poll_tool(session, "job_input", id=launch.details["job_id"], chars="x", yield_time=5)
+        assert receipt.details["output_id"] == launch.details["output_id"]
+    details = receipt.details
+    assert details["status"] == "completed" and details["exit_code"] == 0
+    assert details["output_start"] == 0 and details["output_bytes"] == len(data)
+    end = details["output_end"]
+    oid = details["output_id"]
+    page = poll_tool(session, "read_output", output_id=oid, byte_offset=end)
+    assert 0 < end < len(data) and details["truncated"], (end, page.text())
+    assert f"output_end={end}" in receipt.text() and f"byte_offset={end}" in receipt.text()
+    assert receipt.text().split(f"byte_offset={end}).\n", 1)[1] == data[:end].decode()
+    assert len(receipt.text().splitlines()) <= MAX_LINES and len(receipt.text().encode()) <= 8192
+    assert page.content[-1].text.encode() == data[end:] and page.details["next_offset"] is None
+
+
+def test_job_output_heading_fits_with_actual_tail(make_session):
+    session = make_session()
+    data = b"x\n" * (MAX_LINES - 1) + "最終\n".encode()
+    launch = launch_log(session, data, background=True)
+    tail = poll_tool(session, "job_output", id=launch.details["job_id"], wait=5)
+    assert tail.text().endswith("最終\n") and tail.details["truncated"]
+    assert tail.details["status"] == "completed" and tail.details["output_bytes"] == len(data)
+    oid = launch.details["output_id"]
+    assert tail.details["output_id"] == oid and oid in tail.text()
+    span = re.search(r"bytes \[(\d+), (\d+)\).*\]\n", tail.text())
+    assert span and 0 < int(span[1]) < int(span[2]) == len(data)
+    assert tail.text()[span.end():] == data[int(span[1]):].decode()
+    assert len(tail.text().splitlines()) <= MAX_LINES and len(tail.text().encode()) <= 8192
+
+
+def test_job_output_keeps_whitespace_in_complete_tail(make_session):
+    session = make_session()
+    data = "最終\t\r\n\n".encode()
+    launch = launch_log(session, data, background=True)
+    tail = poll_tool(session, "job_output", id=launch.details["job_id"], wait=5)
+    assert not tail.details["truncated"] and tail.text().endswith(data.decode())
+
+
+def test_log_search_cursor_counts_visible_matches_on_progress_lines(make_session):
+    session = make_session()
+    data = "".join(f"hit-{i}" + "\r" * 390 + "done\n" for i in range(1, 122)).encode()
+    oid = launch_log(session, data, yield_time=5).details["output_id"]
+    line = 1
+    while line <= 121:
+        page = poll_tool(session, "read_output", output_id=oid, pattern="hit", line_offset=line)
+        visible = [int(n) for n in re.findall(r"(?m)^\d+:hit-(\d+)", page.text())]
+        count = page.details["matches"]
+        assert len(visible) == count > 0
+        assert visible == list(range(line, line + count)) and page.text().count("done") == count
+        assert len(page.text().splitlines()) <= MAX_LINES
+        line += count
+        if line <= 121:
+            assert page.details["truncated"] and page.details["next_line_offset"] == line
+            assert f"line_offset={line}" in page.text()
+        else:
+            assert not page.details["truncated"] and page.details["next_line_offset"] is None
+
+
+@pytest.mark.parametrize("limit", [64, 128, 256])
+def test_log_search_context_and_cursor_share_byte_budget(make_session, limit):
+    session = make_session()
+    data = b"hit" + b"x" * 135 + b"\n" + b"c" * 500 + b"\nhit again\n"
+    oid = launch_log(session, data, yield_time=5).details["output_id"]
+    page = poll_tool(session, "read_output", output_id=oid, pattern="hit", context=1, byte_limit=limit, max_matches=1)
+    assert page.details["context_omitted"] and page.details["matches"] == 1
+    assert len(page.text().encode()) <= limit
+    assert "1:hit" in page.text() and "context" in page.text().lower() and "line_offset=3" in page.text()
+    rest = poll_tool(session, "read_output", output_id=oid, pattern="hit", line_offset=3)
+    assert rest.text() == "3:hit again"
 
 
 @pytest.mark.parametrize("engine", ENGINES)

@@ -12,6 +12,7 @@ model-facing tools and commands; they never own the supervision itself.
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import subprocess
 import threading
@@ -23,11 +24,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..agent.types import AgentEvent, ToolResult
+from ..ai.types import TextContent
 from ..diagnostics import capture_error, error_summary, safe_text
 from ..execution import ExecutionCancelled, ExecutionFailed, ExecutionUnavailable, cleanup_process
 from ..i18n import english
 from ..tools.bash import kill_tree, spawn, wait_for_command
 from ..tools.output import open_output, read_output, save_output
+from ..tools.output_text import MAX_LINES, exceeds_budget, visible_byte_window
 from ..tools.shell import Shell, sandbox_failure_details
 from .contracts import JobHost
 
@@ -640,9 +643,19 @@ class JobManager:
         )
 
     @staticmethod
-    def process_receipt(job: Job, message: str, *, wait_ended: str | None = None) -> ToolResult:
+    def process_receipt(job: Job, message: str, *, wait_ended: str | None = None, questions=()) -> ToolResult:
         """Consume one forward page. Independent tail inspections never move this cursor."""
         record = job.log
+        question = json.dumps({"questions": questions}, ensure_ascii=False) if questions else ""
+        suffix = "\n" + question if question else ""
+
+        def receipt(text, details, *, is_error):
+            result = ToolResult.text(text, details, is_error=is_error)
+            if question:
+                result.content.append(TextContent(question))
+                details["questions"] = questions
+            return result
+
         with job.inspection_lock:
             status = job.status
             try:
@@ -650,37 +663,52 @@ class JobManager:
                     record, offset=job.receipt_offset, limit=JOB_OUTPUT_PREVIEW_BYTES, align_utf8=True,
                 )
             except OSError as error:
-                return ToolResult.error(
+                return receipt(
                     f"{message} Job {job.id} output could not be read: {error}".lstrip(),
-                    details={"job_id": job.id, "output_id": str(record), "boundary": dict(job.boundary or {})},
+                    {"job_id": job.id, "output_id": str(record), "boundary": dict(job.boundary or {})}, is_error=True,
                 )
             end = start + len(data)
-            job.receipt_offset = end
-        facts = {
-            "job_id": job.id, "status": status, "output_id": str(record),
-            "output_bytes": total, "output_start": start, "output_end": end, "truncated": end < total,
-        }
-        if job.exit_code is not None:
-            facts["exit_code"] = job.exit_code
-        if wait_ended:
-            facts["wait_ended"] = wait_ended
-        header = " ".join(
-            f"{key}={str(value).lower() if isinstance(value, bool) else value}" for key, value in facts.items()
-        )
-        details = {**facts, "exit_code": job.exit_code, "boundary": dict(job.boundary or {})}
-        lines = [message] if message else []
-        lines.append(f"[{header}]")
-        if end < total:
-            lines.append(f"Continue with read_output(output_id={str(record)!r}, byte_offset={end}).")
-        hint = details["boundary"].get("hint")
-        if isinstance(hint, dict) and hint.get("message"):
-            lines.append(hint["message"])
-        if job.error_details:
-            lines.append(error_summary(job.error_details))
-            details.update(error=job.error_details, related_errors=job.related_errors)
-        if data:
-            lines.append(data.decode("utf-8", errors="replace"))
-        return ToolResult.text("\n".join(lines), details, is_error=status in {"failed", "killed"})
+            facts = {
+                "job_id": job.id, "status": status, "output_id": str(record),
+                "output_bytes": total, "output_start": start, "output_end": end, "truncated": end < total,
+            }
+            if job.exit_code is not None:
+                facts["exit_code"] = job.exit_code
+            if wait_ended:
+                facts["wait_ended"] = wait_ended
+            details = {"exit_code": job.exit_code, "boundary": dict(job.boundary or {})}
+            notes = []
+            hint = details["boundary"].get("hint")
+            if isinstance(hint, dict) and hint.get("message"):
+                notes.append(hint["message"])
+            if job.error_details:
+                notes.append(error_summary(job.error_details))
+                details.update(error=job.error_details, related_errors=job.related_errors)
+
+            def heading():
+                fields = " ".join(
+                    f"{k}={str(v).lower() if isinstance(v, bool) else v}" for k, v in facts.items()
+                )
+                lines = [message, f"[{fields}]"] if message else [f"[{fields}]"]
+                if facts["truncated"]:
+                    lines.append(f"Continue with read_output(output_id={str(record)!r}, byte_offset={facts['output_end']}).")
+                return "\n".join([*lines, *notes])
+
+            head = heading()
+            body = data.decode("utf-8", errors="replace")
+            if data and exceeds_budget(head + "\n" + body + suffix, JOB_OUTPUT_PREVIEW_BYTES):
+                # A cut adds a continuation notice. Reserve it using the longest possible end offset.
+                facts["truncated"] = True
+                overhead = heading() + "\n" + suffix
+                data = visible_byte_window(
+                    data, max_lines=MAX_LINES - len(overhead.splitlines()),
+                    max_bytes=JOB_OUTPUT_PREVIEW_BYTES - len(overhead.encode(errors="replace")),
+                )
+                facts["output_end"] = start + len(data)
+                head = heading()
+                body = data.decode("utf-8", errors="replace")
+            job.receipt_offset = facts["output_end"]
+        return receipt(head + ("\n" + body if body else ""), {**details, **facts}, is_error=status in {"failed", "killed"})
 
     def _wake_waiters(self, _text, _session):
         self.wake_agent_waiters()

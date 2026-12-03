@@ -852,6 +852,9 @@ def test_process_receipts_reassemble_partial_utf8_and_recover_truncated_output(m
     assert start.details["output_start"] == 0 and start.details["output_end"] == 6
     assert start.details["output_bytes"] == 7 and start.text().endswith("begin:")
     assert "output_end=6" in start.text()
+    tail = run_tool(session, "inspect tail", "job_output", {"id": job_id})
+    assert tail.details["truncated"] and tail.details["output_id"] == start.details["output_id"]
+    assert "bytes [0, 6)" in tail.text() and tail.text().endswith("begin:")
     finish = run_tool(session, "send x", "job_input", {"id": job_id, "chars": "x", "yield_time": 5})
     assert not finish.is_error and finish.details["status"] == "completed"
     assert finish.details["output_id"] == start.details["output_id"]
@@ -860,6 +863,7 @@ def test_process_receipts_reassemble_partial_utf8_and_recover_truncated_output(m
     assert end < finish.details["output_bytes"] == 24009
     raw = ("界" + "end" * 8000).encode()
     assert finish.text().endswith(raw[:end - 6].decode())
+    assert len(finish.text().encode()) <= 8192
     assert "\ufffd" not in start.text() + finish.text()
     saved = run_tool(session, "read the rest", "read_output", {"output_id": finish.details["output_id"], "byte_offset": end})
     assert saved.content[-1].text.encode() == raw[end - 6:]

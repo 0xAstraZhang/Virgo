@@ -12,7 +12,6 @@ import os
 from dataclasses import replace
 
 from ..agent.types import AgentTool, ToolContext, ToolResult
-from ..ai.types import TextContent
 from ..diagnostics import error_summary
 from ..execution import FileAccessDenied
 from ..harness.diagnostic_view import MAX_DIAGNOSTIC_BYTES, failed_job_capsules
@@ -20,6 +19,7 @@ from ..harness.extensions import ExtensionAPI
 from ..harness.jobs import JOB_OUTPUT_PREVIEW_BYTES, Job, JobManager
 from ..i18n import english
 from ..tools.output import bound, display_output, read_output
+from ..tools.output_text import MAX_LINES, exceeds_budget
 
 
 def setup(api: ExtensionAPI) -> None:
@@ -143,18 +143,21 @@ def setup(api: ExtensionAPI) -> None:
         # A long diagnostic can use any space left after the output ID and tail are rendered.
         reserved_bytes = min(len(heading) + 1, JOB_OUTPUT_PREVIEW_BYTES // 2)
         body_bytes = JOB_OUTPUT_PREVIEW_BYTES - reserved_bytes
+        reserved_lines = len((full_head + "\n").splitlines())
+        body_lines = MAX_LINES - reserved_lines
         if captured is None:
             captured = bound(
-                job.result, ctx.cwd, job.id, keep="tail", max_bytes=body_bytes,
+                job.result, ctx.cwd, job.id, keep="tail", max_bytes=body_bytes, max_lines=body_lines,
                 execution_context=api.services["execution"].for_context(ctx),
             )
-        elif not captured.truncated and len(captured.text.encode("utf-8")) > body_bytes:
+        elif not captured.truncated and exceeds_budget(captured.text, body_bytes, body_lines):
             captured = replace(captured, truncated=True)
-        if (job.log is None or job.kind == "agent") and not captured.truncated:
-            displayed = captured.text or english("features.jobs.no_output")
+        if not captured.truncated:
+            displayed = captured.text or english("features.jobs.no_output" if job.kind == "agent" else "tools.output.empty")
         else:
             displayed = display_output(
                 captured, max_bytes=JOB_OUTPUT_PREVIEW_BYTES, reserved_bytes=reserved_bytes,
+                reserved_lines=reserved_lines,
             )
         heading_limit = JOB_OUTPUT_PREVIEW_BYTES - len(displayed.encode("utf-8")) - 1
         heading_cut = len(heading) > heading_limit
@@ -234,11 +237,7 @@ def setup(api: ExtensionAPI) -> None:
         message = f"Sent {len(payload)} bytes" + (" and closed stdin." if close_stdin else ".")
         ended, questions = observe([job], args.get("yield_time", 0), ctx)
         interrupt = ended if ended in ("user_input", "needs_reply", "cancelled") else None
-        receipt = jobs.process_receipt(job, message, wait_ended=interrupt)
-        if questions:
-            receipt.content.append(TextContent(json.dumps({"questions": questions}, ensure_ascii=False)))
-            receipt.details["questions"] = questions
-        return receipt
+        return jobs.process_receipt(job, message, wait_ended=interrupt, questions=questions)
 
     api.register_tool(AgentTool.builtin(
         "job_input",

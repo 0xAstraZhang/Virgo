@@ -312,7 +312,7 @@ MESSAGES = {
     "tools.read_output.parameters.properties.pattern.description": "Search output lines with a Python regular expression (or literal string with fixed_strings=true).",
     "tools.read_output.parameters.properties.tail.description": "Read from the end of the output (last byte_limit bytes, or last line_limit lines).",
     "tools.read_output.pattern_required": "fixed_strings, ignore_case, context, and max_matches require pattern.",
-    "tools.read_output.search_more": "... stopped after {count} matches (at line {line}); use line_offset={next_line} to continue or refine pattern",
+    "tools.read_output.search_more": "[matches={count} line_offset={next_line}]",
     "tools.read_output.tail_lines": "\n[Showing last lines {start}-{end} of {total}.]",
     "tools.read_output.tail_lines_partial": "\n[Showing last {count} lines (byte tail of {total_bytes}-byte output).]",
     "tools.request_permissions.description": "Request session or persistent read/write path or network access "

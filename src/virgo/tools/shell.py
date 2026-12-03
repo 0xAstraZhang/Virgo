@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, replace
 
 from ..agent.types import AgentTool, ToolResult
-from ..ai.types import TextContent
 from ..execution_types import ExecutionCancelled, ExecutionFailed, ExecutionUnavailable
 from ..file_access import resolve_read_path
 from ..i18n import english
@@ -195,11 +193,8 @@ def make_shell_tool(shell: Shell, jobs=None, *, execution=None, on_unavailable=N
                 if ctx.signal.is_set():
                     jobs.kill(job)
                     return ToolResult.error(f"Cancelled job {job.id}.", details={"job_id": job.id, "cancelled": True})
-                receipt = jobs.process_receipt(job, "" if ended == "completed" else started, wait_ended=ended)
-                if questions:
-                    receipt.details["questions"] = questions
-                    receipt.content.append(TextContent(json.dumps({"questions": questions}, ensure_ascii=False)))
-                return receipt
+                return jobs.process_receipt(job, "" if ended == "completed" else started,
+                                            wait_ended=ended, questions=questions)
             return ToolResult.text(
                 started, details={"job_id": job.id, "output_id": str(job.log), "boundary": dict(job.boundary or {})},
             )
