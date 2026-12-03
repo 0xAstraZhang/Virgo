@@ -10,6 +10,7 @@ import json
 import re
 import stat
 from collections import deque
+from contextlib import ExitStack
 from dataclasses import dataclass
 from functools import cache
 from itertools import chain, islice
@@ -22,7 +23,11 @@ from ...file_access import IGNORE_DIRS, resolve_read_path
 from ...i18n import english
 from ..output_text import _encode, compile_search, search_excerpt
 from ._common import MAX_GREP_FILE_BYTES, display_path, get_max_walk_files
+from ._regex_scan import RegexScan, RegexStopped
 
+_REGEX_TIMEOUT = 0.5
+_MAX_INLINE_CASELESS_LITERAL = 64
+_REGEX_META = frozenset(r"\.^$*+?{}[]()|")
 _MAX_BRACE_EXPANSIONS = 64
 _DEFAULT_GLOB_LIMIT = 200
 _MAX_GLOB_LIMIT = 2000
@@ -306,17 +311,6 @@ GLOB = AgentTool.builtin(
 )
 
 
-def _grep_lines(raw: bytes):
-    """Split complete chunks lazily, preserving Unicode and CRLF line boundaries."""
-    start = 0
-    while start < len(raw):
-        # LF terminates a line even after CR and never splits a UTF-8 code point.
-        newline = raw.find(b"\n", start + 16 * 1024)
-        stop = len(raw) if newline < 0 else newline + 1
-        yield from raw[start:stop].decode("utf-8", errors="replace").splitlines()
-        start = stop
-
-
 def _contains_literal(raw: bytes, needle: bytes | None, insensitive: re.Pattern[bytes] | None) -> bool | None:
     """None requires decoded regex matching (including Unicode case folding)."""
     if needle is None or (insensitive is not None and not raw.isascii()):
@@ -345,32 +339,14 @@ def _line_blocks(stream, size, header):
         remaining -= len(block)
 
 
-def _stream_rows(blocks, needle, insensitive, *, numbered, context, signal):
-    number = 0
-    for block in blocks:
-        if signal.is_set():
-            return
-        # A match cannot cross LF in a single-line search. For a block with no
-        # hits only its line count and its edges can affect a content page.
-        miss = _contains_literal(block, needle, insensitive) is False
-        if numbered or not miss:
-            lines = block.decode("utf-8", errors="replace").splitlines()
-            if not miss or len(lines) <= 2 * context:
-                yield from enumerate(lines, number + 1)
-            elif context:
-                yield from enumerate(lines[:context], number + 1)
-                yield from enumerate(lines[-context:], number + len(lines) - context + 1)
-            number += len(lines)
-
-
 def _literal_search_bytes(
     pattern: str, *, fixed_strings: bool, ignore_case: bool, multiline: bool
 ) -> bytes | None:
     """Return a needle only when byte containment is equivalent to the text search."""
-    if (ignore_case and not pattern.isascii()) or not pattern or "\ufffd" in pattern:
+    if (ignore_case and (not pattern.isascii() or len(pattern) > _MAX_INLINE_CASELESS_LITERAL)) or not pattern or "\ufffd" in pattern:
         # Decoding malformed input can introduce a replacement character.
         return None
-    if not fixed_strings and any(c in r"\.^$*+?{}[]()|" for c in pattern):
+    if not fixed_strings and not _REGEX_META.isdisjoint(pattern):
         return None
     if not multiline and pattern.splitlines() != [pattern]:
         return None
@@ -378,6 +354,54 @@ def _literal_search_bytes(
         return pattern.encode("utf-8")
     except UnicodeEncodeError:
         return None
+
+
+def _required_prefix(pattern: str) -> bytes | None:
+    # Only a leading ASCII word, optionally anchored. An alternative could omit
+    # the entire prefix, and a quantifier could make its last character optional.
+    prefix = re.match(r"(?:\^|\\[Ab])?([A-Za-z0-9_]+)", pattern)
+    if prefix is None or "|" in pattern:
+        return None
+    word = prefix[1]
+    if pattern.startswith(("*", "?", "{"), prefix.end()):
+        word = word[:-1]
+    return word.encode() or None
+
+
+def _matched_rows(blocks, rx, get_worker, probe, insensitive, *, mode, context, signal):
+    """Yield hits and the rows needed for context, keeping source line numbers."""
+    number = 0
+    for block in blocks:
+        if signal.is_set():
+            return
+        miss = _contains_literal(block, probe, insensitive) is False
+        if miss and mode != "content":
+            continue
+        lines = block.decode("utf-8", errors="replace").splitlines()
+        if miss:
+            if context:
+                for i, line in enumerate(lines[:context], 1):
+                    yield number + i, line, None
+                start = max(context, len(lines) - context)
+                for i in range(start, len(lines)):
+                    yield number + i + 1, lines[i], None
+            number += len(lines)
+            continue
+        if get_worker:
+            hits = get_worker().hits("lines", block, batch=4096 if mode == "count" else 1)
+        else:
+            hits = ((i, m.span()) for i, line in enumerate(lines) if (m := rx.search(line)))
+        previous = 0
+        for index, span in hits:
+            if context:
+                for i in range(previous, index):
+                    yield number + i + 1, lines[i], None
+            yield number + index + 1, lines[index], span
+            previous = index + 1
+        if context:
+            for i in range(previous, len(lines)):
+                yield number + i + 1, lines[i], None
+        number += len(lines)
 
 
 def _matching_line_spans(lines, hits, signal):
@@ -388,15 +412,15 @@ def _matching_line_spans(lines, hits, signal):
         starts.append(position)
         position += len(line)
     last = 0
-    for hit in hits:
+    for start_pos, end_pos in hits:
         if signal.is_set():
             return
-        first = bisect.bisect_right(starts, hit.start())
+        first = bisect.bisect_right(starts, start_pos)
         # Only real line starts are indexed: even a zero-width hit at EOF belongs to the last line.
-        end = bisect.bisect_right(starts, max(hit.start(), hit.end() - 1))
+        end = bisect.bisect_right(starts, max(start_pos, end_pos - 1))
         for number in range(max(first, last + 1), end + 1):
             start = starts[number - 1]
-            yield number, (max(0, hit.start() - start), min(len(lines[number - 1]), hit.end() - start))
+            yield number, (max(0, start_pos - start), min(len(lines[number - 1]), end_pos - start))
         last = end
         if last == len(lines):
             break
@@ -455,16 +479,15 @@ def _append_multiline_page(text, hits, path, context, offset, limit, append_row,
     return seen, shown, False
 
 
-def _append_singleline_page(rows, rx, path, context, offset, limit, append_row, signal):
+def _append_singleline_page(rows, path, context, offset, limit, append_row, signal):
     """Stream one file's rows, reserving space for the match ahead of its before-context."""
     before = deque(maxlen=context)
     seen = shown = after = last_shown = 0
     context_cut = False
-    for number, line in rows:
+    for number, line, span in rows:
         if signal.is_set():
             return seen, shown, True
-        match = rx.search(line)
-        if match is None:
+        if span is None:
             if after and not context_cut:
                 context_cut = not append_row(f"{path}-{number}-{search_excerpt(line)}", context_row=True)
                 if not context_cut:
@@ -480,7 +503,7 @@ def _append_singleline_page(rows, rx, path, context, offset, limit, append_row, 
             continue
         if shown >= limit or context_cut:
             return seen, shown, True
-        row = f"{path}:{number}:{search_excerpt(line, match)}"
+        row = f"{path}:{number}:{search_excerpt(line, span=span)}"
         reserve = len(_encode(row)) + 1 if before else 0
         for n, excerpt in before:
             if not append_row(f"{path}-{n}-{excerpt}", separator=0 < last_shown < n - 1,
@@ -500,6 +523,16 @@ def _append_singleline_page(rows, rx, path, context, offset, limit, append_row, 
 
 
 def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
+    with ExitStack() as cleanup:
+        try:
+            return _grep_page(args, ctx, access, cleanup)
+        except RegexStopped as error:
+            if ctx.signal.is_set():
+                return ToolResult.error(english("tools.fs.cancelled"), details={"cancelled": True})
+            return ToolResult.error(str(error))
+
+
+def _grep_page(args, ctx, access, cleanup):
     if ctx.signal.is_set():
         return ToolResult.error(english("tools.fs.cancelled"), details={"cancelled": True})
     access = access or HostContext(ctx.cwd)
@@ -567,6 +600,25 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
     needle = _literal_search_bytes(
         args["pattern"], fixed_strings=fixed_strings, ignore_case=ignore_case, multiline=multiline
     )
+
+    needs_worker = (
+        not fixed_strings and not _REGEX_META.isdisjoint(args["pattern"])
+        or ignore_case and len(args["pattern"]) > _MAX_INLINE_CASELESS_LITERAL
+    )
+    prefix = _required_prefix(args["pattern"]) if needs_worker and not ignore_case else None
+    worker = None
+
+    def get_worker():
+        nonlocal worker
+        if ctx.signal.is_set():
+            raise RegexStopped(english("tools.fs.cancelled"))
+        if worker is None:
+            try:
+                worker = RegexScan(rx.pattern, rx.flags, ctx.signal, _REGEX_TIMEOUT)
+            except (OSError, RuntimeError) as error:
+                raise RegexStopped(f"Could not start the regex worker: {error}") from error
+            cleanup.callback(worker.close)
+        return worker
 
     out: list[str] = []
     out_bytes = 0
@@ -673,11 +725,8 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
                     continue
 
                 path = display_path(f, cwd)
-                if raw is None:
-                    rows = _stream_rows(_line_blocks(stream, size, header), needle, insensitive_needle,
-                                        numbered=mode == "content", context=ctxn, signal=ctx.signal)
-                else:
-                    rows = enumerate(_grep_lines(raw), 1)
+                if raw is not None and prefix and prefix not in raw:
+                    continue
                 if mode == "files" and literal_match:
                     if not append_file(path):
                         more_matches = True
@@ -686,7 +735,11 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
 
                 if multiline:
                     text = raw.decode("utf-8", errors="replace")
-                    found_iter = rx.finditer(text)
+                    if needs_worker:
+                        operation = "covered" if mode == "content" else "text"
+                        found_iter = get_worker().hits(operation, text, batch=4096 if mode == "count" else 1)
+                    else:
+                        found_iter = (m.span() for m in rx.finditer(text))
                     first_hit = next(found_iter, None)
                     if first_hit is None:
                         continue
@@ -699,15 +752,18 @@ def _grep(args: dict, ctx: ToolContext, *, access=None) -> ToolResult:
                         text, chain((first_hit,), found_iter), path, ctxn, skip_in_file, limit - emitted_matches,
                         append_row, ctx.signal,
                     )
-                elif mode != "content":
-                    matching = (line for _, line in rows if rx.search(line))
-                    if next(matching, None) is not None and not append_file(path, matching):
-                        more_matches = True
-                        break
-                    continue
                 else:
+                    blocks = (raw,) if raw is not None else _line_blocks(stream, size, header)
+                    matched_rows = _matched_rows(blocks, rx, get_worker if needs_worker else None,
+                                                 (needle or prefix) if raw is None else None, insensitive_needle,
+                                                 mode=mode, context=ctxn, signal=ctx.signal)
+                    if mode != "content":
+                        if next(matched_rows, None) is not None and not append_file(path, matched_rows):
+                            more_matches = True
+                            break
+                        continue
                     seen, shown, more_matches = _append_singleline_page(
-                        rows, rx, path, ctxn, skip_in_file, limit - emitted_matches,
+                        matched_rows, path, ctxn, skip_in_file, limit - emitted_matches,
                         append_row, ctx.signal,
                     )
 

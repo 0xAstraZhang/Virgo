@@ -248,9 +248,11 @@ def open_mutation(path: Path, policy: PermissionPolicy, *, create: bool,
                 edit_version = file_version(info)
                 if max_read_bytes is not None and info.st_size > max_read_bytes:
                     raise ValueError(f"File exceeds maximum editable size ({max_read_bytes} bytes): {target}")
-                initial = source.read() if max_read_bytes is None else source.read(max_read_bytes + 1)
+                initial = source.read() if max_read_bytes is None else source.read(info.st_size + 1)
                 if max_read_bytes is not None and len(initial) > max_read_bytes:
                     raise ValueError(f"File exceeds maximum editable size ({max_read_bytes} bytes): {target}")
+                if max_read_bytes is not None and len(initial) != info.st_size:
+                    raise ValueError(f"File changed during edit: {target}. Read its current contents before retrying.")
 
     buffer = io.BytesIO(initial)
 

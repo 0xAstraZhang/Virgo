@@ -152,6 +152,7 @@ MESSAGES = {
     "tools.fetch.url_size": "url must be a nonempty HTTP(S) URL of at most 8192 characters.",
     "tools.fs.binary": "{path} looks like a binary file.",
     "tools.fs.byte_page": "\n[Showing bytes {start}-{end} of {total}. Use byte_offset={next_offset} to continue.]",
+    "tools.fs.read_cancelled": "File read cancelled.",
     "tools.fs.cancelled": "File search cancelled.",
     "tools.fs.conflict_byte_slice": "byte_offset and byte_limit cannot be combined with offset, limit, or tail.",
     "tools.fs.conflict_tail": "tail cannot be combined with offset.",
