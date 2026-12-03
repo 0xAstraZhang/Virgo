@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 from threading import Event
 
 import pytest
@@ -258,6 +259,25 @@ def test_refresh_git_excludes_private_roots_and_cancelled_scans(project, tmp_pat
     cancel = Event()
     cancel.set()
     assert not scan_paths(scope, project, private, cancel, result).entries
+
+
+@pytest.mark.parametrize("rules", [".git/info/exclude", ".gitignore"])
+def test_new_ignore_file_refreshes_with_unchanged_parent_metadata(project, tmp_path, monkeypatch, rules):
+    # Two changes can fall within the same observable directory timestamp on Windows.
+    path = project / rules
+    path.parent.mkdir(parents=True, exist_ok=True)
+    (project / "api.key").touch()
+    metadata = path.parent.lstat()
+    lstat = Path.lstat
+    monkeypatch.setattr(Path, "lstat", lambda p: metadata if p == path.parent else lstat(p))
+    scope = SearchScope(project, True)
+    private = tmp_path / "private"
+    previous = scan_paths(scope, project, private, Event())
+    assert [p.relative for p in matching_paths(previous, scope, "api")] == ["api.key"]
+    path.write_text("api.key\n", encoding="utf-8")
+
+    refreshed = scan_paths(scope, project, private, Event(), previous)
+    assert not matching_paths(refreshed, scope, "api")
 
 
 def test_linked_ignore_rules_and_directory_replacement_refresh(project, tmp_path):

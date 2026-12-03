@@ -201,14 +201,15 @@ class _TreeSnapshot:
     def __init__(self, root: Path, private: tuple[Path, ...]):
         self.root = root
         self.private = private
-        self.files: dict[Path, tuple[int, ...]] = {}
+        self.files: dict[Path, tuple[int, ...] | None] = {}
         self.reusable = True
 
     def record(self, path: Path) -> bool:
         try:
             info = path.lstat()
         except FileNotFoundError:
-            # Adding a missing input changes its containing directory.
+            # A new ignore file can appear before its parent's timestamp changes.
+            self.files[path] = None
             return False
         except OSError:
             self.reusable = False
@@ -236,10 +237,18 @@ class _TreeSnapshot:
     def current(self, root: Path, private: tuple[Path, ...], cancel: Event) -> bool:
         if (root, private) != (self.root, self.private):
             return False
-        try:
-            return all(not cancel.is_set() and _stamp(path.lstat()) == stamp for path, stamp in self.files.items())
-        except OSError:
-            return False
+        for path, expected in self.files.items():
+            if cancel.is_set():
+                return False
+            try:
+                actual = _stamp(path.lstat())
+            except FileNotFoundError:
+                actual = None
+            except OSError:
+                return False
+            if actual != expected:
+                return False
+        return True
 
 
 @dataclass(frozen=True)
