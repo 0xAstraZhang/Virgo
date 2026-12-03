@@ -89,11 +89,15 @@ class AgentMessages:
                             reason="A child can target only parent. A parent must target its own child by agent_id.")
         reply_to = args.get("reply_to")
         kind = args.get("kind", "reply" if reply_to else "inform")
-        if (kind == "reply") != bool(reply_to):
-            return _receipt("not_delivered", error=True,
-                            reason="A reply requires reply_to with the question's message_id.")
         if kind == "reply":
+            if not reply_to:
+                return _receipt("not_delivered", error=True,
+                                reason="A reply requires reply_to with the question's message_id.")
             return self._reply(runtime, target, reply_to, args["message"])
+        if reply_to:
+            return _receipt("not_delivered", error=True,
+                            reason=f"Omit reply_to for kind={kind!r}. To answer the question, "
+                                   "keep reply_to and omit kind or set kind='reply'.")
         if not child_sender and kind == "inform":
             return self.send_to_child(args, ctx)
         owner = runtime.origin.root

@@ -40,8 +40,7 @@ def _wait_text(seconds: float) -> str:
 
 
 def setup(api: ExtensionAPI) -> None:
-    state = {"unattended": False}
-
+    unattended = set()
     pending = {}
 
     def answer(session, args):
@@ -70,15 +69,20 @@ def setup(api: ExtensionAPI) -> None:
             pending.pop(runtime.origin, None)
 
     def run_started(rt, prompts) -> None:
-        if rt.role == "main":
-            state["unattended"] = bool(prompts) and all(
-                getattr(p, "kind", None) == "notification" for p in prompts
-            )
+        if rt.role == "main" and prompts and all(getattr(p, "kind", None) == "notification" for p in prompts):
+            with api.selected_runtime():
+                if not rt.agent.has_pending_user_input():
+                    unattended.add(rt)
+
+    def mark_attended(runtime) -> None:
+        with api.selected_runtime():
+            unattended.discard(runtime)
 
     def user_present(_text, _session) -> None:
         # Steering is delivered only after the current tool batch, so react when it is queued:
         # a question in that batch must not time out on a user who is typing.
-        state["unattended"] = False
+        with api.selected_runtime() as runtime:
+            unattended.discard(runtime)
         api.ui.cancel_input_timeouts()
 
     def execute(args: dict, ctx: ToolContext) -> ToolResult:
@@ -100,12 +104,14 @@ def setup(api: ExtensionAPI) -> None:
         for i, option in enumerate(options):
             label = f"{LETTERS[i]}. {option['label']}" + (api.t("features.ask_user.recommended") if i == 0 else "")
             labels.append(label + (f" — {option['description']}" if option["description"] else ""))
-        if args.get("async"):
-            with api.selected_runtime() as runtime:
-                if ctx.origin is None or ctx.origin is not runtime.origin or ctx.signal.is_set():
+        with api.selected_runtime() as runtime:
+            if ctx.origin is not None and ctx.origin is not runtime.origin:
+                return ToolResult.error("The question's originating conversation is no longer active.")
+            if entry := pending.get(runtime.origin):
+                return ToolResult.error(f"Question {entry[0]} is still pending. Wait for the user's answer.")
+            if args.get("async"):
+                if ctx.origin is None or ctx.signal.is_set():
                     return ToolResult.error("The question's originating conversation is no longer active.")
-                if ctx.origin in pending:
-                    return ToolResult.error(f"Question {pending[ctx.origin][0]} is still pending.")
                 question_id = uuid4().hex[:12]
                 choices = "\n".join(labels)
                 pending[ctx.origin] = (question_id, question, options)
@@ -114,13 +120,9 @@ def setup(api: ExtensionAPI) -> None:
                 except BaseException:
                     pending.pop(ctx.origin, None)
                     raise
-            return ToolResult.text(f"Question {question_id} pending. Continue independent work; wait for the answer "
-                                   "before taking dependent actions.", details={"question_id": question_id, "answered": False})
-        if ctx.origin:
-            with api.selected_runtime() as runtime:
-                if ctx.origin is runtime.origin:
-                    pending.pop(ctx.origin, None)
-        timeout = _timeout(api) if state["unattended"] else None
+                return ToolResult.text(f"Question {question_id} pending. Continue independent work; wait for the answer "
+                                       "before taking dependent actions.", details={"question_id": question_id, "answered": False})
+            timeout = _timeout(api) if runtime in unattended else None
         details: dict = {"question": question, "options": [o["label"] for o in options]}
 
         def declined() -> ToolResult:
@@ -145,7 +147,7 @@ def setup(api: ExtensionAPI) -> None:
             picked = ui.select(question, [*labels, custom], timeout=timeout)
             if picked is TIMED_OUT:
                 return timed_out()
-            state["unattended"] = False
+            mark_attended(runtime)
             if picked is None:
                 return declined()
             if picked != custom:
@@ -164,7 +166,7 @@ def setup(api: ExtensionAPI) -> None:
         answer = ui.input(question, timeout=timeout)
         if answer is TIMED_OUT:
             return timed_out()
-        state["unattended"] = False
+        mark_attended(runtime)
         if answer is None or not answer.strip():
             return declined()
         answer = answer.strip()
@@ -205,6 +207,7 @@ def setup(api: ExtensionAPI) -> None:
         roles=("main",),
     )
     api.on("before_agent_start", run_started)
+    api.on("agent_end", mark_attended)
     api.on("user_steer", user_present)
     api.register_command("answer", answer, concurrent=True, description_key="features.ask_user.reply_command",
                          argument_hint="[<id> <answer> | cancel <id>]")

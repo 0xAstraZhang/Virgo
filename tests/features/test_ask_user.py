@@ -395,3 +395,85 @@ def test_async_user_can_inspect_and_withdraw_the_recommended_choices(make_sessio
     assert question_id in ui.lines[-1]
     session.prompt(f"/answer cancel {question_id}")
     assert len(session.wakeups) == 1 and question_id in session.wakeups[0].text()
+
+
+def test_second_question_preserves_the_pending_answer(make_session):
+    ui = AskingUI(typed=[None])
+    session = make_session(("ask_user", {**ASK, "async": True}),
+                           ("ask_user", {"question": "Which region?"}), "waiting",
+                           ui=ui, first_prompt="Choose storage")
+    posted, follow_up = ask_results(session)
+    question_id = posted.details["question_id"]
+    session.prompt(f"/answer {question_id} B")
+    answer, = session.wakeups
+    assert question_id in answer.text() and "SQLite" in answer.text()
+    assert follow_up.is_error and question_id in follow_up.text() and not ui.asks
+
+
+@pytest.mark.parametrize("action", ["abort", "switch"])
+def test_interrupt_or_switch_clears_only_that_sessions_question(make_session, action):
+    def post():
+        session = make_session(("ask_user", {**ASK, "async": True}), "waiting", ui=AskingUI(),
+                               persist=True, first_prompt="Choose storage")
+        return session, ask_results(session)[0].details["question_id"]
+
+    first, first_id = post()
+    second, second_id = post()
+    if action == "abort":
+        first.abort()
+    else:
+        path = first.store.path
+        first.new_session()
+        first.open_session(path)
+    first.prompt(f"/answer {first_id} A")
+    second.prompt(f"/answer {second_id} B")
+    assert not first.wakeups
+    answer, = second.wakeups
+    assert second_id in answer.text() and "SQLite" in answer.text()
+
+
+@pytest.mark.parametrize("same_session", [False, True], ids=["separate-sessions", "retained-runtime"])
+def test_other_main_run_preserves_unattended_deadline(make_session, same_session):
+    ui = AskingUI(picks=[0, 0])
+    session = make_session(persist=True, ui=ui)
+    other = session if same_session else make_session(ui=ui)
+    original_path = session.store.path
+
+    def run_other_conversation(_ctx):
+        if same_session:
+            session.new_session()
+        other.prompt("Choose storage here.")
+        if same_session:
+            session.open_session(original_path)
+        return faux.reply(tools=[("ask_user", ASK)])
+
+    faux.push("test", run_other_conversation, faux.reply(tools=[("ask_user", ASK)]),
+              faux.reply("chosen"), faux.reply("finished"))
+    session.notify("Review storage", source="schedule")
+    assert session.run_pending()
+    assert [ask[-1] for ask in ui.asks] == [None, 300]
+    assert ask_results(session)[0].details["answered"]
+
+
+def test_steering_during_run_start_removes_question_deadline(make_session):
+    ui = AskingUI(picks=[0])
+    session = make_session(("ask_user", ASK), "done", ui=ui)
+    session.bus.on("before_agent_start", lambda *_: session.steer("I'm here"), priority=10)
+    session.notify("Review storage", source="schedule")
+    assert session.run_pending()
+    assert ui.asks[0][-1] is None
+
+
+def test_old_runtime_cannot_show_a_question_in_the_new_conversation(make_session):
+    ui = AskingUI(picks=[0])
+    session = make_session(ui=ui)
+    original = session.main
+
+    def switch_before_tool_call(_ctx):
+        session.new_session()
+        return faux.reply(tools=[("ask_user", ASK)])
+
+    faux.push("test", switch_before_tool_call, faux.reply("done"))
+    session.prompt("Choose storage")
+    result, = [m for m in original.messages if isinstance(m, ToolResultMessage)]
+    assert result.is_error and not ui.asks
