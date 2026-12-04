@@ -136,6 +136,12 @@ class NativeExecutor:
             resolved = self._resolve_existing_grant(path)
             if resolved is not None:
                 grants[resolved] = grants.get(resolved, False) or writable
+        isolated_dirs = ()
+        session_cache = getattr(context, "session_cache", None)
+        if session_cache is not None and permissions.allows(session_cache, "read"):
+            parent_root = session_cache.parent
+            if not workspace.is_relative_to(parent_root) and not permissions.denied(session_cache, "read"):
+                isolated_dirs = ((parent_root, session_cache, permissions.allows(session_cache, "write")),)
         return NativePolicy(
             workspace,
             not permissions.allows(workspace, "write"),
@@ -143,6 +149,7 @@ class NativeExecutor:
             private,
             tuple(sorted(grants.items(), key=lambda item: len(item[0].parts))),
             read_only_paths=readonly,
+            isolated_dirs=isolated_dirs,
         )
 
     @staticmethod
