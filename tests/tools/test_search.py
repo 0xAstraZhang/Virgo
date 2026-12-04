@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import sys
 import threading
+from pathlib import Path
 
 import pytest
 
@@ -168,11 +169,11 @@ def test_search_includes_dotfiles_but_skips_git_and_ignored(tree, monkeypatch, u
     (tree.cwd / ".git" / "config").write_text("CI-DOTFILE\n")
     (tree.cwd / ".venv").mkdir()
     (tree.cwd / ".venv" / "pkg.py").write_text("CI-DOTFILE\n")
-    globbed = GLOB.execute({"pattern": "*.yml"}, tree).as_text()
-    assert ".github/workflows/ci.yml" in globbed
-    grepped = GREP.execute({"pattern": "CI-DOTFILE"}, tree).as_text()
-    assert ".github/workflows/ci.yml:1:" in grepped
-    assert ".git/" not in grepped and ".venv/" not in grepped
+    expected = str(Path(".github/workflows/ci.yml"))
+    assert GLOB.execute({"pattern": "*.yml"}, tree).as_text().splitlines() == [expected]
+    assert GREP.execute({"pattern": "CI-DOTFILE"}, tree).as_text().splitlines() == [
+        f"{expected}:{anchor(1, 'name: CI-DOTFILE')}|name: CI-DOTFILE"
+    ]
 
 
 @pytest.mark.skipif(not RG, reason="requires ripgrep")
