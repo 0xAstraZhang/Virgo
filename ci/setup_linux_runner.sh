@@ -3,7 +3,10 @@
 set -euo pipefail
 missing=()
 for tool in "$@"; do
-  command -v "$tool" >/dev/null || missing+=("$tool")
+  case "$tool" in
+    rg|ripgrep) command -v rg >/dev/null || missing+=(ripgrep) ;;
+    *) command -v "$tool" >/dev/null || missing+=("$tool") ;;
+  esac
 done
 command -v bwrap >/dev/null || missing+=(bubblewrap)
 if (( ${#missing[@]} )); then
