@@ -567,10 +567,15 @@ class SandboxExecutionProvider(ResourceApprovals, HostExecutionProvider):
             else:
                 backend_guidance = ""
         if self.can_request_permissions(runtime):
+            shell_needs = (
+                "additional paths"
+                if (boundary.get("mode_defaults") or {}).get("network_allowed", False)
+                else "additional paths or network_allowed"
+            )
             guidance = (
                 "Call file, web, and external tools directly; Virgo prompts the user on demand and executes "
-                "immediately upon approval. Use request_permissions when a Shell command needs additional paths "
-                "or network_allowed (you may emit request_permissions right before the Shell call in the same turn)."
+                f"immediately upon approval. Use request_permissions when a Shell command needs {shell_needs} "
+                "(you may emit request_permissions right before the Shell call in the same turn)."
                 " If the user declines a permission or high-risk confirmation, do not retry it or request a broader "
                 "grant for that access in the same turn."
             )
