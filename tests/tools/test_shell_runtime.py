@@ -22,11 +22,12 @@ from contextlib import contextmanager
 import pytest
 
 from virgo.agent.types import ToolResult
+from virgo.ai.providers import faux
 from virgo.ai.types import ToolResultMessage
 from virgo.diagnostics import capture_error
 from virgo.tools.output import MAX_BYTES, MAX_LINES
 
-from tests.support.harness import calls, last_message_text, run_turn, tool_reply, wait_until
+from tests.support.harness import calls, last_message_text, run_turn, tool_reply, tool_results, wait_until
 from tests.support.shell import invoke, python_command, result, selected
 
 ENGINES = [n for n in ("pwsh", "powershell") if shutil.which(n)] if os.name == "nt" else ["bash"]
@@ -490,6 +491,29 @@ def test_workdir_is_scoped_to_one_real_command(make_session, background):
     assert not (session.cwd / "marker").exists()
     assert not invoke(session, command).is_error
     assert (session.cwd / "marker").exists()
+
+
+def test_fast_background_python_notification_does_not_trigger_faux_glob(make_session):
+    session = make_session()
+    shell = selected(session)
+    command = python_command(shell, "from pathlib import Path; Path('fast').touch()")
+
+    def finish_before_turn_ends(_ctx):
+        job = next(iter(session.services["jobs"].jobs.values()))
+        assert job.done.wait(5)
+        return faux.reply("done")
+
+    run_turn(
+        session,
+        "Run the requested command",
+        (shell.tool_name, {"command": command, "background": True}),
+        finish_before_turn_ends,
+        reset=True,
+    )
+    results = tool_results(session)
+    assert [r.tool_name for r in results] == [shell.tool_name]
+    assert results[0].details["job_id"]
+    assert (session.cwd / "fast").exists()
 
 
 def test_missing_workdir_never_starts_payload(make_session):

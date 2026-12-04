@@ -469,3 +469,27 @@ def test_network_and_service_denials_precede_filesystem_hints(workspace_boundary
     assert "network_allowed" in sandbox_failure_hint("client", "connect /tmp/private: Permission denied", workspace_boundary)
     assert "host services" in sandbox_failure_hint("/usr/bin/mdls /tmp/private", "Permission denied", workspace_boundary)
     assert "protects" in sandbox_failure_hint("helper", "/tmp/private: Permission denied", workspace_boundary)
+
+
+@pytest.mark.parametrize(("kind", "stdout", "min_timeout"), [
+    ("pwsh", b"PowerShell 7.5.0\n", 10),
+    ("powershell", b"5.1.19041.1\n", 10),
+    ("bash", b"5.2.0\n", 3),
+])
+def test_powershell_version_probe_uses_extended_timeout(tmp_path, monkeypatch, kind, stdout, min_timeout):
+    import subprocess
+
+    import virgo.tools.shell_env as shell_env
+
+    candidate = tmp_path / (f"{kind}.exe" if os.name == "nt" else kind)
+    candidate.touch(mode=0o755)
+    seen = []
+
+    def fake_run(argv, **kwargs):
+        seen.append(kwargs["timeout"])
+        return subprocess.CompletedProcess(argv, 0, stdout=stdout, stderr=b"")
+
+    monkeypatch.setattr(shell_env.subprocess, "run", fake_run)
+    shell = probe_shell(str(candidate))
+    assert shell.kind == kind and seen
+    assert seen[0] >= min_timeout if kind in {"pwsh", "powershell"} else seen[0] == min_timeout

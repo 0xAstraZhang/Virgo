@@ -103,7 +103,7 @@ def _demo(ctx: Context) -> FauxReply:
         return reply(f"Tool `{last.tool_name}` returned {len(lines)} line(s):\n{body}")
     text = last.text() if isinstance(last, UserMessage) else ""
     tool_names = {t.name for t in ctx.tools}
-    if "python" in text.lower() and "glob" in tool_names:
+    if isinstance(last, UserMessage) and last.kind is None and "python" in text.lower() and "glob" in tool_names:
         return reply("Let me look for Python files.", tools=[("glob", {"pattern": "**/*.py"})])
     return reply(f"(faux) You said: {text}")
 

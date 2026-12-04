@@ -66,7 +66,7 @@ def test_auto_selects_pwsh_when_command_startup_exceeds_probe_timeout(make_sessi
         "#!/bin/sh\n"
         "case \"$1\" in\n"
         "  -Version|--version|-v) echo 'PowerShell 7.5.0-preview.1' ;;\n"
-        "  *) exec sleep 10 ;;\n"
+        "  *) exec sleep 30 ;;\n"
         "esac\n",
         encoding="utf-8",
     )

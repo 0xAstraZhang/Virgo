@@ -15,6 +15,8 @@ from ..i18n import Translator, english
 
 SUPPORTED = ("bash", "zsh", "sh", "dash", "pwsh", "powershell")
 SHELL_TOOLS = {"bash", "powershell"}
+_PROBE_TIMEOUT = 3
+_POWERSHELL_PROBE_TIMEOUT = 10
 
 
 @dataclass(frozen=True)
@@ -153,7 +155,7 @@ def probe_shell(value: str, *, t=None, execute: bool = True) -> Shell:
             stdin=subprocess.DEVNULL,
             capture_output=True,
             env=shell_environment(),
-            timeout=3,
+            timeout=_POWERSHELL_PROBE_TIMEOUT if kind in {"pwsh", "powershell"} else _PROBE_TIMEOUT,
             check=False,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )

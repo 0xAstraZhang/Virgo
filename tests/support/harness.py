@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import itertools
 import json
 import os
 import queue
@@ -119,10 +120,14 @@ def tool_reply(name, arguments):
     return faux.reply(tools=[(name, arguments)])
 
 
+_run_tool_ids = itertools.count(1)
+
+
 def run_tool(session, prompt, tool, arguments, *, reset=True):
-    """Dispatch a tool through the session and return its most recent result."""
-    run_turn(session, prompt, (tool, arguments), "done", reset=reset)
-    return tool_results(session)[-1]
+    """Dispatch a tool through the session and return its result."""
+    call_id = f"run_tool_{next(_run_tool_ids)}"
+    run_turn(session, prompt, (tool, arguments, call_id), "done", reset=reset)
+    return next(r for r in reversed(tool_results(session)) if r.tool_call_id == call_id)
 
 
 def read_all_output(session, identifier):
