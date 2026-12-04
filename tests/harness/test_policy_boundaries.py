@@ -62,7 +62,8 @@ def test_posix_home_as_workspace_carves_out_private_dir(make_session, tmp_path, 
     fake_home.mkdir()
     private_dir = fake_home / ".virgo"
     private_dir.mkdir(mode=0o700)
-    (private_dir / "auth.json").write_text('{"secret": "top-secret"}')
+    (private_dir / "private").mkdir(parents=True, exist_ok=True)
+    (private_dir / "private" / "auth.json").write_text('{"secret": "top-secret"}')
     (fake_home / "notes.txt").write_text("hello home")
 
     monkeypatch.setenv("VIRGO_HOME", str(private_dir))
@@ -76,7 +77,7 @@ def test_posix_home_as_workspace_carves_out_private_dir(make_session, tmp_path, 
             session, "Work inside $HOME while private .virgo stays carved out",
             faux.reply(tools=[
                 ("read", {"path": "notes.txt"}),
-                ("read", {"path": ".virgo/auth.json"}),
+                ("read", {"path": ".virgo/private/auth.json"}),
                 ("write", {"path": "created.txt", "content": "ok"}),
                 ("glob", {"pattern": "**/*"}),
             ]),

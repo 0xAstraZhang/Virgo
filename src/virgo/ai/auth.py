@@ -15,7 +15,10 @@ from .types import Model
 
 class AuthStore:
     def __init__(self, path: str | Path | None = None):
-        self.path = Path(path) if path else Path(os.environ.get("VIRGO_HOME", Path.home() / ".virgo")) / "auth.json"
+        self.path = (
+            Path(path) if path
+            else Path(os.environ.get("VIRGO_HOME", Path.home() / ".virgo")) / "private" / "auth.json"
+        )
 
     def all(self) -> dict:
         try:

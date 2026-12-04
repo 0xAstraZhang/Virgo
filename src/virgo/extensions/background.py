@@ -19,7 +19,7 @@ _PREVIEW_BYTES = 8192
 
 def _summary(job):
     return {"job_id": job.id, "status": job.status, "agent_id": job.child_agent_id, "exit_code": job.exit_code,
-            "output_id": str(job.log) if job.log else None}
+            "output_path": str(job.log) if job.log else None}
 
 
 def _single_output(job, ended):
@@ -61,9 +61,9 @@ def _single_output(job, ended):
                 if delta == 0 and not interrupted:
                     details.update(output_bytes=captured.total_bytes, truncated=captured.truncated)
                     return ToolResult.text(head + "\n" + english("features.jobs.captured", count=captured.total_bytes,
-                                                                output_id=str(job.log)), details)
+                                                                output_path=str(job.log)), details)
         if not captured.truncated:
-            head += "\n" + english("features.jobs.captured", count=captured.total_bytes, output_id=str(job.log))
+            head += "\n" + english("features.jobs.captured", count=captured.total_bytes, output_path=str(job.log))
 
     reserve = min(len(head.encode()) + 1, _PREVIEW_BYTES // 2)
     lines = min(len(head.splitlines()), MAX_LINES // 2)
@@ -76,7 +76,7 @@ def _single_output(job, ended):
             if captured.truncated else captured.text or english("tools.output.empty"))
     head, cut = truncate_head(head, max_bytes=_PREVIEW_BYTES - len(body.encode()) - 1,
                               max_lines=MAX_LINES - len(body.splitlines()))
-    details.update(output_id=str(captured.path) if captured.path else None, output_bytes=captured.total_bytes,
+    details.update(output_path=str(captured.path) if captured.path else None, output_bytes=captured.total_bytes,
                    truncated=cut or captured.truncated)
     return ToolResult.text(head + "\n" + body, details)
 

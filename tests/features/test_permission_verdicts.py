@@ -189,7 +189,7 @@ def test_unavailable_cancelled_or_expired_resource_request(
 
 def test_protected_paths_report_hard_denial_without_prompt(broker_session):
     session = broker_session()
-    target = session.paths.user / "auth.json"
+    target = session.paths.private / "auth.json"
     for result in _run_operations(session, ("read", {"path": str(target)}), _path_request("read", target)):
         _assert_denial(result.details, "protected_path")
         assert result.details["boundary"]["dimension"] == "protected_path"

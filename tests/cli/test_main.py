@@ -100,13 +100,15 @@ def test_cli_applies_execution_override_before_validating_user_preset(project, m
         monkeypatch.setattr("virgo.sandbox.windows_sandbox.precheck_windows_sandbox", lambda: None)
     monkeypatch.setattr(sys, "stdin", io.StringIO())
     # Retired permissions.preset fails clearly with exit code 2 instead of silent migration.
-    (home / "settings.json").write_text(json.dumps({"language": "zh-CN", "permissions": {"preset": "workspace-edit"}}))
+    (home / "private").mkdir(parents=True, exist_ok=True)
+    (home / "private" / "settings.json").write_text(json.dumps({"language": "zh-CN", "permissions": {"preset": "workspace-edit"}}))
     rejected = cli.main(["-C", str(project), "--permission", "workspace-edit", "--no-session", "-m", "faux/demo",
                          *language_args, "-p", "/permissions show"])
     assert rejected == 2
 
     # Valid user settings accept --permission override cleanly.
-    (home / "settings.json").write_text(json.dumps({"language": "zh-CN", "execution": {"mode": "no-limit"}}))
+    (home / "private").mkdir(parents=True, exist_ok=True)
+    (home / "private" / "settings.json").write_text(json.dumps({"language": "zh-CN", "execution": {"mode": "no-limit"}}))
     result = cli.main(["-C", str(project), "--permission", "workspace-edit", "--no-session", "-m", "faux/demo",
                        *language_args, "-p", "/permissions show"])
     assert result == 0
@@ -115,7 +117,8 @@ def test_cli_applies_execution_override_before_validating_user_preset(project, m
 
 @pytest.mark.parametrize("grouping", [[], {}], ids=["array", "object"])
 def test_cli_reports_invalid_tui_session_grouping(project, monkeypatch, capsys, grouping):
-    settings = Path(os.environ["VIRGO_HOME"]) / "settings.json"
+    settings = Path(os.environ["VIRGO_HOME"]) / "private" / "settings.json"
+    settings.parent.mkdir(parents=True, exist_ok=True)
     settings.write_text(json.dumps({"tui": {"sessionGrouping": grouping}}), encoding="utf-8")
     monkeypatch.setattr(sys, "stdin", io.StringIO())
 
@@ -126,7 +129,8 @@ def test_cli_reports_invalid_tui_session_grouping(project, monkeypatch, capsys, 
 
 
 def test_localized_help_works_before_migrating_execution_settings(project, capsys):
-    (Path(os.environ["VIRGO_HOME"]) / "settings.json").write_text(
+    (Path(os.environ["VIRGO_HOME"]) / "private").mkdir(parents=True, exist_ok=True)
+    (Path(os.environ["VIRGO_HOME"]) / "private" / "settings.json").write_text(
         json.dumps({"permissions": {"preset": "read-only"}})
     )
     (project / ".virgo").mkdir()
@@ -216,7 +220,8 @@ def test_rejected_print_prompt_cannot_return_an_answer_from_a_resumed_session(
     if prompt == "blocked prompt":
         hook = python_command('import sys\nprint("request rejected", file=sys.stderr)\nsys.exit(2)')
         settings = {"hooks": {"UserPromptSubmit": [{"command": hook}]}}
-        (Path(os.environ["VIRGO_HOME"]) / "settings.json").write_text(json.dumps(settings))
+        (Path(os.environ["VIRGO_HOME"]) / "private").mkdir(parents=True, exist_ok=True)
+        (Path(os.environ["VIRGO_HOME"]) / "private" / "settings.json").write_text(json.dumps(settings))
 
     code = cli.main([*args, "--continue", prompt])
     output = capsys.readouterr()
@@ -375,7 +380,8 @@ def test_print_text_after_length_continuation(project, monkeypatch, capsys, resp
 
 def test_print_text_after_auto_compaction_of_length_fragment(project, monkeypatch, capsys):
     monkeypatch.setattr(sys, "stdin", io.StringIO())
-    (Path(os.environ["VIRGO_HOME"]) / "settings.json").write_text(json.dumps({
+    (Path(os.environ["VIRGO_HOME"]) / "private").mkdir(parents=True, exist_ok=True)
+    (Path(os.environ["VIRGO_HOME"]) / "private" / "settings.json").write_text(json.dumps({
         "compaction": {"triggerTokens": 50_000, "keepRecentTokens": 1},
     }))
     seen = install_responses(
@@ -483,7 +489,8 @@ def test_first_request_uses_server_capacity(project, monkeypatch, capsys, mode, 
         settings = {"providers": providers}
         if scenario == "explicit_budget":
             settings["maxTokens"] = 700
-        (home / "settings.json").write_text(json.dumps(settings))
+        (home / "private").mkdir(parents=True, exist_ok=True)
+        (home / "private" / "settings.json").write_text(json.dumps(settings))
         output = ["--format", "json"] if mode == "--print" else []
         assert cli.main([mode, *output, "--no-session", "--no-extensions", "--permission", "no-limit",
                          "-C", str(project), "-m", "local/active", "hello"]) == 0

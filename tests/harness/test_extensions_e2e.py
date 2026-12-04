@@ -314,7 +314,9 @@ def test_children_share_budget_permission_ceiling_and_cancellation(broker_sessio
                 faux.reply("child done"), faux.reply("must not be called"))
     child.agent.prompt("write")
     assert not (project / "forbidden.txt").exists()
-    assert not child.execution_context.resources.write_paths
+    assert child.execution_context.resources.write_paths == (
+        str(session.paths.session_cache(session.store.id).resolve()),
+    )
     session.prompt("a third request would exceed the shared budget")
     assert len(calls()) == 2
     assert session.main.messages[-1].stop_reason == "error"
@@ -382,7 +384,8 @@ def test_retired_data_stays_untouched_and_history_remains_readable(make_session,
 
 def test_explicit_extension_overrides_and_layering(make_session, project):
     home = project.parent / "home"
-    (home / "settings.json").write_text(json.dumps({"extensions": {"ask_user": {"enabled": False}}}))
+    (home / "private").mkdir(parents=True, exist_ok=True)
+    (home / "private" / "settings.json").write_text(json.dumps({"extensions": {"ask_user": {"enabled": False}}}))
     (project / ".virgo").mkdir()
     (project / ".virgo" / "settings.json").write_text(json.dumps({"extensions": {"ask_user": {"enabled": True}}}))
     untrusted = make_session(trust_project_extensions=False)

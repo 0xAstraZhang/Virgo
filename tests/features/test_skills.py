@@ -96,28 +96,23 @@ def test_user_skill_guidance_matches_both_callers_access(make_session, broker_se
              ("agent", {"description": "inspect", "prompt": "/skill:private-probe"}),
              ("read", {"path": str(skill_path)}), "child done", "main done")
     main, main_read, child, child_read, _ = calls()[before:]
-    restricted = mode != "no-limit"
     for request in (main, child):
         system = request["system"]
         assert system.count("<name>shared</name>") == 1
         assert str(project_skill) in system and str(user / "shared") not in system
         assert "<name>private-probe</name>" in system
-        assert (str(skill_path) in system) is not restricted
-        assert ("/skill:private-probe" in system) is restricted
+        assert str(skill_path) in system
+        assert "/skill:private-probe" not in system
         assert "private skill body" not in system
     assert "private skill body" not in last_message_text(child)
     for request in (main_read, child_read):
-        assert request["messages"][-1]["is_error"] is restricted
+        assert request["messages"][-1]["is_error"] is False
 
     run_turn(session, "/skill:private-probe inspect companion.md", ("read", {"path": str(companion)}), "done")
     loaded, companion_read = calls()[-2:]
     assert "private skill body" in last_message_text(loaded)
-    if restricted:
-        assert "private skill directory" in last_message_text(loaded)
-        assert str(skill_path.parent) not in last_message_text(loaded)
-    else:
-        assert f"Paths are relative to {skill_path.parent}" in last_message_text(loaded)
-    assert companion_read["messages"][-1]["is_error"] is restricted
+    assert f"Paths are relative to {skill_path.parent}" in last_message_text(loaded)
+    assert companion_read["messages"][-1]["is_error"] is False
 
     run_turn(session, "/skill:shared inspect", "done")
     assert "project skill body" in last_message_text(calls()[-1])

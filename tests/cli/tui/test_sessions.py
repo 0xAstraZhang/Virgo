@@ -133,7 +133,7 @@ async def test_browser_view_survives_restart_and_preserves_other_settings(ui, ma
         await wait_for(pilot, lambda: isinstance(app.screen, SessionPicker))
         assert app.screen.grouped == (previous == "workspace")
         await pilot.press("g")
-        saved = json.loads((session.paths.user / "settings.json").read_text())
+        saved = json.loads((session.paths.private / "settings.json").read_text())
         assert saved["tui"] == {"sessionGrouping": expected, "other": "keep"}
         assert saved["effort"] == "high"
         await pilot.press(exit_key)

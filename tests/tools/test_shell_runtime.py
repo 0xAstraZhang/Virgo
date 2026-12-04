@@ -67,8 +67,7 @@ def test_foreground_spools_before_exit_with_bounded_memory(make_session, engine)
         assert not result.is_error and "FINAL" in result.text() and "中文尾部" in result.text()
         assert len(result.text().encode()) < MAX_BYTES + 1024
         assert result.details["truncated"] is True
-        record = session.main.execution_context.outputs.lookup(result.details["output_id"])
-        assert record._path == logs[0]
+        assert result.details["output_path"] == str(logs[0])
         with logs[0].open("rb") as log:
             assert log.read(6) == b"BEGIN\n"
             log.seek(-6, 2)
@@ -92,7 +91,7 @@ def test_output_bytes_and_tail_are_preserved_on_failure_and_timeout(make_session
         result = invoke(session, command, timeout=3)
         assert result.is_error and result.details["status"] == expected
         assert "中\nTAIL" in result.text()
-        assert result.details["output_id"] is None  # Short un-truncated output leaves no leftover file.
+        assert result.details["output_path"] is None  # Short un-truncated output leaves no leftover file.
 
 
 @pytest.mark.parametrize("engine", ENGINES)
@@ -144,9 +143,9 @@ def test_job_output_heading_fits_with_actual_tail(make_session):
     tail = poll_tool(session, "job_output", id=launch.details["job_id"], wait=5)
     assert tail.text().endswith("最終\n") and tail.details["truncated"]
     assert tail.details["status"] == "completed" and tail.details["output_bytes"] == len(data)
-    oid = launch.details["output_id"]
-    assert tail.details["output_id"] == oid and oid in tail.text()
-    assert data.endswith(tail.text().split("read_output to page or search.]\n", 1)[1].encode())
+    out_path = launch.details["output_path"]
+    assert tail.details["output_path"] == out_path and out_path in tail.text()
+    assert data.endswith(tail.text().split("tools to inspect.]\n", 1)[1].encode())
     assert len(tail.text().splitlines()) <= MAX_LINES and len(tail.text().encode()) <= 8192
 
 
@@ -198,25 +197,14 @@ def test_job_output_collapses_multiline_label_to_single_line_summary(make_sessio
     assert len(jobs_lines) == 1 and job_id in jobs_lines[0] and "…" in jobs_lines[0]
 
 
-def test_log_search_cursor_counts_visible_matches_on_progress_lines(make_session):
+def test_log_search_with_grep_finds_progress_lines(make_session):
     session = make_session()
-    data = "".join(f"hit-{i}" + "\r" * 390 + "done\n" for i in range(1, 122)).encode()
+    data = "".join(f"hit-{i} progress done\n" for i in range(1, 22)).encode()
     launch = launch_log(session, data)
-    oid = poll_tool(session, "job_output", id=launch.details["job_id"], wait=5).details["output_id"]
-    line = 1
-    while line <= 121:
-        page = poll_tool(session, "read_output", output_id=oid, pattern="hit", offset=line, limit=4)
-        visible = [int(n) for n in re.findall(r"(?m)^\d+:hit-(\d+)", page.text())]
-        count = page.details["matches"]
-        assert len(visible) == count > 0
-        assert visible == list(range(line, line + count)) and page.text().count("done") == count
-        assert len(page.text().splitlines()) <= MAX_LINES
-        line += count
-        if line <= 121:
-            assert page.details["next_offset"] == line
-            assert f"offset={line}" in page.text()
-        else:
-            assert page.details["next_offset"] is None
+    out_path = poll_tool(session, "job_output", id=launch.details["job_id"], wait=5).details["output_path"]
+    page = poll_tool(session, "grep", path=out_path, pattern="hit-", limit=100)
+    visible = [int(n) for n in re.findall(r"hit-(\d+)", page.text())]
+    assert visible == list(range(1, 22)) and page.details["matches"] == 21
 
 
 @pytest.mark.parametrize("engine", ENGINES)
@@ -231,15 +219,15 @@ def test_background_shell_receipt_opens_live_log_and_query_reports_captured_byte
     receipt = invoke(session, command, background=True)
     job = next(iter(session.services["jobs"].jobs.values()))
     try:
-        oid = str(job.log)
-        assert f"output_id={oid}" in receipt.text() and receipt.details["output_id"] == oid
+        out_path = str(job.log)
+        assert out_path in receipt.text() and receipt.details["output_path"] == out_path
         empty = poll_tool(session, "job_output", id=job.id)
-        assert "[running]" in empty.text() and "0 bytes" in empty.text() and oid in empty.text()
+        assert "[running]" in empty.text() and "0 bytes" in empty.text() and out_path in empty.text()
         (session.cwd / "print").touch()
         wait_until(lambda: job.log._path.stat().st_size == 6, timeout=15)
-        assert "READY" in poll_tool(session, "read_output", output_id=oid).text()
+        assert "READY" in poll_tool(session, "read", path=out_path).text()
         snapshot = poll_tool(session, "job_output", id=job.id)
-        assert all(item in snapshot.text() for item in ("[running]", "6 bytes", oid, "READY"))
+        assert all(item in snapshot.text() for item in ("[running]", "6 bytes", out_path, "READY"))
     finally:
         (session.cwd / "release").touch()
     terminal = poll_tool(session, "job_output", id=job.id, wait=5)
@@ -270,8 +258,8 @@ def test_noisy_daemon_job_output_preview_and_full_spool(make_session, engine):
             assert size <= 8192
             heading, notice, tail = preview.text().split("\n", 2)
             assert f"{job.id} [{status}]" in heading and preview.details["status"] == status
-            assert "8KB" in notice and str(job.log) in notice and "read_output" in notice
-            assert preview.details["output_id"] == str(job.log)
+            assert "8KB" in notice and str(job.log) in notice and "Use read, grep, or shell tools" in notice
+            assert preview.details["output_path"] == str(job.log)
             assert preview.details["output_bytes"] == len(payload) and preview.details["truncated"] is True
             assert tail.endswith("[BOOT_READY]\n") and "界" in tail and "\ufffd" not in tail
             assert payload.endswith(tail.encode())
@@ -280,11 +268,13 @@ def test_noisy_daemon_job_output_preview_and_full_spool(make_session, engine):
 
     rows = []
     offset = 1
-    while offset is not None:
-        page = poll_tool(session, "read_output", output_id=preview.details["output_id"], offset=offset)
-        body = page.text().partition("\n[Showing ")[0]
+    while True:
+        page = poll_tool(session, "read", path=preview.details["output_path"], offset=offset)
+        body, sep, _ = page.text().partition("\n[Showing ")
         rows.extend(row.partition("|")[2] for row in body.splitlines())
-        offset = page.details["next_offset"]
+        if not sep:
+            break
+        offset = page.details["lines"][1] + 1
     assert "\n".join(rows).encode() + b"\n" == payload
 
 
@@ -306,10 +296,10 @@ def test_job_result_preview_spills_full_text(make_session, long_error):
     assert preview.text().startswith(f"{job.id} [{job.status}]") and preview.text().endswith("終")
     assert "8KB" in preview.text() and "\ufffd" not in preview.text()
     assert preview.details["truncated"] is True and preview.details["output_bytes"] == 8192
-    assert preview.details["output_id"] in preview.text()
+    assert preview.details["output_path"] in preview.text()
     if long_error:
         assert preview.details["error"]["error_id"] == job.error_details["error_id"]
-    page = poll_tool(session, "read_output", output_id=preview.details["output_id"], offset=1)
+    page = poll_tool(session, "read", path=preview.details["output_path"], offset=1)
     assert page.text().startswith("1|" + payload[:4000]) and "[+" in page.text()
 
 
@@ -323,19 +313,19 @@ def test_short_job_result_keeps_text_without_spilling(make_session):
     preview = poll_tool(session, "job_output", id=job.id)
     assert preview.text().endswith("短い\n")
     assert preview.details["output_bytes"] == len("短い\n".encode())
-    assert preview.details["truncated"] is False and preview.details["output_id"] is None
+    assert preview.details["truncated"] is False and preview.details["output_path"] is None
     assert model in preview.text()
 
 
 @pytest.mark.parametrize("engine", ENGINES)
-def test_foreground_preview_and_read_output_keep_50_kib(make_session, engine):
+def test_foreground_preview_and_direct_read_keep_50_kib(make_session, engine):
     session = make_session(first_prompt=f"/shell {engine}")
     preview = invoke(session, python_command(selected(session), "print('x' * 60000)"))
     assert preview.details["truncated"] is True and "50KB" in preview.text()
     assert 49 * 1024 < len(preview.text().encode()) <= 50 * 1024
-    assert session.tool("read_output").parameters["properties"]["limit"]["maximum"] == 2000
-    page = poll_tool(session, "read_output", output_id=preview.details["output_id"])
-    assert page.text().startswith("1|" + "x" * 4000 + " ... [+") and page.details["next_offset"] is None
+    assert session.tool("read_output") is None
+    page = poll_tool(session, "read", path=preview.details["output_path"])
+    assert page.text().startswith("1|" + "x" * 4000 + " ... [+")
 
 
 CHILD_PROBE = """
@@ -670,7 +660,7 @@ def test_sandbox_outside_workdir_is_resource_denied_and_supports_approval(broker
     assert len(ui_decline.questions) == 1 and not started
 
     # 2. Protected path workdir is hard-denied without prompting and never escalates to fatal.
-    protected = invoke(session, "echo secret", workdir=str(session.paths.user))
+    protected = invoke(session, "echo secret", workdir=str(session.paths.private))
     assert protected.is_error and protected.details["status"] == "resource_denied"
     assert protected.details["boundary"]["dimension"] == "protected_path"
     assert protected.details["boundary"]["reason"] == "protected_path"

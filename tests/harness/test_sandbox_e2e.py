@@ -119,7 +119,7 @@ def test_incomplete_search_notice_survives_output_paging(broker_session, project
     (project / "z").touch()
     session = broker_session(refresh_models=False, extensions=False)
     result = run_tool(session, "Search for matching lines", "grep", {"pattern": "hit", "limit": 120})
-    assert result.details["output_id"] in result.text()
+    assert result.details["output_path"] in result.text()
     assert "incomplete" in result.text().lower()
 
 
@@ -630,8 +630,8 @@ def test_sandbox_rejects_external_output_symlink_before_spooling(broker_session,
         refresh_models=False,
         persist=True,
     )
-    outputs_root = session.store.path.parent / "outputs"
-    outputs_root.parent.mkdir(exist_ok=True)
+    outputs_root = session.paths.session_cache(session.store.id) / "outputs"
+    outputs_root.parent.mkdir(parents=True, exist_ok=True)
     outputs_root.symlink_to(outside, target_is_directory=True)
     result = run(session, "echo sandbox-output", background=background)
     assert result.is_error and result.details["status"] == "execution_unavailable"
@@ -644,7 +644,7 @@ def test_sandbox_rejects_external_output_symlink_before_spooling(broker_session,
 @pytest.mark.native
 def test_native_protected_symlink_cannot_add_a_host_read_mount(native, project):
     """A workspace or .virgo symlink pointing into private credential storage remains unreadable."""
-    secret = native.paths.user / "outside-sandbox-secret.txt"
+    secret = native.paths.private / "outside-sandbox-secret.txt"
     secret.parent.mkdir(parents=True, exist_ok=True)
     secret.write_text("credential-that-must-stay-outside")
     (project / "secret-link.txt").symlink_to(secret)
@@ -858,7 +858,7 @@ def test_native_independent_permission_combinations(native, project, short_works
     outside = extra / 'outside.txt'
     inside.write_text('original')
     outside.write_text('original')
-    secret = native.paths.user / 'private-secret.txt'
+    secret = native.paths.private / 'private-secret.txt'
     secret.parent.mkdir(parents=True, exist_ok=True)
     secret.write_text('secret')
     private_sock_dir = short_workspace / 'priv-sock'
@@ -1091,8 +1091,9 @@ def test_sandbox_status_reports_effective_read_only(broker_session):
     session = broker_session(preset='read-only', first_prompt='/permissions show')
     state = json.JSONDecoder().raw_decode(session.ui.text[session.ui.text.index('{'):])[0]
     assert state['provider'] == 'sandbox'
-    assert state['requested']['write_paths'] == []
-    assert state['effective']['file_tools']['write_paths'] == []
+    cache_dir = str(session.paths.session_cache(session.store.id).resolve())
+    assert state['requested']['write_paths'] == [cache_dir]
+    assert state['effective']['file_tools']['write_paths'] == [cache_dir]
     assert state['effective']['native_process'] is None
     assert state['native_support'] == 'checked_at_launch'
     assert state['state'] != 'established'
@@ -1336,7 +1337,7 @@ def test_macos_env_override_not_exposed_in_ps_and_option_name_rejected(native, p
 def test_startup_rejects_cwd_inside_private_virgo_dir(broker_session, project):
     from virgo.execution import ExecutionUnavailable
 
-    private_dir = project.parent / "home"
+    private_dir = project.parent / "home" / "private"
     nested = private_dir / "nested-cwd"
     nested.mkdir(parents=True, exist_ok=True)
     with pytest.raises(ExecutionUnavailable, match="private Virgo storage"):
@@ -1401,7 +1402,7 @@ def test_native_background_sandbox_write_to_tmp_surfaces_structured_hint(native)
 @pytest.mark.native
 def test_workspace_edit_allows_git_and_docs_while_confirming_virgo_and_shielding_credentials(native, project):
     """Workspace-Edit opens .git/AGENTS.md/CLAUDE.md, confirms .virgo writes, and hard-denies credentials."""
-    private_secret = native.paths.user / "auth.json"
+    private_secret = native.paths.private / "auth.json"
     private_secret.parent.mkdir(parents=True, exist_ok=True)
     private_secret.write_text('{"token": "secret"}')
 
@@ -1623,3 +1624,54 @@ def test_declined_shell_grant_leaves_workspace_untouched(native, project, tmp_pa
     assert native.ui.questions and request.is_error
     assert shell.is_error and not shell.details["execution"]["started"]
     assert not marker.exists()
+
+
+@pytest.mark.native
+def test_native_user_dir_layout_private_skills_and_session_cache(native, project):
+    """~/.virgo/private is hard-denied; skills are read-only; cache/<session-id> is read-write & direct-readable."""
+    private_auth = native.paths.private / "auth.json"
+    private_auth.parent.mkdir(parents=True, exist_ok=True)
+    private_auth.write_text('{"api_key": "top-secret"}', encoding="utf-8")
+
+    skill_file = native.paths.user / "skills" / "demo" / "SKILL.md"
+    skill_file.parent.mkdir(parents=True, exist_ok=True)
+    skill_file.write_text("# Demo Skill\n", encoding="utf-8")
+
+    other_cache = native.paths.session_cache("other-session-id") / "outputs" / "out_other.log"
+    other_cache.parent.mkdir(parents=True, exist_ok=True)
+    other_cache.write_text("other session secret\n", encoding="utf-8")
+
+    # 1. Spill a large shell output and verify read/grep/shell can inspect the saved path directly.
+    big = run(native, python_command(native, "for i in range(2500): print(f'row-{i}')"))
+    assert not big.is_error and big.details["truncated"] is True
+    saved_path = Path(big.details["output_path"])
+    assert saved_path.is_relative_to(native.paths.session_cache(native.store.id))
+
+    read_res = run_tool(native, "Read saved output", "read", {"path": str(saved_path), "limit": 2})
+    assert not read_res.is_error and "1|row-0" in read_res.text()
+    grep_res = run_tool(native, "Search saved output", "grep", {"path": str(saved_path), "pattern": "row-1234", "context": 1})
+    assert not grep_res.is_error and "row-1233" in grep_res.text() and "row-1234" in grep_res.text()
+
+    # 2. Verify native sandbox enforces private deny, skills read-only, and session cache read-write.
+    scratch_file = native.paths.session_cache(native.store.id) / "scratch.txt"
+    probe = f"""from pathlib import Path
+def ok(fn):
+    try: fn(); return True
+    except OSError: return False
+assert ok(lambda: Path({str(private_auth)!r}).read_text()) is False
+assert ok(lambda: Path({str(private_auth)!r}).write_text('x')) is False
+assert Path({str(skill_file)!r}).read_text() == '# Demo Skill\\n'
+assert ok(lambda: Path({str(skill_file)!r}).write_text('tampered')) is False
+assert 'row-0' in Path({str(saved_path)!r}).read_text()
+Path({str(scratch_file)!r}).write_text('session-scratch')
+assert Path({str(scratch_file)!r}).read_text() == 'session-scratch'
+print('layout-verified')
+"""
+    shell_probe = run(native, python_command(native, probe))
+    assert not shell_probe.is_error and "layout-verified" in shell_probe.text(), shell_probe.text()
+
+    # 3. Broker enforces cross-session cache isolation and hard-deny on private/.
+    foreign = run_tool(native, "Read other session cache", "read", {"path": str(other_cache)})
+    assert foreign.is_error and "other session secret" not in foreign.text()
+    priv = run_tool(native, "Read private auth", "read", {"path": str(private_auth)})
+    assert priv.is_error and priv.details["boundary"]["dimension"] == "protected_path"

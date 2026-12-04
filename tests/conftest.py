@@ -35,6 +35,7 @@ def pytest_collection_modifyitems(config, items):
 def _isolate(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir()
+    (home / "private").mkdir()
     monkeypatch.setenv("VIRGO_HOME", str(home))
     monkeypatch.delenv("VIRGO_MODEL", raising=False)
     faux.reset()
@@ -113,7 +114,7 @@ def make_session(project):
             and choice == "auto"
             and exec_mode in {"no-limit", "read-only", "workspace-edit"}
             and "sandbox" not in configured
-            and not (user_dir / "settings.json").exists()
+            and not (user_dir / "private" / "settings.json").exists()
             and not (Path(cwd) / ".virgo" / "settings.json").exists()
             and _shell_commands.discover_shells is _ORIG_DISCOVER_SHELLS
             and _shell_commands.probe_shell is _ORIG_PROBE_SHELL

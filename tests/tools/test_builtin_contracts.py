@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import threading
 from dataclasses import asdict
+from pathlib import Path
 
 import pytest
 
@@ -21,9 +22,9 @@ def test_default_main_tool_schema_budget(make_session):
     shell = session.services["shell"].current.tool_name
     assert shell in {"bash", "powershell"}
     tools = session.tools_for("main")
-    assert len(tools) == 18
+    assert len(tools) == 17
     assert {t.name for t in tools} == {
-        "read", "write", "edit", "glob", "grep", "present_file", "read_output",
+        "read", "write", "edit", "glob", "grep", "present_file",
         "compact_context", "request_permissions", shell,
         "ask_user", "job_output", "job_kill", "job_list", "agent", "todo_write", "web_search", "web_fetch",
     }
@@ -34,7 +35,7 @@ def test_all_builtin_tools_reject_unknown_arguments(make_session):
     session = make_session()
     tools = {t.name: t for t in session.tools_for("main")}
     expected = {
-        "read", "write", "edit", "glob", "grep", "present_file", "read_output",
+        "read", "write", "edit", "glob", "grep", "present_file",
         "compact_context",
         "ask_user", "job_output", "job_kill", "job_list", "agent",
         "todo_write", "web_search", "web_fetch",
@@ -194,7 +195,7 @@ def test_foreground_short_command_avoids_disk_spool_and_registry_rewrite(make_se
     run_turn(session, "short", tool_reply(shell.tool_name, {"command": python_command("print('ok')", shell=shell)}), "done")
     res = tool_results(session)[-1]
     assert not res.is_error and "ok" in res.text()
-    assert res.details["output_id"] is None
+    assert res.details["output_path"] is None
     assert not registry.exists()
     assert not list(outputs.directory.glob("*.log"))
 
@@ -202,9 +203,9 @@ def test_foreground_short_command_avoids_disk_spool_and_registry_rewrite(make_se
     big_cmd = python_command("print('\\n'.join(['x'] * 2100))", shell=shell)
     run_turn(session, "big", tool_reply(shell.tool_name, {"command": big_cmd}), "done")
     big = tool_results(session)[-1]
-    assert not big.is_error and big.details["truncated"] and big.details["output_id"]
+    assert not big.is_error and big.details["truncated"] and big.details["output_path"]
     assert registry.exists()
-    assert outputs.lookup(big.details["output_id"])._path.is_file()
+    assert Path(big.details["output_path"]).is_file()
 
 
 def test_invalid_edit_arguments_reject_before_writing(make_session, project):
@@ -260,7 +261,6 @@ def test_process_order_and_failed_permission_prerequisite(broker_session, monkey
 
 def test_explicit_saved_byte_units_and_preview_budget(make_session, project):
     from virgo.ai.types import TextContent
-    from virgo.ai.validate import validate
     from virgo.tools.output import MAX_BYTES, budget_result_text, save_output_bytes
 
     from tests.support.harness import run_tool
@@ -268,9 +268,8 @@ def test_explicit_saved_byte_units_and_preview_budget(make_session, project):
     session = make_session()
     access = session.main.execution_context
     record = save_output_bytes(b"\xff" * 12, project, "test", execution_context=access)
-    page = run_tool(session, "lines", "read_output", {"output_id": record.id, "limit": 1})
+    page = run_tool(session, "lines", "read", {"path": str(record), "limit": 1})
     assert not page.is_error and page.text() == "1|" + "\ufffd" * 12
-    assert validate({"output_id": record.id, "offset": 0}, session.tool("read_output").parameters)[1]
 
     result = ToolResult([TextContent("tag"), TextContent("x" * (2 * MAX_BYTES)), TextContent("end")])
     budget_result_text(result, project, "long", access)

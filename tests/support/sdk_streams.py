@@ -71,6 +71,8 @@ def cli_args(home, provider, url):
                                 "baseUrl": url, "models": {"test": {"reasoning": False}}}},
         "extensions": {"web": {"enabled": False}},
     }
-    (home / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
+    private = home / "private"
+    private.mkdir(parents=True, exist_ok=True)
+    (private / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
     return [sys.executable, "-m", "virgo", "--model", "local/test", "--no-session",
             "--no-extensions", "--permission", "no-limit"]

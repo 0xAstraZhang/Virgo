@@ -98,7 +98,7 @@ else: raise AssertionError('running process acquired the later grant')
         (project / "proceed").touch()
     result = run_tool(native, "Inspect the job", "job_output", {"id": launch.details["job_id"], "wait": 10})
     assert result.details["status"] == "completed" and "launch permissions retained" in result.text()
-    assert result.details["output_id"] == launch.details["output_id"] and outside.read_text() == "original"
+    assert result.details["output_path"] == launch.details["output_path"] and outside.read_text() == "original"
 
 
 def workspace_write_and_indirect_escape(native, project):
@@ -158,10 +158,11 @@ assert path.read_text() == 'after'
     assert not result.is_error, result.text()
     boundary = result.details["boundary"]
     assert boundary["state"] == "established" and boundary["payload_started"] is True
-    assert boundary["effective"]["native_process"]["write_paths"] == [str(target)]
+    cache_dir = str(native.paths.session_cache(native.store.id).resolve())
+    assert set(boundary["effective"]["native_process"]["write_paths"]) == {str(target), cache_dir}
     assert target.read_text() == "after" and len(native.ui.questions) == 1
     assert native.main.permission_snapshot.mode.id == "read-only"
-    assert not native.main.execution_context.resources.write_paths
+    assert native.main.execution_context.resources.write_paths == (cache_dir,)
 
 
 def live_workspace_reader_observes_edit(native, project):

@@ -74,7 +74,7 @@ def context(runtime, **kwargs):
 
 def output_id(preview):
     assert len(preview.encode()) <= MAX_BYTES and len(preview.splitlines()) <= MAX_LINES
-    assert "read_output" in preview
+    assert "Use read, grep, or shell tools" in preview
     [identifier] = re.findall(r"\bout_[0-9a-f]+\b", preview)
     return identifier
 
@@ -99,9 +99,9 @@ def test_mcp_bounds_mixed_error_result_before_session_hook(report_session):
     identifier = output_id(preview.text)
     store = session.main.execution_context.outputs
     assert [path.stem for path in store.directory.glob("*.log")] == [identifier]
-    read = session.tool("read_output")
-    page = read.execute({"output_id": identifier}, context(session.main))
-    assert page.as_text().startswith("1|" + large[:4000]) and page.details["next_offset"] is None
+    read = session.tool("read")
+    page = read.execute({"path": str(store.lookup(identifier))}, context(session.main))
+    assert page.as_text().startswith("1|" + large[:4000])
     assert "[+" in page.as_text()
     with store.open_read(store.lookup(identifier)) as (stream, size):
         assert stream.read(size).decode() == large
@@ -128,8 +128,10 @@ def test_mcp_each_large_block_uses_originating_subagent_store(report_session):
             identifier = output_id(block.text)
             identifiers.append(identifier)
             assert store.read(store.lookup(identifier), limit=len(original.encode()))[0] == original.encode()
-            foreign = session.tool("read_output").execute({"output_id": identifier}, context(session.main))
-            assert foreign.is_error
+            from virgo.execution_types import FileAccessDenied
+
+            with pytest.raises(FileAccessDenied):
+                session.main.execution_context.outputs.lookup(identifier)
         assert len(set(identifiers)) == 2
         assert {path.stem for path in store.directory.glob("*.log")} == set(identifiers)
         assert not list(session.main.execution_context.outputs.directory.glob("*.log"))
@@ -244,7 +246,7 @@ def test_mcp_builtin_lazy_sdk_and_dynamic_status(make_session, project, tmp_path
     assert "No MCP servers configured" in session.ui.text
 
     # Reconnecting onto a broken server dynamically publishes mcp_status so the failure is inspectable.
-    cfg = Path(os.environ["VIRGO_HOME"]) / "mcp.json"
+    cfg = Path(os.environ["VIRGO_HOME"]) / "private" / "mcp.json"
     write_servers(cfg, echo=stdio(command="/nonexistent/mcp-server", timeout=5))
     session.prompt("/mcp reconnect")
     assert session.tool("mcp_status") is not None
@@ -261,7 +263,7 @@ def test_mcp_builtin_lazy_sdk_and_dynamic_status(make_session, project, tmp_path
 
 def test_mcp_builtin_disable_override_and_untrusted_project_isolation(make_session, project):
     """Built-in mcp respects --no-extensions, extensions.mcp.enabled, user overrides, and R5 project trust."""
-    write_servers(Path(os.environ["VIRGO_HOME"]) / "mcp.json", echo=stdio(str(SERVER)))
+    write_servers(Path(os.environ["VIRGO_HOME"]) / "private" / "mcp.json", echo=stdio(str(SERVER)))
 
     no_ext = make_session(extensions=False, settings={"execution": {"mode": "no-limit"}})
     assert no_ext.commands.get("mcp") is None
@@ -409,7 +411,7 @@ def test_mcp_extension_ignores_malformed_config(make_session, project):
 
 def test_mcp_jsonrpc_error_keeps_connection_healthy_and_shared_across_subagents(make_session, project):
     """JSON-RPC -32602 keeps connection healthy; two subagents reuse one shared Host server PID."""
-    write_servers(Path(os.environ["VIRGO_HOME"]) / "mcp.json", echo=stdio(*peer_args("pid")))
+    write_servers(Path(os.environ["VIRGO_HOME"]) / "private" / "mcp.json", echo=stdio(*peer_args("pid")))
     session = make_session(settings={"execution": {"mode": "no-limit"}})
     ctx = ToolContext("call", project, threading.Event())
     ping = session.tool("mcp__echo__ping")
@@ -498,7 +500,7 @@ def test_mcp_crashed_server_rejected_and_stderr_redacted_with_boundary(tmp_path)
 
 def test_mcp_always_allow_bound_to_server_config_fingerprint(broker_session):
     """'Always allow' persists for identical server config fingerprint and invalidates when config changes."""
-    cfg_path = Path(os.environ["VIRGO_HOME"]) / "mcp.json"
+    cfg_path = Path(os.environ["VIRGO_HOME"]) / "private" / "mcp.json"
     write_servers(cfg_path, echo=stdio(str(SERVER), env={"SERVER_TAG": "v1"}))
     ui = RecordingUI(["a", "n"])
     session = broker_session(
@@ -575,7 +577,7 @@ def test_mcp_windows_host_path_and_cmd_bat_resolution():
 
 
 def test_mcp_tool_crash_stderr_is_retained_in_diagnostic_log(make_session, project):
-    write_servers(Path(os.environ["VIRGO_HOME"]) / "mcp.json", echo=stdio(*peer_args("crash")))
+    write_servers(Path(os.environ["VIRGO_HOME"]) / "private" / "mcp.json", echo=stdio(*peer_args("crash")))
     session = make_session(
         ("mcp__echo__boom", {}),
         "done",
@@ -593,7 +595,7 @@ def test_mcp_bounded_startup_does_not_block_cold_start_and_cancels_cleanly(make_
     """A hanging MCP server must not block AgentSession startup past the bounded grace window."""
     hang = tmp_path / "hang_mcp.py"
     hang.write_text("import time\ntime.sleep(60)\n", encoding="utf-8")
-    cfg = Path(os.environ["VIRGO_HOME"]) / "mcp.json"
+    cfg = Path(os.environ["VIRGO_HOME"]) / "private" / "mcp.json"
     write_servers(cfg, fast=stdio(str(SERVER)), slow=stdio(str(hang), timeout=30))
     started = time.monotonic()
     session = make_session(settings={"execution": {"mode": "no-limit"}})
@@ -619,7 +621,7 @@ def test_mcp_bounded_startup_does_not_block_cold_start_and_cancels_cleanly(make_
 def test_mcp_tool_name_collision_disambiguation_and_filtering(make_session, project):
     """Long truncated names and punctuation-normalized duplicates are disambiguated; include/exclude filter tools."""
     prefix = "create_pull_request_review_comment_for_enterprise_repository_"
-    cfg = Path(os.environ["VIRGO_HOME"]) / "mcp.json"
+    cfg = Path(os.environ["VIRGO_HOME"]) / "private" / "mcp.json"
     write_servers(cfg, col=stdio(*peer_args("collision", prefix), excludeTools=["secret_*"]))
     session = make_session(settings={"execution": {"mode": "no-limit"}})
     mcp_tools = [t for t in session.tools_for("main") if t.name.startswith("mcp__col__")]
@@ -635,7 +637,7 @@ def test_mcp_config_precedence_and_reconnect_reloads_settings_and_call_timeout(m
     """Trusted project mcp.json overrides user settings.json; reconnect reloads settings.json; callTimeout & cancel work."""
     home = Path(os.environ["VIRGO_HOME"])
     # User settings.json defines 'svc' -> broken; trusted project .virgo/mcp.json overrides 'svc' -> echo server.
-    write_servers(home / "settings.json", svc={"command": "/nonexistent/user-cmd"})
+    write_servers(home / "private" / "settings.json", svc={"command": "/nonexistent/user-cmd"})
     write_servers(project / ".virgo" / "mcp.json", svc=stdio(str(SERVER), includeTools=["echo"]))
     session = make_session(trust_project_extensions=True, settings={"execution": {"mode": "no-limit"}})
     assert session.tool("mcp__svc__echo") is not None
@@ -643,7 +645,7 @@ def test_mcp_config_precedence_and_reconnect_reloads_settings_and_call_timeout(m
 
     # Removing project override and updating user settings.json is picked up by /mcp reconnect.
     (project / ".virgo" / "mcp.json").unlink()
-    write_servers(home / "settings.json", svc=stdio(*peer_args("slow"), callTimeout=0.25))
+    write_servers(home / "private" / "settings.json", svc=stdio(*peer_args("slow"), callTimeout=0.25))
     session.prompt("/mcp reconnect")
     sleep_tool = session.tool("mcp__svc__sleep")
     assert sleep_tool is not None
@@ -665,7 +667,7 @@ def test_mcp_colliding_server_names_are_order_independent_across_startup_and_rec
     make_session, project
 ):
     """Servers normalizing identically (e.g. prod.api and prod_api) keep stable tool names regardless of arrival order."""
-    cfg = Path(os.environ["VIRGO_HOME"]) / "mcp.json"
+    cfg = Path(os.environ["VIRGO_HOME"]) / "private" / "mcp.json"
     def set_delays(dot, under):
         entries = {
             name: {"command": sys.executable, "args": peer_args("tagged"),
@@ -1046,10 +1048,11 @@ def test_mcp_url_redacts_errors_and_diagnostics(mcp_peer, mode, make_session, mo
 
 
 def test_mcp_url_mutating_approval_tracks_endpoint_and_expanded_headers(mcp_peer, broker_session, monkeypatch):
-    cfg = Path(os.environ["VIRGO_HOME"]) / "mcp.json"
+    cfg = Path(os.environ["VIRGO_HOME"]) / "private" / "mcp.json"
     entry = {"url": mcp_peer.url + "/http?tenant=blue", "headers": {"X-Key": "${MCP_TEST_HEADER}", "Y": "ok"}}
 
     def save():
+        cfg.parent.mkdir(parents=True, exist_ok=True)
         cfg.write_text(json.dumps({"mcpServers": {"remote": entry}}))
 
     monkeypatch.setenv("MCP_TEST_HEADER", "first-value")
@@ -1092,7 +1095,8 @@ def test_mcp_url_mutating_approval_tracks_endpoint_and_expanded_headers(mcp_peer
 def test_mcp_url_repl_exit_closes_connections(mcp_peer, project):
     home = Path(os.environ["VIRGO_HOME"])
     entries = {t: mcp_peer.config(t) for t in ("sse", "streamable-http")}
-    (home / "mcp.json").write_text(json.dumps({"mcpServers": entries}))
+    (home / "private").mkdir(parents=True, exist_ok=True)
+    (home / "private" / "mcp.json").write_text(json.dumps({"mcpServers": entries}))
     argv = [sys.executable, "-m", "virgo", "--ui", "plain", "--no-session", "--model", "faux/demo",
             "--permission", "no-limit"]
     with PtyClient(project, home, argv) as terminal:
@@ -1163,7 +1167,9 @@ def test_mcp_sse_failed_post_redacts_sdk_errors(mcp_peer, make_session, caplog):
 @pytest.mark.parametrize("filename", ["mcp.json", "settings.json"])
 def test_mcp_url_rejects_repeated_header_in_json_file(mcp_peer, make_session, filename):
     entry = '{"url": "' + mcp_peer.url + '", "headers": {"X-Key": "first", "X-Key": "second"}}'
-    (Path(os.environ["VIRGO_HOME"]) / filename).write_text('{"mcpServers": {"remote": ' + entry + '}}')
+    private = Path(os.environ["VIRGO_HOME"]) / "private"
+    private.mkdir(parents=True, exist_ok=True)
+    (private / filename).write_text('{"mcpServers": {"remote": ' + entry + '}}')
     session = make_session()
     assert _remote_state(session) == "unavailable"
     session.prompt("/mcp")
@@ -1264,9 +1270,8 @@ def test_resource_only_servers_route_overlapping_uris_and_paginate(make_session,
     binary, = invoke("read_mcp_resource", server="first", uri="schema://local/binary")["contents"]
     assert binary["uri"] == "schema://local/binary" and binary["mimeType"] == "application/octet-stream"
     assert binary["base64_chars"] == 80000 and "blob" not in binary
-    assert tool_results(session)[-1].details["output_id"] == binary["output_id"]
-    saved, _, _ = store.read(store.lookup(binary["output_id"]), limit=90000)
-    assert saved == b"AAEC" * 20_000
+    assert tool_results(session)[-1].details["output_path"] == binary["output_path"]
+    assert Path(binary["output_path"]).read_bytes() == b"AAEC" * 20_000
     run_turn(session, "disconnect", tool_reply("read_mcp_resource", {"server": "first", "uri": "schema://local/disconnect"}), "done")
     failed = tool_results(session)[-1]
     assert failed.is_error and "reconnect" in failed.text().lower()
@@ -1474,7 +1479,7 @@ def test_embedded_binary_resource_is_recoverable(report_session):
     result = session.tool(REPORT).execute({}, context(session.main))
     metadata = json.loads(result.as_text())
     assert metadata["encoding"] == "base64"
-    read = session.tool("read_output").execute({"output_id": metadata["output_id"]}, context(session.main))
+    read = session.tool("read").execute({"path": metadata["output_path"]}, context(session.main))
     assert read.content[-1].text == "1|AQID"
 
 
@@ -1562,7 +1567,7 @@ def test_mcp_attachment_mime_and_recovery(attachment_call, pixel_png):
     key = "mime_type" if name == REPORT else "mimeType"
     for entry, mime, data in zip(entries[:2], ("image/svg+xml", "image/tiff"), (svg, "SUkqAA=="), strict=True):
         assert (entry[key], entry["base64_chars"], entry["encoding"]) == (mime, len(data), "base64")
-        page = session.tool("read_output").execute({"output_id": entry["output_id"]}, context(session.main))
+        page = session.tool("read").execute({"path": entry["output_path"]}, context(session.main))
         assert page.content[-1].text == "1|" + data
 
 
@@ -1584,9 +1589,7 @@ def test_mcp_attachment_decoded_size_limit(attachment_call, pixel_png):
         else:
             assert len(images) == 0
             assert len(result.as_text().encode()) <= MAX_BYTES
-            store = session.main.execution_context.outputs
-            record = store.lookup(result.details["output_id"])
-            assert store.read(record, limit=len(data))[0] == data.encode()
+            assert Path(result.details["output_path"]).read_bytes() == data.encode()
 
 
 def test_mcp_attachment_write_failure_preserves_siblings_and_redacts(attachment_call, pixel_png, monkeypatch):
@@ -1610,12 +1613,12 @@ def test_mcp_attachment_write_failure_preserves_siblings_and_redacts(attachment_
     error = result.details["error"]
     assert error["exception_type"] == "OSError" and "fixture disk error" in error["message"]
     assert "fixture-local-value" not in result.as_text() + json.dumps(result.details)
-    identifier = result.details["output_id"]
-    assert {path.stem for path in store.directory.glob("*.log")} == {identifier}
-    assert identifier in result.as_text() and "sibling note" in result.as_text()
+    saved_path = Path(result.details["output_path"])
+    assert {path for path in store.directory.glob("*.log")} == {saved_path}
+    assert str(saved_path) in result.as_text() and "sibling note" in result.as_text()
     assert "JVBERg==" not in result.as_text() and "application/pdf" in result.as_text()
     assert ImageContent(pixel_png, "image/png") in result.content
-    assert store.read(store.lookup(identifier), limit=4)[0] == b"AQID"
+    assert saved_path.read_bytes() == b"AQID"
     log = "dispatches" if name == REPORT else "resource-reads"
     assert len((session.cwd / log).read_text().splitlines()) == 1
 

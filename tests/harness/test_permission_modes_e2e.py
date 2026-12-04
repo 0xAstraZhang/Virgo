@@ -31,7 +31,9 @@ def test_explicit_permission_request_persists_in_session_and_does_not_change_mod
     assert [result.is_error for result in results] == [False, False, False, True]
     assert (session.cwd / "result.txt").read_text() == "updated"
     assert not (session.cwd / "unapproved.txt").exists()
-    assert not session.services["execution"].mode_for(session.main).write_paths
+    assert session.services["execution"].mode_for(session.main).write_paths == (
+        str(session.paths.session_cache(session.store.id).resolve()),
+    )
     assert len(session.ui.questions) == 2
     assert results[-1].details["boundary"]["dimension"] == "write_paths"
     assert "request_permissions" in calls()[0]["tools"]
@@ -122,7 +124,9 @@ def test_permission_change_during_confirmation_expires_request(broker_session, m
     monkeypatch.setattr(session.ui, "confirm", confirm)
     session.prompt("Request extra permission")
     assert not tool_results(session)[0].is_error
-    assert not manager.mode_for(session.main).write_paths
+    assert manager.mode_for(session.main).write_paths == (
+        str(session.paths.session_cache(session.store.id).resolve()),
+    )
     assert manager.selected_mode.write_paths
 
 
@@ -142,12 +146,12 @@ def test_custom_mode_names_and_permissions_persist_without_changing_active_run(b
     assert list(manager.modes) == ["read-only", "workspace-edit", "no-limit"]
     manager.select_mode("read-only")
     flags = manager.mode_for(session.main).flags()
-    assert flags["read_paths"] == [str(session.cwd)]
-    assert flags["write_paths"] == []
+    assert str(session.cwd) in flags["read_paths"]
+    assert flags["write_paths"] == [str(session.paths.session_cache(session.store.id).resolve())]
     assert flags["network_allowed"] is False
     assert flags["web_allowed"] is True
     assert flags["unrestricted"] is False
-    assert str(session.paths.user.resolve()) in flags["read_deny_paths"]
+    assert str(session.paths.private.resolve()) in flags["read_deny_paths"]
     manager.select_mode("no-limit")
     assert session.main.execution_context.provider == "host"
     manager.select_mode("workspace-edit")
@@ -162,8 +166,8 @@ def test_inactive_conversation_keeps_its_policy_when_another_selection_changes(b
     session.new_session()
     manager.select_mode("workspace-edit")
     previous.prepare_run()
-    assert not manager.mode_for(previous).write_paths
-    assert manager.mode_for(session.main).write_paths
+    assert str(session.cwd) not in manager.mode_for(previous).write_paths
+    assert str(session.cwd) in manager.mode_for(session.main).write_paths
 
 
 def test_child_created_before_mode_change_keeps_its_origin_permissions(broker_session):
@@ -175,7 +179,7 @@ def test_child_created_before_mode_change_keeps_its_origin_permissions(broker_se
         faux.push("test", faux.reply(tools=[("write", {"path": "child.txt", "content": "bad"})]),
                   faux.reply("done"))
         child.agent.prompt("Inspect the workspace")
-        assert not manager.mode_for(child).write_paths
+        assert str(session.cwd) not in manager.mode_for(child).write_paths
         assert not (session.cwd / "child.txt").exists()
 
 
@@ -296,7 +300,7 @@ def test_queued_child_uses_submitting_runs_approval_and_resources(broker_session
         assert job.done.wait(10)
         child, = captured
         assert child.origin.root is owner.origin.root
-        assert not child.execution_context.resources.write_paths
+        assert str(session.cwd) not in child.execution_context.resources.write_paths
         assert child.permission_snapshot.approval == "never"
         assert not session.ui.questions
     finally:
@@ -409,9 +413,9 @@ def test_execution_scope_validation_and_sandbox_layering():
 def test_output_and_permission_guidance_in_chinese_ui(broker_session):
     session = broker_session(preset="read-only", settings={"language": "zh-CN"})
     specs = {tool.name: tool for tool in session.main.request_context([]).tools}
-    assert "output_id" in specs["read_output"].description
+    assert "read_output" not in specs
     assert "network access" in specs["request_permissions"].description
-    assert "read_output" in specs[session.services["shell"].current.tool_name].description
+    assert "read, grep, or shell tools" in specs[session.services["shell"].current.tool_name].description
     assert "numbered text lines" in english("tools.read.description")
 
 
@@ -428,19 +432,19 @@ def test_status_shows_session_and_granted_write_path(broker_session, tmp_path):
     output = session.ui.lines[-1]
     assert session.store.id in output and session.main.model.spec in output
     assert f"Read roots: {session.cwd}" in output
-    assert f"Write roots: {target}" in output
+    assert str(target) in output
     assert "Read-Only" in output and "Shell network: off" in output
     assert "Token usage:" in output and "Context:" in output
     session.prompt("/permissions")
     summary = session.ui.lines[-1]
-    assert f"Write roots: {target}" in summary
-    assert summary in output and session.store.id not in summary
+    assert str(target) in summary
+    assert summary in output and f"Session ID: {session.store.id}" not in summary
 
 
 @pytest.mark.parametrize(("language", "expected"), [
     ("en", ("Permissions: Read-Only · approval: never", "Next task: Workspace-Edit",
-            "Write roots: none", "Web: on · Shell network: off")),
-    ("zh-CN", ("权限：Read-Only · 审批策略：never", "下一任务：Workspace-Edit", "可写路径：无",
+            "Web: on · Shell network: off")),
+    ("zh-CN", ("权限：Read-Only · 审批策略：never", "下一任务：Workspace-Edit",
                "受保护路径与例外规则：/permissions show", "网页访问：开 · Shell 联网：关")),
 ])
 def test_permissions_summary_during_task_keeps_active_approval_and_mode(broker_session, language, expected):

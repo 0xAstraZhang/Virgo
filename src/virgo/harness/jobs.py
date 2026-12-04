@@ -145,7 +145,7 @@ class JobManager:
         status = ("killed" if kind == "aborted" else "failed") if job.status == "running" else job.status
         metadata = {"job_id": job.id, "job_kind": job.kind, "agent": job.agent, "tool_call_id": job.tool_call_id,
                     "status": status, "exit_code": job.exit_code, "cwd": str(job.cwd),
-                    "output_id": str(job.log) if job.log else None,
+                    "output_path": str(job.log) if job.log else None,
                     "duration": round((job.ended or time.time()) - job.started, 6), **(context or {})}
         if job.boundary is not None:
             metadata["boundary"] = job.boundary
@@ -343,7 +343,7 @@ class JobManager:
                            output=output or english("tools.output.empty"))
             if job.log and total > limit:
                 text += english("features.jobs.more", total=total, unit=english("features.jobs.unit." + unit), id=job.id)
-                text += f" [read_output output_id={job.log}]"
+                text += f" [Output file: {job.log}]"
             if hint := (job.boundary or {}).get("hint"):
                 text += "\n" + hint["message"]
             if job.error_details:

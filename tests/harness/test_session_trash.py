@@ -199,6 +199,8 @@ def test_session_directory_recycles_all_artifacts(make_session, trash):
     session.trash_session(path)
     source, destination = trash[0]
     assert source == path.parent and not source.exists()
-    assert (destination / "outputs" / (record.id + ".log")).exists()
     assert (destination / "subagents" / (child.id + ".jsonl")).exists()
+    cache_source, cache_dest = trash[1]
+    assert cache_source == session.paths.session_cache(store.id) and not cache_source.exists()
+    assert (cache_dest / "outputs" / (record.id + ".log")).exists()
     assert session.store.path.exists()

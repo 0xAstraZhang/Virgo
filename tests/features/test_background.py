@@ -120,7 +120,7 @@ def test_job_tool_specs_describe_live_output_and_optional_wait(make_session, lan
     session = make_session(settings={"language": language})
     specs = {tool.name: tool for tool in session.main.request_context([]).tools}
     shell, agent, query = specs[selected(session).tool_name], specs["agent"], specs["job_output"]
-    assert all(name in shell.description for name in ("background=true", "output_id", "timeout"))
+    assert all(name in shell.description for name in ("background=true", "output_path", "timeout"))
     assert all(name in agent.description for name in ("job_id", "agent_id", "tool activity"))
     assert "tool activity" in query.description and "immediately" in query.description
     assert "600" in query.parameters["properties"]["wait"]["description"]
@@ -154,14 +154,14 @@ def test_long_child_notification_allows_query_and_followup(make_session):
     assert len(note.encode()) < 8 * 1024 and all(key in note for key in (job_id, "subagent-1", "job_output"))
     run_turn(session, "read the job", tool_reply("job_output", {"id": job_id}), "done")
     result = tool_results(session)[-1]
-    assert "END" in result.text() and "read_output" in result.text()
-    oid = result.details["output_id"]
-    assert oid in note and "read_output" in note
+    assert "END" in result.text() and "Use read, grep, or shell tools" in result.text()
+    out_path = result.details["output_path"]
+    assert out_path in note and "Output file:" in note
     path = session.store.path
     session.shutdown()
     resumed = make_session(session=path)
     assert resumed.services["jobs"].get(job_id) is None
-    run_turn(resumed, "read the start", tool_reply("read_output", {"output_id": oid, "limit": 1}), "done")
+    run_turn(resumed, "read the start", tool_reply("read", {"path": out_path, "limit": 1}), "done")
     assert "FIRST" in tool_results(resumed)[-1].text()
 
 
@@ -757,7 +757,7 @@ def test_job_list_scopes_to_current_task_and_background_shell_receives_eof(make_
     listed, = json.loads(run_tool(session, "list jobs", "job_list", {}).text())
     assert listed == {"job_id": job_id, "kind": shell.tool_name, "agent_id": None, "status": "completed",
                       "elapsed": listed["elapsed"], "label": cmd[:200], "exit_code": 0,
-                      "output_id": launch.details["output_id"]}
+                      "output_path": launch.details["output_path"]}
 
     # Foreign conversation must not see jobs from the first conversation.
     session.new_session()
@@ -782,7 +782,7 @@ def test_cancelled_output_wait_preserves_snapshot(make_session, python_command, 
     result = session.tool("job_output").execute({"id": [job.id] if grouped else job.id, "wait": 5}, context)
     assert result.is_error and result.details["wait_ended"] == "cancelled" and result.details["cancelled"]
     if grouped:
-        assert result.details["pending"] == [{"job_id": job.id, "status": "running", "output_id": str(job.log)}]
+        assert result.details["pending"] == [{"job_id": job.id, "status": "running", "output_path": str(job.log)}]
     else:
         assert result.content[0].text.rstrip().endswith("ready") and result.details["job_id"] == job.id
         assert len(result.as_text().encode()) <= 8192

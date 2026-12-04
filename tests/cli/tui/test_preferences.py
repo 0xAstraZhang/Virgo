@@ -78,12 +78,12 @@ async def test_effort_panel_previews_cancels_then_saves_default(run_app):
         await pilot.press("escape")
         await wait_for(pilot, lambda: not app.controller.busy)
         assert session.effort is None
-        assert not (session.paths.user / "settings.json").exists()
+        assert not (session.paths.private / "settings.json").exists()
         assert await open_preference(pilot, "/effort") is panel
         await pilot.press("left", "left", "enter")
         await wait_for(pilot, lambda: not app.controller.busy)
         assert session.effort == "low"
-        assert json.loads((session.paths.user / "settings.json").read_text())["effort"] == "low"
+        assert json.loads((session.paths.private / "settings.json").read_text())["effort"] == "low"
         assert not panel.display and app.focused is app.editor
         assert not session.main.messages and not faux.CALLS["test"]
 
@@ -111,7 +111,7 @@ async def test_model_panel_switches_custom_model_and_effort_for_session_only(ui,
         await wait_for(pilot, lambda: not app.controller.busy)
         assert session.model.spec == session.main.model.spec == "local/custom"
         assert session.effort == "xhigh"
-        assert not (session.paths.user / "settings.json").exists()
+        assert not (session.paths.private / "settings.json").exists()
         assert not faux.CALLS["test"]
         assert app.editor.display and not panel.display
         await wait_for(pilot, lambda: str(app.query_one("#status", Static).content).endswith("  custom"))
@@ -144,7 +144,7 @@ async def test_provider_group_combines_api_and_account_models_and_back_keeps_sel
         }
         await pilot.press("backspace")
         assert panel.provider is None and panel.providers[options.highlighted] == "OpenAI"
-        assert session.model.spec == "faux/test" and not (session.paths.user / "settings.json").exists()
+        assert session.model.spec == "faux/test" and not (session.paths.private / "settings.json").exists()
         await pilot.press("escape")
         await wait_for(pilot, lambda: not app.controller.busy)
 
@@ -166,12 +166,12 @@ async def test_model_panel_saves_default_and_cancel_keeps_it(run_app):
         await pilot.click(models, offset=(4, 1))
         assert models.highlighted == 1
         assert panel.display and session.model.spec == "faux/test"
-        assert not (session.paths.user / "settings.json").exists()
+        assert not (session.paths.private / "settings.json").exists()
         await pilot.press("right")
         selected = panel.visible_models[panel.query_one(OptionList).highlighted].spec
         await pilot.press("enter")
         await wait_for(pilot, lambda: not app.controller.busy)
-        saved = json.loads((session.paths.user / "settings.json").read_text())
+        saved = json.loads((session.paths.private / "settings.json").read_text())
         assert saved["model"] == selected and saved["effort"] == "xhigh"
         assert await open_preference(pilot, "/model") is panel
         await pilot.press("enter", "down", "left", "backspace")
@@ -180,7 +180,7 @@ async def test_model_panel_saves_default_and_cancel_keeps_it(run_app):
         await pilot.press("escape")
         await wait_for(pilot, lambda: not app.controller.busy)
         assert session.model.spec == selected and session.effort == "xhigh"
-        assert json.loads((session.paths.user / "settings.json").read_text()) == saved
+        assert json.loads((session.paths.private / "settings.json").read_text()) == saved
 
 
 async def test_picker_waits_for_active_run_and_stays_usable_when_resized(ui, make_session):
@@ -271,7 +271,7 @@ async def test_repeated_confirmation_and_stale_answer_cannot_commit_next_picker(
         panel.action_choose(True)
         await wait_for(pilot, lambda: not app.controller.busy)
         assert session.effort == "xhigh"
-        assert not (session.paths.user / "settings.json").exists()
+        assert not (session.paths.private / "settings.json").exists()
         assert await open_preference(pilot, "/effort") is panel
         assert panel.request is not request
         panel.post_message(
@@ -279,7 +279,7 @@ async def test_repeated_confirmation_and_stale_answer_cannot_commit_next_picker(
         )
         await pilot.pause()
         assert panel.display and session.effort == "xhigh"
-        assert not (session.paths.user / "settings.json").exists()
+        assert not (session.paths.private / "settings.json").exists()
         await pilot.press("escape")
         await wait_for(pilot, lambda: not app.controller.busy)
 
@@ -288,14 +288,15 @@ async def test_repeated_confirmation_and_stale_answer_cannot_commit_next_picker(
 def test_pty_fast_arrow_and_confirm_selects_new_model_and_effort(project, tmp_path):
     home = tmp_path / "picker-home"
     home.mkdir()
-    (home / "settings.json").write_text(json.dumps({"providers": {"faux": {"models": {"demo": {}, "other": {}}}}}))
+    (home / "private").mkdir(parents=True, exist_ok=True)
+    (home / "private" / "settings.json").write_text(json.dumps({"providers": {"faux": {"models": {"demo": {}, "other": {}}}}}))
     with PtyClient(project, home) as terminal:
         terminal.wait_for(lambda data: "demo" in plain(data))
         terminal.send_and_expect(b"/model\r", "Select provider")
         # Enter the provider, navigate and confirm in one terminal read.
         terminal.send(b"\r\x1b[B\x1b[C\r")
-        terminal.wait_for(lambda _: json.loads((home / "settings.json").read_text()).get("model") == "faux/other")
-        saved = json.loads((home / "settings.json").read_text())
+        terminal.wait_for(lambda _: json.loads((home / "private" / "settings.json").read_text()).get("model") == "faux/other")
+        saved = json.loads((home / "private" / "settings.json").read_text())
         assert saved["model"] == "faux/other"
         assert saved["effort"] == "xhigh"
         terminal.exit_cleanly()
@@ -331,7 +332,7 @@ async def test_deepseek_picker_uses_high_and_only_catalog_levels(ui, make_sessio
         await pilot.press("escape")
         await wait_for(pilot, lambda: not app.controller.busy)
         assert session.effort == "high"
-        assert not (session.paths.user / "settings.json").exists()
+        assert not (session.paths.private / "settings.json").exists()
 
 
 @pytest.mark.parametrize("adjust", [False, True], ids=["keep-model-default", "set-explicit-level"])
@@ -353,7 +354,7 @@ async def test_confirming_model_preserves_automatic_effort_until_adjusted(ui, ma
             await pilot.press("right", "left")
         await pilot.press("enter")
         await wait_for(pilot, lambda: not app.controller.busy)
-        saved = json.loads((session.paths.user / "settings.json").read_text())
+        saved = json.loads((session.paths.private / "settings.json").read_text())
         assert saved["model"] == "deepseek/deepseek-flash"
         session.remember_model_metadata(session.model, [CatalogModel("deepseek-flash", {"default_reasoning_level": "max"})])
         if adjust:

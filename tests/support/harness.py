@@ -132,32 +132,30 @@ def run_tool(session, prompt, tool, arguments, *, reset=True):
 
 def read_all_output(session, identifier):
     """Check that the retained record can be paged through the model-facing reader."""
-    store = session.main.execution_context.outputs
-    with store.open_read(store.lookup(identifier)) as (stream, size):
-        original = stream.read(size).decode()
+    original = Path(identifier).read_text(encoding="utf-8", errors="replace")
 
     lines = original.split("\n")
     if not lines[-1]:
         lines.pop()
     offset = 1
     while offset <= len(lines):
-        page = run_tool(session, "Read saved lines", "read_output",
-                        {"output_id": identifier, "offset": offset, "limit": 2000})
+        page = run_tool(session, "Read saved lines", "read",
+                        {"path": str(identifier), "offset": offset, "limit": 2000})
         assert not page.is_error, page.text()
-        following = page.details["next_offset"]
-        end = following - 1 if following is not None else len(lines)
-        assert end >= offset
-        body = page.text().partition("\n[Showing lines ")[0]
+        body, sep, _ = page.text().partition("\n[Showing lines ")
         shown = body.split("\n")
+        end = offset + len(shown) - 1
+        assert end >= offset
         for n, row in zip(range(offset, end + 1), shown, strict=True):
             source = lines[n - 1].removesuffix("\r")
             preview = source[:4000]
             if len(preview) < len(source):
                 preview += f" ... [+{len(source) - 4000} chars]"
             expected = f"{n}|{preview}"
-            if len((expected + "\n").splitlines()) >= 2000:
-                expected = repr(expected)[1:-1]
             assert row == expected
+        if not sep:
+            assert end == len(lines)
+            break
         offset = end + 1
     return original
 
@@ -221,7 +219,9 @@ TORN_MESSAGE = b'{"type":"message","id":"trunc-1","parent_id":"ae4d615c","messag
 def configure_settings(project, *, local, user=None):
     """Write settings to the project and the user directory isolated by the test fixture."""
     if user is not None:
-        (Path(os.environ["VIRGO_HOME"]) / "settings.json").write_text(json.dumps(user))
+        private = Path(os.environ["VIRGO_HOME"]) / "private"
+        private.mkdir(parents=True, exist_ok=True)
+        (private / "settings.json").write_text(json.dumps(user))
     directory = project / ".virgo"
     directory.mkdir(exist_ok=True)
     (directory / "settings.json").write_text(json.dumps(local))

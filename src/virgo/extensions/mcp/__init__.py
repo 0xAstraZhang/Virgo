@@ -85,7 +85,7 @@ class _Attachments:
             self.failure = self.failure or error
             return {**metadata, "error": "The tool already ran, but this attachment could not be stored."}
         self.records.append(record)
-        metadata.update(encoding="base64", output_id=record.id)
+        metadata.update(encoding="base64", output_path=str(record))
         return metadata
 
     def finish(self, result, secrets):
@@ -265,7 +265,7 @@ def _resource_tools(api, connections):
 
     return [build("list_mcp_resources", "Return resources with URI and metadata, plus nextCursor when another page exists.", "cursor"),
             build("list_mcp_resource_templates", "Return resourceTemplates with uriTemplate and metadata, plus nextCursor when another page exists.", "cursor"),
-            build("read_mcp_resource", "Read a resource. JSON contents contain text, zero-based image_index into returned images, or output_id with encoding=base64 for binary data.", "uri")]
+            build("read_mcp_resource", "Read a resource. JSON contents contain text, zero-based image_index into returned images, or output_path with encoding=base64 for binary data.", "uri")]
 
 
 class _Manager:
@@ -332,8 +332,8 @@ class _Manager:
                 servers.update(self._read_servers_file(path / filename))
 
         paths = self.api.paths
-        read_directory(paths.user)
-        if not same_directory(paths.project, paths.user):
+        read_directory(paths.private)
+        if not same_directory(paths.project, paths.user) and not same_directory(paths.project, paths.private):
             if self.api.project_trusted:
                 read_directory(paths.project)
             elif (paths.project / "mcp.json").is_file():
@@ -637,7 +637,7 @@ class _Manager:
                     self.api.ui.print(f"  {name}: error: {error}", "error")
         rows = self.status()
         if not rows:
-            self.api.ui.print("No MCP servers configured (~/.virgo/mcp.json or trusted .virgo/mcp.json).")
+            self.api.ui.print("No MCP servers configured (~/.virgo/private/mcp.json or trusted .virgo/mcp.json).")
             return
         for row in rows:
             if row["state"] == "connecting":

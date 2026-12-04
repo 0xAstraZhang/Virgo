@@ -11,7 +11,6 @@ from ..execution import HostContext, SandboxExecutor
 from ..execution_policy import DEFAULT_MODES, HOST_MODE, READ_ONLY_MODE
 from ..i18n import english
 from ..tools.fs import EDIT, GLOB, GREP, PRESENT_FILE, READ, WRITE, make_file_tool
-from ..tools.output import make_read_output_tool
 from ..tools.shell import ShellTool
 from .high_risk import detect_high_risk_command
 from .resource_approvals import HostExecutionProvider
@@ -306,7 +305,13 @@ class ModeExecutionProvider(HostExecutionProvider):
             if context.provider == "host":
                 rows.append(t("sandbox.host_execution"))
             else:
-                for key, roots in (("read", mode.read_paths), ("write", mode.write_paths)):
+                from ..execution_policy import default_user_readable_paths
+
+                user_defaults = {str(p) for p in default_user_readable_paths(session.paths.user)}
+                read_roots = [p for p in mode.read_paths if p not in user_defaults]
+                if len(read_roots) < len(mode.read_paths):
+                    read_roots.append(f"{session.paths.user.resolve()} (non-private)")
+                for key, roots in (("read", read_roots), ("write", mode.write_paths)):
                     rows.append(t("harness.status." + key, paths="\n  ".join(roots) or t("harness.status.none")))
                 rows.append(t("harness.status.exceptions"))
             rows.append(t("harness.status.network",
@@ -357,8 +362,6 @@ def install_execution(session):
         session.replace_tools(f"tool:{tool.name}", [(make_file_tool(tool, provider.for_context), ("main", "subagent"))],
                               owner="core")
     session.register_tool(make_file_tool(PRESENT_FILE, provider.for_context), owner="core")
-    session.replace_tools("tool:read_output", [(make_read_output_tool(provider.for_context), ("main", "subagent"))],
-                          owner="core")
     session.commands.register("permissions", provider.command, "show execution boundary and resource permissions",
                               source="core", concurrent=True,
                               description_key="features.commands.permissions",

@@ -59,14 +59,15 @@ def test_external_directory_scan_is_shallow_and_excludes_private_paths(project, 
     child.mkdir()
     (child / "nested.txt").touch()
     (external / "visible.txt").touch()
-    private = external / "private"
+    user_dir = external
+    private = user_dir / "private"
     private.mkdir()
     (private / "secret.txt").touch()
     scope = SearchScope(external)
-    result = scan_paths(scope, project, private, Event())
+    result = scan_paths(scope, project, user_dir, Event())
     assert {entry.path for entry in result.entries} == {child, external / "visible.txt"}
     assert matching_paths(result, scope, "")[0].path == external
-    assert not scan_paths(SearchScope(private), project, private, Event()).available
+    assert not scan_paths(SearchScope(private), project, user_dir, Event()).available
 
 
 async def test_directory_navigation_empty_directory_and_parent_restore(run_app, project):
@@ -254,8 +255,10 @@ def test_refresh_git_excludes_private_roots_and_cancelled_scans(project, tmp_pat
     result = scan_paths(scope, project, private, Event(), result)
     assert [choice.relative for choice in matching_paths(result, scope, "api")] == ["api.key"]
     assert not matching_paths(result, scope, "strasse")
-    result = scan_paths(scope, project, project / "api.key", Event(), result)
-    assert not matching_paths(result, scope, "api")
+    (project / "private").mkdir()
+    (project / "private" / "api.key").touch()
+    result = scan_paths(scope, project, project, Event(), result)
+    assert not any(c.relative == "private/api.key" for c in matching_paths(result, scope, "api"))
     cancel = Event()
     cancel.set()
     assert not scan_paths(scope, project, private, cancel, result).entries

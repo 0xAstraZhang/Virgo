@@ -189,7 +189,7 @@ def format_output(
         "status": status,
         "truncated": output.truncated,
         "output_bytes": output.total_bytes,
-        "output_id": str(output.path) if output.path else None,
+        "output_path": str(output.path) if output.path else None,
     }
     if status == "execution_failed":
         return ToolResult.error(f"{text}\n[Process cleanup failed: {output.boundary['cleanup_error']}]", details)

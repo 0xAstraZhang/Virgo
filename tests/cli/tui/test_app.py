@@ -325,7 +325,7 @@ async def test_resource_approval_controls_one_file_write(ui, broker_session, pro
         if answer == "a":
             from virgo.harness.resource_rules import ResourceRules
 
-            assert ResourceRules(session.paths.user).list(str(session.cwd))
+            assert ResourceRules(session.paths.private).list(str(session.cwd))
         assert not picker.display and app.focused is app.editor
         assert bool(session.services["execution"].sandbox._session_grants) is (answer in {"y", "a"})
 

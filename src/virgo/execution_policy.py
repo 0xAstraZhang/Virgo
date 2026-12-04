@@ -28,7 +28,7 @@ def normalize_approval_policy(value: str) -> str:
 PROTECTED_NAMES = (".virgo",)
 
 PRIVATE_HOME_RELATIVES = (
-    ".virgo",
+    ".virgo/private",
     ".ssh",
     ".aws",
     ".gnupg",
@@ -117,9 +117,32 @@ _SECRET_ENV_RE = re.compile(
 )
 
 
+USER_READABLE_NAMES = (
+    "skills",
+    "prompts",
+    "AGENTS.md",
+    "SYSTEM.md",
+    "APPEND_SYSTEM.md",
+    "extensions",
+    "sessions",
+    "logs",
+    "history",
+    "tui-history.jsonl",
+    "migrations",
+    "subagents",
+    "model-metadata",
+)
+
+
+def default_user_readable_paths(user_dir: Path) -> tuple[Path, ...]:
+    """Return non-private entries under ~/.virgo that are globally read-only in sandbox modes."""
+    root = Path(user_dir).resolve()
+    return tuple(root / name for name in USER_READABLE_NAMES)
+
+
 def default_private_paths(user_dir: Path, *, home: Path | None = None) -> tuple[Path, ...]:
     """Return high-sensitivity credential directories and files to shield in sandbox modes."""
-    paths: list[Path] = [Path(user_dir).resolve()]
+    paths: list[Path] = [Path(user_dir).resolve() / "private"]
     try:
         resolved_home = (Path(home) if home is not None else Path.home()).resolve()
     except OSError:

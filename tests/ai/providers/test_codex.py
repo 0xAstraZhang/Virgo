@@ -99,7 +99,8 @@ def test_codex_workspace_edit_approved_read_outputs(broker_session, project, pix
     boundary = params["instructions"].split("<execution_boundary>")[1].split("\n", 1)[0]
     facts = json.loads(boundary)
     assert "effective" not in facts and "requested" not in facts
-    assert facts["mode_defaults"]["read_paths"] == [str(project.resolve())]
+    assert str(project.resolve()) in facts["mode_defaults"]["read_paths"]
+    assert str(text.resolve()) not in facts["mode_defaults"]["read_paths"]
 
 
 @pytest.mark.parametrize("effort", ["xhigh", "max"])

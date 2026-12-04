@@ -38,7 +38,7 @@ def test_search_status_is_read_only_in_headless_mode(make_session):
     session = make_session(first_prompt="/search")
     assert "search: auto" in session.ui.text
     assert "/search [auto|duckduckgo|deepseek|off]" in session.ui.text
-    assert not (session.paths.user / "settings.json").exists()
+    assert not (session.paths.private / "settings.json").exists()
     assert not session.main.messages
 
 
@@ -66,7 +66,7 @@ def test_explicit_selection_persists_and_keeps_model(make_session, monkeypatch, 
     assert session.model is original_model
     assert not session.main.messages
     assert "saved" in session.ui.text
-    assert "search-test-secret" not in (session.paths.user / "settings.json").read_text()
+    assert "search-test-secret" not in (session.paths.private / "settings.json").read_text()
     assert "search-test-secret" not in session.ui.text
 
 
@@ -75,7 +75,7 @@ def test_interactive_selection_and_cancellation(make_session):
     session = make_session(ui=ui, first_prompt="/search")
     assert [label.split(" — ", 1)[0].lower() for label in ui.offered] == ["auto", "duckduckgo", "deepseek", "off"]
     assert session.services["search"].selection == "duckduckgo"
-    path = session.paths.user / "settings.json"
+    path = session.paths.private / "settings.json"
     saved = path.read_bytes()
     ui.choice = None
     session.prompt("/search")
@@ -90,13 +90,13 @@ def test_invalid_selection_leaves_configuration_unchanged(make_session, argument
     before = copy.deepcopy(session.settings.data)
     session.prompt(f"/search {argument}")
     assert session.settings.data == before
-    assert not (session.paths.user / "settings.json").exists()
+    assert not (session.paths.private / "settings.json").exists()
     assert "Usage: /search" in session.ui.text
 
 
 def test_deepseek_selection_without_key_explains_setup_and_keeps_selection(make_session):
     session = make_session(first_prompt="/search ddg")
-    path = session.paths.user / "settings.json"
+    path = session.paths.private / "settings.json"
     saved = path.read_bytes()
     session.prompt("/search ds")
     assert session.services["search"].selection == "duckduckgo"
@@ -114,7 +114,7 @@ def test_deepseek_selection_reuses_saved_login_without_switching_model(make_sess
     session.prompt("/search deepseek")
     assert session.services["search"].selection == "deepseek"
     assert session.model.spec == "faux/test"
-    settings = (session.paths.user / "settings.json").read_text()
+    settings = (session.paths.private / "settings.json").read_text()
     assert json.loads(settings)["search"]["backend"] == "deepseek"
     assert "saved-search-key" not in settings + session.ui.text
 

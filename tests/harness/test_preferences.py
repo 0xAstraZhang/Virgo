@@ -305,7 +305,7 @@ def test_cancelling_picker_preserves_session_settings_and_history(make_picker_se
     assert session.effort is None
     assert session.settings.data == settings_before
     assert session.store.branch() == branch_before
-    assert not (session.paths.user / "settings.json").exists()
+    assert not (session.paths.private / "settings.json").exists()
     assert session.ui.lines[-1].startswith(f"Kept {kind} as ")
     assert not faux.CALLS["test"]
 
@@ -322,7 +322,7 @@ def test_model_session_choice_keeps_defaults_and_custom_provider(make_picker_ses
     assert session.model.context_window == 64000
     assert session.effort == "high"
     assert session.settings.data == settings_before
-    assert not (session.paths.user / "settings.json").exists()
+    assert not (session.paths.private / "settings.json").exists()
     assert not session.main.messages
     assert "this session only" in session.ui.lines[-1]
 
@@ -331,7 +331,7 @@ def test_saved_model_choice_preserves_other_settings_and_applies_to_future_sessi
     session = make_picker_session(PreferenceChoice("deepseek/deepseek-flash", "max", True))
     session.settings.save_user({"workMode": "plan", "permissions": {"approval": "never"}, "custom": {"keep": True}})
     session.prompt("/model")
-    data = json.loads((session.paths.user / "settings.json").read_text())
+    data = json.loads((session.paths.private / "settings.json").read_text())
     assert data == {
         "workMode": "plan",
         "permissions": {"approval": "never"},
@@ -355,7 +355,7 @@ def test_effort_choice_only_changes_effort(make_picker_session, persist):
     session.prompt("/effort")
     assert session.effort == "xhigh"
     assert session.model is original_model
-    path = session.paths.user / "settings.json"
+    path = session.paths.private / "settings.json"
     if persist:
         assert json.loads(path.read_text()) == {"effort": "xhigh", "execution": {"mode": default_execution_mode()}}
     else:
@@ -378,7 +378,7 @@ def test_invalid_picker_choice_cannot_change_settings(make_picker_session, kind,
         configure_preference(session, kind)
     assert session.model.spec == "faux/test"
     assert session.effort is None
-    assert not (session.paths.user / "settings.json").exists()
+    assert not (session.paths.private / "settings.json").exists()
 
 
 def test_failed_default_write_leaves_runtime_unchanged(make_picker_session, deepseek_key, monkeypatch):
@@ -401,7 +401,7 @@ def test_explicit_arguments_and_nonpicker_clients_keep_command_behavior(make_pic
     assert session.model.spec == "faux/other"
     assert session.effort == "high"
     assert not session.ui.requests
-    assert not (session.paths.user / "settings.json").exists()
+    assert not (session.paths.private / "settings.json").exists()
     session.ui.supports_preferences = False
     session.prompt("/model")
     session.prompt("/effort")
@@ -427,7 +427,7 @@ def test_picker_rejects_effort_not_offered_by_selected_model(make_picker_session
     with pytest.raises(ValueError):
         configure_preference(session, kind)
     assert session.model is original and session.effort == "medium"
-    assert not (session.paths.user / "settings.json").exists()
+    assert not (session.paths.private / "settings.json").exists()
 
 
 @pytest.mark.parametrize("spec,label", [
