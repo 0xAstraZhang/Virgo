@@ -1,8 +1,6 @@
 """Explicit authorization checks retain workspace, origin and execution boundaries."""
 from __future__ import annotations
 
-from pathlib import Path
-
 import pytest
 
 from virgo.agent.types import Block
@@ -165,13 +163,11 @@ def test_search_review_selects_the_same_files_as_the_glob_tools(broker_session, 
     session.prompt("Keep glob selection and content reads distinct")
     results = tool_results(session)
     assert not results[0].is_error
-    assert {Path(line) for line in results[0].text().splitlines()} == {
-        Path("src/pkg/inside.py"),
-    }
+    assert results[0].text().splitlines() == ["src/pkg/inside.py"]
     assert not results[1].is_error and "link.py" not in results[1].text()
-    assert f"{Path('src/pkg/inside.py')}:1:6f|value = 1" in results[1].text().splitlines()
+    assert "src/pkg/inside.py:1:6f|value = 1" in results[1].text().splitlines()
     assert not results[2].is_error
-    assert {Path(line) for line in results[2].text().splitlines()} == {Path("src/pkg/inside.py")}
+    assert results[2].text().splitlines() == ["src/pkg/inside.py"]
     assert not results[3].is_error and "value = 1" in results[3].text()
     assert "OUTSIDE_SECRET" not in repr(results)
 
