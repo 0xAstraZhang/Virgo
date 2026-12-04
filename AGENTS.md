@@ -1,3 +1,10 @@
+# Product & Design Principles
+
+- **User impact first**: Prioritize changes that measurably improve real user or agent outcomes (task reliability, latency, token efficiency, or clear failure recovery). Skip cosmetic refactors, speculative abstractions, and low-frequency edge-case machinery without real evidence.
+- **Essential problems, simple solutions**: Diagnose whether an issue is root-cause and high-leverage before acting. Fix the most essential problem first; when the theoretically "pure" fix adds disproportionate complexity or fragile state, prefer the simpler, direct solution.
+- **Peak capability through minimal primitives**: Virgo achieves high capability by keeping a small, sharp, composable core (tools, runtime, context) rather than piling on redundant tools, flags, or special cases.
+- **Peak efficiency by default**: Treat cold start, per-tool latency, context/token budget, and user friction as first-class constraints—prefer fast paths, O(1) overhead, and fewer round trips over heavy defensive layers.
+
 # Development
 
 - Install locked dependencies: `uv sync --locked --dev`.
