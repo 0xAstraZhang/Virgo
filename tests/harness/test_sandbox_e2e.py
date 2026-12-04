@@ -1628,15 +1628,10 @@ def test_declined_shell_grant_leaves_workspace_untouched(native, project, tmp_pa
 
 @pytest.mark.native
 def test_native_user_dir_layout_private_skills_and_session_cache(native, project):
-    """~/.virgo/private and legacy root credentials are hard-denied; skills are read-only; cache/<session-id> is isolated and read-write."""
+    """~/.virgo/private is hard-denied; skills are read-only; cache/<session-id> is isolated and read-write."""
     private_auth = native.paths.private / "auth.json"
     private_auth.parent.mkdir(parents=True, exist_ok=True)
     private_auth.write_text('{"api_key": "top-secret"}', encoding="utf-8")
-
-    legacy_auth = native.paths.user / "auth.json"
-    legacy_auth.write_text('{"api_key": "legacy-secret"}', encoding="utf-8")
-    legacy_mcp = native.paths.user / "mcp.json"
-    legacy_mcp.write_text('{"mcpServers": {"secret": {"env": {"TOKEN": "legacy"}}}}', encoding="utf-8")
 
     skill_file = native.paths.user / "skills" / "demo" / "SKILL.md"
     skill_file.parent.mkdir(parents=True, exist_ok=True)
@@ -1657,7 +1652,7 @@ def test_native_user_dir_layout_private_skills_and_session_cache(native, project
     grep_res = run_tool(native, "Search saved output", "grep", {"path": str(saved_path), "pattern": "row-1234", "context": 1})
     assert not grep_res.is_error and "row-1233" in grep_res.text() and "row-1234" in grep_res.text()
 
-    # 2. Verify native sandbox enforces private & legacy credential deny, skills read-only, and session cache isolation.
+    # 2. Verify native sandbox enforces private deny, skills read-only, and session cache isolation.
     scratch_file = native.paths.session_cache(native.store.id) / "scratch.txt"
     probe = f"""from pathlib import Path
 def ok(fn):
@@ -1665,10 +1660,6 @@ def ok(fn):
     except OSError: return False
 assert ok(lambda: Path({str(private_auth)!r}).read_text()) is False
 assert ok(lambda: Path({str(private_auth)!r}).write_text('x')) is False
-assert ok(lambda: Path({str(legacy_auth)!r}).read_text()) is False
-assert ok(lambda: Path({str(legacy_auth)!r}).write_text('x')) is False
-assert ok(lambda: Path({str(legacy_mcp)!r}).read_text()) is False
-assert ok(lambda: Path({str(legacy_mcp)!r}).write_text('x')) is False
 assert ok(lambda: Path({str(other_cache)!r}).read_text()) is False
 assert ok(lambda: Path({str(other_cache)!r}).write_text('x')) is False
 assert Path({str(skill_file)!r}).read_text() == '# Demo Skill\\n'
@@ -1681,13 +1672,11 @@ print('layout-verified')
     shell_probe = run(native, python_command(native, probe))
     assert not shell_probe.is_error and "layout-verified" in shell_probe.text(), shell_probe.text()
 
-    # 3. Broker enforces cross-session cache isolation and hard-deny on private/ and legacy root credentials.
+    # 3. Broker enforces cross-session cache isolation and hard-deny on private/.
     foreign = run_tool(native, "Read other session cache", "read", {"path": str(other_cache)})
     assert foreign.is_error and "other session secret" not in foreign.text()
     priv = run_tool(native, "Read private auth", "read", {"path": str(private_auth)})
     assert priv.is_error and priv.details["boundary"]["dimension"] == "protected_path"
-    legacy = run_tool(native, "Read legacy auth", "read", {"path": str(legacy_auth)})
-    assert legacy.is_error and legacy.details["boundary"]["dimension"] == "protected_path"
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Linux bwrap argument generation requires POSIX paths")

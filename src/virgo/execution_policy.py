@@ -27,17 +27,8 @@ def normalize_approval_policy(value: str) -> str:
 
 PROTECTED_NAMES = (".virgo",)
 
-LEGACY_PRIVATE_FILENAMES = (
-    "auth.json",
-    "mcp.json",
-    "settings.json",
-    "permission-grants.sqlite3",
-    "resource-grants.sqlite3",
-)
-
 PRIVATE_HOME_RELATIVES = (
     ".virgo/private",
-    *(f".virgo/{name}" for name in LEGACY_PRIVATE_FILENAMES),
     ".ssh",
     ".aws",
     ".gnupg",
@@ -152,7 +143,7 @@ def default_user_readable_paths(user_dir: Path) -> tuple[Path, ...]:
 def default_private_paths(user_dir: Path, *, home: Path | None = None) -> tuple[Path, ...]:
     """Return high-sensitivity credential directories and files to shield in sandbox modes."""
     root = Path(user_dir).resolve()
-    paths: list[Path] = [root / "private", *(root / name for name in LEGACY_PRIVATE_FILENAMES)]
+    paths: list[Path] = [root / "private"]
     try:
         resolved_home = (Path(home) if home is not None else Path.home()).resolve()
     except OSError:
