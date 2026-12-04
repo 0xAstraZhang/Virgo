@@ -90,7 +90,7 @@ MESSAGES = {
     "tools.request_permissions.parameters.properties.permissions.properties.write_paths.description": "额外可写路径。",
     "tools.request_permissions.parameters.properties.reason.description": "申请理由。",
     "tools.request_permissions.parameters.properties.tool.description": "目标托管工具。",
-    "tools.shell.background": " 前台命令退出时会终止后台子进程（如 &）；长任务请使用 background=true 且不要重定向 stdout（返回 job_id 和实时 output_id，默认无超时）。",
+    "tools.shell.background": "前台命令退出时会终止后台子进程（如 &）；长任务请使用 background=true 且不要重定向 stdout（返回 job_id 和实时 output_id，默认无超时）。",
     "tools.shell.description": "执行 {syntax} 管道或脚本。{errors}标准输入为空，合并标准输出和标准错误，保留末尾 {max_lines} 行/{max_kb} KiB。用 read_output 分页读取 output_id。{background}",
     "tools.shell.errors.compatibility": "Cmdlet 出错即停。每条原生命令后检查 $LASTEXITCODE。",
     "tools.shell.errors.powershell": "Cmdlet 与原生命令出错即停。",

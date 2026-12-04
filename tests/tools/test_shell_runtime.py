@@ -175,6 +175,8 @@ def test_job_output_collapses_multiline_label_to_single_line_summary(make_sessio
         )
     launch = invoke(session, command, background=True)
     job_id = launch.details["job_id"]
+    job = session.services["jobs"].get(job_id)
+    assert job.done.wait(5)
     out = poll_tool(session, "job_output", id=job_id, wait=5)
     lines = out.text().splitlines()
     heading = lines[0]
@@ -182,6 +184,18 @@ def test_job_output_collapses_multiline_label_to_single_line_summary(make_sessio
     label_part = heading.split(f"{shell.tool_name}: ", 1)[1].rsplit(" (", 1)[0]
     assert "\n" not in label_part and len(label_part) <= 80 and label_part.endswith("…")
     assert lines[1].startswith("Captured ") and lines[-1] == "ok"
+
+    # Background completion notification and /jobs listing also collapse multiline labels.
+    if not any(getattr(m, "kind", None) == "notification" for m in session.main.messages):
+        faux.script("test", faux.reply("noted"))
+        assert session.run_pending()
+    note = next(m.text() for m in session.main.messages if getattr(m, "kind", None) == "notification")
+    note_head = note.splitlines()[1]
+    assert note_head.startswith(f"Background job {job_id} (") and label_part in note_head
+
+    session.prompt("/jobs")
+    jobs_lines = [line for line in session.ui.lines[-1].splitlines() if line.strip()]
+    assert len(jobs_lines) == 1 and job_id in jobs_lines[0] and "…" in jobs_lines[0]
 
 
 def test_log_search_cursor_counts_visible_matches_on_progress_lines(make_session):

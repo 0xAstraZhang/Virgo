@@ -1,4 +1,4 @@
-"""Managed shell execution: exit codes, timeouts, truncation, environment, and failed downloads."""
+"""Managed shell execution: exit codes, timeouts, truncation, environment, and standard POSIX semantics."""
 
 from __future__ import annotations
 
@@ -33,9 +33,13 @@ def test_auto_selection_uses_platform_preference_over_discovery_order():
         catalog.remove(selected)
 
 
-@pytest.mark.parametrize("kind", ["bash", "zsh", "powershell"])
-def test_shell_description_exposes_capabilities_and_result_boundary(kind):
-    tool = make_shell_tool(Shell(kind, kind, ""))
+@pytest.mark.parametrize(("kind", "version"), [
+    ("bash", "5.2.0"), ("zsh", "5.9"), ("sh", "POSIX"), ("pwsh", "7.5.0"), ("powershell", "5.1.19041"),
+])
+def test_shell_description_exposes_capabilities_and_result_boundary(kind, version):
+    from virgo.i18n import Translator
+
+    tool = make_shell_tool(Shell(kind, kind, version))
     description = tool.spec().description
     assert tool.description == description
     assert "fresh non-interactive process" in tool.shell.environment()
@@ -44,12 +48,38 @@ def test_shell_description_exposes_capabilities_and_result_boundary(kind):
     for phrase in guidance:
         assert phrase in description
     assert "pipefail" not in description and "set -e" not in description
+    if tool.shell.tool_name == "powershell":
+        assert ("Cmdlet and native failures stop execution." in description) == bool(tool.shell.native_errors)
+        assert ("$LASTEXITCODE" in description) != bool(tool.shell.native_errors)
+    else:
+        assert "Cmdlet" not in description and "$LASTEXITCODE" not in description
     assert bash_mod.DEFAULT_TIMEOUT == 120
     assert "120" in tool.spec().parameters["properties"]["timeout"]["description"]
 
-    with_bg = make_shell_tool(Shell(kind, kind, ""), jobs=object()).spec().description
+    with_bg = make_shell_tool(Shell(kind, kind, version), jobs=object()).spec().description
     assert "&" in with_bg and "terminated" in with_bg
     assert "background=true" in with_bg and "without redirecting stdout" in with_bg
+
+    zh = Translator("zh-CN")
+    zh_desc = zh(
+        "tools.shell.description",
+        syntax=tool.shell.syntax,
+        errors="",
+        max_lines=MAX_LINES,
+        max_kb=bash_mod.MAX_BYTES // 1024,
+        background=zh("tools.shell.background"),
+    )
+    assert "。 " not in zh_desc and "background=true" in zh_desc and "&" in zh_desc
+
+
+@pytest.mark.parametrize(("kind", "expected"), [
+    ("bash", ["/bin/bash", "--noprofile", "--norc", "-c", "echo hi"]),
+    ("zsh", ["/bin/zsh", "-f", "-c", "echo hi"]),
+    ("sh", ["/bin/sh", "-c", "echo hi"]),
+    ("dash", ["/bin/dash", "-c", "echo hi"]),
+])
+def test_posix_shell_argv_omits_errexit_and_pipefail(kind, expected):
+    assert Shell(kind, f"/bin/{kind}", "1.0").argv("echo hi") == expected
 
 
 @pytest.mark.skipif(os.name == "nt", reason="requires POSIX directory permissions")
@@ -102,7 +132,12 @@ def test_early_pipeline_reader_succeeds_without_pipefail(project, shell, command
 
 
 @pytest.mark.skipif(os.name == "nt", reason="requires POSIX shell utilities")
-def test_posix_shell_runs_standard_semantics_without_errexit_or_pipefail(project, shell):
+@pytest.mark.parametrize("kind", ["bash", "zsh", "sh"])
+def test_posix_shell_runs_standard_semantics_without_errexit_or_pipefail(project, kind):
+    executable = shutil.which(kind)
+    if not executable:
+        pytest.skip(f"{kind} is not installed")
+    shell = probe_shell(executable)
     # Nonzero intermediate commands before ';' continue and return the final command's exit status.
     continued = run(project, "false; printf 'after\\n'", interpreter=shell)
     assert not continued.is_error and continued.details["exit_code"] == 0 and continued.as_text() == "after"
@@ -116,11 +151,14 @@ def test_posix_shell_runs_standard_semantics_without_errexit_or_pipefail(project
     pipe_fail = run(project, "true | (exit 2)", interpreter=shell)
     assert pipe_fail.is_error and pipe_fail.details["exit_code"] == 2
 
-    # Explicit '&&' and explicit 'set -e -o pipefail' still stop on error.
+    # Explicit '&&' and explicit 'set -e' / 'set -e -o pipefail' still stop on error.
     chained = run(project, "false && touch skipped", interpreter=shell)
     assert chained.is_error and chained.details["exit_code"] == 1 and not (project / "skipped").exists()
 
-    strict = run(project, "set -e -o pipefail; (exit 2) | cat; touch skipped", interpreter=shell)
+    if kind == "sh":
+        strict = run(project, "set -e; (exit 2); touch skipped", interpreter=shell)
+    else:
+        strict = run(project, "set -e -o pipefail; (exit 2) | cat; touch skipped", interpreter=shell)
     assert strict.is_error and strict.details["exit_code"] == 2 and not (project / "skipped").exists()
 
 

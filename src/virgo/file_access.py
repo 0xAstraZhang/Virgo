@@ -197,6 +197,13 @@ def open_mutation(path: Path, policy: PermissionPolicy, *, create: bool,
                 f"Refusing to modify symbolic link target: {target}",
                 dimension="protected_path", target=target,
             ) from error
+        if isinstance(error, PermissionError):
+            try:
+                mode = (target.stat() if policy.unrestricted else target.lstat()).st_mode
+            except OSError:
+                mode = 0
+            if stat.S_ISDIR(mode):
+                raise IsADirectoryError(errno.EISDIR, "Is a directory", str(target)) from error
         raise
     else:
         with os.fdopen(fd, "rb") as source:

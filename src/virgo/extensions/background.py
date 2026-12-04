@@ -15,14 +15,6 @@ from ..tools.output import bound, display_output, read_output
 from ..tools.output_text import MAX_LINES, exceeds_budget, truncate_head
 
 _PREVIEW_BYTES = 8192
-_LABEL_SUMMARY_CHARS = 80
-
-
-def _label_summary(label: str, limit: int = _LABEL_SUMMARY_CHARS) -> str:
-    collapsed = " ".join(label.split())
-    if len(collapsed) <= limit:
-        return collapsed
-    return collapsed[: limit - 1].rstrip() + "…"
 
 
 def _summary(job):
@@ -35,7 +27,7 @@ def _single_output(job, ended):
     status = details["status"]
     interrupted = ended in {"user_input", "cancelled"}
     notice = f" wait_ended={ended}" if interrupted else ""
-    head = f"{job.id} [{status}]{notice} {job.kind}: {_label_summary(job.label)} ({job.elapsed()})"
+    head = f"{job.id} [{status}]{notice} {job.kind}: {job.label_summary()} ({job.elapsed()})"
     if job.kind == "agent" and status == "running":
         returned, tool, event = job.child_activity
         summary = english("features.jobs.child_pending", count=returned)
@@ -190,7 +182,7 @@ def setup(api: ExtensionAPI) -> None:
 
     def cmd(session, args):
         rows = [f"  {j.id} [{api.t('features.jobs.state.' + j.status)}] {api.t('features.jobs.kind.' + j.kind)}: "
-                f"{j.label[:70]} ({j.elapsed()})" for j in jobs.snapshot()]
+                f"{j.label_summary(70)} ({j.elapsed()})" for j in jobs.snapshot()]
         api.ui.print("\n".join(rows) or api.t("features.jobs.empty"))
 
     api.register_command("jobs", cmd, "list background jobs", concurrent=True, description_key="features.commands.jobs")

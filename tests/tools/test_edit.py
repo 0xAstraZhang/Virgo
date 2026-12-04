@@ -6,7 +6,7 @@ import pytest
 
 from virgo.agent.types import ToolContext
 from virgo.ai.providers import faux
-from virgo.tools import EDIT, READ
+from virgo.tools import EDIT, READ, WRITE
 from virgo.tools.fs import make_file_tool
 
 from tests.support.execution import file_policy
@@ -17,13 +17,13 @@ def test_read_line_format_and_wide_line_edit(project):
     ctx = ToolContext("file", project, threading.Event())
     line = "界" * 60000
     path = project / "wide"
-    path.write_text("first\n" + line)
+    path.write_text("first\n" + line, encoding="utf-8")
     page = READ.execute({"path": "wide", "tail": True, "limit": 1}, ctx)
     lineno, shown = page.as_text().splitlines()[0].split("|", 1)
     assert lineno == "2"
     assert shown == line[:4000] + " ... [+56000 chars]"
     result = EDIT.execute({"path": "wide", "old_string": "first", "new_string": "updated"}, ctx)
-    assert not result.is_error and path.read_text() == "updated\n" + line
+    assert not result.is_error and path.read_text(encoding="utf-8") == "updated\n" + line
     assert result.as_text() == "Edited wide (1 replacement, line 1)."
 
 
@@ -102,6 +102,74 @@ def test_edit_not_found_empty_missing_and_noop(project):
 
     directory = EDIT.execute({"path": ".", "old_string": "a", "new_string": "b"}, ctx)
     assert directory.is_error and "directory" in directory.as_text().lower()
+
+
+def test_edit_and_write_report_directory_when_open_raises_permission_error(project, monkeypatch):
+    import errno
+    import os
+
+    import virgo.file_access as file_access
+
+    ctx = ToolContext("edit", project, threading.Event())
+    subdir = project / "sub"
+    subdir.mkdir()
+    regular = project / "locked.txt"
+    regular.write_text("hello", encoding="utf-8")
+    real_open = os.open
+
+    def windows_like_open(path, flags, *args, **kwargs):
+        if str(path) in {str(subdir.resolve()), str(regular.resolve())}:
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(file_access.os, "open", windows_like_open)
+
+    edit_dir = EDIT.execute({"path": "sub", "old_string": "a", "new_string": "b"}, ctx)
+    assert edit_dir.is_error and "directory" in edit_dir.as_text().lower()
+
+    write_dir = WRITE.execute({"path": "sub", "content": "x"}, ctx)
+    assert write_dir.is_error and "directory" in write_dir.as_text().lower()
+
+    edit_file = EDIT.execute({"path": "locked.txt", "old_string": "hello", "new_string": "world"}, ctx)
+    assert edit_file.is_error and "permission denied" in edit_file.as_text().lower()
+    assert "directory" not in edit_file.as_text().lower()
+
+
+def test_edit_edge_cases_eol_large_file_and_match_sample(project):
+    ctx = ToolContext("edit", project, threading.Event())
+
+    # Mixed LF/CRLF with replace_all preserves each match's local terminator.
+    mixed = project / "mixed_all.txt"
+    mixed.write_bytes(b"tag\nmid\ntag\r\nend\r\n")
+    res = EDIT.execute({"path": mixed.name, "old_string": "tag", "new_string": "a\nb", "replace_all": True}, ctx)
+    assert not res.is_error and mixed.read_bytes() == b"a\nb\nmid\na\r\nb\r\nend\r\n"
+
+    # Trailing CRLF removal/addition and CRLF file without trailing newline.
+    trail = project / "trail.txt"
+    trail.write_bytes(b"one\r\ntwo\r\n")
+    assert not EDIT.execute({"path": trail.name, "old_string": "two\n", "new_string": "two"}, ctx).is_error
+    assert trail.read_bytes() == b"one\r\ntwo"
+    assert not EDIT.execute({"path": trail.name, "old_string": "two", "new_string": "two\nthree"}, ctx).is_error
+    assert trail.read_bytes() == b"one\r\ntwo\r\nthree"
+
+    # Standalone CR inside a CRLF file stays intact while CRLF newlines normalize cleanly.
+    cr = project / "cr.txt"
+    cr.write_bytes(b"a\rb\r\nc\r\n")
+    assert not EDIT.execute({"path": cr.name, "old_string": "b\nc", "new_string": "B\nC"}, ctx).is_error
+    assert cr.read_bytes() == b"a\rB\r\nC\r\n"
+
+    # Files larger than 256 KiB still edit accurately and omit oversized difflib output.
+    large = project / "large.txt"
+    large.write_text(("line content here\n" * 16000) + "UNIQUE_TARGET\n", encoding="utf-8")
+    large_res = EDIT.execute({"path": large.name, "old_string": "UNIQUE_TARGET", "new_string": "REPLACED"}, ctx)
+    assert not large_res.is_error and large_res.as_text() == "Edited large.txt (1 replacement, line 16001)."
+    assert large_res.details["diff"] == "" and large.read_text(encoding="utf-8").endswith("REPLACED\n")
+
+    # More than 5 ambiguous matches truncate the reported line list with ellipsis.
+    many = project / "many.txt"
+    many.write_text("\n".join(f"item {i}" for i in range(1, 9)) + "\n", encoding="utf-8")
+    ambig = EDIT.execute({"path": many.name, "old_string": "item", "new_string": "x"}, ctx)
+    assert ambig.is_error and "8 matches" in ambig.as_text() and "(lines 1, 2, 3, 4, 5, ...)" in ambig.as_text()
 
 
 def test_same_turn_multiple_edits_on_same_file_serialize(make_session, project):

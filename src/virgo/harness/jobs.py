@@ -70,6 +70,12 @@ class Job:
     def elapsed(self) -> str:
         return f"{(self.ended or time.time()) - self.started:.0f}s"
 
+    def label_summary(self, limit: int = 80) -> str:
+        collapsed = " ".join(self.label.split())
+        if len(collapsed) <= limit:
+            return collapsed
+        return collapsed[: limit - 1].rstrip() + "…"
+
 
 class JobManager:
     def __init__(self, session: JobHost, *, background_enabled: bool, default_shell: Callable[[], Shell | None] | None = None,
@@ -331,7 +337,7 @@ class JobManager:
             with self._completed:
                 job.status, job.ended = status, time.time()
             text = english("features.jobs.notification", id=job.id, kind=english("features.jobs.kind." + job.kind),
-                           label=job.label[:80], status=english("features.jobs.state." + status), elapsed=job.elapsed(),
+                           label=job.label_summary(), status=english("features.jobs.state." + status), elapsed=job.elapsed(),
                            code=english("features.jobs.exit_code", code=job.exit_code) if job.exit_code is not None else "",
                            heading=english("features.jobs.result" if child else "features.jobs.last_output"),
                            output=output or english("tools.output.empty"))
