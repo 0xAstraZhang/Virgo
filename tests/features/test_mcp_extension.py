@@ -1615,7 +1615,7 @@ def test_mcp_attachment_write_failure_preserves_siblings_and_redacts(attachment_
     assert "fixture-local-value" not in result.as_text() + json.dumps(result.details)
     saved_path = Path(result.details["output_path"])
     assert {path for path in store.directory.glob("*.log")} == {saved_path}
-    assert str(saved_path) in result.as_text() and "sibling note" in result.as_text()
+    assert json.dumps(str(saved_path)) in result.as_text() and "sibling note" in result.as_text()
     assert "JVBERg==" not in result.as_text() and "application/pdf" in result.as_text()
     assert ImageContent(pixel_png, "image/png") in result.content
     assert saved_path.read_bytes() == b"AQID"

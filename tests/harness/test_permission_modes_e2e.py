@@ -239,7 +239,7 @@ def test_failed_preset_change_preserves_effective_and_saved_state(broker_session
     provider = session.services["execution"]
     active = session.main.execution_context
     revision = session.main.origin.root.preset_revision
-    settings_file = session.paths.user / "settings.json"
+    settings_file = session.paths.private / "settings.json"
     previous = settings_file.read_bytes() if settings_file.exists() else None
     with pytest.raises(ValueError, match="Choose"):
         provider.command(session, "subdir" if operation == "select" else "save workspace-edit {}")

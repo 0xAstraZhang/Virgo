@@ -1055,7 +1055,8 @@ def test_untrusted_project_shell_is_stripped_in_no_limit_mode(make_session, proj
 
 
     monkeypatch.delenv("VIRGO_SHELL", raising=False)
-    user_settings = Path(os.environ["VIRGO_HOME"]) / "settings.json"
+    user_settings = Path(os.environ["VIRGO_HOME"]) / "private" / "settings.json"
+    user_settings.parent.mkdir(parents=True, exist_ok=True)
     user_settings.write_text(
         json.dumps({"execution": {"mode": "no-limit"}, "shell": {"executable": user_shell}}),
         encoding="utf-8",
