@@ -1,5 +1,6 @@
 {
   "serial": [
+    "tests/ai/providers/test_stream_accumulation.py",
     "tests/harness/test_diagnostic_history.py",
     "tests/cli/tui/test_selection.py"
   ],

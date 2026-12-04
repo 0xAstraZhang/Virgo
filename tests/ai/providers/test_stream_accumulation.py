@@ -98,7 +98,18 @@ def test_long_stream_accumulation_scales_with_text(provider, field):
     if sys.platform == "win32":
         while small(4 * batches) < 0.1:
             batches *= 2
-    pairs = [(small(4 * batches) / (4 * batches), large(batches) / batches) for _ in range(7)]
+    # Alternate short/long order and take the median of paired ratios so a mid-test
+    # CPU frequency/core shift or VM preemption cannot split short and long across regimes.
+    pairs = []
+    for i in range(7):
+        if i % 2:
+            long_time = large(batches) / batches
+            short_time = small(4 * batches) / (4 * batches)
+        else:
+            short_time = small(4 * batches) / (4 * batches)
+            long_time = large(batches) / batches
+        pairs.append((short_time, long_time))
+    ratio = median(long_time / short_time for short_time, long_time in pairs)
     short, long = [median(times) for times in zip(*pairs, strict=True)]
-    print(f"{provider} {field}: {short * 1000:.3f} / {long * 1000:.3f} ms CPU per stream")
-    assert long / short <= 6
+    print(f"{provider} {field}: {short * 1000:.3f} / {long * 1000:.3f} ms CPU per stream ({ratio:.2f}x)")
+    assert ratio <= 6
