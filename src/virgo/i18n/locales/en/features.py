@@ -32,9 +32,6 @@ MESSAGES = {
     "features.commands.search": "choose search backend (/search [auto|duckduckgo|deepseek|off])",
     "features.commands.skills": "choose an available skill, or list skills in print mode",
     "features.commands.subagents": "inspect sub-agent traces in this session",
-    "features.diagnostics.failed": "Diagnostic lookup failed; the original result is unchanged.",
-    "features.diagnostics.runtime": "Diagnostic lookup requires a trusted calling runtime.",
-    "features.diagnostics.unavailable": "This runtime has no diagnostic evidence collection.",
     "features.fetch.backend": "fetch.backend must be http or deepseek",
     "features.fetch.key": "DeepSeek fetch requires an official API key. Use /login api deepseek or "
     "DEEPSEEK_API_KEY.",

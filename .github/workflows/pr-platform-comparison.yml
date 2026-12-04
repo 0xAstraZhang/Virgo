@@ -139,17 +139,25 @@ jobs:
           cache-dependency-glob: |
             pyproject.toml
             uv.lock
-      - name: Install Linux shell dependencies
+      - name: Install Linux test dependencies
         if: runner.os == 'Linux'
         shell: bash
-        run: bash ci-config/ci/setup_linux_runner.sh zsh curl
+        run: bash ci-config/ci/setup_linux_runner.sh zsh curl ripgrep
+      - name: Install macOS test dependencies
+        if: runner.os == 'macOS'
+        shell: bash
+        run: command -v rg >/dev/null || HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install ripgrep
+      - name: Install Windows test dependencies
+        if: runner.os == 'Windows'
+        shell: bash
+        run: command -v rg >/dev/null || choco install ripgrep -y --no-progress
       - &install-candidate
         name: Install locked project dependencies
         working-directory: candidate
         run: uv sync --locked --dev
       - name: Record environment
         working-directory: candidate
-        run: uv run --no-sync python -c "import os, platform, shutil, sys; print(sys.version); print(platform.platform(), 'cpus=', os.cpu_count()); print({s:shutil.which(s) for s in ('bash','zsh','pwsh','powershell','curl')})"
+        run: uv run --no-sync python -c "import os, platform, shutil, sys; print(sys.version); print(platform.platform(), 'cpus=', os.cpu_count()); print({s:shutil.which(s) for s in ('bash','zsh','pwsh','powershell','curl','rg')})"
       - &align-null-device
         name: Align Windows Server runner null device with Win11 Feature 60692039
         if: runner.os == 'Windows'
@@ -162,6 +170,7 @@ jobs:
         working-directory: candidate
         env:
           TEST_SHA: ${{ needs.resolve.outputs.head_sha }}
+          VIRGO_REQUIRE_RG_TESTS: '1'
         shell: bash
         run: |
           uv run --no-sync python ../ci-config/ci/compare_tests.py run \

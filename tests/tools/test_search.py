@@ -1,5 +1,6 @@
 """Directory search backends return interchangeable Hashline anchors."""
 
+import os
 import shutil
 import subprocess
 import sys
@@ -19,6 +20,14 @@ from tests.tools.test_hashline_edit import anchor
 RG = shutil.which("rg")
 
 
+def require_rg(reason: str) -> str:
+    if RG:
+        return RG
+    if os.environ.get("VIRGO_REQUIRE_RG_TESTS") == "1":
+        pytest.fail(f"VIRGO_REQUIRE_RG_TESTS=1 but ripgrep (rg) is not on PATH ({reason})")
+    pytest.skip(reason)
+
+
 @pytest.fixture
 def tree(project):
     (project / "src").mkdir()
@@ -27,7 +36,6 @@ def tree(project):
     return ToolContext("search", project, threading.Event())
 
 
-@pytest.mark.skipif(not RG, reason="ripgrep required for backend comparison")
 @pytest.mark.parametrize("options", [
     {}, {"mode": "files"}, {"mode": "count"}, {"context": 1}, {"context": 1, "offset": 1, "limit": 1},
     {"fixed_strings": True}, {"ignore_case": True, "mode": "count"}, {"glob": "**/*.{py,md}"},
@@ -35,6 +43,7 @@ def tree(project):
     {"pattern": r"first\r?\n.*HIT", "multiline": True, "context": 1},
 ])
 def test_rg_and_python_agree(tree, monkeypatch, options):
+    require_rg("ripgrep required for backend comparison")
     cmd = []
     original = subprocess.Popen
 
@@ -79,7 +88,10 @@ def test_descendant_deny_bypasses_rg(tree, monkeypatch, tool, pattern):
 
 @pytest.mark.parametrize("use_rg", [False, True])
 def test_directory_search_skips_external_symlinks(tree, monkeypatch, use_rg):
-    if not use_rg:
+    if use_rg:
+        require_rg("requires ripgrep")
+        monkeypatch.setattr(HostContext, "walk_files", lambda *a, **kw: pytest.fail("unexpected fallback"))
+    else:
         monkeypatch.setattr(search.shutil, "which", lambda _: None)
     outside = tree.cwd.parent / "external"
     outside.mkdir()
@@ -93,8 +105,8 @@ def test_directory_search_skips_external_symlinks(tree, monkeypatch, use_rg):
     assert "link" not in GLOB.execute({"pattern": "*"}, tree).as_text()
 
 
-@pytest.mark.skipif(not RG, reason="requires real ripgrep syntax error")
 def test_rg_regex_error_retries_python(tree, monkeypatch):
+    require_rg("requires real ripgrep syntax error")
     path = tree.cwd / "b.txt"
     visited = []
     original = HostContext.read_bytes
@@ -140,8 +152,8 @@ def test_cancellation_interrupts_search(tree, monkeypatch, backend):
     assert not thread.is_alive() and results[0].is_error and results[0].details["cancelled"]
 
 
-@pytest.mark.skipif(not RG, reason="requires ripgrep")
 def test_glob_directory_types_use_broker_walk(tree, monkeypatch):
+    require_rg("requires ripgrep")
     calls = []
     original = HostContext.walk_files
 
@@ -159,9 +171,9 @@ def test_glob_directory_types_use_broker_walk(tree, monkeypatch):
 
 @pytest.mark.parametrize("use_rg", [False, True])
 def test_search_includes_dotfiles_but_skips_git_and_ignored(tree, monkeypatch, use_rg):
-    if use_rg and not RG:
-        pytest.skip("requires ripgrep")
-    if not use_rg:
+    if use_rg:
+        require_rg("requires ripgrep")
+    else:
         monkeypatch.setattr(search.shutil, "which", lambda _: None)
     (tree.cwd / ".github" / "workflows").mkdir(parents=True)
     (tree.cwd / ".github" / "workflows" / "ci.yml").write_text("name: CI-DOTFILE\n")
@@ -186,8 +198,8 @@ def test_display_path_uses_posix_relative_and_native_external():
     assert display_path(PureWindowsPath(r"C:\outside\file.txt"), cwd) == r"C:\outside\file.txt"
 
 
-@pytest.mark.skipif(not RG, reason="requires ripgrep")
 def test_glob_keeps_large_files(tree):
+    require_rg("requires ripgrep")
     path = tree.cwd / "large"
     with path.open("wb") as stream:
         stream.truncate(6 * 1024 * 1024)
