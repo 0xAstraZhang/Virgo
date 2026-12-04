@@ -27,12 +27,6 @@ def _image(path, mime, access):
     return result
 
 
-def _lines(stream):
-    for index, raw in enumerate(stream):
-        text = raw.decode("utf-8-sig" if index == 0 else "utf-8", errors="replace")
-        yield text.removesuffix("\n").removesuffix("\r")
-
-
 def _read_page(stream, size, path, args, signal):
     offset, limit, tail = args.get("offset", 1), args.get("limit", MAX_LINES), args.get("tail", False)
     if b"\0" in stream.read(8192):
@@ -46,31 +40,37 @@ def _read_page(stream, size, path, args, signal):
         return ToolResult.text(body + "\n" + footer, details={"path": str(path), "total_bytes": size})
     stream.seek(0)
     page = deque()
-    used = total = 0
-    full = False
-    for total, line in enumerate(_lines(stream), 1):
+    used = seen = 0
+    more = False
+    for seen, raw in enumerate(stream, 1):
         if signal.is_set():
             return ToolResult.error(english("tools.fs.read_cancelled"), details={"cancelled": True})
-        if total < offset or full:
+        if seen < offset:
             continue
-        row = format_hashline(total, line)
+        text = raw.decode("utf-8-sig" if seen == 1 else "utf-8", errors="replace")
+        row = format_hashline(seen, text.removesuffix("\n").removesuffix("\r"))
         width = len(row.encode()) + 1
         if not tail and (len(page) == limit or used + width > MAX_BYTES + 1):
-            full = True
-            continue
+            more = True
+            break
         page.append((row, width))
         used += width
         while len(page) > limit or used > MAX_BYTES + 1:
             used -= page.popleft()[1]
-    if offset > max(1, total):
+    total = None if more else seen
+    if total is not None and offset > max(1, total):
         return ToolResult.error(english("tools.fs.offset", offset=offset, total=total))
-    start = total - len(page) + 1 if tail else offset
+    start = seen - len(page) + 1 if tail else offset
     end = start + len(page) - 1
     footer = ""
-    if (tail and start > 1) or end < total:
+    if more or (tail and start > 1) or (total is not None and end < total):
         while page:
-            footer = (english("tools.fs.page_tail", start=start, end=end, total=total) if tail else
-                      english("tools.fs.page", offset=start, end=end, total=total, next_offset=end + 1))
+            if tail:
+                footer = english("tools.fs.page_tail", start=start, end=end, total=total)
+            elif total is None:
+                footer = english("tools.fs.page_partial", offset=start, end=end, total_bytes=size, next_offset=end + 1)
+            else:
+                footer = english("tools.fs.page", offset=start, end=end, total=total, next_offset=end + 1)
             if used - 1 + len(footer.encode()) <= MAX_BYTES and len(page) < MAX_LINES:
                 break
             used -= (page.popleft() if tail else page.pop())[1]

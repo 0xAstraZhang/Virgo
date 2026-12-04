@@ -157,6 +157,21 @@ def read_bytes(path: Path, policy: PermissionPolicy, *,
         return stream.read() if max_bytes is None else stream.read(max_bytes + 1)
 
 
+def _new_file_mode(staged: Path) -> int:
+    if os.name != "posix":
+        return 0o600  # Windows chmod only controls the read-only attribute.
+    requested = 0o600 | (staged.parent.stat().st_mode & 0o064)
+    # An empty sibling gets the filesystem's creation mode, including the umask,
+    # without mutating process-wide umask or exposing staged payload bytes.
+    probe = staged.with_suffix(".mode")
+    fd = os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL, requested)
+    try:
+        return os.fstat(fd).st_mode & requested
+    finally:
+        probe.unlink(missing_ok=True)
+        os.close(fd)
+
+
 @contextmanager
 def open_mutation(path: Path, policy: PermissionPolicy, *, create: bool,
                   max_read_bytes: int | None = None):
@@ -209,12 +224,12 @@ def open_mutation(path: Path, policy: PermissionPolicy, *, create: bool,
                                    dimension="protected_path", target=target)
         destination = target.resolve() if policy.unrestricted and target.is_symlink() else target
         file_mode = existing_mode
-        if file_mode is None:
-            file_mode = 0o600 | (target.parent.stat().st_mode & 0o064) if os.name == "posix" else 0o600
         fd, name = tempfile.mkstemp(prefix=".virgo-tmp-", dir=destination.parent)
         try:
             with os.fdopen(fd, "wb") as staged:
                 staged.write(buffer.getbuffer())
+            if file_mode is None:
+                file_mode = _new_file_mode(Path(name))
             os.chmod(name, file_mode)
             os.replace(name, destination)
         finally:

@@ -63,11 +63,27 @@ def test_read_pages_large_files(project):
     assert READ.execute({"path": "missing.txt"}, ctx(project)).is_error
 
 
-def test_read_page_reports_exact_total(project):
-    (project / "large").write_bytes(b"x\n" * 30000)
-    result = READ.execute({"path": "large", "offset": 2, "limit": 1}, ctx(project))
-    assert result.details["total"] == 30000
-    assert "Showing lines 2-2 of 30000. Use offset=3" in result.as_text()
+def test_read_early_pages_stop_before_the_rest_of_the_file(project, monkeypatch):
+    from contextlib import contextmanager
+
+    path = project / "large.log"
+    path.write_bytes(b"x\n" * (2 * 1024 * 1024))
+    positions = []
+    fdopen = os.fdopen
+
+    @contextmanager
+    def measured_open(*args, **kwargs):
+        with fdopen(*args, **kwargs) as stream:
+            yield stream
+            positions.append(stream.tell())
+
+    monkeypatch.setattr(os, "fdopen", measured_open)
+    for offset in (1, 2):
+        page = READ.execute({"path": path.name, "offset": offset, "limit": 1}, ctx(project))
+        assert page.as_text().startswith(f"{offset}:") and "|x\n" in page.as_text()
+        assert f"Use offset={offset + 1}" in page.as_text()
+        assert page.details["total"] is None and page.details["total_bytes"] == 4 * 1024 * 1024
+    assert len(positions) == 2 and max(positions) < 256 * 1024
 
 
 def test_read_line_numbered_output_stays_within_byte_budget(project):
@@ -169,8 +185,8 @@ def test_write_creates_parents(project):
 @pytest.mark.skipif(os.name != "posix", reason="POSIX creation modes")
 @pytest.mark.parametrize("mask,parent_mode,expected", [
     (0o022, 0o755, "0644"),
-    (0o077, 0o755, "0644"),
-    (0o027, 0o777, "0664"),
+    (0o077, 0o755, "0600"),
+    (0o027, 0o777, "0640"),
     (0o000, 0o700, "0600"),
     (0o000, 0o777, "0664"),
 ], ids=["usual", "strict", "group-read", "private-parent", "world-writable-parent"])

@@ -338,7 +338,7 @@ def test_large_line_page_displays_known_file_size(project):
 
     (project / "rows").write_bytes(b"hello\n" * 2000)
     result = READ.execute({"path": "rows", "limit": 2}, ToolContext("page", project, threading.Event()))
-    assert "1-2 of 2000" in result.as_text() and result.details["total_bytes"] == 12000
+    assert "1-2 (12000 bytes total)" in result.as_text() and result.details["total_bytes"] == 12000
 
 
 def test_new_bounds_and_job_receipt_schema(make_session):

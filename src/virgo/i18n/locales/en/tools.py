@@ -73,6 +73,7 @@ MESSAGES = {
     "tools.fs.offset": "offset {offset} is past the end of the file ({total} lines).",
     "tools.fs.overwrite": "Overwrote",
     "tools.fs.page": "\n[Showing lines {offset}-{end} of {total}. Use offset={next_offset} to continue.]",
+    "tools.fs.page_partial": "\n[Showing lines {offset}-{end} ({total_bytes} bytes total). Use offset={next_offset} to continue.]",
     "tools.fs.page_tail": "\n[Showing last lines {start}-{end} of {total}.]",
     "tools.fs.scan_incomplete": "[Search incomplete after scanning {limit} files. Use a narrower path to continue.]",
     "tools.fs.written": "{verb} {path} ({size} bytes).",
