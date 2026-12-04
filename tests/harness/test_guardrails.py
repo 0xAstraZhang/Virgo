@@ -140,6 +140,11 @@ def test_malformed_hooks_warn_instead_of_crashing(make_session):
     "echo 'DROP TABLE users;' | psql mydb",
     "docker exec -i pg-container psql -U postgres -c 'TRUNCATE TABLE orders;'",
     "redis-cli FLUSHALL",
+    "sudo -u root git push --force origin feat",
+    "sudo -nu root git reset --hard",
+    "env -u FOO git reset --hard",
+    "env -S 'git push --force origin feat'",
+    "env --split-string='git push' --force origin feat",
 ])
 def test_high_risk_detector_flags_dangerous_commands(tmp_path, command):
     workspace = tmp_path / "repo"

@@ -19,7 +19,11 @@ from ..paths import Paths, atomic_text_writer, read_settings, sidecar_lock, star
 REMOVED_FEATURES = frozenset({
     "schedule", "workflow", "team", "tasks", "memory", "goal", "plan", "code_review", "workMode", "profile",
 })
+FORBIDDEN_PROJECT_KEYS = ("sandbox", "execution", "permissions")
 UNTRUSTED_PROJECT_KEYS = ("hooks", "mcpServers", "providers", "plugins", "extensions", "shell", "search", "fetch")
+SAFE_UNTRUSTED_PROJECT_KEYS = (
+    "language", "model", "effort", "maxTokens", "budget", "compaction", "retry", "anthropic", "subagents", "tui",
+)
 
 DEFAULTS: dict[str, Any] = {
     "language": DEFAULT_LANGUAGE,
@@ -267,7 +271,7 @@ class Settings:
         project = {} if shared_settings else (read_settings(paths.project / "settings.json") or {})
         trusted = _trusted_projects(user)
         project_trusted = bool(trust_project_extensions or (paths.cwd in trusted))
-        for key in ("sandbox", "execution", "permissions"):
+        for key in FORBIDDEN_PROJECT_KEYS:
             if project.get(key):
                 raise ValueError(f"Project {key} configuration is not permitted; execution authority belongs in user settings or startup overrides")
             project.pop(key, None)
