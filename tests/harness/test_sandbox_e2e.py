@@ -1628,7 +1628,7 @@ def test_declined_shell_grant_leaves_workspace_untouched(native, project, tmp_pa
 
 @pytest.mark.native
 def test_native_user_dir_layout_private_skills_and_session_cache(native, project):
-    """~/.virgo/private is hard-denied; skills are read-only; cache/<session-id> is isolated and read-write."""
+    """~/.virgo/private is hard-denied; non-private entries (including sibling caches) are read-only; own session cache is read-write."""
     private_auth = native.paths.private / "auth.json"
     private_auth.parent.mkdir(parents=True, exist_ok=True)
     private_auth.write_text('{"api_key": "top-secret"}', encoding="utf-8")
@@ -1639,7 +1639,7 @@ def test_native_user_dir_layout_private_skills_and_session_cache(native, project
 
     other_cache = native.paths.session_cache("other-session-id") / "outputs" / "out_other.log"
     other_cache.parent.mkdir(parents=True, exist_ok=True)
-    other_cache.write_text("other session secret\n", encoding="utf-8")
+    other_cache.write_text("other session log\n", encoding="utf-8")
 
     # 1. Spill a large shell output and verify read/grep/shell can inspect the saved path directly.
     big = run(native, python_command(native, "for i in range(2500): print(f'row-{i}')"))
@@ -1652,7 +1652,7 @@ def test_native_user_dir_layout_private_skills_and_session_cache(native, project
     grep_res = run_tool(native, "Search saved output", "grep", {"path": str(saved_path), "pattern": "row-1234", "context": 1})
     assert not grep_res.is_error and "row-1233" in grep_res.text() and "row-1234" in grep_res.text()
 
-    # 2. Verify native sandbox enforces private deny, skills read-only, and session cache isolation.
+    # 2. Verify native sandbox enforces private deny, skills & sibling cache read-only, and own session cache read-write.
     scratch_file = native.paths.session_cache(native.store.id) / "scratch.txt"
     probe = f"""from pathlib import Path
 def ok(fn):
@@ -1660,8 +1660,8 @@ def ok(fn):
     except OSError: return False
 assert ok(lambda: Path({str(private_auth)!r}).read_text()) is False
 assert ok(lambda: Path({str(private_auth)!r}).write_text('x')) is False
-assert ok(lambda: Path({str(other_cache)!r}).read_text()) is False
-assert ok(lambda: Path({str(other_cache)!r}).write_text('x')) is False
+assert Path({str(other_cache)!r}).read_text() == 'other session log\\n'
+assert ok(lambda: Path({str(other_cache)!r}).write_text('tampered')) is False
 assert Path({str(skill_file)!r}).read_text() == '# Demo Skill\\n'
 assert ok(lambda: Path({str(skill_file)!r}).write_text('tampered')) is False
 assert 'row-0' in Path({str(saved_path)!r}).read_text()
@@ -1672,44 +1672,10 @@ print('layout-verified')
     shell_probe = run(native, python_command(native, probe))
     assert not shell_probe.is_error and "layout-verified" in shell_probe.text(), shell_probe.text()
 
-    # 3. Broker enforces cross-session cache isolation and hard-deny on private/.
-    foreign = run_tool(native, "Read other session cache", "read", {"path": str(other_cache)})
-    assert foreign.is_error and "other session secret" not in foreign.text()
+    # 3. Broker allows read-only access to sibling cache, blocks writes to it, and hard-denies private/.
+    foreign_read = run_tool(native, "Read other session cache", "read", {"path": str(other_cache)})
+    assert not foreign_read.is_error and "other session log" in foreign_read.text()
+    foreign_write = run_tool(native, "Write other session cache", "write", {"path": str(other_cache), "content": "x"})
+    assert foreign_write.is_error
     priv = run_tool(native, "Read private auth", "read", {"path": str(private_auth)})
     assert priv.is_error and priv.details["boundary"]["dimension"] == "protected_path"
-
-
-@pytest.mark.skipif(os.name != "posix", reason="Linux bwrap argument generation requires POSIX paths")
-def test_linux_bwrap_isolated_dirs_hides_sibling_session_caches(tmp_path):
-    """Linux bwrap overlays isolated parent dirs with --tmpfs and re-binds only the owning session child."""
-    from virgo.sandbox.platform import NativePolicy
-
-    ws = tmp_path / "ws"
-    ws.mkdir()
-    scratch = tmp_path / "scratch"
-    scratch.mkdir()
-    cache_root = tmp_path / "home" / ".virgo" / "cache"
-    own_cache = cache_root / "session-a"
-    other_cache = cache_root / "session-b"
-    own_cache.mkdir(parents=True)
-    other_cache.mkdir(parents=True)
-
-    rw_policy = NativePolicy(
-        ws, False, False, (), ((own_cache, True),), isolated_dirs=((cache_root, own_cache, True),)
-    )
-    args_rw = rw_policy._linux(Path("/usr/bin/bwrap"), scratch, ws, 3)
-    tmpfs_idx = [i for i in range(len(args_rw) - 1) if args_rw[i : i + 2] == ["--tmpfs", str(cache_root)]]
-    bind_idx = [
-        i for i in range(len(args_rw) - 2) if args_rw[i : i + 3] == ["--bind", str(own_cache), str(own_cache)]
-    ]
-    assert tmpfs_idx and bind_idx and tmpfs_idx[-1] < bind_idx[-1]
-
-    ro_policy = NativePolicy(
-        ws, False, False, (), ((own_cache, False),), isolated_dirs=((cache_root, own_cache, False),)
-    )
-    args_ro = ro_policy._linux(Path("/usr/bin/bwrap"), scratch, ws, 3)
-    tmpfs_ro = [i for i in range(len(args_ro) - 1) if args_ro[i : i + 2] == ["--tmpfs", str(cache_root)]]
-    ro_bind_idx = [
-        i for i in range(len(args_ro) - 2) if args_ro[i : i + 3] == ["--ro-bind", str(own_cache), str(own_cache)]
-    ]
-    assert tmpfs_ro and ro_bind_idx and tmpfs_ro[-1] < ro_bind_idx[-1]

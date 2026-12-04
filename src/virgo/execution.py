@@ -204,7 +204,6 @@ class SandboxContext(_BrokerFiles):
     permission_snapshot: PermissionSnapshot | None = None
     provider: str = "sandbox"
     outputs: OutputStore = field(default_factory=private_output_store, compare=False, repr=False)
-    session_cache: Path | None = None
 
     @property
     def revision(self) -> int:

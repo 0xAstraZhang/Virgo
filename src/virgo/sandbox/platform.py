@@ -81,7 +81,6 @@ class NativePolicy:
     private_paths: tuple[Path, ...]
     grants: tuple[tuple[Path, bool], ...]
     read_only_paths: tuple[Path, ...] = ()
-    isolated_dirs: tuple[tuple[Path, Path, bool], ...] = ()
 
     def __post_init__(self):
         if os.name == "nt":
@@ -245,11 +244,6 @@ class NativePolicy:
                 args += ["--ro-bind", str(empty_mask_file), str(path)]
                 covered.append(path)
 
-        for parent_root, allowed_child, writable in self.isolated_dirs:
-            if parent_root.is_dir() and allowed_child.exists() and not self.private_path(parent_root):
-                args += ["--tmpfs", str(parent_root)]
-                args += ["--bind" if writable else "--ro-bind", str(allowed_child), str(allowed_child)]
-
         if session_cache is not None:
             args += ["--bind", str(session_cache), str(session_cache)]
         args += [
@@ -317,11 +311,6 @@ class NativePolicy:
         for path in self.private_paths:
             scope = "literal" if (path.exists() and path.is_file() and not path.is_symlink()) else "subpath"
             lines.append(f"(deny file-read* file-map-executable file-write* ({scope} {quoted(path)}))")
-        for parent_root, allowed_child, writable in self.isolated_dirs:
-            if not self.private_path(parent_root):
-                lines.append(f"(deny file-read* file-map-executable file-write* (subpath {quoted(parent_root)}))")
-                ops = "file-read* file-map-executable file-write*" if writable else "file-read* file-map-executable"
-                lines.append(f"(allow {ops} (subpath {quoted(allowed_child)}))")
         ancestors = {parent for path in (*self.protected_paths(), *self.private_paths) for parent in path.parents}
         for path in sorted(ancestors, key=str):
             lines.append(f"(deny file-write-unlink (literal {quoted(path)}))")

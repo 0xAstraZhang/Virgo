@@ -519,7 +519,6 @@ class SandboxExecutionProvider(ResourceApprovals, HostExecutionProvider):
             self.executor,
             PermissionSnapshot(mode, approval, revision),
             outputs=self.session.output_store_for(runtime.accounting_store),
-            session_cache=session_cache if not workspace.is_relative_to(session_cache) else None,
         )
         context.validate(runtime.cwd)
         return context
