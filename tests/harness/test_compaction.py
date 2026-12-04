@@ -724,10 +724,13 @@ def test_incremental_compaction_rebuilds_file_lists_once(make_session):
 
 
 def test_stripping_a_thinking_only_tail_does_not_leave_a_bare_request(make_session):
-    session = make_session(faux.reply(thinking="thinking only"), "Work in progress",
+    blank = faux.reply(thinking="thinking only")
+    session = make_session(blank, blank, blank, "Work in progress",
                            persist=True, settings={"compaction": {"keepRecentTokens": 1}})
     session.prompt("Investigate the issue")
-    assert session.compact()["kept"] == 0
+    assert session.main.messages[-1].role == "assistant" and session.main.messages[-1].text() == ""
+    result = session.compact()
+    assert result["kept"] == 0 and result["summary"] == "Work in progress"
     assert [m.kind for m in session.main.messages] == ["summary"]
     assert SessionStore.load(session.store.path).build_context() == (session.main.messages, session.main.ids)
 
