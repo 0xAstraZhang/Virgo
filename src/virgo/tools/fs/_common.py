@@ -51,7 +51,7 @@ def parse_anchor(anchor: str) -> tuple[int, str]:
 
 def display_path(p: Path, cwd: Path) -> str:
     try:
-        return str(p.relative_to(cwd))
+        return p.relative_to(cwd).as_posix()
     except ValueError:
         return str(p)
 

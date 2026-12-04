@@ -239,9 +239,9 @@ def test_glob_and_grep(project):
     (project / "node_modules").mkdir()
     (project / "node_modules" / "skip.py").write_text("hello")
     g = GLOB.execute({"pattern": "**/*.py"}, ctx(project)).as_text()
-    assert str(Path("src/a.py")) in g and "skip.py" not in g
+    assert "src/a.py" in g and "skip.py" not in g
     out = GREP.execute({"pattern": "hello", "glob": "*.py"}, ctx(project)).as_text()
-    assert out == f"{Path('src/a.py')}:1:83|def hello():"
+    assert out == "src/a.py:1:83|def hello():"
     assert (
         "b.txt:1:85|hello world"
         in GREP.execute({"pattern": "HELLO", "ignore_case": True}, ctx(project)).as_text()

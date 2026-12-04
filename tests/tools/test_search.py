@@ -4,7 +4,7 @@ import shutil
 import subprocess
 import sys
 import threading
-from pathlib import Path
+from pathlib import PureWindowsPath
 
 import pytest
 
@@ -169,11 +169,21 @@ def test_search_includes_dotfiles_but_skips_git_and_ignored(tree, monkeypatch, u
     (tree.cwd / ".git" / "config").write_text("CI-DOTFILE\n")
     (tree.cwd / ".venv").mkdir()
     (tree.cwd / ".venv" / "pkg.py").write_text("CI-DOTFILE\n")
-    expected = str(Path(".github/workflows/ci.yml"))
-    assert GLOB.execute({"pattern": "*.yml"}, tree).as_text().splitlines() == [expected]
-    assert GREP.execute({"pattern": "CI-DOTFILE"}, tree).as_text().splitlines() == [
-        f"{expected}:{anchor(1, 'name: CI-DOTFILE')}|name: CI-DOTFILE"
+    assert GLOB.execute({"pattern": "*.yml"}, tree).as_text().splitlines() == [".github/workflows/ci.yml"]
+    assert GLOB.execute({"pattern": ".github/*", "type": "directories"}, tree).as_text().splitlines() == [
+        ".github/workflows/"
     ]
+    assert GREP.execute({"pattern": "CI-DOTFILE"}, tree).as_text().splitlines() == [
+        f".github/workflows/ci.yml:{anchor(1, 'name: CI-DOTFILE')}|name: CI-DOTFILE"
+    ]
+
+
+def test_display_path_uses_posix_relative_and_native_external():
+    from virgo.tools.fs._common import display_path
+
+    cwd = PureWindowsPath(r"C:\repo")
+    assert display_path(PureWindowsPath(r"C:\repo\.github\workflows\ci.yml"), cwd) == ".github/workflows/ci.yml"
+    assert display_path(PureWindowsPath(r"C:\outside\file.txt"), cwd) == r"C:\outside\file.txt"
 
 
 @pytest.mark.skipif(not RG, reason="requires ripgrep")

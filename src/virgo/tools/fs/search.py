@@ -162,7 +162,12 @@ def _glob_page(paths, base, args, ctx):
             info = path.lstat()
             directory = stat.S_ISDIR(info.st_mode)
             if (directory or stat.S_ISREG(info.st_mode)) and (directory or args.get("type") != "directories"):
-                hits.append((-info.st_mtime_ns, display_path(path, ctx.cwd) + ("/" if directory else "")))
+                name = display_path(path, ctx.cwd)
+                if directory:
+                    sep = "/" if path.is_relative_to(ctx.cwd) else os.sep
+                    if not name.endswith(sep):
+                        name += sep
+                hits.append((-info.st_mtime_ns, name))
     limit = args.get("limit", 200)
     rows = [name for _, name in sorted(hits)[:limit]] or [english("tools.fs.no_matches")]
     if len(hits) > limit:
