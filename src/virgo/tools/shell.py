@@ -201,9 +201,7 @@ def make_shell_tool(shell: Shell, jobs=None, *, execution=None, on_unavailable=N
             interpreter=shell,
             execution_context=policy,
         )
-        result = _bash.format_output(
-            out, code, status, timeout, command=args["command"], shell_kind=shell.kind,
-        )
+        result = _bash.format_output(out, code, status, timeout)
         result.details.update(shell=shell.kind, executable=shell.executable, version=shell.version)
         if out.boundary is not None:
             result.details["boundary"] = dict(out.boundary)
@@ -231,14 +229,13 @@ def make_shell_tool(shell: Shell, jobs=None, *, execution=None, on_unavailable=N
             "description": english("tools.shell.param_background"),
         }
 
-    error_key = "tools.shell.errors.posix"
+    errors = ""
     if shell.tool_name == "powershell":
         if shell.native_errors is None:
             error_key = "tools.shell.errors.powershell_unknown"
         else:
             error_key = "tools.shell.errors.powershell" if shell.native_errors else "tools.shell.errors.compatibility"
-    elif shell.kind in {"sh", "dash"}:
-        error_key = "tools.shell.errors.sh"
+        errors = " " + english(error_key)
     return ShellTool(
         sequential=True,
         execution_scope="process",
@@ -247,7 +244,7 @@ def make_shell_tool(shell: Shell, jobs=None, *, execution=None, on_unavailable=N
         description=english(
             "tools.shell.description",
             syntax=shell.syntax,
-            errors=english(error_key),
+            errors=errors,
             max_lines=MAX_LINES,
             max_kb=_bash.MAX_BYTES // 1024,
             background=english("tools.shell.background") if jobs is not None else "",

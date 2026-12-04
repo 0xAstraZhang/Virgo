@@ -44,7 +44,7 @@ Virgo 在 `src/virgo/` 下按包层级组织静态可见的导入关系。这些
 
 `extensions.<id>.enabled` 控制各扩展，`--no-extensions` 跳过所有可选实现。扩展初始化失败会回滚该扩展的注册。`ai/validate.py` 按内置工具使用的模式子集校验并转换参数类型。超出本地校验范围的 JSON Schema 关键字会透传，由外部工具或 MCP 服务器执行校验。
 
-`read` 的文本页显示 `line:hh|text`，`grep` 的内容匹配行显示 `path:line:hh|excerpt`。`edit` 先在同一份原始快照上校验每项的 `start` 与可选的含尾端点 `end`，或插入位置 `after`，再应用 `content`。搜索目录且目录内没有禁止读取的根路径时，只查文件的 `glob` 和 `grep` 可使用系统 `rg`。其他目标及回退路径由遵守权限策略的 Python 实现处理。详见[执行接口](execution-interface.md)。
+`read` 的文本页显示 `line|text`，`grep` 的内容匹配行显示 `path:line:excerpt`。`edit` 用 `new_string` 精确替换 `old_string`（除非设置 `replace_all=true`，否则须唯一匹配）。搜索目录且目录内没有禁止读取的根路径时，只查文件的 `glob` 和 `grep` 可使用系统 `rg`。其他目标及回退路径由遵守权限策略的 Python 实现处理。详见[执行接口](execution-interface.md)。
 
 重复调用均成功、参数相同，且返回了完全相同、合计至少 512 个字符的纯文本块时，模型请求可以引用上下文中较早的结果。每次调用都会执行，结果写入会话日志。
 

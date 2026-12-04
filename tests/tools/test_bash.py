@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import os
-import shlex
 import shutil
 import threading
-import time
 from pathlib import Path
 
 import pytest
@@ -14,6 +12,7 @@ import pytest
 from virgo.agent.types import ToolContext
 from virgo.execution import HostContext
 from virgo.i18n import english
+from virgo.tools import bash as bash_mod
 from virgo.tools.output import MAX_LINES, CommandOutput
 from virgo.tools.shell import (
     Shell,
@@ -23,8 +22,6 @@ from virgo.tools.shell import (
     probe_shell,
     sandbox_failure_hint,
 )
-
-from tests.support.http import FixtureHandler, serve
 
 
 def test_auto_selection_uses_platform_preference_over_discovery_order():
@@ -46,6 +43,13 @@ def test_shell_description_exposes_capabilities_and_result_boundary(kind):
     guidance = ("pipelines", "scripts", "output_id", "read_output")
     for phrase in guidance:
         assert phrase in description
+    assert "pipefail" not in description and "set -e" not in description
+    assert bash_mod.DEFAULT_TIMEOUT == 120
+    assert "120" in tool.spec().parameters["properties"]["timeout"]["description"]
+
+    with_bg = make_shell_tool(Shell(kind, kind, ""), jobs=object()).spec().description
+    assert "&" in with_bg and "terminated" in with_bg
+    assert "background=true" in with_bg and "without redirecting stdout" in with_bg
 
 
 @pytest.mark.skipif(os.name == "nt", reason="requires POSIX directory permissions")
@@ -73,29 +77,6 @@ def shell(request):
     return probe_shell(executable)
 
 
-@pytest.fixture
-def download():
-    curl = shutil.which("curl")
-    if not curl:
-        pytest.skip("curl is not installed")
-
-    class Handler(FixtureHandler):
-        def do_GET(self):  # noqa: N802
-            if self.path == "/timeout":
-                time.sleep(0.5)
-                return
-            self.send_response(503 if self.path == "/error" else 200)
-            body = b"<feed>fresh</feed>"
-            self.send_header("Content-Length", str(len(body) + (10 if self.path == "/partial" else 0)))
-            self.end_headers()
-            self.wfile.write(body)
-
-
-    with serve(Handler) as url:
-        # Ignore personal curl configuration and proxy settings; all traffic stays local.
-        yield f"{shlex.quote(curl)} -q --noproxy '*' -fsSL --max-time 0.2 {url}"
-
-
 def ctx(cwd: Path) -> ToolContext:
     return ToolContext("c1", cwd, threading.Event())
 
@@ -109,93 +90,47 @@ def run(project: Path, command: str, *, interpreter=None, timeout: float | None 
     return tool.execute(args, ctx(project))
 
 
-@pytest.mark.parametrize(("endpoint", "code"), [("timeout", 28), ("error", 22)])
-def test_failed_download_does_not_read_existing_file(project, shell, download, endpoint, code):
-    old = project / "kv.xml"
-    old.write_text("stale-search-result")
-    result = run(project, f"{download}/{endpoint} -o kv.xml; cat kv.xml; touch consumed", interpreter=shell)
-    assert result.is_error
-    assert result.details["exit_code"] == code
-    assert "stale-search-result" not in result.as_text()
-    assert not (project / "consumed").exists()
-    assert old.read_text() == "stale-search-result"
-
-
-def test_failed_download_in_pipeline_is_not_reported_as_success(project, shell, download):
-    result = run(project, f"{download}/error | cat; touch consumed", interpreter=shell)
-    assert result.is_error and result.details["exit_code"] == 22
-    assert not (project / "consumed").exists()
-
-
 @pytest.mark.parametrize("command", [
     "yes sample | head -n 1",
     "cat > input <<'EOF'\nsample\nEOF\nyes sample 2>&1 | head -1",
 ])
 @pytest.mark.skipif(os.name == "nt", reason="requires POSIX signals and utilities")
-def test_early_pipeline_reader_explains_possible_sigpipe(project, shell, command):
+def test_early_pipeline_reader_succeeds_without_pipefail(project, shell, command):
     result = run(project, command, interpreter=shell)
-    assert result.is_error and result.details["exit_code"] == 141
-    assert "sample" in result.as_text() and "[Exit code 141]" in result.as_text()
-    assert "SIGPIPE" in result.as_text()
+    assert not result.is_error and result.details["exit_code"] == 0
+    assert result.as_text().strip() == "sample"
 
 
-@pytest.mark.parametrize(("command", "code"), [
-    ("printf 'sample\\n' | head -n 1", 0),
-    ("(exit 2) | head -n 1", 2),
-    ("printf '%s\\n' 'a | head'; exit 141", 141),
-    ("printf 'sample\\n' | head -n 1; exit 141", 141),
-    ("exit 141 # pipe illustration: yes | head -n 1", 141),
-])
 @pytest.mark.skipif(os.name == "nt", reason="requires POSIX shell utilities")
-def test_unrelated_shell_results_omit_sigpipe_hint(project, shell, command, code):
-    result = run(project, command, interpreter=shell)
-    assert result.details["exit_code"] == code and result.is_error == bool(code)
-    assert "SIGPIPE" not in result.as_text()
+def test_posix_shell_runs_standard_semantics_without_errexit_or_pipefail(project, shell):
+    # Nonzero intermediate commands before ';' continue and return the final command's exit status.
+    continued = run(project, "false; printf 'after\\n'", interpreter=shell)
+    assert not continued.is_error and continued.details["exit_code"] == 0 and continued.as_text() == "after"
+
+    no_match = run(project, "grep absent_needle /dev/null; printf 'ok\\n'", interpreter=shell)
+    assert not no_match.is_error and no_match.as_text() == "ok"
+
+    # Pipelines report the rightmost command's status by default.
+    pipe_ok = run(project, "(exit 2) | cat", interpreter=shell)
+    assert not pipe_ok.is_error and pipe_ok.details["exit_code"] == 0
+    pipe_fail = run(project, "true | (exit 2)", interpreter=shell)
+    assert pipe_fail.is_error and pipe_fail.details["exit_code"] == 2
+
+    # Explicit '&&' and explicit 'set -e -o pipefail' still stop on error.
+    chained = run(project, "false && touch skipped", interpreter=shell)
+    assert chained.is_error and chained.details["exit_code"] == 1 and not (project / "skipped").exists()
+
+    strict = run(project, "set -e -o pipefail; (exit 2) | cat; touch skipped", interpreter=shell)
+    assert strict.is_error and strict.details["exit_code"] == 2 and not (project / "skipped").exists()
 
 
-@pytest.mark.parametrize(("endpoint", "code"), [("partial", 18), ("ok", 0)])
-def test_download_publishes_only_after_success(project, shell, download, endpoint, code):
-    old = project / "kv.xml"
-    old.write_text("stale-search-result")
-    result = run(
-        project,
-        'tmp=$(mktemp ./kv.xml.XXXXXX)\n'
-        'trap \'rm -f "$tmp"\' EXIT\n'
-        f'{download}/{endpoint} -o "$tmp"\n'
-        'test -s "$tmp"\n'
-        'mv "$tmp" kv.xml\n'
-        'cat kv.xml',
-        interpreter=shell,
-    )
-    assert result.details["exit_code"] == code
-    assert result.is_error == bool(code)
-    assert old.read_text() == ("stale-search-result" if code else "<feed>fresh</feed>")
-    assert "stale-search-result" not in result.as_text()
-    assert not list(project.glob("kv.xml.*"))
-    if not code:
-        assert result.as_text() == "<feed>fresh</feed>"
-
-
-def test_explicit_failure_handling_still_works(project, shell, download):
-    result = run(
-        project,
-        f"if {download}/error -o kv.xml; then cat kv.xml; else printf 'download failed\\n'; fi; "
-        "printf 'handled\\n'",
-        interpreter=shell,
-    )
-    assert not result.is_error
-    assert "download failed\nhandled" in result.as_text()
-
-
-def test_background_download_failure_does_not_read_old_file(make_session, project, shell, download):
-    (project / "kv.xml").write_text("stale-search-result")
+def test_background_nonzero_exit_reports_failure(make_session, project, shell):
     session = make_session(settings={"shell": {"executable": shell.executable}})
     jobs = session.services["jobs"]
-    job = jobs.start_command(f"{download}/timeout -o kv.xml; cat kv.xml; touch consumed", project)
+    job = jobs.start_command("printf 'boom\\n'; exit 28", project)
     assert session.ui.woken.wait(5)
     assert job.status == "failed" and job.exit_code == 28
-    assert "stale-search-result" not in jobs.output(job)
-    assert not (project / "consumed").exists()
+    assert "boom" in jobs.output(job)
 
 
 def test_bash_exit_codes_timeout_and_truncation(project, python_command):

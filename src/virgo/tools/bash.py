@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import shlex
 import subprocess
 import threading
 import time
@@ -25,7 +24,7 @@ from .output import (
 )
 from .shell_env import shell_environment
 
-DEFAULT_TIMEOUT = 300
+DEFAULT_TIMEOUT = 120
 MAX_TIMEOUT = 3600
 _STATUS_RESERVE = 256
 
@@ -178,29 +177,11 @@ def run_command(
     return replace(captured, truncated=truncated, boundary=boundary), proc.returncode, status
 
 
-def _ends_in_head_pipeline(command: str) -> bool:
-    # Only recognize a simple final command. Do not infer the status of individual stages.
-    line = command.rstrip().rsplit("\n", 1)[-1]
-    lexer = shlex.shlex(line, posix=False, punctuation_chars=True)
-    lexer.whitespace_split = True
-    try:
-        words = list(lexer)
-    except ValueError:
-        return False
-    for index in range(len(words) - 2, -1, -1):
-        if words[index] in {"|", "|&", "||", "&&", ";", "&"}:
-            return words[index] in {"|", "|&"} and words[index + 1].rsplit("/", 1)[-1] == "head"
-    return False
-
-
 def format_output(
     output: CommandOutput,
     code: int | None,
     status: str,
     timeout: float,
-    *,
-    command: str = "",
-    shell_kind: str | None = None,
 ) -> ToolResult:
     text = display_output(output, reserved_bytes=_STATUS_RESERVE)
     details = {
@@ -218,8 +199,5 @@ def format_output(
         details["cancelled"] = True
         return ToolResult.error(english("tools.output.aborted", text=text), details)
     if code:
-        message = english("tools.output.exit", text=text, code=code)
-        if code == 141 and os.name == "posix" and shell_kind in {"bash", "zsh"} and _ends_in_head_pipeline(command):
-            message += "\n" + english("tools.output.pipe_reader")
-        return ToolResult.error(message, details)
+        return ToolResult.error(english("tools.output.exit", text=text, code=code), details)
     return ToolResult.text(text, details)

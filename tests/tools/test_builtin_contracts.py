@@ -207,17 +207,19 @@ def test_foreground_short_command_avoids_disk_spool_and_registry_rewrite(make_se
     assert outputs.lookup(big.details["output_id"])._path.is_file()
 
 
-def test_mixed_edit_forms_reject_before_writing(make_session, project):
+def test_invalid_edit_arguments_reject_before_writing(make_session, project):
     from tests.support.harness import run_tool
 
     target = project / "config"
     original = b"alpha=1\nbeta=1\n"
     target.write_bytes(original)
     session = make_session()
-    result = run_tool(session, "edit", "edit", {
-        "path": "config", "edits": [{"start": "1:01", "after": "0", "content": "change"}],
-    })
-    assert result.is_error and "start" in result.text() and target.read_bytes() == original
+    for bad in (
+        {"path": "config", "old_string": "", "new_string": "change"},
+        {"path": "config", "edits": [{"start": "1:01", "content": "change"}]},
+    ):
+        result = run_tool(session, "edit", "edit", bad)
+        assert result.is_error and target.read_bytes() == original
 
 
 def test_read_distinguishes_empty_and_out_of_range(make_session, project):

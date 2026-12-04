@@ -97,9 +97,9 @@ class Shell:
                 )
             return argv
         options = {
-            "bash": ["--noprofile", "--norc", "-e", "-o", "pipefail"],
-            "zsh": ["-f", "-e", "-o", "pipefail"],
-        }.get(self.kind, ["-e"])
+            "bash": ["--noprofile", "--norc"],
+            "zsh": ["-f"],
+        }.get(self.kind, [])
         return [self.executable, *options, "-c", command]
 
 

@@ -44,7 +44,7 @@ In Workspace-Edit, the default main-agent registry contains 18 tools with the bu
 
 `extensions.<id>.enabled` controls each extension. `--no-extensions` skips all optional implementations. A failed setup rolls back that extension’s registrations. `ai/validate.py` checks and coerces the schema subset used by built-in tools. Extended JSON Schema keywords pass through local validation for the external tool or MCP server to enforce.
 
-Text `read` pages display `line:hh|text`. Content matches from `grep` display `path:line:hh|excerpt`. `edit` checks each `start` and optional inclusive `end`, or `after`, against the same original snapshot before applying `content`. For directory searches, file-only `glob` and `grep` can use system `rg` when the directory contains no read-denied roots. A policy-checked Python implementation handles other targets and fallback. See the [execution interface](execution-interface.md).
+Text `read` pages display `line|text`. Content matches from `grep` display `path:line:excerpt`. `edit` replaces exact `old_string` with `new_string` (requiring a unique match unless `replace_all=true`). For directory searches, file-only `glob` and `grep` can use system `rg` when the directory contains no read-denied roots. A policy-checked Python implementation handles other targets and fallback. See the [execution interface](execution-interface.md).
 
 For repeated successful calls with the same arguments and identical plain-text blocks totaling at least 512 characters, the provider request can refer to the earlier visible result. Each call executes and the session journal retains its result.
 

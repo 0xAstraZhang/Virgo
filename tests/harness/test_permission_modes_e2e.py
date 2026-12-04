@@ -412,7 +412,7 @@ def test_output_and_permission_guidance_in_chinese_ui(broker_session):
     assert "output_id" in specs["read_output"].description
     assert "network access" in specs["request_permissions"].description
     assert "read_output" in specs[session.services["shell"].current.tool_name].description
-    assert "line:hh" in english("tools.read.description")
+    assert "numbered text lines" in english("tools.read.description")
 
 
 def test_status_shows_session_and_granted_write_path(broker_session, tmp_path):

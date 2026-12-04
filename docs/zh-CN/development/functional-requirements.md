@@ -26,8 +26,8 @@
 
 | 预期行为 | 实现方式 | 验收条件 |
 | --- | --- | --- |
-| 读取和定位文件内容 | 带行锚点的 `read`、查找文件的 `glob` 和支持内容、文件及计数模式的 `grep` | 文本页和内容匹配行提供 `edit` 可用的锚点。目录搜索可使用系统 `rg`，有禁止读取的下级根路径时必须走受策略约束的 Python 路径。 |
-| 修改文件 | Broker 通过 `write` 和 `edit` 原子替换目标 | `write` 创建或覆盖文件。`edit` 在一份原始快照上解析每个 `start`/`end` 范围或 `after` 插入点后再应用 `content`。锚点过期或重叠时保留原文件。 |
+| 读取和定位文件内容 | 带行号的 `read`、查找文件的 `glob` 和支持内容、文件及计数模式的 `grep` | 文本页返回 `line|text`，内容匹配行返回 `path:line:excerpt`。目录搜索可使用系统 `rg`，有禁止读取的下级根路径时必须走受策略约束的 Python 路径。 |
+| 修改文件 | Broker 通过 `write` 和 `edit` 原子替换目标 | `write` 创建或覆盖文件。`edit` 用 `new_string` 精确替换 `old_string`（除非 `replace_all=true`，否则须唯一匹配）并保留 BOM 与行尾。未匹配、不唯一或无变化时保留原文件。 |
 | 执行命令并查看结果 | 选定的 `bash` 或 `powershell` 接受 `command`、`workdir`、`timeout` 和可选的 `background` | 前台调用返回命令结果。后台启动返回任务 ID 和输出 ID。可识别的沙箱失败附有基于策略生成的提示。 |
 | 检查已保存的输出 | 会话级 `OutputStore` 和按行读取的 `read_output` | `offset` 从 1 开始。`limit`、`tail`、`pattern` 和 `ignore_case` 控制返回的有限页。普通行最多显示 4,000 个字符，模式可匹配该前缀以外的内容。 |
 | 调用配置的外部服务并报告连接/分派结果 | MCP 传输、配置绑定、工具 Schema 与结果投影 | 配置的服务暴露有效工具；服务不可用不阻断无关启动；结果保留归属与输出上限 |

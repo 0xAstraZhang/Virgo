@@ -8,15 +8,13 @@ Windows 后端使用 pywin32 查询系统资源并管理句柄。Virgo 负责授
 
 `ModeExecutionProvider` 选择 Host 或沙箱执行，并为每次调用解析上下文。主代理的 `ShellTool` 暴露选定的 `bash` 或 `powershell`。仅 `command` 必填。`workdir` 相对本次任务目录解析，沿用工作区的权限；显式目录无效时会在启动前返回 `invalid_workdir`。`timeout` 接受不超过 3,600 的正数，单位为秒。启用后台任务时，主代理可传入 `background`。子代理的 Shell 调用在前台执行。
 
-在 POSIX 上，Shell 按 `bash`、`zsh`、`sh`、`dash`、`pwsh` 的优先顺序，从已发现的解释器中自动选择。启用 Host 版本探测时，Virgo 通过 `pwsh -Version` 查询 PowerShell 7 的版本，通过 `$PSVersionTable.PSVersion` 查询 Windows PowerShell 的版本。关闭版本探测时，PowerShell 工具说明给出两种原生命令退出行为。支持 `$PSNativeCommandUseErrorActionPreference` 的引擎（7.4 起默认具备此能力）遇到原生命令失败会停止执行。其余引擎传递最后一次原生命令的退出码。Shell 合并标准输出与标准错误。非交互命令的标准输入直接返回 EOF。Bash 和 Zsh 以 `set -e -o pipefail` 执行。
+在 POSIX 上，Shell 按 `bash`、`zsh`、`sh`、`dash`、`pwsh` 的优先顺序，从已发现的解释器中自动选择。启用 Host 版本探测时，Virgo 通过 `pwsh -Version` 查询 PowerShell 7 的版本，通过 `$PSVersionTable.PSVersion` 查询 Windows PowerShell 的版本。关闭版本探测时，PowerShell 工具说明给出两种原生命令退出行为。支持 `$PSNativeCommandUseErrorActionPreference` 的引擎（7.4 起默认具备此能力）遇到原生命令失败会停止执行。其余引擎传递最后一次原生命令的退出码。Shell 合并标准输出与标准错误。非交互命令的标准输入直接返回 EOF。POSIX Shell 使用标准非交互参数执行（`bash --noprofile --norc -c`、`zsh -f -c`、`sh -c`），不默认启用 `-e` 或 `pipefail`。
 
-前台命令等待退出或取消，默认超时为 300 秒。遇到非零退出码时，`shell_diagnostics.py` 根据生效的沙箱策略和错误输出判断可能原因，例如网络受限或写入路径受限。匹配到的提示会附在结果正文中，并写入 `details["boundary"]["hint"]`。
+前台命令等待退出或取消，默认超时为 120 秒；前台命令退出时会终止整个进程树（包括通过 `&` 启动的后台子进程）。遇到非零退出码时，`shell_diagnostics.py` 根据生效的沙箱策略和错误输出判断可能原因，例如网络受限或写入路径受限。匹配到的提示会附在结果正文中，并写入 `details["boundary"]["hint"]`。
 
-Shell 使用 `background=true` 时，启动后返回 `job_id` 和实时日志的 `output_id`。未设置超时时，命令可运行至完成或取消。前台 `agent` 返回子代理的回答和可复用的 `agent_id`，后台 `agent` 的启动回执包含 `agent_id` 和 `job_id`。
+Shell 使用 `background=true` 时，启动后返回 `job_id` 和实时日志的 `output_id`（请勿重定向 stdout，以便 `job_output` 和 `read_output` 捕获输出）。未设置超时时，命令可运行至完成或取消。前台 `agent` 返回子代理的回答和可复用的 `agent_id`，后台 `agent` 的启动回执包含 `agent_id` 和 `job_id`。
 
-发起任务的主对话可用 `job_list` 列出这两类后台任务，用 `job_output` 查看状态或输出，用 `job_kill` 请求取消。`job_output(id, wait=0)` 立即返回快照。传入单个 ID 可读取有长度限制的预览，传入 1–64 个 ID 则返回 `completed` 和 `pending` 两组。正数 `wait` 最长 600 秒，任一所选任务完成即返回，用户输入或取消也会提前结束等待。等待超时后任务继续运行，完成通知发往原对话。
-
-在 POSIX 系统上，`yes sample | head -n 1` 即使已经打印所需的一行，也可能返回退出码 141。Bash 回执会保留失败状态，并提示上游进程可能因为管道提前关闭而收到了 SIGPIPE。
+发起任务的主对话可用 `job_list` 列出这两类后台任务，用 `job_output` 查看状态或输出，用 `job_kill` 请求取消。`job_output(id, wait=0)` 立即返回快照。传入单个 ID 返回精简单行标题和有长度限制的预览，传入 1–64 个 ID 则返回 `completed` 和 `pending` 两组。正数 `wait` 最长 600 秒，任一所选任务完成即返回，用户输入或取消也会提前结束等待。等待超时后任务继续运行，完成通知发往原对话。
 
 ## 策略与进程启动
 
@@ -43,10 +41,10 @@ Virgo 按提交顺序根据工具实现和请求中声明的模式检查调用�
 
 - **文件工具**（`virgo.tools.fs` + `virgo.file_access`）直接在 Broker 进程内执行 `PermissionPolicy`。读取已校验父目录下的条目时，Broker 可使用 `O_NOFOLLOW` 打开文件。如果条目是符号链接或平台缺少该标志，Broker 会先解析目标并校验目标的读取权限。写入通过临时文件原子替换（见[决策 002](../decisions/002-execution-boundaries-and-broker-tools.md)）。
   - 同一批模型工具调用中，两个 Broker 文件操作访问同一路径或有包含关系的目录树时，只要其中之一写入，就按提交顺序执行。No-Limit 模式下，`write` 或 `edit` 通过文件符号链接写入时，链接所在的路径和解析后的目标路径都参与排序。受限模式会拒绝写入末级符号链接。相互独立的路径操作和纯读取批次可以并行。文件工具直接在回执中报告无效路径和操作系统访问错误。权限策略拒绝访问时，回执带有 `resource_denied` 状态。
-  - `read(path, offset, limit)` 从 1 开始编号，返回 `line:hh|text`。`hh` 为整行内容的 CRC32 低字节，以两位十六进制表示，计算时排除行尾符。超过 4,000 字符的行显示前缀及省略的字符数。每页最多 2,000 行。`tail=true` 读取尾部，与 `offset` 互斥。超过 10 MiB 的文件使用无行号的尾部预览。读取 PNG、JPEG、GIF 或 WebP 时只传 `path`，校验文件头后返回整张图像，上限为 5 MiB。
-  - `write(path, content)` 写入整个文件。`edit(path, edits)` 对至多 20 MiB 的 UTF-8 文件执行一项或多项修改。从 `read` 或 `grep` 的匹配行复制 `line:hh` 锚点。`start` 和可选的 `end` 指定要替换的行，包含两个端点；`after` 指定在哪行之后插入，`after="0"` 表示插在文件开头。每项都必须提供 `content`，替换内容为空时删除选定行。所有锚点均指向同一份原始快照。锚点过期时返回附近的当前行，修改无效或范围重叠时会在替换文件前失败。
+  - `read(path, offset, limit)` 从 1 开始编号，返回 `line|text`。超过 4,000 字符的行显示前缀及省略的字符数。每页最多 2,000 行。`tail=true` 读取尾部，与 `offset` 互斥。超过 10 MiB 的文件使用无行号的尾部预览。读取 PNG、JPEG、GIF 或 WebP 时只传 `path`，校验文件头后返回整张图像，上限为 5 MiB。
+  - `write(path, content)` 写入整个文件。`edit(path, old_string, new_string, replace_all?)` 对至多 20 MiB 的 UTF-8 文件执行精确文本替换，并保留 UTF-8 BOM 及 LF/CRLF 行尾。除非设置 `replace_all=true`，否则 `old_string` 必须唯一匹配。`new_string` 为空时删除匹配文本。未找到匹配、匹配不唯一或结果无变化时会在替换文件前失败。同一条模型回复中针对同一文件的多个 `edit` 调用按提交顺序执行。
   - 只查文件的 `glob` 和搜索目录的 `grep` 在系统存在 `rg` 且目标目录下没有禁止读取的根路径时使用 `rg`。`rg` 不可用或报告搜索错误时回退到进程内的 Python 实现。`glob(type="directories")` 或 `type="all"`、直接在单个文件上搜索以及目录内有禁止读取路径时，均直接使用 Python。目录搜索默认遵守忽略规则。`include_ignored=true` 纳入被忽略的条目，仍排除 `.git`。
-  - `glob` 按修改时间从新到旧排序，返回最多 `limit` 项（默认 200，上限 2,000）。`grep` 支持 `content`、`files` 和 `count` 模式。`offset` 为跳过的结果数（默认 0），`limit` 为返回上限（默认 100，最多 1,000）。内容模式的匹配行格式为 `path:line:hh|excerpt`，最多可附带 100 行上下文。长行显示匹配处附近最多 500 个字符，锚点仍取整行的哈希。`fixed_strings`、`ignore_case` 和 `multiline` 控制匹配方式。
+  - `glob` 按修改时间从新到旧排序，返回最多 `limit` 项（默认 200，上限 2,000）。`grep` 支持 `content`、`files` 和 `count` 模式。`offset` 为跳过的结果数（默认 0），`limit` 为返回上限（默认 100，最多 1,000）。内容模式的匹配行格式为 `path:line:excerpt`，最多可附带 100 行上下文（`path-line-excerpt`）。长行显示匹配处附近最多 500 个字符。`fixed_strings`、`ignore_case` 和 `multiline` 控制匹配方式。
 - **输出存储。** Shell 输出通过管道传给 Broker。`OutputStore` 将短小的前台输出保留在内存中，持久化会话需要落盘的输出存入 `<session-dir>/outputs/`。`read_output` 在调用方的存储中解析不透明 ID，已保存的记录可在恢复会话后继续读取。
 - **MCP 服务器**在主会话与子 Agent 间共享连接。Virgo 通过 `HostContext.unrestricted` 和 `SandboxExecutor` 启动 stdio 服务器；URL 端点由 Host 客户端连接。两类端点均执行项目信任校验与配置指纹绑定的工具授权（见 [MCP 配置](../guides/extensions.md#mcpmcp)）。
 - 每个 POSIX Host 命令拥有独立的进程组（`HostProcess`）；Windows Host 命令运行在关闭即终止的 Job Object（`WindowsProcess`）中。

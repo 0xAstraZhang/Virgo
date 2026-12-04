@@ -165,7 +165,7 @@ def test_search_review_selects_the_same_files_as_the_glob_tools(broker_session, 
     assert not results[0].is_error
     assert results[0].text().splitlines() == ["src/pkg/inside.py"]
     assert not results[1].is_error and "link.py" not in results[1].text()
-    assert "src/pkg/inside.py:1:6f|value = 1" in results[1].text().splitlines()
+    assert "src/pkg/inside.py:1:value = 1" in results[1].text().splitlines()
     assert not results[2].is_error
     assert results[2].text().splitlines() == ["src/pkg/inside.py"]
     assert not results[3].is_error and "value = 1" in results[3].text()

@@ -33,10 +33,10 @@ def test_claude_md_symlink_to_agents_md_and_single_file_edit(broker_session, pro
         tool_reply("read", {"path": "CLAUDE.md"}),
         faux.reply(tools=[
             ("write", {"path": "AGENTS.md", "content": "updated instructions"}),
-            ("edit", {"path": str(external_rc), "edits": [{"start": "1:34", "content": "export FOO=2"}]}),
+            ("edit", {"path": str(external_rc), "old_string": "export FOO=1", "new_string": "export FOO=2"}),
         ]),
         faux.reply(tools=[
-            ("edit", {"path": str(external_rc), "edits": [{"start": "1:8e", "content": "export FOO=3"}]}),
+            ("edit", {"path": str(external_rc), "old_string": "export FOO=2", "new_string": "export FOO=3"}),
             ("write", {"path": ".virgo/settings.json", "content": "{}"}),
         ]),
         "done",

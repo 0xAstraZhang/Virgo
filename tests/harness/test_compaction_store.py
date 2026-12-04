@@ -32,7 +32,7 @@ def test_retained_result_supersedes_evicted_status(make_session, project, tool, 
     content = "pass\n" * 200
     if tool == "edit":
         path.write_text("TODO\n", encoding="utf-8")
-        args = {"path": path.name, "edits": [{"start": "1:14", "content": content}]}
+        args = {"path": path.name, "old_string": "TODO\n", "new_string": content}
     else:
         args = {"path": path.name, "content": content}
     session = make_session(
@@ -65,7 +65,7 @@ def test_checkpoint_file_lists_require_successful_tool_results(make_session, pro
     session = make_session(
         faux.reply(tools=[("read", {"path": "original.txt"}), ("read", {"path": "missing.txt"})]),
         faux.reply(tools=[
-            ("edit", {"path": "original.txt", "edits": [{"start": "1:c4", "content": "change"}]}),
+            ("edit", {"path": "original.txt", "old_string": "missing", "new_string": "change"}),
             ("write", {"path": "requested.txt", "content": "ready"}),
         ]),
         "Finished the attempt.", "The edit failed.",

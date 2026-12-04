@@ -41,25 +41,25 @@ def test_grep_keeps_matching_text_when_adjacent_hits_share_context(project):
     result = GREP.execute({"path": "wide", "pattern": "FOUND.", "context": 1}, ctx(project))
     lines = result.as_text().splitlines()
     assert len(lines) == 4
-    assert lines[2].startswith("wide:3:44|…") and lines[2].endswith("FOUND2")
+    assert lines[2].startswith("wide:3:…") and lines[2].endswith("FOUND2")
     assert len(lines[2]) < 520
 
 
 def test_search_emits_each_context_row_once(project):
     (project / "rows").write_text("before\nhit A\nshared\nhit B\nafter\nomitted\nnear\nhit C")
     result = GREP.execute({"pattern": "hit", "context": 1, "path": "rows"}, ctx(project))
-    assert result.as_text().splitlines() == ["rows-1-before", "rows:2:30|hit A", "rows-3-shared",
-                                            "rows:4:8a|hit B", "rows-5-after", "--", "rows-7-near", "rows:8:1c|hit C"]
+    assert result.as_text().splitlines() == ["rows-1-before", "rows:2:hit A", "rows-3-shared",
+                                            "rows:4:hit B", "rows-5-after", "--", "rows-7-near", "rows:8:hit C"]
 
 
 def test_read_pages_large_files(project):
     f = project / "big.txt"
     f.write_text("".join(f"line {i}\n" for i in range(1, MAX_LINES + 501)), newline="\n")
     r = READ.execute({"path": "big.txt"}, ctx(project))
-    assert r.as_text().startswith("1:dd|line 1\n2:67|line 2\n")
+    assert r.as_text().startswith("1|line 1\n2|line 2\n")
     assert f"Use offset={MAX_LINES}" in r.as_text()
     r2 = READ.execute({"path": "big.txt", "offset": MAX_LINES + 1, "limit": 3}, ctx(project))
-    assert r2.as_text().startswith(f"{MAX_LINES + 1}:")
+    assert r2.as_text().startswith(f"{MAX_LINES + 1}|")
     assert READ.execute({"path": "missing.txt"}, ctx(project)).is_error
 
 
@@ -80,7 +80,7 @@ def test_read_early_pages_stop_before_the_rest_of_the_file(project, monkeypatch)
     monkeypatch.setattr(os, "fdopen", measured_open)
     for offset in (1, 2):
         page = READ.execute({"path": path.name, "offset": offset, "limit": 1}, ctx(project))
-        assert page.as_text().startswith(f"{offset}:") and "|x\n" in page.as_text()
+        assert page.as_text().startswith(f"{offset}|x\n")
         assert f"Use offset={offset + 1}" in page.as_text()
         assert page.details["total"] is None and page.details["total_bytes"] == 4 * 1024 * 1024
     assert len(positions) == 2 and max(positions) < 256 * 1024
@@ -94,7 +94,7 @@ def test_read_line_numbered_output_stays_within_byte_budget(project):
     result = READ.execute({"path": "wide.txt"}, ctx(project))
     assert not result.is_error
     assert len(result.as_text().encode("utf-8")) <= MAX_BYTES
-    assert result.as_text().startswith("1:")
+    assert result.as_text().startswith("1|")
     assert "Use offset=" in result.as_text()
 
 
@@ -109,7 +109,7 @@ def test_read_late_unicode_page_bounds_decoded_memory(project):
         _, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
-    assert result.as_text() == "180000:0c|行🚀\n180001:a0|last"
+    assert result.as_text() == "180000|行🚀\n180001|last"
     assert result.details["total"] == 180_001
     assert peak < 8 * 1024 * 1024
 
@@ -257,9 +257,9 @@ def test_glob_and_grep(project):
     g = GLOB.execute({"pattern": "**/*.py"}, ctx(project)).as_text()
     assert "src/a.py" in g and "skip.py" not in g
     out = GREP.execute({"pattern": "hello", "glob": "*.py"}, ctx(project)).as_text()
-    assert out == "src/a.py:1:83|def hello():"
+    assert out == "src/a.py:1:def hello():"
     assert (
-        "b.txt:1:85|hello world"
+        "b.txt:1:hello world"
         in GREP.execute({"pattern": "HELLO", "ignore_case": True}, ctx(project)).as_text()
     )
 
@@ -268,7 +268,7 @@ def test_grep_context_crosses_chunk_and_crlf_boundaries(project):
     data = b"pad\n" * 4095 + b"pre\r\n" + b"needle\r\nnext\xff\r\n"
     (project / "mixed").write_bytes(data)
     result = GREP.execute({"pattern": "needle", "path": "mixed", "context": 1}, ctx(project))
-    assert result.as_text().splitlines() == ["mixed-4096-pre", "mixed:4097:05|needle", "mixed-4098-next�"]
+    assert result.as_text().splitlines() == ["mixed-4096-pre", "mixed:4097:needle", "mixed-4098-next�"]
 
 
 @pytest.mark.parametrize("raw,pattern,options,expected", [
@@ -363,7 +363,7 @@ def test_glob_and_grep_respect_gitignore_and_include_ignored(project, tool):
     if tool is GREP:
         assert defaults == visible
         direct = GREP.execute({"pattern": "needle", "path": "debug.log"}, ctx(project))
-        assert direct.as_text() == "debug.log:1:05|needle"
+        assert direct.as_text() == "debug.log:1:needle"
     sub = paths(path="sub")
     assert {"sub/root_only.txt", "sub/local_keep.py"} <= sub and "sub/local_skip.py" not in sub
     expanded = paths(include_ignored=True)
@@ -711,7 +711,7 @@ def test_grep_multiline_glob_offset_separators_byte_budget_and_cancel(project, n
     (project / "paged.txt").write_text("hit 1\nhit 2\nhit 3\nhit 4\n")
     page2 = GREP.execute({"pattern": "hit", "path": "paged.txt", "offset": 2, "limit": 2}, ctx(project))
     assert not page2.is_error
-    assert page2.as_text().splitlines() == ["paged.txt:3:20|hit 3", "paged.txt:4:83|hit 4"]
+    assert page2.as_text().splitlines() == ["paged.txt:3:hit 3", "paged.txt:4:hit 4"]
 
     # Cancellation
     cancelled_ctx = ctx(project)
@@ -722,7 +722,7 @@ def test_grep_multiline_glob_offset_separators_byte_budget_and_cancel(project, n
 
 def test_edit_rejects_invalid_utf8(project):
     (project / "bad").write_bytes(b"caf\xe9")
-    result = EDIT.execute({"path": "bad", "edits": [{"after": "0", "content": "first"}]}, ctx(project))
+    result = EDIT.execute({"path": "bad", "old_string": "caf", "new_string": "first"}, ctx(project))
     assert result.is_error and "utf-8" in result.as_text().lower()
 
 
@@ -730,9 +730,9 @@ def test_read_tail_counts_same_text_lines_as_forward_read(project):
     path = project / "record.txt"
     path.write_bytes((b"value\r\nnote\n" * 7000) + b"final\n")
     tail = READ.execute({"path": path.name, "tail": True, "limit": 1}, ctx(project))
-    assert tail.as_text().startswith("14001:c6|final\n")
+    assert tail.as_text().startswith("14001|final\n")
     forward = READ.execute({"path": path.name, "offset": 14001}, ctx(project))
-    assert forward.as_text() == "14001:c6|final"
+    assert forward.as_text() == "14001|final"
 
 
 def test_native_read_pages_reconstruct_model_visible_rows(make_session, project):
@@ -755,7 +755,7 @@ def test_native_read_pages_reconstruct_model_visible_rows(make_session, project)
 
 
 @pytest.mark.parametrize(("tool", "extra"), [
-    ("read", {}), ("edit", {"edits": [{"start": "1:47", "content": "new"}]}), ("glob", {"pattern": "*"}),
+    ("read", {}), ("edit", {"old_string": "ok", "new_string": "new"}), ("glob", {"pattern": "*"}),
 ])
 def test_file_component_used_as_directory_is_an_ordinary_path_error(broker_session, tool, extra):
     from tests.support.harness import run_tool
@@ -772,7 +772,7 @@ def test_file_component_used_as_directory_is_an_ordinary_path_error(broker_sessi
 
 
 @pytest.mark.parametrize(("tool", "extra", "syscall"), [
-    ("read", {}, "open"), ("edit", {"edits": [{"start": "1:47", "content": "new"}]}, "replace"),
+    ("read", {}, "open"), ("edit", {"old_string": "ok", "new_string": "new"}, "replace"),
     ("glob", {"pattern": "*"}, "stat"),
 ])
 def test_filesystem_access_errors_are_reported_inline(broker_session, monkeypatch, tool, extra, syscall):

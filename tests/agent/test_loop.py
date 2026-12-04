@@ -224,17 +224,22 @@ def test_preflight_rejects_implicit_targets_before_tool_execution(draft):
             schema["$schema"] = "https://json-schema.org/draft/2020-12/schema"
         return replace(tool, parameters=schema, execute=lambda args, ctx: called.append(args) or "accepted")
 
-    edit = {"start": "1:e5", "content": "new"}
-    array_only = replace(EDIT, name="array_only", prepare_arguments=None)
+    edit = {"path": "note", "old_string": "old", "new_string": "new"}
+    array_only = AgentTool(
+        "array_only", "Accepts an array of items.",
+        {"type": "object", "properties": {"items": {"type": "array", "items": {"type": "string"}}},
+         "required": ["items"], "additionalProperties": False},
+        lambda args, ctx: "accepted",
+    )
     agent, _ = run_agent(
         [inert(READ), inert(array_only), inert(EDIT)],
-        faux.reply(tools=[("read", {"path": 23}), ("array_only", {"path": "note", "edits": edit}),
-                          ("edit", {"path": "note", "edits": [edit]}),
+        faux.reply(tools=[("read", {"path": 23}), ("array_only", {"items": "single"}),
+                          ("edit", edit),
                           ("read", {"path": "23", "offset": "1"})]),
         faux.reply("done"),
     )
     results = [m for m in agent.messages if isinstance(m, ToolResultMessage)]
-    assert called == [{"path": "note", "edits": [edit]}, {"path": "23", "offset": 1}]
+    assert called == [edit, {"path": "23", "offset": 1}]
     assert [(r.is_error, r.details["execution"]["started"]) for r in results] == [
         (True, False), (True, False), (False, True), (False, True),
     ]

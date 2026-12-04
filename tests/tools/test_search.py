@@ -1,4 +1,4 @@
-"""Directory search backends return interchangeable Hashline anchors."""
+"""Directory search backends return interchangeable path:line:text results."""
 
 import os
 import shutil
@@ -15,7 +15,6 @@ from virgo.tools import EDIT, GLOB, GREP
 from virgo.tools.fs import search
 
 from tests.support.execution import file_policy
-from tests.tools.test_hashline_edit import anchor
 
 RG = shutil.which("rg")
 
@@ -63,15 +62,15 @@ def test_rg_and_python_agree(tree, monkeypatch, options):
     assert fast.as_text() == slow.as_text() and fast.details == slow.details
 
 
-def test_grep_anchor_edits_original_wide_line(tree):
+def test_grep_excerpt_bounds_wide_line_and_edits_substring(tree):
     line = "界" * 4100 + "needle"
     (tree.cwd / "long").write_text(line)
     result = GREP.execute({"path": "long", "pattern": "needle"}, tree)
-    prefix, excerpt = result.as_text().split("|", 1)
-    assert prefix == "long:" + anchor(1, line)
+    path_name, lineno, excerpt = result.as_text().split(":", 2)
+    assert (path_name, lineno) == ("long", "1")
     assert len(excerpt) < 510 and excerpt.endswith("needle")
-    edited = EDIT.execute({"path": "long", "edits": [{"start": prefix.split(":", 1)[1], "content": "ok"}]}, tree)
-    assert not edited.is_error and (tree.cwd / "long").read_text() == "ok"
+    edited = EDIT.execute({"path": "long", "old_string": "needle", "new_string": "ok"}, tree)
+    assert not edited.is_error and (tree.cwd / "long").read_text() == "界" * 4100 + "ok"
 
 
 @pytest.mark.parametrize("tool,pattern", [(GLOB, "*"), (GREP, "private")])
@@ -117,7 +116,7 @@ def test_rg_regex_error_retries_python(tree, monkeypatch):
 
     monkeypatch.setattr(HostContext, "read_bytes", read)
     result = GREP.execute({"pattern": "hit(?=\\[)"}, tree)
-    assert result.as_text() == f"b.txt:{anchor(2, 'hit[x]')}|hit[x]" and path in visited
+    assert result.as_text() == "b.txt:2:hit[x]" and path in visited
 
 
 @pytest.mark.parametrize("backend", ["rg", "python"])
@@ -186,7 +185,7 @@ def test_search_includes_dotfiles_but_skips_git_and_ignored(tree, monkeypatch, u
         ".github/workflows/"
     ]
     assert GREP.execute({"pattern": "CI-DOTFILE"}, tree).as_text().splitlines() == [
-        f".github/workflows/ci.yml:{anchor(1, 'name: CI-DOTFILE')}|name: CI-DOTFILE"
+        ".github/workflows/ci.yml:1:name: CI-DOTFILE"
     ]
 
 
@@ -213,7 +212,7 @@ def test_rg_launch_failure_uses_broker_walk(tree, monkeypatch):
         raise OSError("executable disappeared")
 
     monkeypatch.setattr(search.subprocess, "Popen", unavailable)
-    assert GREP.execute({"pattern": "hit"}, tree).as_text() == f"b.txt:{anchor(2, 'hit[x]')}|hit[x]"
+    assert GREP.execute({"pattern": "hit"}, tree).as_text() == "b.txt:2:hit[x]"
     assert GLOB.execute({"pattern": "./*.txt"}, tree).as_text() == "b.txt"
 
 
@@ -238,7 +237,26 @@ def test_rg_stops_when_page_is_full(tree, monkeypatch):
     try:
         thread.join(3)
         assert not thread.is_alive() and process[0].poll() is not None
-        assert results[0].as_text() == f"b.txt:{anchor(2, 'hit[x]')}|hit[x]"
+        assert results[0].as_text() == "b.txt:2:hit[x]"
     finally:
         tree.signal.set()
         thread.join(2)
+
+
+def test_rg_json_stream_formats_matches_and_context_without_hash_prefix(tree):
+    import json
+
+    events = [
+        {"type": "context", "data": {"path": {"text": "./b.txt"}, "line_number": 1,
+                                     "lines": {"text": "first\n"}, "submatches": []}},
+        {"type": "match", "data": {"path": {"text": "./b.txt"}, "line_number": 2,
+                                   "lines": {"text": "hit[x]\n"}, "submatches": [{"start": 0, "end": 3}]}},
+        {"type": "context", "data": {"path": {"text": "./b.txt"}, "line_number": 3,
+                                     "lines": {"text": "last\n"}, "submatches": []}},
+        {"type": "end", "data": {"path": {"text": "./b.txt"}}},
+    ]
+    stream = [(json.dumps(event) + "\n").encode() for event in events]
+    args = {"pattern": "hit", "context": 1}
+    result = search._page(search._rg_rows(stream, tree.cwd, args, tree), args, tree)
+    assert not result.is_error
+    assert result.as_text().splitlines() == ["b.txt-1-first", "b.txt:2:hit[x]", "b.txt-3-last"]

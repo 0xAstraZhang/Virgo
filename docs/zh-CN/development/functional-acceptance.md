@@ -13,7 +13,7 @@
 | [提供商流](../../../tests/ai/providers/test_streaming.py)：`test_anthropic_streaming_roundtrip`、`test_openai_streaming_roundtrip`；[提供商错误](../../../tests/ai/providers/test_error_diagnostics.py)：`test_network_failure_retains_original_cause` | 本地协议夹具下的流规范化与传输失败分类 |
 | [偏好设置](../../../tests/harness/test_preferences.py)：`test_remote_custom_provider_cannot_borrow_openai_credentials`、`test_effort_choice_only_changes_effort` | 凭据身份边界与模型/强度选择行为 |
 | [文件读取](../../../tests/tools/test_fs.py) · [搜索后端](../../../tests/tools/test_search.py) | 验证文件访问范围、`rg` 与 Python 在测试目录中的结果一致，以及遇到下级禁读路径或不支持的正则时走 Python 路径。 |
-| [行锚点编辑](../../../tests/tools/test_hashline_edit.py) · [搜索锚点](../../../tests/tools/test_search.py) | 读取和搜索返回的锚点可用于长行。批量编辑基于同一份原始快照。锚点过期或重叠时保留原文件。 |
+| [文本编辑](../../../tests/tools/test_edit.py) · [搜索](../../../tests/tools/test_search.py) | 扁平 `old_string`/`new_string` 编辑保留 BOM 与行尾，默认要求唯一匹配（`replace_all=true` 除外），同轮多次编辑按序执行，失败时保留原文件。 |
 | [输出分页](../../../tests/harness/test_output_paging.py) · [输出存储](../../../tests/harness/test_output_store.py) | 验证服务商请求中的行页从 1 开始，以及 LF 分行、行内截断、正则匹配、尾读和会话恢复后的输出 ID。 |
 | [Shell 结果](../../../tests/tools/test_bash.py) · [后台任务](../../../tests/features/test_background.py) | 当错误与生效的沙箱策略匹配时，前台失败结果和后台通知包含结构化提示。 |
 | [test_search.py](../../../tests/features/test_search.py)：`test_modes_offer_exactly_one_search_path`、`test_started_native_search_is_not_replayed_or_downgraded` | 搜索能力选择及已启动工作的重放限制 |
@@ -58,7 +58,7 @@
 ```bash
 uv sync --locked --dev
 uv run --no-sync pytest -q tests/test_architecture_matrix.py
-uv run --no-sync pytest -q tests/tools/test_builtin_contracts.py tests/tools/test_hashline_edit.py tests/tools/test_search.py tests/harness/test_output_paging.py tests/ai/test_validate.py
+uv run --no-sync pytest -q tests/tools/test_builtin_contracts.py tests/tools/test_edit.py tests/tools/test_search.py tests/harness/test_output_paging.py tests/ai/test_validate.py
 uv run --no-sync pytest -q tests/harness/test_diagnostics.py tests/harness/test_recovery_lifecycle.py tests/harness/test_harness_boundaries.py
 ```
 

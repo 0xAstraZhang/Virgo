@@ -757,7 +757,7 @@ if {tool == "write"}:
         arguments = (
             {"path": target.name, "content": "changed\n"}
             if tool == "write"
-            else {"path": target.name, "edits": [{"start": "1:85", "end": "2:ae", "content": "changed"}]}
+            else {"path": target.name, "old_string": "original\nbefore", "new_string": "changed"}
         )
         mutation = run_tool(
             session, "Update the ordinary file while its background command is waiting",

@@ -287,7 +287,7 @@ def test_extension_receipt_reaches_provider_without_opaque_metadata(make_session
     assert "description" in operation["description"].lower()
     edit = next(item for item in specs if item["name"] == "edit")
     parameters = edit.get("parameters", edit.get("input_schema"))
-    assert "original" in parameters["properties"]["edits"]["items"]["properties"]["start"]["description"].lower()
+    assert "exact text" in parameters["properties"]["old_string"]["description"].lower()
     if api == "anthropic":
         assert wire["messages"][-1]["content"][0]["is_error"] is failed
     receipt, = wire_receipts(wire, api)
@@ -360,7 +360,7 @@ def test_recovery_instructions_and_receipts_on_wire(api, make_session, server, p
         patched.setattr(os, "scandir", scan)
         invoke("glob", pattern="*.txt")
         invoke("grep", pattern="marker")
-    invoke("edit", path="data", edits=[{"start": "1:ff", "content": "AB"}])
+    invoke("edit", path="data", old_string="absent", new_string="AB")
     invoke("read", path="data", offset=1)
     invoke("read", path="data", offset=100)
     assert (project / "data").read_bytes() == b"abcdef"
@@ -383,9 +383,9 @@ def test_recovery_instructions_and_receipts_on_wire(api, make_session, server, p
     for name, body in zip(calls, wire_receipts(wire, api), strict=True):
         receipts.setdefault(name, []).append(body)
     assert all("incomplete" in receipts[name][0].lower() for name in ("glob", "grep"))
-    assert "stale anchor" in receipts["edit"][0]
-    assert "|abcdef" in receipts["read"][0] and "100" in receipts["read"][1]
-    assert "|hit one" in receipts["grep"][1] and "|hit two" in receipts["grep"][2]
+    assert "not found" in receipts["edit"][0]
+    assert "1|abcdef" in receipts["read"][0] and "100" in receipts["read"][1]
+    assert "rows:1:hit one" in receipts["grep"][1] and "rows:2:hit two" in receipts["grep"][2]
     assert identifier in receipts["report"][0] and len(receipts["report"][0].encode()) <= MAX_BYTES
     assert "31 " in receipts["read_output"][0]
 

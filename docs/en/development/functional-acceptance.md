@@ -13,7 +13,7 @@ Use the table to find tests for the behavior you are changing. Record the commit
 | [Provider streaming](../../../tests/ai/providers/test_streaming.py): `test_anthropic_streaming_roundtrip`, `test_openai_streaming_roundtrip`; [provider errors](../../../tests/ai/providers/test_error_diagnostics.py): `test_network_failure_retains_original_cause` | Stream normalization and classified transport failures on local protocol fixtures |
 | [Preferences](../../../tests/harness/test_preferences.py): `test_remote_custom_provider_cannot_borrow_openai_credentials`, `test_effort_choice_only_changes_effort` | Credential identity boundaries and model/effort selection behavior |
 | [File reads](../../../tests/tools/test_fs.py) · [Search backends](../../../tests/tools/test_search.py) | File access scope, equivalent `rg` and Python results on the test tree, and Python fallback for nested read denies or unsupported regexes. |
-| [Hashline editing](../../../tests/tools/test_hashline_edit.py) · [Search anchors](../../../tests/tools/test_search.py) | Anchors from reads and search hits work on wide lines. Batch edits use the original snapshot. Stale and overlapping anchors leave the file intact. |
+| [Text editing](../../../tests/tools/test_edit.py) · [Search](../../../tests/tools/test_search.py) | Flat `old_string`/`new_string` edits preserve BOM and EOL, enforce unique matches unless `replace_all=true`, serialize same-turn edits, and leave files intact on failure. |
 | [Output paging](../../../tests/harness/test_output_paging.py) · [Output storage](../../../tests/harness/test_output_store.py) | Provider-visible 1-based line pages, LF boundaries, inline truncation, regex matches, tail reads and saved IDs across session resume. |
 | [Shell results](../../../tests/tools/test_bash.py) · [Background jobs](../../../tests/features/test_background.py) | Foreground failures and background notifications carry structured hints when the effective sandbox policy matches the error. |
 | [test_search.py](../../../tests/features/test_search.py): `test_modes_offer_exactly_one_search_path`, `test_started_native_search_is_not_replayed_or_downgraded` | Search capability selection and started-work replay guard |
@@ -58,7 +58,7 @@ Use the locked development environment and existing pytest entry points:
 ```bash
 uv sync --locked --dev
 uv run --no-sync pytest -q tests/test_architecture_matrix.py
-uv run --no-sync pytest -q tests/tools/test_builtin_contracts.py tests/tools/test_hashline_edit.py tests/tools/test_search.py tests/harness/test_output_paging.py tests/ai/test_validate.py
+uv run --no-sync pytest -q tests/tools/test_builtin_contracts.py tests/tools/test_edit.py tests/tools/test_search.py tests/harness/test_output_paging.py tests/ai/test_validate.py
 uv run --no-sync pytest -q tests/harness/test_diagnostics.py tests/harness/test_recovery_lifecycle.py tests/harness/test_harness_boundaries.py
 ```
 

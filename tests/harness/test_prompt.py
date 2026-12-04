@@ -70,7 +70,7 @@ def test_chinese_ui_preserves_file_data_and_returns_english_errors(make_session,
     invalid, missing, read = results
     assert invalid.startswith("Invalid arguments:") and "path" in invalid
     assert missing.startswith("File not found: 缺失.txt")
-    assert read == "1:41|你好"
+    assert read == "1|你好"
 
 
 def test_session_read_grant_keeps_mode_defaults_in_request_prefix(broker_session, project):
@@ -97,7 +97,7 @@ def test_session_read_grant_keeps_mode_defaults_in_request_prefix(broker_session
     first, after_read, _, after_reread, after_decline = requests
     for request in (after_read, after_reread):
         result = request.messages[-1]
-        assert not result.is_error and result.text() == "1:48|approved text"
+        assert not result.is_error and result.text() == "1|approved text"
     denied = after_decline.messages[-1]
     assert denied.is_error and denied.details["boundary"]["reason"] == "user_declined"
     assert "unapproved sibling content" not in denied.text()

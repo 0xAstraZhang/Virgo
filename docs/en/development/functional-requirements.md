@@ -26,8 +26,8 @@
 
 | Expected behavior | Implementation | Acceptance criteria |
 | --- | --- | --- |
-| Read and locate file content | Hashline `read`, file discovery with `glob`, and `grep` content, file and count modes | Read pages and content matches supply line anchors usable by `edit`. Directory search can use system `rg`. A nested read-denied root requires the policy-checked Python path. |
-| Modify a file | Broker `write` and `edit` with atomic replacement | `write` creates or overwrites. `edit` resolves each `start`/`end` range or `after` insertion on one original snapshot before applying `content`. Stale or overlapping anchors leave the file intact. |
+| Read and locate file content | Numbered `read`, file discovery with `glob`, and `grep` content, file and count modes | Read pages return `line|text` and content matches return `path:line:excerpt`. Directory search can use system `rg`. A nested read-denied root requires the policy-checked Python path. |
+| Modify a file | Broker `write` and `edit` with atomic replacement | `write` creates or overwrites. `edit` replaces exact `old_string` with `new_string` (uniquely unless `replace_all=true`), preserving BOM and line endings. Missing, ambiguous, or no-op edits leave the file intact. |
 | Run a command and observe its outcome | Selected `bash` or `powershell` with `command`, `workdir`, `timeout` and optional `background` | The foreground call returns the result. A background launch returns job and output IDs. Recognized sandbox failures carry a policy-based hint. |
 | Inspect saved output | Session-scoped `OutputStore` and line-based `read_output` | `offset` starts at 1. `limit`, `tail`, `pattern` and `ignore_case` select a bounded page. Ordinary lines show up to 4,000 characters. A pattern can match beyond that prefix. |
 | Invoke configured external services and report connection/dispatch outcomes | MCP transport, configuration binding, tool schemas and result projection | Configured services expose valid tools; unavailable services do not stop unrelated startup; results preserve origin and output bounds |

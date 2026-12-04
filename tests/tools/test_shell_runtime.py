@@ -158,6 +158,32 @@ def test_job_output_keeps_whitespace_in_complete_tail(make_session):
     assert not tail.details["truncated"] and tail.text().endswith(data.decode())
 
 
+def test_job_output_collapses_multiline_label_to_single_line_summary(make_session):
+    session = make_session()
+    shell = selected(session)
+    if shell.tool_name == "powershell":
+        command = (
+            "$a = 'alpha'\n"
+            "  $b = '" + "x" * 120 + "'\n"
+            "Write-Output 'ok'\n"
+        )
+    else:
+        command = (
+            "first_line=alpha\n"
+            "  second_line='" + "x" * 120 + "'\n"
+            "printf 'ok\\n'\n"
+        )
+    launch = invoke(session, command, background=True)
+    job_id = launch.details["job_id"]
+    out = poll_tool(session, "job_output", id=job_id, wait=5)
+    lines = out.text().splitlines()
+    heading = lines[0]
+    assert heading.startswith(f"{job_id} [completed] {shell.tool_name}: ")
+    label_part = heading.split(f"{shell.tool_name}: ", 1)[1].rsplit(" (", 1)[0]
+    assert "\n" not in label_part and len(label_part) <= 80 and label_part.endswith("…")
+    assert lines[1].startswith("Captured ") and lines[-1] == "ok"
+
+
 def test_log_search_cursor_counts_visible_matches_on_progress_lines(make_session):
     session = make_session()
     data = "".join(f"hit-{i}" + "\r" * 390 + "done\n" for i in range(1, 122)).encode()

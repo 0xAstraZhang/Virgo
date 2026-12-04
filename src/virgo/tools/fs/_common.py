@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import re
 import sys
-import zlib
 from dataclasses import replace
 from functools import wraps
 from pathlib import Path
@@ -31,22 +29,10 @@ def split_lines(text: str) -> list[str]:
     return [line.removesuffix("\r") for line in text.split("\n")]
 
 
-def line_hash(line: str) -> str:
-    data = line.rstrip("\r\n").encode("utf-8", errors="replace")
-    return f"{zlib.crc32(data) & 0xff:02x}"
-
-
-def format_hashline(lineno: int, line: str, *, max_chars: int = MAX_DISPLAY_LINE_CHARS) -> str:
+def format_line(lineno: int, line: str, *, max_chars: int = MAX_DISPLAY_LINE_CHARS) -> str:
     body = line.rstrip("\r\n")
     shown = body if len(body) <= max_chars else f"{body[:max_chars]} ... [+{len(body) - max_chars} chars]"
-    return f"{lineno}:{line_hash(body)}|{shown}"
-
-
-def parse_anchor(anchor: str) -> tuple[int, str]:
-    match = re.fullmatch(r"([0-9]+):([0-9a-fA-F]{2})", anchor.strip())
-    if not match or not (number := int(match[1])):
-        raise ValueError(f"Invalid anchor {anchor!r}. Expected a positive line number and two hex digits (42:a3).")
-    return number, match[2].lower()
+    return f"{lineno}|{shown}"
 
 
 def display_path(p: Path, cwd: Path) -> str:

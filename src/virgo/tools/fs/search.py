@@ -1,4 +1,4 @@
-"""File discovery and Hashline search with ripgrep and Broker walk backends."""
+"""File discovery and content search with ripgrep and Broker walk backends."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from ...execution import HostContext
 from ...file_access import IGNORE_DIRS, resolve_read_path
 from ...i18n import english
 from ..output_text import compile_search, search_excerpt
-from ._common import MAX_GREP_FILE_BYTES, display_path, file_errors, get_max_walk_files, line_hash
+from ._common import MAX_GREP_FILE_BYTES, display_path, file_errors, get_max_walk_files
 
 _LF_ROW = re.compile(r"[^\n]*\n|[^\n]+")
 _LF_ROW_BYTES = re.compile(rb"[^\n]*\n|[^\n]+")
@@ -323,7 +323,7 @@ def _page(rows, args, ctx):
                 if context and output and (not last or n - context > last + 1):
                     output.append("--")
                 output.extend(row for i, row in before if last < i and i >= n - context)
-                output.append(f"{name}:{n}:{line_hash(line)}|{search_excerpt(line, span=span)}")
+                output.append(f"{name}:{n}:{search_excerpt(line, span=span)}")
                 matches += 1
                 last, after = n, n + context
             elif context:

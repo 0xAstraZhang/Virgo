@@ -1,4 +1,4 @@
-"""Read Hashline pages or whole images, write files, and present file paths."""
+"""Read numbered text pages or whole images, write files, and present file paths."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from ...file_access import resolve_read_path, resolve_write_path
 from ...i18n import english
 from ..images import IMAGE_TYPES, MAX_IMAGE_BYTES
 from ..output_text import MAX_BYTES, MAX_LINES, truncate_tail
-from ._common import display_path, file_errors, format_hashline, get_file_lock, split_lines
+from ._common import display_path, file_errors, format_line, get_file_lock, split_lines
 
 
 def _image(path, mime, access):
@@ -48,7 +48,7 @@ def _read_page(stream, size, path, args, signal):
         if seen < offset:
             continue
         text = raw.decode("utf-8-sig" if seen == 1 else "utf-8", errors="replace")
-        row = format_hashline(seen, text.removesuffix("\n").removesuffix("\r"))
+        row = format_line(seen, text.removesuffix("\n").removesuffix("\r"))
         width = len(row.encode()) + 1
         if not tail and (len(page) == limit or used + width > MAX_BYTES + 1):
             more = True

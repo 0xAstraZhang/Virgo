@@ -90,7 +90,7 @@ def test_sandbox_file_tools_atomic_replace_preserves_hardlink_targets(broker_ses
     arguments = (
         {"path": alias.name, "content": "changed\n"}
         if tool == "write"
-        else {"path": alias.name, "edits": [{"start": "1:85", "content": "changed"}]}
+        else {"path": alias.name, "old_string": "original", "new_string": "changed"}
     )
     result = run_tool(session, "Update the ordinary project file", tool, arguments)
     assert not result.is_error, result.text()
@@ -98,20 +98,16 @@ def test_sandbox_file_tools_atomic_replace_preserves_hardlink_targets(broker_ses
     assert source.read_text() == "original\n"
 
 
-@pytest.mark.parametrize("arguments", [
-    {"edits": [{"start": "1:57", "content": "changed"}, {"start": "2:69"}]},
-    {"edits": [{"after": "0"}]},
-])
-def test_edit_requires_explicit_replacement(broker_session, project, arguments):
+def test_edit_requires_explicit_replacement(broker_session, project):
     session = broker_session(refresh_models=False, extensions=False)
     path = project / "config.txt"
     path.write_bytes(b"first\nsecond\n")
-    rejected = run_tool(session, "Edit the config", "edit", {"path": path.name, **arguments})
-    assert rejected.is_error and "content" in rejected.text()
+    rejected = run_tool(session, "Edit the config", "edit", {"path": path.name, "old_string": "second\n"})
+    assert rejected.is_error and "new_string" in rejected.text()
     assert path.read_bytes() == b"first\nsecond\n"
 
     deleted = run_tool(session, "Remove the second line", "edit", {
-        "path": path.name, "edits": [{"start": "2:69", "content": ""}],
+        "path": path.name, "old_string": "second\n", "new_string": "",
     })
     assert not deleted.is_error and path.read_bytes() == b"first\n"
 
@@ -141,7 +137,7 @@ def test_sandbox_file_mutation_roundtrip_and_failed_edit(broker_session, project
         [
             ("write", {"path": str(target), "content": text}),
             ("write", {"path": str(target), "content": text}),
-            ("edit", {"path": str(target), "edits": [{"start": "1:85", "content": "changed"}]}),
+            ("edit", {"path": str(target), "old_string": "original", "new_string": "changed"}),
         ]
     ):
         result = run_tool(session, "Update the ordinary file", tool, arguments)
@@ -155,10 +151,10 @@ def test_sandbox_file_mutation_roundtrip_and_failed_edit(broker_session, project
     before = target.stat()
     metadata_before = {p.relative_to(project) for p in (project / ".virgo").rglob("*")}
     assert not any((project / p).is_file() for p in metadata_before)
-    for old, new in [("1:ff", "bad"), ("1:fa", "changed")]:
+    for old, new in [("missing", "bad"), ("changed", "changed")]:
         result = run_tool(
             session, "Attempt an edit that cannot change the file",
-            "edit", {'path': str(target), 'edits': [{'start': old, 'content': new}]},
+            "edit", {"path": str(target), "old_string": old, "new_string": new},
         )
         assert result.is_error
         assert target.stat().st_ino == before.st_ino and target.stat().st_mode == before.st_mode
@@ -188,7 +184,7 @@ def test_sandbox_file_tool_rejects_path_replacement_after_permission_check(
     arguments = (
         {"path": "ordinary.txt", "content": "changed\n"}
         if tool == "write"
-        else {"path": "ordinary.txt", "edits": [{"start": "1:85", "content": "changed"}]}
+        else {"path": "ordinary.txt", "old_string": "original", "new_string": "changed"}
     )
     faux.script("test", faux.reply(tools=[(tool, arguments)]), faux.reply("done"))
     errors = []
@@ -581,7 +577,7 @@ def test_sandbox_file_mutation_rejects_metadata_symlink(broker_session, project,
     target.write_text("original")
     session = broker_session(refresh_models=False, extensions=False)
     arguments = ({"path": target.name, "content": "changed"} if tool == "write" else
-                 {"path": target.name, "edits": [{"start": "1:85", "content": "changed"}]})
+                 {"path": target.name, "old_string": "original", "new_string": "changed"})
     faux.script("test", faux.reply(tools=[
         (tool, arguments),
         ("write", {"path": ".virgo/settings.json", "content": "{}"}),
