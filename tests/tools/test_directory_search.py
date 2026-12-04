@@ -1,7 +1,6 @@
 """Directory searches through the session's Broker file tools."""
 
 import os
-import re
 import shutil
 import subprocess
 
@@ -37,14 +36,9 @@ def test_grep_pages_past_unreadable_entry(project, tmp_path, broker_session, ent
     args = {"pattern": "hit", "mode": mode, "limit": 1}
     first = run_tool(session, "search", "grep", args)
     assert not first.is_error, first.text()
-    assert first.details["unreadable_files"] == 1
-    assert f"Skipped (unreadable): {entry}" in first.text().splitlines()
-    assert "outside" not in first.text()
-    suffix = {"content": ":1:hit", "files": "", "count": ":1"}[mode]
-    assert first.text().splitlines()[-1] == "a" + suffix
-    cursor = re.search(r"\bcursor=([\w:]+)", first.text())
-    assert cursor and first.details["next_offset"] == 1
-    last = run_tool(session, "continue", "grep", {**args, "cursor": cursor[1]})
+    suffix = {"content": ":1:41|hit", "files": "", "count": ":1"}[mode]
+    assert first.text() == "a" + suffix
+    last = run_tool(session, "continue", "grep", {**args, "offset": 1})
     assert not last.is_error and last.text() == "z" + suffix
     assert not session.ui.questions
 
@@ -88,5 +82,5 @@ def test_search_skips_linked_worktree_gitfile(
     assert (project / ".git").read_bytes().startswith(b"gitdir:")
     (project / "build").write_text("gitdir: documentation example")
     result = run_tool(make_session(), "search worktree", tool, {"pattern": pattern, "include_ignored": include_ignored})
-    expected = "build" if tool == "glob" else "build:1:gitdir: documentation example"
+    expected = "build" if tool == "glob" else "build:1:08|gitdir: documentation example"
     assert not result.is_error and result.text() == expected

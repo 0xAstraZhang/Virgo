@@ -18,8 +18,8 @@ from virgo.harness.extensions import ExtensionAPI
 from tests.support.harness import calls, run_turn, tool_reply, tool_results
 
 
-def item(content, status="pending", step="StepA"):
-    return {"step": step, "content": content, "status": status}
+def item(content, status="pending"):
+    return {"content": content, "status": status}
 
 
 def retained(runtime):
@@ -37,8 +37,7 @@ def summarize(session):
 
 @pytest.mark.parametrize("persist", [False, True])
 def test_incomplete_todos_survive_compaction_and_resume(make_session, persist):
-    current = {"todos": [item("already finished", "completed"), item("retain this exact pending task", step="StepB")],
-               "explanation": "Keep the entire replacement, including finished work."}
+    current = {"todos": [item("already finished", "completed"), item("retain this exact pending task")]}
     session = make_session(
         ("todo_write", current), "recent work " * 1000,
         persist=persist, settings={"compaction": {"keepRecentTokens": 1}}, first_prompt="track work",
@@ -60,7 +59,7 @@ def test_incomplete_todos_survive_compaction_and_resume(make_session, persist):
 
 
 def test_parallel_todos_have_no_size_cap_or_stop_continuation(make_session):
-    todos = [item(f"task {i}", "in_progress", "StepA" if i < 30 else "StepAA") for i in range(60)]
+    todos = [item(f"task {i}", "in_progress") for i in range(60)]
     session = make_session(
         ("todo_write", {"todos": todos}), "waiting for results", first_prompt="track parallel work",
     )
@@ -77,8 +76,6 @@ def test_parallel_todos_have_no_size_cap_or_stop_continuation(make_session):
     [item("new", "unknown")],
     [None],
     "not a list",
-    [item("bad step", step="Step1")],
-    [item("bad step", step="StepA\n")],
 ])
 def test_invalid_todo_snapshots_are_rejected(invalid):
     with pytest.raises(ValueError):
@@ -89,7 +86,7 @@ def test_invalid_todos_leave_previous_state_intact(make_session):
     # Whitespace passes the tool schema, so this exercises rejection by the
     # checklist itself and proves partial replacements never reach the journal.
     invalid = [item("new"), item("  ")]
-    original = {"todos": [item("keep")], "explanation": "original reason"}
+    original = {"todos": [item("keep")]}
     session = make_session(
         ("todo_write", original),
         ("todo_write", {"todos": invalid}), "done " * 1000,
@@ -102,14 +99,13 @@ def test_invalid_todos_leave_previous_state_intact(make_session):
 
 def test_todos_replace_restore_and_display(make_session):
     """Keep the historical scenario identity; display is the ordinary tool transcript."""
-    old = {"todos": [item("obsolete")], "explanation": "old reason"}
-    current = {"todos": [item("keep", "completed"), item("next", "in_progress", "StepB")]}
+    old = {"todos": [item("obsolete")]}
+    current = {"todos": [item("keep", "completed"), item("next", "in_progress")]}
     session = make_session(
         faux.reply(tools=[("todo_write", old), ("todo_write", current)]), "done " * 1000,
         persist=True, settings={"compaction": {"keepRecentTokens": 1}}, first_prompt="record work",
     )
     assert tool_results(session)[-1].details["todos"] == current["todos"]
-    assert "explanation" not in tool_results(session)[-1].details
     summarize(session)
     restored = make_session(session=session.store.path, settings={"compaction": {"keepRecentTokens": 1}})
     assert retained(restored.main) == current
@@ -127,9 +123,9 @@ def test_todos_replace_restore_and_display(make_session):
 
 
 def test_post_compaction_todo_update_keeps_system_prompt_frozen_until_next_compaction(make_session):
-    v1 = {"todos": [item("step one", "in_progress"), item("step two", "pending", "StepB")]}
-    v2 = {"todos": [item("step one", "completed"), item("step two", "in_progress", "StepB")]}
-    done = {"todos": [item("step one", "completed"), item("step two", "completed", "StepB")]}
+    v1 = {"todos": [item("step one", "in_progress"), item("step two", "pending")]}
+    v2 = {"todos": [item("step one", "completed"), item("step two", "in_progress")]}
+    done = {"todos": [item("step one", "completed"), item("step two", "completed")]}
     session = make_session(
         ("todo_write", v1), "initial work " * 1000,
         settings={"compaction": {"keepRecentTokens": 1}}, first_prompt="start work",
@@ -265,7 +261,7 @@ def test_todos_survive_automatic_and_overflow_compaction(make_session, reason):
 
 @pytest.mark.parametrize("spec", ["openai/test", "openai-codex/test", "anthropic/claude-opus-5-5"])
 def test_todos_survive_compaction_and_provider_switch(make_session, spec):
-    current = {"todos": [item("portable state survives")], "explanation": "exact explanation"}
+    current = {"todos": [item("portable state survives")]}
     session = make_session(
         ("todo_write", current), "work " * 1000,
         persist=True, settings={"compaction": {"keepRecentTokens": 1}}, first_prompt="record work",
@@ -313,7 +309,7 @@ def test_todos_follow_conversation_and_active_branch(make_session):
     assert retained(restored.main) == original
 
 
-def test_legacy_todos_restore_without_inventing_steps(make_session):
+def test_stored_todos_restore_after_compaction(make_session):
     session = make_session(persist=True)
     legacy = {"todos": [{"content": "legacy task", "status": "pending"}]}
     session.store.append_message(ToolResultMessage("old", "todo_write", [TextContent("old list")], details=legacy))
@@ -332,11 +328,11 @@ def test_retained_tool_pair_avoids_duplicate_snapshot(make_session):
     assert retained(restored.main) is None
 
 
-def test_invalid_explanation_and_failed_compaction_preserve_state(make_session):
-    value = {"todos": [item("keep this")], "explanation": "keep this reason"}
+def test_invalid_update_and_failed_compaction_preserve_state(make_session):
+    value = {"todos": [item("keep this")]}
     session = make_session(
         ("todo_write", value),
-        ("todo_write", {"todos": [], "explanation": ["not", "a", "string"]}),
+        ("todo_write", {"todos": [item("invalid", "unknown")]}),
         "work " * 1000,
         settings={"compaction": {"keepRecentTokens": 1}}, first_prompt="record work",
     )
@@ -348,18 +344,16 @@ def test_invalid_explanation_and_failed_compaction_preserve_state(make_session):
     assert retained(session.main) == value
 
 
-def test_optional_step_null_explanation_coercion_and_language_ack(make_session):
-    # Optional step, explicit null explanation, and JSON-stringified todos all work via validate().
+def test_stringified_todos_and_language_ack(make_session):
     raw_todos = json.dumps([{"content": "linear task", "status": "pending"}])
     session = make_session(
-        ("todo_write", {"todos": raw_todos, "explanation": None}),
+        ("todo_write", {"todos": raw_todos}),
         "done", first_prompt="track simple work",
     )
     result, = tool_results(session)
     assert not result.is_error
     assert result.text() == "Todos updated."
     assert result.details["todos"] == [{"content": "linear task", "status": "pending"}]
-    assert "explanation" not in result.details
 
     zh_session = make_session(
         ("todo_write", {"todos": [{"content": "中文任务", "status": "in_progress"}]}),

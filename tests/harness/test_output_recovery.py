@@ -7,21 +7,15 @@ import sys
 import pytest
 
 from virgo.agent import AgentTool, ToolResult
-from virgo.ai.types import ImageContent, TextContent, ToolResultMessage
+from virgo.ai.types import ImageContent, TextContent
 from virgo.harness.compaction import PRUNE_PREFIX, prune_tool_results
+from virgo.tools.fs._common import format_hashline
 from virgo.tools.output import MAX_BYTES, MAX_LINES, save_output
 
 from tests.support import SUPPORT
 from tests.support.harness import read_all_output, run_tool, run_turn, tool_results, wait_until
 
 _OUTPUT_ID = r"\bout_[0-9a-f]+\b"
-
-
-def _lookup(session, name, query):
-    result = run_tool(session, "Find the saved receipt", "history_search", {"query": query, "tool_name": name})
-    assert not result.is_error, result.text()
-    [hit] = json.loads(result.text())["matches"]
-    return hit
 
 
 def _prune_and_reopen(session, make_session):
@@ -38,29 +32,16 @@ def _stub(session, name):
     return text
 
 
-def test_recover_truncated_child_answers_from_pruned_wait(make_session):
+def test_recover_foreground_child_answer_from_pruned_result(make_session):
     session = make_session(persist=True)
-    answers = ["First report. " * 2700, "Second report. " * 2600, "Complete short report."]
-    jobs = []
-    for i, answer in enumerate(answers):
-        run_turn(session, "Delegate", ("agent", {"prompt": f"Inspect item {i}", "description": "Review"}),
-                 answer, "Acknowledged")
-        jobs.append(tool_results(session)[-1].details["job_id"])
-    full = run_tool(session, "Collect reports", "agent_wait", {"job_ids": jobs})
-    items = json.loads(full.text())["jobs"]
-    assert [item.get("truncated", False) for item in items] == [True, True, False]
-    first, second = [item["output_id"] for item in items if item.get("truncated")]
-    assert items[-1]["result"] == answers[-1]
+    answer = "First report. " * 5000
+    run_turn(session, "Delegate", ("agent", {"prompt": "Inspect", "description": "Review"}), answer, "Acknowledged")
+    result, = tool_results(session)
+    identifier = result.details["output_id"]
+    assert identifier in result.text() and result.text().endswith("[agent_id: subagent-1]")
     session = _prune_and_reopen(session, make_session)
-
-    stub = _stub(session, "agent_wait")
-    match = re.search(r"read_output\(output_id='(out_[0-9a-f]+)'\)", stub)
-    assert match and match[1] == first and "1 additional" in stub
-    assert full.details["output_id"] == first and full.details["output_ids"] == [first, second]
-    assert read_all_output(session, match[1]) == answers[0]
-    hit = _lookup(session, "agent_wait", "wait_ended")
-    assert hit["output_id"] == first and hit["output_ids"] == [first, second]
-    assert read_all_output(session, hit["output_ids"][1]) == answers[1]
+    assert identifier in _stub(session, "agent")
+    assert read_all_output(session, identifier) == answer
 
 
 def test_recover_oversized_grep_after_l1_and_reopen(make_session, project):
@@ -74,9 +55,7 @@ def test_recover_oversized_grep_after_l1_and_reopen(make_session, project):
 
     stub = _stub(session, "grep")
     assert f"read_output(output_id={identifier!r})" in stub
-    hit = _lookup(session, "grep", "needle 001")
-    assert hit["output_id"] == identifier and "output_ids" not in hit
-    assert read_all_output(session, identifier) == "\n".join(f"matches.txt:{n}:{line}" for n, line in enumerate(lines, 1))
+    assert read_all_output(session, identifier) == "\n".join(f"matches.txt:{format_hashline(n, line)}" for n, line in enumerate(lines, 1))
 
     foreign = make_session()
     assert run_tool(foreign, "Try another session's output", "read_output", {"output_id": identifier}).is_error
@@ -118,16 +97,10 @@ def test_recover_mcp_blocks_and_resource_after_l1_and_reopen(make_session, proje
     session = _prune_and_reopen(session, make_session)
 
     stub = _stub(session, name)
-    assert f"output_id={first_id}" in stub and second_id not in stub and "1 additional" in stub
+    assert f"output_id={first_id}" in stub and second_id not in stub
     assert f"output_id={resource_id}" in _stub(session, "read_mcp_resource")
-    tool_hit = _lookup(session, name, "first block")
-    assert tool_hit["output_id"] == first_id and tool_hit["output_ids"] == [first_id, second_id]
-    history = run_tool(session, "Read the receipt", "history_read", {"id": tool_hit["id"]})
-    assert json.loads(history.text())["output_ids"] == [first_id, second_id]
-    resource_hit = _lookup(session, "read_mcp_resource", uri)
-    assert resource_hit["output_id"] == resource_id and "output_ids" not in resource_hit
-
-    full_resource = json.loads(read_all_output(session, resource_hit["output_id"]))
+    assert receipt.details["output_ids"] == [first_id, second_id]
+    full_resource = json.loads(read_all_output(session, resource_id))
     assert full_resource["contents"] == [{"uri": uri, "text": "payload" * 40_000}]
     assert read_all_output(session, first_id) == first.replace(secret, "[redacted]")
     assert read_all_output(session, second_id) == second
@@ -175,24 +148,6 @@ def test_session_output_budget_preserves_primary_id_and_opaque_success_details(m
     opaque = run_tool(session, "Read opaque result", "show_text", {"opaque": True})
     assert not opaque.is_error and opaque.details == ["opaque", 1]
     assert all(re.search(_OUTPUT_ID, opaque.content[index].text) for index in (0, 2))
-
-
-def test_oversized_history_index_stays_recoverable_through_read_output(make_session):
-    session = make_session(persist=True)
-    identifiers = [f"out_{number:012x}" for number in range(3000)]
-    name = "mcp__fixtures__many_blocks"
-    entry_id = session.store.append_message(ToolResultMessage(
-        "fixture", name, [TextContent("large index")], details={"output_id": identifiers[0], "output_ids": identifiers},
-    ))
-
-    search = run_tool(session, "Search the large index", "history_search", {"tool_name": name, "query": "large index"})
-    receipt = run_tool(session, "Read the large index", "history_read", {"id": entry_id})
-    for result, is_search in ((search, True), (receipt, False)):
-        assert not result.is_error and len(result.text().encode()) <= MAX_BYTES
-        pointer = re.search(f"Full output ID: ({_OUTPUT_ID})", result.text())
-        assert pointer, "The original history JSON needs a readable pointer."
-        original = json.loads(read_all_output(session, pointer[1]))
-        assert (original["matches"][0] if is_search else original)["output_ids"] == identifiers
 
 
 @pytest.mark.parametrize("keep_first", [False, True])

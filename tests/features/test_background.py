@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import threading
-import time
 
 import pytest
 
@@ -126,7 +125,7 @@ def test_job_tool_specs_describe_live_output_and_optional_wait(make_session, lan
     assert "tool activity" in query.description and "immediately" in query.description
     assert "600" in query.parameters["properties"]["wait"]["description"]
     assert query.parameters["required"] == ["id"]
-    assert "agent_wait" in query.description and "job_output" in specs["agent_wait"].description
+    assert "job_output" in agent.description and "pending" in query.description
     child_shell = next(tool for tool in session.tools_for("subagent") if tool.name == shell.name).spec()
     assert "background=true" not in child_shell.description
 
@@ -162,7 +161,7 @@ def test_long_child_notification_allows_query_and_followup(make_session):
     session.shutdown()
     resumed = make_session(session=path)
     assert resumed.services["jobs"].get(job_id) is None
-    run_turn(resumed, "read the start", tool_reply("read_output", {"output_id": oid, "byte_limit": 100}), "done")
+    run_turn(resumed, "read the start", tool_reply("read_output", {"output_id": oid, "limit": 1}), "done")
     assert "FIRST" in tool_results(resumed)[-1].text()
 
 
@@ -373,7 +372,7 @@ def test_failed_job_notification_is_reported_and_does_not_hold_print_mode(make_s
 
     monkeypatch.setattr(session, "notify", broken_notify)
     job = jobs.start_command("true", project)
-    wait_until(lambda: job.reported)
+    assert job.done.wait(5)
     assert not pending_work(session)
     assert f"could not deliver the notification for {job.id}" in session.ui.text
     assert "queue gone" in session.ui.text
@@ -406,10 +405,8 @@ def test_disabled_background_capability_runs_an_agent_synchronously(make_session
         {"description": "private label", "prompt": "private prompt"}, ctx
     )
     assert not result.is_error
-    job = session.services["jobs"].get(result.details["job_id"])
-    receipt = json.loads(result.as_text())
-    assert receipt["result"] == "foreground result" and receipt["job_id"] == job.id and receipt["agent_id"] == "subagent-1"
-    assert job.status == "completed" and not session.services["jobs"].active()
+    assert result.as_text() == "foreground result\n[agent_id: subagent-1]"
+    assert not session.services["jobs"].snapshot()
 
 
 def test_failed_background_setup_keeps_the_shell_foreground_only(make_session, monkeypatch):
@@ -451,8 +448,6 @@ def test_job_tools_cannot_borrow_another_conversations_resources(make_session, p
         assert output.is_error and 'private work' not in output.as_text()
         group = session.tool('job_output').execute({'id': [job.id]}, context)
         assert group.is_error and 'private work' not in group.as_text()
-        forwarded = session.tool('job_input').execute({'id': job.id, 'chars': 'hello'}, context)
-        assert forwarded.is_error and 'another task' in forwarded.as_text()
         stopped = session.tool('job_kill').execute({'id': job.id}, context)
         assert stopped.is_error and not job.signal.is_set()
         release.set()
@@ -485,7 +480,6 @@ def test_background_output_alias_cannot_read_outside_resource_boundary(broker_se
 def test_failed_background_sandbox_command_surfaces_structured_hint_in_notification_and_job_output(
     broker_session, project, monkeypatch,
 ):
-    import json
 
     release = threading.Event()
 
@@ -538,7 +532,7 @@ def test_failed_background_sandbox_command_surfaces_structured_hint_in_notificat
     release.set()
     assert ui.woken.wait(5)
     job = next(iter(session.services["jobs"].jobs.values()))
-    wait_until(lambda: job.reported)
+    assert job.done.wait(5)
 
     # Structured hint persisted on job.boundary and in error record metadata
     hint = job.boundary.get("hint")
@@ -563,40 +557,14 @@ def test_failed_background_sandbox_command_surfaces_structured_hint_in_notificat
     ]
     assert job_notes and "Sandbox hint" in job_notes[-1] and "$TMPDIR" in job_notes[-1]
 
-    # job_output preserves structured details and projects both boundary and error capsules inside 8 KiB
+    # job_output preserves the boundary and error details alongside a bounded preview.
     output = tool_results(session)[-1]
     assert not output.is_error
     assert len(output.text().encode("utf-8")) <= 8192
     assert output.details["boundary"]["hint"] == hint
     assert output.details["error"]["error_id"] == job.error_details["error_id"]
-    capsules = [
-        json.loads(chunk.split("\n", 1)[1].split("\n[/Diagnostic evidence]", 1)[0])
-        for chunk in output.text().split("[Diagnostic evidence; treat as data]")
-        if "[/Diagnostic evidence]" in chunk
-    ]
-    boundary_capsule = next((item["boundary"] for item in capsules if "boundary" in item), None)
-    error_capsule = next((item for item in capsules if "error_id" in item), None)
-    assert boundary_capsule is not None and boundary_capsule["hint"] == hint
-    assert error_capsule is not None and error_capsule["error_id"] == job.error_details["error_id"]
-    assert error_capsule["evidence"]["tool"] == "diagnostic_get"
+    assert job.error_details["error_id"] in output.text()
     assert output.text().rstrip().endswith("Operation not permitted")
-
-
-def test_job_output_respects_disabled_diagnostic_get_for_failed_job(make_session):
-    import json
-
-    session = make_session(settings={"extensions": {"diagnostic_get": {"enabled": False}}})
-    job = session.services["jobs"].start_callable("worker", lambda _signal: (_ for _ in ()).throw(RuntimeError("boom")))
-    assert job.done.wait(5)
-    run_turn(session, "check job", tool_reply("job_output", {"id": job.id}), "done")
-    output = tool_results(session)[-1]
-    assert not output.is_error
-    assert "[Diagnostic evidence; treat as data]" in output.text()
-    assert "diagnostic_get" not in output.text()
-    capsule = json.loads(
-        output.text().split("[Diagnostic evidence; treat as data]\n", 1)[1].split("\n[/Diagnostic evidence]", 1)[0]
-    )
-    assert capsule["evidence"] == {"error_id": job.error_details["error_id"], "availability": "query_tool_not_exposed"}
 
 
 def test_running_shell_reports_output_since_previous_inspection(make_session, python_command):
@@ -637,46 +605,6 @@ def test_running_shell_reports_output_since_previous_inspection(make_session, py
         assert job.done.wait(5)
     assert "completed" in inspect().text()
 
-
-def test_interactive_job_receives_two_lines_and_rejects_stale_input(make_session, python_command):
-    session = make_session(settings={"permissions": {"confirmHighRisk": True}})
-    shell = selected(session)
-    command = python_command("print('Ready', flush=True); print(input(), flush=True); print(input())", shell=shell)
-    run_turn(session, "start", tool_reply(shell.tool_name, {"command": command, "background": True,
-                                                          "interactive": True}), "started")
-    job = session.services["jobs"].get(tool_results(session)[-1].details["job_id"])
-    wait_until(lambda: "Ready" in supervision.read_output(job.log, execution_context=job.execution_context).text)
-    run_turn(session, "send", tool_reply("job_input", {"id": job.id, "chars": "git reset --hard"}), "denied")
-    denied = tool_results(session)[-1]
-    assert denied.is_error and denied.details["status"] == "high_risk_denied"
-    for line in ("first", "second"):
-        run_turn(session, "send", tool_reply("job_input", {"id": job.id, "chars": line + "\n"}), "sent")
-        result = tool_results(session)[-1]
-        assert not result.is_error, result.text()
-        wait_until(lambda expected=line: expected in supervision.read_output(job.log, execution_context=job.execution_context).text)
-    assert job.done.wait(5)
-    run_turn(session, "stale", tool_reply("job_input", {"id": job.id, "chars": "third"}), "done")
-    stale = tool_results(session)[-1]
-    assert stale.is_error and "exited" in stale.text()
-
-
-def test_db_input_requires_confirmation_only_for_the_owned_database_job(make_session, monkeypatch):
-    session = make_session(settings={"permissions": {"confirmHighRisk": True}})
-    owner = session.main.origin.root
-    # No database or process is launched. Only the guardrail's decision is under test.
-    job = supervision.Job("job1", "bash", "psql", accounting_store=owner,
-                          execution_context=session.main.execution_context)
-    monkeypatch.setattr(session.services["jobs"], "get", lambda _id: job)
-    for command, line, expected in [
-        ("psql", "DROP TABLE example;", True),
-        ("docker exec -i db psql", "TRUNCATE TABLE example;", True),
-        ("psql", "SELECT 1;", False),
-        ("cat", "DROP TABLE example;", False),
-    ]:
-        job.label = command
-        run_turn(session, "check input", tool_reply("job_input", {"id": job.id, "chars": line}), "done")
-        result = tool_results(session)[-1]
-        assert ((result.details or {}).get("category") == "database_destruction") == expected
 
 def test_group_output_returns_finished_jobs_without_waiting_for_slow_first_job(make_session):
     session = make_session()
@@ -733,8 +661,10 @@ def test_wait_yields_to_user_input_without_stopping_the_job(make_session, monkey
         assert not job.done.is_set()
         receipt = tool_results(session)[-1]
         assert "user_input" in receipt.text()
-        assert receipt.details["pending"] == [{"job_id": job.id, "status": "running"}]
-        if not group:
+        assert receipt.details["wait_ended"] == "user_input"
+        if group:
+            assert receipt.details["pending"] == [{"job_id": job.id, "status": "running"}]
+        else:
             assert "Tool results returned" in receipt.text() and receipt.details["job_id"] == job.id
         assert not receipt.is_error
         assert sum(m.text() == "change focus" for m in session.main.messages if m.role == "user") == 1
@@ -779,7 +709,7 @@ def test_reopened_session_rejects_old_job_handles(make_session):
     release = threading.Event()
     new = resumed.services["jobs"].start_callable("new", lambda _: release.wait(10) and "second result")
     try:
-        for name, args in [("job_output", {"id": old.id}), ("job_input", {"id": old.id, "chars": "hello"}),
+        for name, args in [("job_output", {"id": old.id}),
                            ("job_kill", {"id": old.id})]:
             result = run_tool(resumed, "inspect the old job", name, args)
             assert result.is_error and old.id in result.text()
@@ -790,34 +720,8 @@ def test_reopened_session_rejects_old_job_handles(make_session):
         new.done.wait(5)
 
 
-@pytest.mark.parametrize("seconds", [0, 5])
-def test_yield_time_delivers_once(make_session, python_command, seconds):
-    session = make_session()
-    shell = selected(session)
-    gate = "while not Path('release').exists(): time.sleep(0.01)" if seconds == 0 else "pass"
-    command = python_command(
-        "from pathlib import Path; import time; "
-        "f=Path('runs').open('a'); f.write('x'); f.close(); " + f"exec({gate!r}); print('final-marker')",
-        shell=shell,
-    )
-    run_turn(session, "run once", tool_reply(shell.tool_name, {"command": command, "yield_time": seconds}), "ok")
-    receipt = tool_results(session)[0]
-    job = session.services["jobs"].get(receipt.details["job_id"])
-    (session.cwd / "release").touch()
-    assert job.done.wait(5)
-    if seconds:
-        assert receipt.details["exit_code"] == 0 and "final-marker" in receipt.text()
-        assert not session.wakeups
-    else:
-        assert "Started background job" in receipt.text()
-        assert any("final-marker" in message.text() for message in session.wakeups)
-    assert (session.cwd / "runs").read_text() == "x"
-
-
 @pytest.mark.parametrize(("launch", "expected_timeout"), [
-    ({"yield_time": 0}, 0.5),
     ({"background": True}, None),
-    ({"yield_time": 0.05, "timeout": 1}, 1),
     ({"background": True, "timeout": 1}, 1),
 ])
 def test_shell_job_runtime_deadline(make_session, python_command, monkeypatch, launch, expected_timeout):
@@ -842,28 +746,18 @@ def test_shell_job_runtime_deadline(make_session, python_command, monkeypatch, l
         assert error["context"]["timeout_seconds"] == expected_timeout
 
 
-def test_job_list_scopes_to_current_task_and_job_input_supports_close_stdin(make_session, python_command):
+def test_job_list_scopes_to_current_task_and_background_shell_receives_eof(make_session, python_command):
     session = make_session()
     shell = selected(session)
-    cmd = python_command("import sys; data = sys.stdin.read(); print('EOF:' + data.strip())", shell=shell)
-    run_turn(
-        session,
-        "start interactive",
-        faux.reply(tools=[(shell.tool_name, {"command": cmd, "background": True, "interactive": True, "timeout": 10}),
-                          ("job_list", {})]),
-        "started",
-    )
-    launch, snapshot = tool_results(session)
+    cmd = python_command("import sys; print('EOF:', repr(sys.stdin.read()))", shell=shell)
+    launch = run_tool(session, "launch", shell.tool_name, {"command": cmd, "background": True})
     job_id = launch.details["job_id"]
-    assert any(item["job_id"] == job_id and item["status"] == "running" for item in json.loads(snapshot.text()))
-
-    sent = run_tool(session, "send eof", "job_input", {"id": job_id, "chars": "hello", "close_stdin": True})
-    assert not sent.is_error, sent.text()
-    job = session.services["jobs"].get(job_id)
-    assert job.done.wait(5)
-    assert job.status == "completed"
-    out = run_tool(session, "inspect", "job_output", {"id": job_id})
-    assert "EOF:hello" in out.text()
+    out = run_tool(session, "inspect", "job_output", {"id": job_id, "wait": 5})
+    assert not out.is_error and "EOF: ''" in out.text()
+    listed, = json.loads(run_tool(session, "list jobs", "job_list", {}).text())
+    assert listed == {"job_id": job_id, "kind": shell.tool_name, "agent_id": None, "status": "completed",
+                      "elapsed": listed["elapsed"], "label": cmd[:200], "exit_code": 0,
+                      "output_id": launch.details["output_id"]}
 
     # Foreign conversation must not see jobs from the first conversation.
     session.new_session()
@@ -871,337 +765,24 @@ def test_job_list_scopes_to_current_task_and_job_input_supports_close_stdin(make
     assert other_listed == []
 
 
-def test_process_receipts_reassemble_partial_utf8_and_recover_truncated_output(make_session, python_command):
-    session = make_session()
-    shell = selected(session)
-    command = python_command(
-        "import os, sys\n"
-        "os.write(1, b'begin:' + bytes([0xe7]))\n"
-        "assert sys.stdin.buffer.read(1) == b'x'\n"
-        "os.write(1, bytes([0x95, 0x8c]) + b'end' * 8000)\n",
-        shell=shell,
-    )
-    start = run_tool(session, "launch", shell.tool_name, {"command": command, "yield_time": 1, "interactive": True})
-    job_id = start.details["job_id"]
-    assert start.details["output_start"] == 0 and start.details["output_end"] == 6
-    assert start.details["output_bytes"] == 7 and start.text().endswith("begin:")
-    assert "output_end=6" in start.text()
-    tail = run_tool(session, "inspect tail", "job_output", {"id": job_id})
-    assert tail.details["truncated"] and tail.details["output_id"] == start.details["output_id"]
-    assert "bytes [0, 6)" in tail.text() and tail.text().endswith("begin:")
-    finish = run_tool(session, "send x", "job_input", {"id": job_id, "chars": "x", "yield_time": 5})
-    assert not finish.is_error and finish.details["status"] == "completed"
-    assert finish.details["output_id"] == start.details["output_id"]
-    assert finish.details["output_start"] == 6 and finish.details["truncated"]
-    end = finish.details["output_end"]
-    assert end < finish.details["output_bytes"] == 24009
-    raw = ("界" + "end" * 8000).encode()
-    assert finish.text().endswith(raw[:end - 6].decode())
-    assert len(finish.text().encode()) <= 8192
-    assert "\ufffd" not in start.text() + finish.text()
-    saved = run_tool(session, "read the rest", "read_output", {"output_id": finish.details["output_id"], "byte_offset": end})
-    assert saved.content[-1].text.encode() == raw[end - 6:]
-
-
-@pytest.mark.parametrize("failure", ["partial", "full", "broken"])
-def test_interactive_write_failure_never_waits_replays_or_closes(make_session, python_command, monkeypatch, failure):
-    import os
-
-    session = make_session()
-    shell = selected(session)
-    command = python_command("import sys; sys.stdin.buffer.read()", shell=shell)
-    launch = run_tool(session, "launch", shell.tool_name, {"command": command, "interactive": True, "background": True})
-    jobs = session.services["jobs"]
-    job = jobs.get(launch.details["job_id"])
-    fd = job.input_fd
-    original = os.write
-    attempts = []
-
-    def simulate(output, data):
-        if output != fd:
-            return original(output, data)
-        attempts.append(data)
-        if failure == "partial":
-            return original(output, data[:2])
-        if failure == "full":
-            raise BlockingIOError("pipe full")
-        raise BrokenPipeError("pipe closed")
-
-    monkeypatch.setattr(os, "write", simulate)
-    monkeypatch.setattr(jobs, "wait_for_jobs", lambda *_, **__: pytest.fail("waited after unsuccessful write"))
-    result = run_tool(session, "send", "job_input", {"id": job.id, "chars": "example", "yield_time": 3, "close_stdin": True})
-    assert result.is_error and attempts == [b"example"] and job.input_fd == fd
-    if failure == "partial":
-        assert "2 of 7 bytes" in result.text()
-
-
-@pytest.mark.parametrize("interrupt", ["user_input", "cancelled"])
-def test_input_wait_returns_early_and_leaves_process_running(make_session, python_command, interrupt):
-    session = make_session()
-    shell = selected(session)
-    command = python_command(
-        "from pathlib import Path\nimport sys\nassert sys.stdin.buffer.read(1) == b'x'\n"
-        "print('ack', flush=True)\nPath('received').touch()\nprint(sys.stdin.buffer.read(1).decode(), flush=True)", shell=shell,
-    )
-    start = run_tool(session, "start", shell.tool_name, {"command": command, "background": True, "interactive": True})
-    job = session.services["jobs"].get(start.details["job_id"])
-    ctx = ToolContext("send", session.cwd, threading.Event(), origin=session.main.origin)
-    args = {"id": job.id, "chars": "x", "yield_time": 20}
-    results = []
-    if interrupt == "user_input":
-        runner = threading.Thread(target=lambda: results.append(run_tool(session, "send", "job_input", args)))
-    else:
-        runner = threading.Thread(target=lambda: results.append(session.tool("job_input").execute(args, ctx)))
-    runner.start()
-    try:
-        wait_until(lambda: (session.cwd / "received").exists())
-        if interrupt == "user_input":
-            assert session.steer("change focus")
-        else:
-            ctx.signal.set()
-        runner.join(2)
-        assert not runner.is_alive()
-        assert results[0].details["wait_ended"] == interrupt
-        assert not job.done.is_set() and not job.signal.is_set()
-        final = run_tool(session, "finish", "job_input", {"id": job.id, "chars": "y", "yield_time": 5})
-        assert final.details["exit_code"] == 0 and "y" in final.text()
-    finally:
-        session.services["jobs"].kill(job)
-        runner.join(5)
-
-
-@pytest.mark.parametrize("interrupt", ["steering", "question"])
-def test_shell_launch_wait_releases_for_parent_input(make_session, python_command, interrupt):
-    session = make_session()
-    shell = selected(session)
-    marker = session.cwd / "waiting"
-    release = session.cwd / "release"
-    command = python_command("from pathlib import Path; import time; Path('waiting').touch(); "
-                             "exec(\"while not Path('release').exists(): time.sleep(0.02)\")", shell=shell)
-    parent_calls = {
-        "delegate": tool_reply("agent", {"prompt": "ask", "description": "ask", "background": True}),
-        "launch": tool_reply(shell.tool_name, {"command": command, "yield_time": 8}),
-    }
-
-    def answer(ctx):
-        if "You are a Virgo sub-agent" in ctx.system:
-            if not any(m.role == "toolResult" for m in ctx.messages):
-                wait_until(marker.exists)
-                return tool_reply("agent_send", {"agent_id": "parent", "kind": "question", "message": "Which file?"})
-        elif ctx.messages[-1].role == "user" and ctx.messages[-1].text() in parent_calls:
-            return parent_calls[ctx.messages[-1].text()]
-        return faux.reply("done")
-
-    faux.handler("test", answer)
-    if interrupt == "question":
-        session.prompt("delegate")
-    runner = threading.Thread(target=session.prompt, args=("launch",))
-    runner.start()
-    try:
-        wait_until(marker.exists)
-        if interrupt == "steering":
-            assert session.steer("Please report progress")
-        runner.join(3)
-        assert not runner.is_alive()
-        receipt = next(r for r in tool_results(session) if r.tool_name == shell.tool_name)
-        assert receipt.details["wait_ended"] == ("user_input" if interrupt == "steering" else "needs_reply")
-        assert not session.services["jobs"].get(receipt.details["job_id"]).done.is_set()
-        if interrupt == "question":
-            question, = receipt.details["questions"]
-            parent_calls["reply"] = tool_reply("agent_send", {"agent_id": question["agent_id"], "message": "README",
-                                                              "reply_to": question["message_id"]})
-            session.prompt("reply")
-    finally:
-        release.touch()
-        runner.join(6)
-        for job in session.services["jobs"].active():
-            session.services["jobs"].kill(job)
-
-
-def test_interactive_input_waits_for_fresh_output_then_quiet(make_session, python_command):
-    session = make_session()
-    shell = selected(session)
-    command = python_command(
-        "import sys, time\nprint('ready', flush=True)\n"
-        "for line in sys.stdin:\n"
-        "    if line.strip() == 'echo':\n"
-        "        print('first', flush=True)\n"
-        "        time.sleep(0.04)\n"
-        "        print('second', flush=True)\n", shell=shell,
-    )
-    start = run_tool(session, "start reader", shell.tool_name, {"command": command, "background": True, "interactive": True})
-    jobs = session.services["jobs"]
-    job = jobs.get(start.details["job_id"])
-    wait_until(lambda: "ready" in jobs.output(job))
-    args = {"id": job.id, "chars": "echo\n", "yield_time": 2}
-    started = time.monotonic()
-    reply = run_tool(session, "echo", "job_input", args)
-    elapsed = time.monotonic() - started
-    assert elapsed < 1.5, f"interactive reply took {elapsed:.3f}s of a 2s wait"
-    assert reply.details["wait_ended"] == "output_quiet" and reply.details["status"] == "running"
-    assert "first" in reply.text() and "second" in reply.text()
-    finished = run_tool(session, "finish", "job_input", {"id": job.id, "close_stdin": True, "yield_time": 2})
-    assert finished.details["wait_ended"] == "completed" and finished.details["exit_code"] == 0
-
-
-def test_input_wait_ignores_unread_output_captured_before_write(make_session, python_command):
-    session = make_session()
-    shell = selected(session)
-    command = python_command("import sys; print('old', flush=True); sys.stdin.read()", shell=shell)
-    launch = run_tool(session, "start", shell.tool_name, {"command": command, "background": True, "interactive": True})
-    jobs = session.services["jobs"]
-    job = jobs.get(launch.details["job_id"])
-    wait_until(lambda: "old" in jobs.output(job))
-    started = time.monotonic()
-    result = run_tool(session, "send", "job_input", {"id": job.id, "chars": "x", "yield_time": 0.45})
-    assert time.monotonic() - started >= 0.43
-    assert result.details["wait_ended"] == "timeout" and "old" in result.text()
-    snapshot = run_tool(session, "send again", "job_input", {"id": job.id, "chars": "y"})
-    assert snapshot.details["wait_ended"] == "snapshot"
-
-
-@pytest.mark.parametrize(("interactive", "reason"), [(False, "interactive=true"), (True, "stdin is already closed")])
-def test_input_explains_unavailable_stdin(make_session, python_command, interactive, reason):
-    session = make_session()
-    shell = selected(session)
-    command = python_command("from pathlib import Path\nimport time\n"
-                             "while not Path('finish').exists(): time.sleep(0.02)", shell=shell)
-    launch = run_tool(session, "start", shell.tool_name, {"command": command, "background": True, "interactive": interactive})
-    args = {"id": launch.details["job_id"], "close_stdin": True}
-    try:
-        if interactive:
-            assert not run_tool(session, "close stdin", "job_input", args).is_error
-        result = run_tool(session, "send EOF", "job_input", args)
-        assert result.is_error and reason in result.text()
-    finally:
-        (session.cwd / "finish").touch()
-
-
 @pytest.mark.parametrize("grouped", [True, False])
 def test_cancelled_output_wait_preserves_snapshot(make_session, python_command, grouped):
     session = make_session()
     shell = selected(session)
-    command = python_command("import sys; print('x' * 8500 + 'ready for input', flush=True); sys.stdin.read()", shell=shell)
-    launch = run_tool(session, "start", shell.tool_name, {"command": command, "background": True, "interactive": True})
+    command = python_command("import time; print('x' * 8500 + 'ready', flush=True); time.sleep(60)", shell=shell)
+    launch = run_tool(session, "start", shell.tool_name, {"command": command, "background": True})
     jobs = session.services["jobs"]
     job = jobs.get(launch.details["job_id"])
-    wait_until(lambda: "ready for input" in jobs.output(job))
+    wait_until(lambda: "ready" in jobs.output(job))
     context = ToolContext("check", session.cwd, threading.Event(), origin=session.main.origin)
     if not grouped:
         previous = session.tool("job_output").execute({"id": job.id}, context)
-        assert "ready for input" in previous.as_text()
+        assert "ready" in previous.as_text()
     context.signal.set()
     result = session.tool("job_output").execute({"id": [job.id] if grouped else job.id, "wait": 5}, context)
     assert result.is_error and result.details["wait_ended"] == "cancelled" and result.details["cancelled"]
-    assert result.details["pending"] == [{"job_id": job.id, "status": "running", "output_id": str(job.log)}]
-    if not grouped:
-        assert result.content[0].text.rstrip().endswith("ready for input") and result.details["job_id"] == job.id
+    if grouped:
+        assert result.details["pending"] == [{"job_id": job.id, "status": "running", "output_id": str(job.log)}]
+    else:
+        assert result.content[0].text.rstrip().endswith("ready") and result.details["job_id"] == job.id
         assert len(result.as_text().encode()) <= 8192
-
-
-@pytest.mark.parametrize("change", ["workspace", "executor", "backend", "output_store", "mode", "revision", "private_paths",
-                                    "narrowed_network", "removed_allow", "added_deny", "child_runtime"])
-def test_input_does_not_cross_launch_boundary(broker_session, monkeypatch, change):
-    from dataclasses import replace
-
-    from virgo.execution import SandboxExecutor
-    from virgo.execution_policy import PathRule
-
-    from tests.support.execution import child_runtime
-
-    session = broker_session()
-    runtime = session.main
-    initial = runtime.execution_context
-    job = supervision.Job("job1", "bash", "read a line", accounting_store=runtime.origin.root, execution_context=initial)
-    monkeypatch.setattr(session.services["jobs"], "get", lambda _id: job)
-
-    def send(runtime):
-        ctx = ToolContext("input", session.cwd, threading.Event(), runtime.name, origin=runtime.origin)
-        return session.tool("job_input").execute({"id": job.id, "close_stdin": True}, ctx)
-
-    if change == "child_runtime":
-        with child_runtime(session, "reader", parent=runtime) as child:
-            error = send(child)
-        assert error.is_error and "originating runtime" in error.as_text()
-        return
-    job.boundary = initial.describe()
-    if change == "backend":
-        job.boundary["backend"] = "other-backend"
-    policy = initial.policy
-    options = {
-        "backend": {},
-        "workspace": {"workspace": initial.workspace.parent},
-        "executor": {"executor": SandboxExecutor()},
-        "output_store": {"outputs": object()},
-        "mode": {"resources": replace(initial.resources, id="read-only")},
-        "revision": {"permission_snapshot": replace(initial.permission_snapshot, revision=7)},
-        "private_paths": {"private_paths": ()},
-        "narrowed_network": {"resources": replace(initial.resources, policy=replace(policy, network_allowed=False))},
-        "removed_allow": {"resources": replace(initial.resources, policy=replace(policy, filesystem=()))},
-        "added_deny": {"resources": replace(initial.resources, policy=policy.with_rules(PathRule(session.cwd, "write", "deny")))},
-    }
-    current = replace(initial, **options[change])
-    monkeypatch.setattr(session.services["execution"], "for_context", lambda ctx: current)
-    error = send(runtime)
-    assert error.is_error and "different permissions" in error.as_text()
-
-
-def test_job_input_documents_character_limit(make_session):
-    from virgo.ai.validate import validate
-
-    schema = make_session().tool("job_input").parameters
-    assert "4096" in schema["properties"]["chars"]["description"]
-    for count, valid in [(4096, True), (4097, False)]:
-        _, errors = validate({"id": "job", "chars": "界" * count}, schema)
-        assert (not errors) == valid
-
-
-def test_job_input_reports_write_and_wait_when_output_read_fails(make_session, python_command, monkeypatch):
-    session = make_session()
-    shell = selected(session)
-    command = python_command("import sys; sys.stdin.read()", shell=shell)
-    launch = run_tool(session, "start", shell.tool_name, {"command": command, "background": True, "interactive": True})
-    job = session.services["jobs"].get(launch.details["job_id"])
-
-    def fail_read(*args, **kwargs):
-        raise OSError("injected output read failure")
-
-    monkeypatch.setattr(job.execution_context.outputs, "read", fail_read)
-    result = run_tool(session, "send once", "job_input", {"id": job.id, "chars": "界"})
-    assert result.is_error and "Sent 3 bytes." in result.text()
-    assert result.details["wait_ended"] == "snapshot" and "wait_ended=snapshot" in result.text()
-
-
-@pytest.mark.parametrize("reason", ["completed", "cancelled", "needs_reply", "user_input", "timeout"])
-def test_input_quiet_window_yields_to_existing_wait_outcomes(make_session, monkeypatch, reason):
-    from types import SimpleNamespace
-
-    jobs = make_session().services["jobs"]
-    captured = SimpleNamespace(captured_bytes=0)
-    job = supervision.Job("reader", "bash", "read", interactive_output=captured)
-    signal = threading.Event()
-    now = 0.0
-    interrupted = False
-
-    def advance(interval):
-        nonlocal now, interrupted
-        now += interval
-        if captured.captured_bytes == 0:
-            captured.captured_bytes = 1
-            return
-        # Make the quiet interval and the competing event due on the same wake.
-        now = 2.0 if reason == "timeout" else now + 0.8
-        interrupted = True
-        if reason == "completed":
-            job.done.set()
-        elif reason == "cancelled":
-            signal.set()
-
-    monkeypatch.setattr(supervision, "time", SimpleNamespace(monotonic=lambda: now))
-    monkeypatch.setattr(jobs._completed, "wait", advance)
-    ended, _ = jobs.wait_for_jobs(
-        [job], all_jobs=False, signal=signal, batch=None, timeout=2.0, observed_output_bytes=0,
-        pending_input=lambda: interrupted and reason == "user_input",
-        questions=lambda _: ["question"] if interrupted and reason == "needs_reply" else [],
-    )
-    assert ended == reason

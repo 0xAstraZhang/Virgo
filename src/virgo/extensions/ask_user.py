@@ -11,18 +11,14 @@ the question at all.
 
 from __future__ import annotations
 
-from uuid import uuid4
-
 from ..agent.types import AgentTool, ToolContext, ToolResult
 from ..harness.extensions import ExtensionAPI
 from ..harness.ui import TIMED_OUT
 from ..i18n import english
-from ..i18n.locales.en.tools import MESSAGES
 
 LETTERS = "ABCD"
 MAX_OPTIONS = 3
 DEFAULT_UNATTENDED_TIMEOUT = 300.0
-DESCRIPTION = MESSAGES["tools.ask_user.description"]
 
 
 def _timeout(api: ExtensionAPI) -> float:
@@ -41,39 +37,9 @@ def _wait_text(seconds: float) -> str:
 
 def setup(api: ExtensionAPI) -> None:
     unattended = set()
-    pending = {}
-
-    def answer(session, args):
-        question_id, _, reply = args.strip().partition(" ")
-        with api.selected_runtime() as runtime:
-            origin = runtime.origin
-            entry = pending.get(origin)
-            if not question_id:
-                session.ui.print(f"{entry[0]}: {entry[1]}" if entry else api.t("features.ask_user.none_pending"))
-                return
-            if question_id == "cancel" and entry and reply.strip() == entry[0]:
-                pending.pop(origin)
-                api.notify(f"User withdrew question {entry[0]} ({entry[1]}).", store=origin.root)
-                return
-            if entry is None or entry[0] != question_id or not reply.strip():
-                session.ui.print(api.t("features.ask_user.reply_usage"), "error")
-                return
-            _, question, options = pending.pop(origin)
-            reply = reply.strip()
-            if reply.upper() in list(LETTERS[:len(options)]):
-                reply = options[LETTERS.index(reply.upper())]["label"]
-            api.notify(f"User answered question {question_id} ({question}): {reply}", store=origin.root)
-
-    def clear_for(runtime):
-        with api.selected_runtime():
-            pending.pop(runtime.origin, None)
 
     def run_started(rt, prompts) -> None:
         if rt.role != "main" or not prompts:
-            return
-        if any(getattr(p, "kind", None) is None for p in prompts):
-            with api.selected_runtime():
-                pending.pop(rt.origin, None)
             return
         if all(getattr(p, "kind", None) == "notification" for p in prompts):
             with api.selected_runtime():
@@ -113,21 +79,6 @@ def setup(api: ExtensionAPI) -> None:
         with api.selected_runtime() as runtime:
             if ctx.origin is not None and ctx.origin is not runtime.origin:
                 return ToolResult.error("The question's originating conversation is no longer active.")
-            if entry := pending.get(runtime.origin):
-                return ToolResult.error(f"Question {entry[0]} is still pending. Wait for the user's answer.")
-            if args.get("async"):
-                if ctx.origin is None or ctx.signal.is_set():
-                    return ToolResult.error("The question's originating conversation is no longer active.")
-                question_id = uuid4().hex[:12]
-                choices = "\n".join(labels)
-                pending[ctx.origin] = (question_id, question, options)
-                try:
-                    ui.print("\n".join(filter(None, [question, choices, api.t("features.ask_user.reply_hint", id=question_id)])))
-                except BaseException:
-                    pending.pop(ctx.origin, None)
-                    raise
-                return ToolResult.text(f"Question {question_id} pending. Continue independent work; wait for the answer "
-                                       "before taking dependent actions.", details={"question_id": question_id, "answered": False})
             timeout = _timeout(api) if runtime in unattended else None
         details: dict = {"question": question, "options": [o["label"] for o in options]}
 
@@ -185,7 +136,6 @@ def setup(api: ExtensionAPI) -> None:
         AgentTool.builtin(
             "ask_user", execute,
             {
-                "async": {"type": "boolean"},
                 "question": {"type": "string", "minLength": 1},
                 "options": {
                     "type": "array",
@@ -204,7 +154,6 @@ def setup(api: ExtensionAPI) -> None:
             },
             required=["question"],
             additional_properties=False,
-            description=DESCRIPTION,
             execution_scope="broker",
             side_effect="read",
             sequential=True,
@@ -215,7 +164,3 @@ def setup(api: ExtensionAPI) -> None:
     api.on("before_agent_start", run_started)
     api.on("agent_end", mark_attended)
     api.on("user_steer", user_present)
-    api.register_command("answer", answer, concurrent=True, description_key="features.ask_user.reply_command",
-                         argument_hint="[<id> <answer> | cancel <id>]")
-    api.on("runtime_abort", clear_for)
-    api.on("session_start", lambda _session: pending.clear())

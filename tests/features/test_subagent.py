@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 import pytest
 
 from virgo.ai.providers import faux
-from virgo.ai.types import ToolResultMessage, message_from_dict
+from virgo.ai.types import ToolResultMessage
 
 from tests.support.harness import run_turn, tool_reply, tool_results
 
@@ -41,9 +40,8 @@ def test_subagent_fresh_context_and_no_recursion(make_session):
     faux.handler("test", lambda ctx: respond(ctx) or faux.reply("main done"))
     s.prompt("delegate")
     r = tool_results(s)
-    receipt = json.loads(r[0].text())
-    assert receipt["result"] == "sub result: found files"
-    assert receipt["agent_id"] == "subagent-1" and receipt["job_id"] == r[0].details["job_id"]
+    assert r[0].text() == "sub result: found files" + "\n[agent_id: subagent-1]"
+    assert "job_id" not in r[0].details
     assert r[0].details["agent_id"] == "subagent-1"
     assert s.main.agent.last_text == "main done"
 
@@ -58,9 +56,8 @@ def test_subagent_returns_complete_answer_after_length_continuation(make_session
     )
     (result,) = tool_results(session)
     assert not result.is_error
-    receipt = json.loads(result.text())
-    assert receipt["result"] == f"Report{tail}"
-    assert receipt["agent_id"] == "subagent-1" and receipt["job_id"] == result.details["job_id"]
+    assert result.text() == f"Report{tail}" + "\n[agent_id: subagent-1]"
+    assert "job_id" not in result.details
 
 
 def test_subagent_returns_complete_answer_after_overflow_compaction(make_session):
@@ -79,9 +76,8 @@ def test_subagent_returns_complete_answer_after_overflow_compaction(make_session
     assert not any(message["role"] == "assistant" for message in continuation)
     (result,) = tool_results(session)
     assert not result.is_error
-    receipt = json.loads(result.text())
-    assert receipt["result"] == "First finding"
-    assert receipt["agent_id"] == "subagent-1" and receipt["job_id"] == result.details["job_id"]
+    assert result.text() == "First finding" + "\n[agent_id: subagent-1]"
+    assert "job_id" not in result.details
     assert result.details["turns"] == 2
 
 
@@ -104,120 +100,6 @@ def test_failed_child_reports_completed_write_after_compaction(make_session, pro
     progress = result.details["child_progress"]
     assert progress["completed_calls"] == 10 and len(progress["recent_tools"]) == 8
     assert progress["recent_tools"][-1]["path"] == str(project / "marker.txt")
-
-
-def _run_failed_child_file_changes(make_session, changes):
-    session = make_session(
-        ("agent", {"description": "modify files", "prompt": "Apply the requested changes."}),
-        ("file_changes", {"changes": changes}, "file-batch"),
-        faux.error("provider unavailable", kind="fatal"),
-        "main handled the failure",
-        first_prompt="delegate",
-    )
-    (result,) = tool_results(session)
-    assert result.is_error
-    (received,) = [message_from_dict(message) for message in faux.CALLS["test"][-1]["messages"]
-                   if message.get("tool_name") == "agent"]
-    assert "provider unavailable" in received.text()
-    progress = result.details["child_progress"]
-    assert progress["side_effects"] == "unknown"
-    (item,) = progress["recent_tools"]
-    assert item["tool"] == "file_changes" and item["call_id"] == "file-batch"
-    return received, progress["completed_calls"], item
-
-
-@pytest.mark.parametrize("batch_fails", [False, True], ids=["successful-batch", "partial-batch"])
-def test_failed_child_reports_bounded_batch_with_move_and_paths(make_session, project, batch_fails):
-    (project / "old.txt").write_text("moved", encoding="utf-8")
-    secret = "sk-fakereceipt0000"
-    destination = f"new  {secret}.txt"
-    long_path = ("路" * 30) + "/" + ("径" * 58) + "-tail.txt"
-    (project / long_path).parent.mkdir()
-    names = ["created-1.txt", "created-2.txt", "created-3.txt", long_path, "created-5.txt", "created-6.txt"]
-    changes = [{"op": "move", "path": "old.txt", "destination": destination}]
-    changes.extend({"op": "create", "path": name, "content": name} for name in names)
-    if batch_fails:
-        changes.append({"op": "delete", "path": "missing.txt"})
-    received, completed, item = _run_failed_child_file_changes(make_session, changes)
-    visible = received.text()
-
-    assert not (project / "old.txt").exists()
-    assert (project / destination).read_text(encoding="utf-8") == "moved"
-    assert all((project / name).read_text(encoding="utf-8") == name for name in names)
-    if batch_fails:
-        assert completed == 0 and item["outcome"] == "returned_error"
-        assert "Stopped:" in item["reason"] and "missing.txt" in visible
-    else:
-        assert completed == 1 and item["outcome"] == "returned_success"
-    assert item["applied"][:4] == [
-        {"op": "move", "path": "old.txt", "destination": "new  [redacted].txt"},
-        *({"op": "create", "path": name} for name in names[:3]),
-    ]
-    assert len(item["applied"]) == 5 and item["applied_omitted"] == 2
-    shown_path = item["applied"][-1]["path"]
-    assert len(shown_path.encode("utf-8")) <= 240 and shown_path.endswith("-tail.txt")
-    assert "move old.txt → new  [redacted].txt" in visible
-    assert f"create {shown_path}" in visible
-    assert "2 more applied changes omitted" in visible
-    assert all(value not in visible for value in (secret, long_path, *names[-2:]))
-
-
-@pytest.mark.parametrize("prior_commit", [True, False], ids=["partial-commit", "first-operation-fails"])
-def test_failed_child_reports_only_applied_operations_in_failed_batch(make_session, project, prior_commit):
-    create = {"op": "create", "path": "written.txt", "content": "committed"}
-    delete = {"op": "delete", "path": "missing.txt"}
-    skipped = {"op": "create", "path": "skipped.txt", "content": "unexpected"}
-    changes = [create, delete, skipped] if prior_commit else [delete, create, skipped]
-    received, completed, item = _run_failed_child_file_changes(make_session, changes)
-    visible = received.text()
-
-    if prior_commit:
-        assert (project / "written.txt").read_text(encoding="utf-8") == "committed"
-        assert "create written.txt" in visible
-    else:
-        assert not (project / "written.txt").exists()
-        assert "create written.txt" not in visible
-    assert not (project / "skipped.txt").exists()
-    assert completed == 0 and item["outcome"] == "returned_error"
-    assert "Stopped:" in item["reason"] and "missing.txt" in visible
-    assert item["applied"] == ([{"op": "create", "path": "written.txt"}] if prior_commit else [])
-    assert "skipped.txt" not in visible and "applied_omitted" not in item
-
-
-@pytest.mark.parametrize("long_error", [False, True], ids=["short-error", "long-error"])
-def test_failed_child_does_not_claim_move_whose_source_could_not_be_removed(
-    make_session, project, monkeypatch, force_cross_device_move, long_error,
-):
-    source = project / "old.txt"
-    source.write_text("moved", encoding="utf-8")
-    force_cross_device_move(source)
-    unlink = Path.unlink
-    secret = "sk-fakefailure0000"
-
-    def unlink_path(path, *args, **kwargs):
-        if path == source:
-            padding = "错误" * 100 if long_error else ""
-            raise PermissionError(f'{padding}fixture refuses to remove source "{path.name}": {secret}')
-        return unlink(path, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "unlink", unlink_path)
-    changes = [{"op": "move", "path": "old.txt", "destination": "new.txt"}]
-    received, completed, item = _run_failed_child_file_changes(make_session, changes)
-    result_text = json.loads(received.content[0].text)["result"]
-
-    assert source.read_text(encoding="utf-8") == "moved"
-    assert (project / "new.txt").read_text(encoding="utf-8") == "moved"
-    assert completed == 0 and item["outcome"] == "returned_error"
-    reason = item["reason"]
-    assert len(reason.encode("utf-8")) <= 320
-    if long_error:
-        assert reason.startswith("…")
-    assert "Inspect both paths and reconcile their contents" in reason
-    assert reason in result_text
-    assert 'fixture refuses to remove source "old.txt": [redacted]' in reason
-    assert secret not in received.text()
-    assert item["applied"] == []
-    assert "move old.txt → new.txt" not in received.text()
 
 
 def test_subagent_request_exposes_only_its_own_tools(make_session):
@@ -265,10 +147,21 @@ def test_long_foreground_answer_keeps_resume_id_visible(make_session, answer):
     session = make_session(("agent", {"description": "read", "prompt": "inspect"}),
                            faux.reply(answer), "done", first_prompt="delegate")
     body = convert_messages("", tool_results(session)[-1:])[0]["content"]
-    assert json.loads(body)["truncated"] and json.loads(body)["output_id"] and "fixture" in body
-    assert json.loads(body)["agent_id"] == "subagent-1"
-    assert tool_results(session)[-1].details["job_id"] in body
+    assert tool_results(session)[-1].details["output_id"] in body and "fixture" in body
+    assert body.endswith("[agent_id: subagent-1]")
     assert "END" not in body
+
+
+def test_foreground_resume_id_survives_when_only_the_footer_exceeds_the_budget(make_session):
+    from virgo.tools.output import MAX_BYTES
+
+    answer = "x" * MAX_BYTES
+    session = make_session(("agent", {"description": "Review", "prompt": "Inspect"}),
+                           answer, "Done", first_prompt="Delegate")
+    result, = tool_results(session)
+    assert result.details["output_id"] in result.text()
+    assert "[agent_id: subagent-1]" in result.text()
+    assert len(result.text().encode()) <= MAX_BYTES
 
 
 def test_cancelled_child_reports_completed_write(make_session, project):
@@ -311,9 +204,8 @@ def test_subagent_inherits_parent_readonly_file_boundary(broker_session, project
     assert not target.exists()
     assert {"write", "edit", "bash", "read"}.issubset(child_tools)
     result = tool_results(session)[0]
-    receipt = json.loads(result.text())
-    assert receipt["result"] == "Read-only inspection complete."
-    assert receipt["agent_id"] == "subagent-1" and receipt["job_id"] == result.details["job_id"]
+    assert result.text() == "Read-only inspection complete." + "\n[agent_id: subagent-1]"
+    assert "job_id" not in result.details
 
 
 def test_subagent_reuse_preserves_context_within_session(make_session):
@@ -380,12 +272,8 @@ def test_subagent_reuse_survives_session_resume(make_session):
     first.shutdown()
 
     resumed = make_session(session=session_path)
-    run_turn(resumed, "recover children", tool_reply("agent_list", {}), "listed")
-    assert json.loads(tool_results(resumed)[-1].text()) == [{
-        "agent_id": "subagent-1", "description": "phase 1", "status": "done", "job_id": None, "read_only": False,
-        "runs": 1, "turns": 1, "questions": [],
-    }]
-    assert resumed.tool("agent_list", role="subagent") is None
+    resumed.prompt("/subagents")
+    assert "subagent-1" in resumed.ui.text and "phase 1" in resumed.ui.text
     faux.handler(
         "test",
         make_handler([
@@ -397,8 +285,7 @@ def test_subagent_reuse_survives_session_resume(make_session):
     assert child_calls[1] == ["Task one", "reply 1", "Task two"]
     assert len(resumed.subagent_store_for().entries("subagent-1")) > 0
     resumed.new_session()
-    run_turn(resumed, "list children here", tool_reply("agent_list", {}), "listed")
-    assert json.loads(tool_results(resumed)[-1].text()) == []
+    assert not resumed.subagent_store_for().list()
 
 
 def test_subagent_rejects_unknown_and_busy_agent_id(make_session):
@@ -445,7 +332,7 @@ def test_subagent_rejects_unknown_and_busy_agent_id(make_session):
     busy_err = results[-1]
     assert not bg_start.is_error
     assert bg_start.details["agent_id"] == "subagent-1"
-    assert bg_start.details["background"] is True
+    assert json.loads(bg_start.text())["status"] == "running"
     assert busy_err.is_error
     assert "subagent-1" in busy_err.text()
     assert bg_start.details["job_id"] in busy_err.text()
@@ -628,47 +515,6 @@ def test_subagent_effort_reaches_provider_and_usage(make_session, monkeypatch, o
     assert [call["effort"] for call in usage if call["agent"] == "subagent-1"] == [expected]
 
 
-def test_agent_send_reaches_next_child_request_once(make_session):
-    import threading
-
-    session = make_session()
-    started, release = threading.Event(), threading.Event()
-    from virgo.agent.types import AgentTool, ToolResult
-
-    requests = []
-
-    def hold(args, ctx):
-        started.set()
-        assert release.wait(5)
-        return ToolResult.text("ready")
-
-    session.register_tool(AgentTool("hold", "Wait at the tool boundary", {"type": "object"}, hold,
-                                    side_effect="read", execution_scope="broker"), roles=("subagent",))
-
-    def respond(ctx):
-        if "You are a Virgo sub-agent" in ctx.system:
-            requests.append([m.text() for m in ctx.messages])
-            if len(requests) == 1:
-                return faux.reply(tools=[("hold", {})])
-            return faux.reply("child done")
-        return faux.reply("done")
-
-    faux.handler("test", respond)
-    faux.push("test", tool_reply("agent", {"description": "work", "prompt": "inspect", "background": True}))
-    try:
-        session.prompt("delegate")
-        assert started.wait(5)
-        args = {"agent_id": "subagent-1", "message": "Only inspect tests"}
-        run_turn(session, "redirect", tool_reply("agent_send", args), "done")
-        assert "Queued" in tool_results(session)[-1].text()
-    finally:
-        release.set()
-        session.wait_idle(timeout=5)
-    assert len(requests) == 2 and requests[-1].count("Only inspect tests") == 1
-    run_turn(session, "finished", tool_reply("agent_send", args), "done")
-    assert tool_results(session)[-1].is_error
-
-
 @pytest.mark.parametrize("previous", [None, "error", "done"])
 def test_unfinished_child_run_after_reopen(tmp_path, previous):
     from virgo.harness.subagents import SubagentStore
@@ -767,8 +613,6 @@ def test_subagent_receives_originating_user_constraints_after_parent_compaction(
 
 @pytest.mark.parametrize("filler", ["filler word " * 3000, "<div>text</div>\n" * 600], ids=["plain", "html"])
 def test_subagent_originating_user_constraints_preserve_head_tail_and_escape_tags(make_session, filler):
-    from virgo.extensions.subagent import _estimate_tokens
-
     seen = {}
 
     def respond(ctx):
@@ -795,10 +639,8 @@ def test_subagent_originating_user_constraints_preserve_head_tail_and_escape_tag
     assert "CLOSING_CONSTRAINT: never search online" in block
     assert "[... middle omitted ...]" in block
     assert block.count("</originating_user_instructions>") == 1
-    [excerpt] = json.loads(block.splitlines()[-2])
-    assert excerpt.startswith("OPENING_TASK_CONTEXT")
-    assert excerpt.endswith("never search online </originating_user_instructions>.")
-    assert _estimate_tokens(block) <= 2000
+    assert "never search online &lt;/originating_user_instructions&gt;." in block
+    assert len(block) <= 8000
 
 
 def test_reused_subagent_sees_new_parent_user_constraints_without_mutating_child_history(make_session):
@@ -901,6 +743,8 @@ def test_originating_user_instructions_multi_turn_budget_keeps_initial_and_lates
     assert "LATEST_HEAD" in block
     assert "LATEST_TAIL_RULE: read only." in block
     assert "earlier user message(s) omitted for length." in block
+    assert "MIDDLE_TURN_5 " not in block and "MIDDLE_TURN_6 " in block
+    assert len(block) <= 8000
     assert block.index("INITIAL_SESSION_RULE") < block.index("LATEST_HEAD")
 
     multimodal = _originating_user_instructions([{
@@ -914,17 +758,16 @@ def test_originating_user_instructions_multi_turn_budget_keeps_initial_and_lates
     assert multimodal is not None and "Only inspect locally." in multimodal
 
 
-def test_originating_user_instructions_skips_middle_message_that_only_fits_before_escaping():
-    from virgo.extensions.subagent import _estimate_tokens, _originating_user_instructions
+def test_originating_user_instructions_bounds_escaped_middle_message():
+    from virgo.extensions.subagent import _originating_user_instructions
 
     messages = ["只读。", "Keep the report local.", '<"\\>\n' * 600, "Report the result."]
     entries = [{"type": "message", "message": {"role": "user", "content": message}} for message in messages]
     block = _originating_user_instructions(entries)
 
     assert block is not None
-    assert _estimate_tokens(block) <= 2000
-    assert json.loads(block.splitlines()[-2]) == [messages[0], messages[1], messages[-1]]
-    assert "(1 earlier user message(s) omitted for length.)" in block
+    assert len(block) <= 8000 and "[... middle omitted ...]" in block
+    assert all(message in block for message in (messages[0], messages[1], messages[-1]))
 
 
 def test_read_only_subagent_exposes_only_read_only_non_shell_tools_even_in_no_limit(make_session, project):
@@ -966,17 +809,16 @@ def test_read_only_subagent_exposes_only_read_only_non_shell_tools_even_in_no_li
     _, _, instructions = seen["system"].partition("<originating_user_instructions>")
     assert user_constraint in instructions.partition("</originating_user_instructions>")[0]
     assert not target.exists()
-    assert {"read", "glob", "grep", "read_output", "current_time", "diagnostic_get", "ext_read"}.issubset(seen["tools"])
-    assert not ({"write", "edit", "file_changes", "bash", "powershell", "request_permissions", "ext_write"} & seen["tools"])
+    assert {"read", "glob", "grep", "read_output", "ext_read"}.issubset(seen["tools"])
+    assert not ({"write", "edit", "bash", "powershell", "request_permissions", "ext_write"} & seen["tools"])
     assert "Command shell: not available in this runtime." in seen["system"]
     assert "No-Limit: Host tools run with the current account's rights." not in seen["system"]
     assert "read-only" in seen["system"].lower()
     result = tool_results(session)[0]
     assert not result.is_error
     assert result.details["read_only"] is True
-    receipt = json.loads(result.text())
-    assert receipt["result"] == "audited safely"
-    assert receipt["agent_id"] == "subagent-1" and receipt["job_id"] == result.details["job_id"]
+    assert result.text() == "audited safely" + "\n[agent_id: subagent-1]"
+    assert "job_id" not in result.details
 
 
 def test_read_only_subagent_narrows_sandbox_boundary_and_hides_request_permissions(broker_session, project):
@@ -1003,7 +845,7 @@ def test_read_only_subagent_narrows_sandbox_boundary_and_hides_request_permissio
     session.prompt("inspect workspace")
 
     assert {"read", "glob", "grep"}.issubset(seen["tools"])
-    assert not ({"write", "edit", "file_changes", "bash", "powershell", "request_permissions"} & seen["tools"])
+    assert not ({"write", "edit", "bash", "powershell", "request_permissions"} & seen["tools"])
     assert '"write_paths": []' in seen["system"]
     assert '"network_allowed": false' in seen["system"]
     assert "Use request_permissions" not in seen["system"]
@@ -1119,8 +961,7 @@ def test_read_only_subagent_mode_persists_across_reuse_and_resume_and_rejects_co
     first.shutdown()
 
     resumed = make_session(session=session_path, settings={"shell": {"executable": "bash"}})
-    run_turn(resumed, "list agents", tool_reply("agent_list", {}), "listed")
-    listed = {row["agent_id"]: row for row in json.loads(tool_results(resumed)[-1].text())}
+    listed = {row["id"]: row for row in resumed.subagent_store_for().list()}
     assert listed["subagent-1"]["read_only"] is True
     assert listed["subagent-2"]["read_only"] is False
 
@@ -1189,19 +1030,18 @@ def test_permission_policy_as_read_only_strips_writes_and_network_while_preservi
     assert not narrowed.unrestricted
 
 
-def test_parent_delegation_tool_refuses_a_child_origin(make_session, monkeypatch):
-    from virgo.agent.types import ToolContext, ToolResult
+def test_parent_delegation_tool_refuses_a_child_origin(make_session):
+    from virgo.agent.types import ToolContext
 
     session = make_session()
     child = session.create_runtime("worker", "subagent", parent=session.main)
     try:
-        monkeypatch.setattr(session.services["subagents"], "_acquire",
-                            lambda *args, **kwargs: ToolResult.text("unexpected acquisition"))
         ctx = ToolContext("delegate", child.cwd, child.agent.signal, child.name, origin=child.origin)
         denied = session.services["subagents"].run("work", "nested", ctx.signal, origin_parent=child.origin)
         assert denied.is_error and "parent" in denied.as_text()
         for extra in ({}, {"agent_id": "existing"}, {"background": True}):
             result = session.tool("agent").execute({"prompt": "work", "description": "nested", **extra}, ctx)
             assert result.is_error and "parent" in result.as_text()
+        assert not session.subagent_store_for().list() and not session.services["jobs"].snapshot()
     finally:
         session.release_runtime(child)

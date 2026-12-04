@@ -234,7 +234,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.no_extensions:
         print(t("ui.cli.no_extensions_warning"), file=sys.stderr)
     from ..diagnostics import safe_text
-    from ..harness.session import AgentSession, UnansweredAgentQuestions
+    from ..harness.session import AgentSession
     from ..harness.telemetry import RunTelemetry
     from .console import ConsoleBroker, PrintUI, TerminalUI
 
@@ -300,9 +300,6 @@ def main(argv: list[str] | None = None) -> int:
         if not complete and not session.has_save_failure:
             print(t("ui.cli.print_pending_error"), file=sys.stderr)
             exit_code = 1
-    except UnansweredAgentQuestions as error:
-        print(t("ui.cli.print_child_reply_missing", ids=str(error)), file=sys.stderr)
-        exit_code = 1
     except KeyboardInterrupt:
         session.abort()
         exit_code = 130

@@ -20,7 +20,6 @@ from ..execution_policy import (
 )
 from ..file_access import resolve_read_path, resolve_write_path
 from ..i18n import english
-from ..tools.file_changes import change_paths
 from ..tools.shell import ShellTool
 from .origin_context import source_for
 from .resource_rules import ResourceRules, external_tool_target
@@ -202,31 +201,23 @@ class ResourceApprovals:
                                 "unmanaged_tool", event.tool_name, escalatable=True)
         if scope == "file":
             try:
-                if event.tool_name == "file_changes":
-                    targets = list(change_paths(event.args, event.cwd))
+                path = event.args.get("path", ".")
+                if not isinstance(path, str):
+                    raise ValueError("File operations require a path")
+                if event.tool.read_only:
+                    policy.check_read(resolve_read_path(path, event.cwd))
                 else:
-                    path = event.args.get("path", ".")
-                    if not isinstance(path, str):
-                        raise ValueError("File operations require a path")
-                    targets = ([("read", resolve_read_path(path, event.cwd))] if event.tool.read_only
-                               else [("write", resolve_write_path(path, event.cwd))])
+                    policy.check_write(resolve_write_path(path, event.cwd))
+            except FileAccessDenied as error:
+                if error.dimension == "protected_path":
+                    return self._denial(policy, error, error.dimension, error.target, reason="protected_path")
+                result = self._denial(policy, str(error), error.dimension, str(error.target), escalatable=True)
+                result.details["boundary"]["missing_resources"] = [(error.dimension, str(error.target))]
+                return result
             except (KeyError, TypeError, ValueError, OSError) as error:
                 return ToolResult.error(str(error), details={"status": "file_error", "boundary": {
                     **policy.describe(), "dimension": "filesystem", "payload_started": False, "side_effects": "none",
                 }})
-            missing = []
-            for mode, target in targets:
-                try:
-                    (policy.check_read if mode == "read" else policy.check_write)(target)
-                except FileAccessDenied as error:
-                    if error.dimension == "protected_path":
-                        return self._denial(policy, error, error.dimension, error.target, reason="protected_path")
-                    missing.append((error.dimension, str(error.target), str(error)))
-            if missing:
-                dimension, target, reason = missing[0]
-                result = self._denial(policy, reason, dimension, target, escalatable=True)
-                result.details["boundary"]["missing_resources"] = list(dict.fromkeys((d, t) for d, t, _ in missing))
-                return result
         if scope == "process" and isinstance(event.tool, ShellTool) and "workdir" in event.args:
             cwd = Path(event.cwd).resolve()
             if policy.private_path(cwd):

@@ -6,7 +6,6 @@ import copy
 import json
 import os
 import queue
-import re
 import threading
 import time
 from pathlib import Path
@@ -127,20 +126,35 @@ def run_tool(session, prompt, tool, arguments, *, reset=True):
 
 
 def read_all_output(session, identifier):
-    pieces = []
-    offset = 0
-    while offset is not None:
-        page = run_tool(session, "Read saved bytes", "read_output",
-                        {"output_id": identifier, "byte_offset": offset, "byte_limit": 16_384})
+    """Check that the retained record can be paged through the model-facing reader."""
+    store = session.main.execution_context.outputs
+    with store.open_read(store.lookup(identifier)) as (stream, size):
+        original = stream.read(size).decode()
+
+    lines = original.split("\n")
+    if not lines[-1]:
+        lines.pop()
+    offset = 1
+    while offset <= len(lines):
+        page = run_tool(session, "Read saved lines", "read_output",
+                        {"output_id": identifier, "offset": offset, "limit": 2000})
         assert not page.is_error, page.text()
-        metadata, chunk = page.content
-        cursor = re.search(r"\bnext_offset=(\d+|null)\b", metadata.text)
-        assert cursor, metadata.text
-        pieces.append(chunk.text)
-        next_offset = None if cursor[1] == "null" else int(cursor[1])
-        assert next_offset is None or next_offset > offset
-        offset = next_offset
-    return "".join(pieces)
+        following = page.details["next_offset"]
+        end = following - 1 if following is not None else len(lines)
+        assert end >= offset
+        body = page.text().partition("\n[Showing lines ")[0]
+        shown = body.split("\n")
+        for n, row in zip(range(offset, end + 1), shown, strict=True):
+            source = lines[n - 1].removesuffix("\r")
+            preview = source[:4000]
+            if len(preview) < len(source):
+                preview += f" ... [+{len(source) - 4000} chars]"
+            expected = f"{n}|{preview}"
+            if len((expected + "\n").splitlines()) >= 2000:
+                expected = repr(expected)[1:-1]
+            assert row == expected
+        offset = end + 1
+    return original
 
 
 def last_message_text(request: dict) -> str:

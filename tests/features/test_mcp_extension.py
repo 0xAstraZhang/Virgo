@@ -101,11 +101,10 @@ def test_mcp_bounds_mixed_error_result_before_session_hook(report_session):
     assert [path.stem for path in store.directory.glob("*.log")] == [identifier]
     read = session.tool("read_output")
     page = read.execute({"output_id": identifier}, context(session.main))
-    assert f"next_offset={MAX_BYTES}]" in page.content[0].text
-    assert page.content[1].text == large[:MAX_BYTES] and page.details["next_offset"] == MAX_BYTES
-    last = read.execute({"output_id": identifier, "byte_offset": MAX_BYTES}, context(session.main))
-    assert "next_offset=null]" in last.content[0].text
-    assert last.content[1].text == large[MAX_BYTES:] and last.details["next_offset"] is None
+    assert page.as_text().startswith("1|" + large[:4000]) and page.details["next_offset"] is None
+    assert "[+" in page.as_text()
+    with store.open_read(store.lookup(identifier)) as (stream, size):
+        assert stream.read(size).decode() == large
 
 
 def test_mcp_each_large_block_uses_originating_subagent_store(report_session):
@@ -575,8 +574,7 @@ def test_mcp_windows_host_path_and_cmd_bat_resolution():
     assert exe_argv == (r"C:\Python313\python.exe", "-V")
 
 
-def test_mcp_tool_crash_stderr_is_retained_in_diagnostic_get(make_session, project):
-    """Real MCP tool failure stderr is forwarded through Runtime into DiagnosticAccess section='stderr'."""
+def test_mcp_tool_crash_stderr_is_retained_in_diagnostic_log(make_session, project):
     write_servers(Path(os.environ["VIRGO_HOME"]) / "mcp.json", echo=stdio(*peer_args("crash")))
     session = make_session(
         ("mcp__echo__boom", {}),
@@ -586,12 +584,9 @@ def test_mcp_tool_crash_stderr_is_retained_in_diagnostic_get(make_session, proje
     failed = tool_results(session)[-1]
     assert failed.is_error
     error_id = failed.details["error"]["error_id"]
-    stderr_page = session.main.diagnostic_access.read(error_id, "stderr")
-    assert stderr_page["status"] == "ok"
-    assert "mcp-real-stderr-sentinel" in stderr_page["text"]
-    summary_page = json.loads(session.main.diagnostic_access.read(error_id, "summary")["text"])
-    assert summary_page["context"]["server"] == "echo"
-    assert "stderr" not in summary_page["context"]
+    context = session.diagnostics.lookup(error_id)["context"]
+    assert "mcp-real-stderr-sentinel" in context["stderr"]
+    assert context["server"] == "echo"
 
 
 def test_mcp_bounded_startup_does_not_block_cold_start_and_cancels_cleanly(make_session, project, tmp_path):
@@ -1480,7 +1475,7 @@ def test_embedded_binary_resource_is_recoverable(report_session):
     metadata = json.loads(result.as_text())
     assert metadata["encoding"] == "base64"
     read = session.tool("read_output").execute({"output_id": metadata["output_id"]}, context(session.main))
-    assert read.content[-1].text == "AQID"
+    assert read.content[-1].text == "1|AQID"
 
 
 def serialized_requests(ctx):
@@ -1489,6 +1484,22 @@ def serialized_requests(ctx):
     for api, adapter in (("openai", openai), ("openai-responses", responses),
                          ("openai-codex", codex), ("anthropic", anthropic)):
         yield api, adapter.build_params(Model(api, "fixture", api), ctx, StreamOptions())
+
+
+def test_mcp_validates_simple_fields_and_dispatches_extended_schema_to_server(mcp_peer, make_session):
+    schema = {"type": "object", "$defs": {"tag": {"oneOf": [{"const": "a"}, {"const": "b"}]}},
+              "properties": {"tag": {"$ref": "#/$defs/tag"}, "count": {"type": "integer", "minimum": 1}},
+              "required": ["tag", "count"]}
+    mcp_peer.tools = [{"name": "update", "inputSchema": schema, "annotations": {"readOnlyHint": True}}]
+    session = make_session(settings={"mcpServers": {"remote": mcp_peer.config("http")}})
+    tool = session.tool("mcp__remote__update")
+    assert tool.spec().parameters == schema
+    run_turn(session, "Use the tool", tool_reply(tool.name, {"tag": "a", "count": 0}), "Done")
+    assert tool_results(session)[-1].is_error and not mcp_peer.call_started.is_set()
+    mcp_peer.mode, mcp_peer.error_message = "tool-error", "Server rejected tag"
+    run_turn(session, "Try another tag", tool_reply(tool.name, {"tag": "outside", "count": "2"}), "Done")
+    result = tool_results(session)[-1]
+    assert mcp_peer.call_started.is_set() and result.is_error and "Server rejected tag" in result.text()
 
 
 def test_mcp_missing_root_type_is_rejected_before_provider_requests(mcp_peer, make_session):
@@ -1552,7 +1563,7 @@ def test_mcp_attachment_mime_and_recovery(attachment_call, pixel_png):
     for entry, mime, data in zip(entries[:2], ("image/svg+xml", "image/tiff"), (svg, "SUkqAA=="), strict=True):
         assert (entry[key], entry["base64_chars"], entry["encoding"]) == (mime, len(data), "base64")
         page = session.tool("read_output").execute({"output_id": entry["output_id"]}, context(session.main))
-        assert page.content[-1].text == data
+        assert page.content[-1].text == "1|" + data
 
 
 def test_mcp_attachment_decoded_size_limit(attachment_call, pixel_png):
@@ -1620,9 +1631,9 @@ def test_mcp_resource_disconnect_retains_redacted_stderr(make_session):
     assert failed.details["boundary"]["provider"] == "host"
     error = failed.details["error"]
     assert error["cause_chain"] and error["context"]["server"] == "resources"
-    stderr = session.main.diagnostic_access.read(error["error_id"], "stderr")
-    assert stderr["status"] == "ok" and "resource peer closed" in stderr["text"]
-    assert "fixture-local-value" not in failed.text() + json.dumps(failed.details) + stderr["text"]
+    stderr = session.diagnostics.lookup(error["error_id"])["context"]["stderr"]
+    assert "resource peer closed" in stderr
+    assert "fixture-local-value" not in failed.text() + json.dumps(failed.details) + stderr
 
 
 def test_mcp_resource_rpc_error_redacts_cause_and_keeps_session(mcp_peer, make_session):

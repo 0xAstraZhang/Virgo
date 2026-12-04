@@ -165,8 +165,10 @@ def sample(args):
                     source.write_text("def answer():\n    return 42\n", encoding="utf-8")
                     result["edit_actor"] = "external_editor"
                 else:
+                    from virgo.tools.fs._common import line_hash
+
                     issue_operation(session, "edit", {"path": "answer.py", "edits": [
-                        {"old_text": "return 41", "new_text": "return 42"}]})
+                        {"start": f"2:{line_hash('    return 41')}", "content": "    return 42"}]})
                     result["edit_actor"] = "virgo_file_tool"
                 if source.read_text(encoding="utf-8") != "def answer():\n    return 42\n":
                     raise MeasurementFailure("The original workspace did not contain the edit")

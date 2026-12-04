@@ -17,9 +17,9 @@ from graphlib import TopologicalSorter
 from pathlib import Path
 from queue import SimpleQueue
 
-from ..ai.types import AssistantMessage, ImageContent, TextContent, ToolCall, ToolResultMessage, UserMessage
+from ..ai.types import AssistantMessage, TextContent, ToolCall, ToolResultMessage, UserMessage
 from ..ai.validate import INVALID_ARGUMENTS, validate
-from ..diagnostics import capture_error, emergency_write, safe_text
+from ..diagnostics import capture_error, safe_text
 from ..i18n import english
 from .types import AgentConfig, AgentEvent, AgentStream, RequestTools, ToolCallEvent, ToolContext, ToolResult
 
@@ -277,35 +277,6 @@ def _execution_facts(res: ToolResult, *, started=False, outcome="not_started",
     return res
 
 
-def _project_content(call: ToolCall, res: ToolResult, cfg: AgentConfig) -> list:
-    """A broken optional view must not replace a result or change loop control."""
-    if cfg.project_tool_result is None:
-        return res.content
-    try:
-        # Isolate even an accidentally mutating callback. Copy failures use the
-        # original result, just like rendering failures, including image outputs.
-        content = cfg.project_tool_result(copy.deepcopy(call), copy.deepcopy(res))
-        if not isinstance(content, list) or not all(isinstance(b, (TextContent, ImageContent)) for b in content):
-            raise TypeError("Tool result projection must return a list of text or image content blocks.")
-        return content
-    except Exception as error:
-        details = capture_error(error, phase="tool.projection", context={
-            "agent": cfg.name, "tool_name": call.name, "tool_call_id": call.id,
-        })
-        reporting_error = None
-        if cfg.on_error is not None:
-            try:
-                cfg.on_error(details)
-                return res.content
-            except Exception as failure:
-                reporting_error = failure
-        try:
-            emergency_write(details, reporting_error=reporting_error)
-        except Exception:
-            pass  # Reporting must never turn a display failure into a tool failure.
-        return res.content
-
-
 def _paths_overlap(first, second) -> bool:
     return first == second or first.is_relative_to(second) or second.is_relative_to(first)
 
@@ -366,7 +337,6 @@ def _execute(
 ) -> tuple[list, bool]:
     results: list[ToolResult | None] = [None] * len(calls)
     events: list[ToolCallEvent | None] = [None] * len(calls)
-    batch: dict = {}
     failed_prerequisites = set()
 
     def reject(i: int, reason: str, *, phase="tool.preflight", error=None, details=None, kind=None) -> None:
@@ -468,7 +438,7 @@ def _execute(
                 results[i] = _execution_facts(ToolResult.error(english("core.agent.operation_aborted"), details={"cancelled": True}))
                 return
         ctx = ToolContext(ev.call_id, ev.cwd, signal, cfg.name, origin=ev.origin,
-                          dispatch_event=ev, batch=batch)
+                          dispatch_event=ev)
         start = time.monotonic()
         outcome = "unknown"
         try:
@@ -568,7 +538,7 @@ def _execute(
     run_segment(segment)
     # Model history still pairs results in call order; UI events above follow completion order.
     out = [
-        ToolResultMessage(call.id, call.name, _project_content(call, res, cfg), details=res.details,
+        ToolResultMessage(call.id, call.name, res.content, details=res.details,
                           is_error=res.is_error)
         for call, res in zip(calls, results, strict=True)
     ]

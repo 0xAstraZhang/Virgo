@@ -10,7 +10,6 @@ Successful tool-result details are the journal; compaction never owns the state.
 from __future__ import annotations
 
 import json
-import re
 import threading
 from weakref import WeakKeyDictionary
 
@@ -18,7 +17,6 @@ from virgo.agent import AgentTool, ToolResult
 from virgo.ai.types import AssistantMessage, ToolResultMessage
 
 STATUSES = ("pending", "in_progress", "completed")
-STEP = r"Step[A-Z]+"
 
 
 def snapshot(args):
@@ -29,21 +27,12 @@ def snapshot(args):
     for index, item in enumerate(args["todos"], 1):
         if not isinstance(item, dict):
             raise ValueError(f"item {index}: expected an object")
-        content, status, step = item.get("content"), item.get("status"), item.get("step")
+        content, status = item.get("content"), item.get("status")
         if not isinstance(content, str) or not content.strip():
             raise ValueError(f"item {index}: content must be a nonempty string")
         if status not in STATUSES:
             raise ValueError(f"item {index}: status must be one of {STATUSES}")
-        todo = {"content": content, "status": status}
-        if step is not None:
-            if not isinstance(step, str) or re.fullmatch(STEP, step) is None:
-                raise ValueError(f"item {index}: step must be StepA, StepB, ..., StepZ, StepAA, ...")
-            todo["step"] = step
-        out["todos"].append(todo)
-    if args.get("explanation") is not None:
-        if not isinstance(args["explanation"], str):
-            raise ValueError("explanation must be a string")
-        out["explanation"] = args["explanation"]
+        out["todos"].append({"content": content, "status": status})
     return out
 
 
@@ -81,13 +70,11 @@ def setup(api):
             "todo_write",
             execute,
             {
-                "explanation": {"type": "string", "maxLength": 2048},
                 "todos": {
                     "type": "array", "maxItems": 64,
                     "items": {
                         "type": "object",
                         "properties": {
-                            "step": {"type": "string", "pattern": "^" + STEP + "$"},
                             "content": {"type": "string", "minLength": 1, "maxLength": 2048},
                             "status": {"type": "string", "enum": list(STATUSES)},
                         },

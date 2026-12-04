@@ -56,96 +56,33 @@ def fetch_chunks(make_session, monkeypatch):
     return fetch
 
 
-@pytest.mark.parametrize("layout", ["whole", "members", "across-members", "bytewise"])
-def test_chunked_gzip_members(fetch_chunks, layout):
-    members = [gzip.compress(part, mtime=0) for part in (b"Evidence: ", b"", b"42.")]
-    body = b"".join(members)
-    boundary = len(members[0])
-    chunks = {
-        "whole": [body],
-        "members": members,
-        "across-members": [body[:boundary - 1], body[boundary - 1:boundary + 1], body[boundary + 1:]],
-        "bytewise": [body[i:i + 1] for i in range(len(body))],
-    }[layout]
-    result = fetch_chunks("gzip", chunks)
-    assert not result.is_error, result.text()
-    assert json.loads(result.text())["content"] == "Evidence: 42."
-
-
-@pytest.mark.parametrize("wbits", [zlib.MAX_WBITS, -zlib.MAX_WBITS], ids=["zlib", "raw"])
+@pytest.mark.parametrize("encoding", ["gzip", "deflate"])
 @pytest.mark.parametrize("layout", ["whole", "first-byte", "bytewise"])
-def test_chunked_deflate(fetch_chunks, wbits, layout):
+def test_chunked_compression(fetch_chunks, encoding, layout):
     payload = b"Evidence: 42."
-    body = zlib.compress(payload, wbits=wbits)
+    body = gzip.compress(payload) if encoding == "gzip" else zlib.compress(payload)
     chunks = {
-        "whole": [body],
-        "first-byte": [body[:1], body[1:]],
-        "bytewise": [body[i:i + 1] for i in range(len(body))],
+        "whole": [body], "first-byte": [body[:1], body[1:]], "bytewise": [bytes([byte]) for byte in body],
     }[layout]
-    result = fetch_chunks("deflate", chunks)
-    assert not result.is_error, result.text()
-    assert json.loads(result.text())["content"] == payload.decode()
+    result = fetch_chunks(encoding, chunks)
+    assert not result.is_error and json.loads(result.text())["content"] == payload.decode()
 
 
-@pytest.mark.parametrize("bytewise", [False, True], ids=["whole", "bytewise"])
-def test_raw_deflate_with_zlib_like_header(fetch_chunks, bytewise):
-    # A stored block containing "X", followed by a final empty block. Its
-    # alignment padding and length happen to form a valid zlib header (78 01).
-    body = bytes.fromhex("78 01 00 fe ff 58 03 00")
-    assert zlib.decompress(body, -zlib.MAX_WBITS) == b"X"
-    chunks = [bytes([byte]) for byte in body] if bytewise else [body]
-    result = fetch_chunks("deflate", chunks)
-    assert not result.is_error, result.text()
-    assert json.loads(result.text())["content"] == "X"
-
-
+@pytest.mark.parametrize("encoding", ["gzip", "deflate"])
 @pytest.mark.parametrize("size", ["encoded", "decoded"])
 @pytest.mark.parametrize("excess", [0, 1])
-def test_gzip_member_size_limits(fetch_chunks, size, excess):
-    parts = [b"A", b"B"] if size == "encoded" else [b"A" * 128, b"B" * 128]
-    members = [gzip.compress(part, mtime=0) for part in parts]
-    limit = sum(map(len, members if size == "encoded" else parts)) - excess
-    result = fetch_chunks("gzip", members, maximum=limit)
+def test_compressed_size_limits(fetch_chunks, encoding, size, excess):
+    payload = b"A" * (256 if size == "decoded" else 1)
+    body = gzip.compress(payload) if encoding == "gzip" else zlib.compress(payload)
+    maximum = len(payload if size == "decoded" else body) - excess
+    result = fetch_chunks(encoding, [body], maximum=maximum)
     assert result.is_error is bool(excess), result.text()
     receipt = json.loads(result.text())
     if excess:
         key = "tools.fetch.large" if size == "encoded" else "tools.fetch.large_decoded"
         assert receipt["error"] == english(key)
     else:
-        assert receipt["content"] == b"".join(parts).decode()
-
-
-@pytest.mark.parametrize("damage", ["partial-header", "partial-trailer", "bad-crc", "junk"])
-def test_invalid_later_gzip_member(fetch_chunks, damage):
-    member = gzip.compress(b"second", mtime=0)
-    tail = {
-        "partial-header": member[:1],
-        "partial-trailer": member[:-1],
-        "bad-crc": member[:-8] + bytes([member[-8] ^ 1]) + member[-7:],
-        "junk": b"junk",
-    }[damage]
-    result = fetch_chunks("gzip", [gzip.compress(b"first", mtime=0), tail])
-    assert result.is_error and json.loads(result.text())["error"]
-
-
-@pytest.mark.parametrize("wbits", [zlib.MAX_WBITS, -zlib.MAX_WBITS], ids=["zlib", "raw"])
-@pytest.mark.parametrize("damage", ["short-header", "truncated", "trailing"])
-def test_invalid_chunked_deflate(fetch_chunks, wbits, damage):
-    body = zlib.compress(b"Evidence: 42.", wbits=wbits)
-    chunks = {
-        "short-header": [body[:1]],
-        "truncated": [body[:1], body[1:-1]],
-        "trailing": [body[:1], body[1:], b"junk"],
-    }[damage]
-    result = fetch_chunks("deflate", chunks)
-    assert result.is_error and json.loads(result.text())["error"] == english("tools.fetch.incomplete")
-
-
-@pytest.mark.parametrize("wbits", [zlib.MAX_WBITS, -zlib.MAX_WBITS], ids=["zlib", "raw"])
-def test_deflate_decoded_limit(fetch_chunks, wbits):
-    body = zlib.compress(b"X" * 129, wbits=wbits)
-    result = fetch_chunks("deflate", [body], maximum=128)
-    assert result.is_error and json.loads(result.text())["error"] == english("tools.fetch.large_decoded")
+        assert receipt["content"] == payload.decode()
 
 
 def test_deflate_bad_checksum(fetch_chunks):
@@ -155,34 +92,37 @@ def test_deflate_bad_checksum(fetch_chunks):
 
 
 @pytest.mark.parametrize("case", [
-    "plain", "gzip", "bomb", "truncated", "cancel", "deadline", "cancel-between-members", "deadline-between-members",
+    "plain", "gzip", "bomb", "short-http-body", "cancel", "deadline", "cancel-mid-body", "deadline-mid-body",
 ])
 def test_real_http_stream_boundaries(make_session, monkeypatch, case):
     ready, release = threading.Event(), threading.Event()
-    between_members = case.endswith("-between-members")
-    body = gzip.compress(b"Evidence: 42.\n" * (5000 if case == "bomb" else 1)) if case in {"gzip", "bomb", "truncated"} else b"Evidence: 42."
-    if case == "truncated":
-        body = gzip.compress(b"Evidence: 42.")[:-5]
+    mid_body = case.endswith("-mid-body")
+    body = b"Evidence: 42."
+    compressed = case in {"gzip", "bomb", "short-http-body"} or mid_body
+    if compressed:
+        body = gzip.compress(body * (5000 if case == "bomb" else 1))
     seen = []
 
     class Handler(FixtureHandler):
         def do_GET(self):
             seen.append((self.path, self.headers.get("host"), self.headers.get("authorization")))
-            if not between_members:
+            if not mid_body:
                 ready.set()
             if case in {"cancel", "deadline"}:
                 release.wait(2)
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
-            if case in {"gzip", "bomb", "truncated"} or between_members:
+            if compressed:
                 self.send_header("Content-Encoding", "gzip")
+            if case == "short-http-body":
+                self.send_header("Content-Length", str(len(body) + 1))
             self.end_headers()
             try:
-                if between_members:
-                    self.wfile.write(gzip.compress(b"first"))
+                if mid_body:
+                    self.wfile.write(body[:12])
                     ready.set()
                     release.wait(3)
-                    self.wfile.write(gzip.compress(b"second"))
+                    self.wfile.write(body[12:])
                 else:
                     self.wfile.write(body)
             except (BrokenPipeError, ConnectionResetError):

@@ -15,7 +15,7 @@ import io
 import os
 import stat
 import tempfile
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Literal
 
@@ -25,7 +25,7 @@ from ._gitignore import (
     matches_scopes,
     read_gitignore_rules,
 )
-from .execution_policy import PermissionPolicy, is_native_windows, lexical_path
+from .execution_policy import PermissionPolicy, lexical_path
 from .execution_types import FileAccessDenied
 
 MAX_WALK_FILES = 100_000
@@ -157,96 +157,33 @@ def read_bytes(path: Path, policy: PermissionPolicy, *,
         return stream.read() if max_bytes is None else stream.read(max_bytes + 1)
 
 
-def file_version(info: os.stat_result) -> tuple[int, ...]:
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
-
-
-def current_file_version(path: Path) -> tuple[int, ...]:
-    """Sample the final entry without following it, for comparison with the source fd."""
-    if not is_native_windows():
-        return file_version(path.lstat())
-
-    import msvcrt
-
-    import ntsecuritycon
-    import win32file
-
-    from ._win32 import win32_call
-
-    # Windows path stat and fstat can report different ctimes for the same file.
-    # Use fstat at both ends, opening only for metadata and allowing other users to save.
-    share = win32file.FILE_SHARE_READ | win32file.FILE_SHARE_WRITE | win32file.FILE_SHARE_DELETE
-    flags = win32file.FILE_FLAG_OPEN_REPARSE_POINT | win32file.FILE_FLAG_BACKUP_SEMANTICS
-    handle = win32_call(win32file.CreateFile, str(path), ntsecuritycon.FILE_READ_ATTRIBUTES,
-                        share, None, win32file.OPEN_EXISTING, flags, None)
-    with closing(handle):
-        fd = msvcrt.open_osfhandle(int(handle), os.O_RDONLY)
-        handle.Detach()  # The descriptor now owns the handle.
-    try:
-        return file_version(os.fstat(fd))
-    finally:
-        os.close(fd)
-
-
-def publish_hard_link(source: Path | str, destination: Path) -> None:
-    """Publish an unused name, preserving the OS error for collisions and cross-device moves."""
-    try:
-        os.link(source, destination)
-    except OSError as error:
-        if (error.errno in {errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.EPERM}
-                or getattr(error, "winerror", None) in {1, 50}):
-            raise OSError(error.errno, f"{error.strerror}. Choose a destination on a filesystem "
-                          "that permits hard links for exclusive publication", str(destination)) from error
-        raise
-
-
 def _new_file_mode(staged: Path) -> int:
     if os.name != "posix":
         return 0o600  # Windows chmod only controls the read-only attribute.
     requested = 0o600 | (staged.parent.stat().st_mode & 0o064)
-    # An empty sibling gets the filesystem's creation mode, including the umask.
-    # Keep the payload private while staging and leave the process-wide umask alone.
+    # An empty sibling gets the filesystem's creation mode, including the umask,
+    # without mutating process-wide umask or exposing staged payload bytes.
     probe = staged.with_suffix(".mode")
     fd = os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL, requested)
     try:
-        probe.unlink()
         return os.fstat(fd).st_mode & requested
     finally:
+        probe.unlink(missing_ok=True)
         os.close(fd)
 
 
 @contextmanager
 def open_mutation(path: Path, policy: PermissionPolicy, *, create: bool,
                   max_read_bytes: int | None = None):
-    """Yield (stream, existed, commit) for an atomic, no-follow file mutation.
-
-    For restricted policies, target symlinks are always rejected (never followed),
-    and existing files are opened with O_NOFOLLOW. Atomic replacement via a
-    temporary file in the target's parent directory also ensures hardlinked files
-    never mutate external link targets and single-file grants work without a
-    parent-directory grant.
-    """
-    target = path if path.parent == path or not path.name else path.parent.resolve() / path.name
+    """Stage a regular-file mutation and publish it by atomic replacement."""
+    target = path.parent.resolve() / path.name
     check_write(target, policy)
 
-    # Reject target symlinks for restricted policies.
-    if not policy.unrestricted:
-        try:
-            linfo = os.lstat(target)
-        except FileNotFoundError:
-            linfo = None
-        else:
-            if stat.S_ISLNK(linfo.st_mode):
-                raise FileAccessDenied(
-                    f"Refusing to modify symbolic link target: {target}",
-                    dimension="protected_path", target=target,
-                )
-
-    existed = False
-    existing_mode: int | None = None
-    edit_version = None
+    if not policy.unrestricted and target.is_symlink():
+        raise FileAccessDenied(f"Refusing to modify symbolic link target: {target}",
+                               dimension="protected_path", target=target)
+    existing_mode = None
     initial = b""
-
     open_flags = (os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
                   | (0 if policy.unrestricted else getattr(os, "O_NOFOLLOW", 0)))
     try:
@@ -268,67 +205,38 @@ def open_mutation(path: Path, policy: PermissionPolicy, *, create: bool,
                 raise IsADirectoryError(errno.EISDIR, "Is a directory", str(target))
             if not stat.S_ISREG(info.st_mode):
                 raise FileAccessDenied(f"File mutation requires a regular file: {target}", target=target)
-            existed = True
             existing_mode = stat.S_IMODE(info.st_mode)
             if not create:
-                edit_version = file_version(info)
-                if max_read_bytes is not None and info.st_size > max_read_bytes:
+                if max_read_bytes is None or info.st_size <= max_read_bytes:
+                    initial = source.read(info.st_size + 1)
+                if max_read_bytes is not None and max(info.st_size, len(initial)) > max_read_bytes:
                     raise ValueError(f"File exceeds maximum editable size ({max_read_bytes} bytes): {target}")
-                initial = source.read() if max_read_bytes is None else source.read(info.st_size + 1)
-                if max_read_bytes is not None and len(initial) > max_read_bytes:
-                    raise ValueError(f"File exceeds maximum editable size ({max_read_bytes} bytes): {target}")
-                if max_read_bytes is not None and len(initial) != info.st_size:
+                if len(initial) != info.st_size:
                     raise ValueError(f"File changed during edit: {target}. Read its current contents before retrying.")
 
     buffer = io.BytesIO(initial)
 
-    def commit(*, exclusive=False):
-        data = buffer.getvalue()
+    def commit():
         if create:
             target.parent.mkdir(parents=True, exist_ok=True)
-        # Re-check symlink immediately before replacement for restricted policies.
-        if not policy.unrestricted:
-            try:
-                if stat.S_ISLNK(os.lstat(target).st_mode):
-                    raise FileAccessDenied(
-                        f"Refusing to modify symbolic link target: {target}",
-                        dimension="protected_path", target=target,
-                    )
-            except FileNotFoundError:
-                pass
-        # For unrestricted Host mode editing an existing symlink, preserve legacy
-        # host behavior by writing through to the symlink's resolved destination.
-        destination = target.resolve() if (not exclusive and policy.unrestricted and target.is_symlink()) else target
-        fd_tmp, tmp_name = tempfile.mkstemp(prefix=".virgo-tmp-", dir=destination.parent)
-        tmp_path = Path(tmp_name)
+        if not policy.unrestricted and target.is_symlink():
+            raise FileAccessDenied(f"Refusing to modify symbolic link target: {target}",
+                                   dimension="protected_path", target=target)
+        destination = target.resolve() if policy.unrestricted and target.is_symlink() else target
+        file_mode = existing_mode
+        fd, name = tempfile.mkstemp(prefix=".virgo-tmp-", dir=destination.parent)
         try:
-            with os.fdopen(fd_tmp, "wb") as handle:
-                handle.write(data)
-                handle.flush()
-            file_mode = existing_mode if existing_mode is not None else _new_file_mode(tmp_path)
-            try:
-                os.chmod(tmp_path, file_mode)
-            except OSError:
-                pass
-            if exclusive:
-                # Publishing a new name must not overwrite a concurrent creator.
-                publish_hard_link(tmp_path, destination)
-            else:
-                if edit_version is not None:
-                    try:
-                        current = current_file_version(destination)
-                    except FileNotFoundError:
-                        current = None
-                    if current != edit_version:
-                        raise ValueError(f"File changed during edit: {target}. Read its current contents before retrying.")
-                os.replace(tmp_path, destination)
-                tmp_path = None
+            with os.fdopen(fd, "wb") as staged:
+                staged.write(buffer.getbuffer())
+            if file_mode is None:
+                file_mode = _new_file_mode(Path(name))
+            os.chmod(name, file_mode)
+            os.replace(name, destination)
         finally:
-            if tmp_path is not None:
-                tmp_path.unlink(missing_ok=True)
+            Path(name).unlink(missing_ok=True)
 
     try:
-        yield buffer, existed, commit
+        yield buffer, existing_mode is not None, commit
     finally:
         buffer.close()
 

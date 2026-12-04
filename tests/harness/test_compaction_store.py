@@ -31,8 +31,8 @@ def test_retained_result_supersedes_evicted_status(make_session, project, tool, 
     path = project / "solution.py"
     content = "pass\n" * 200
     if tool == "edit":
-        path.write_text("TODO", encoding="utf-8")
-        args = {"path": path.name, "edits": [{"old_text": "TODO", "new_text": content}]}
+        path.write_text("TODO\n", encoding="utf-8")
+        args = {"path": path.name, "edits": [{"start": "1:14", "content": content}]}
     else:
         args = {"path": path.name, "content": content}
     session = make_session(
@@ -65,7 +65,7 @@ def test_checkpoint_file_lists_require_successful_tool_results(make_session, pro
     session = make_session(
         faux.reply(tools=[("read", {"path": "original.txt"}), ("read", {"path": "missing.txt"})]),
         faux.reply(tools=[
-            ("edit", {"path": "original.txt", "edits": [{"old_text": "absent", "new_text": "change"}]}),
+            ("edit", {"path": "original.txt", "edits": [{"start": "1:c4", "content": "change"}]}),
             ("write", {"path": "requested.txt", "content": "ready"}),
         ]),
         "Finished the attempt.", "The edit failed.",
@@ -105,7 +105,7 @@ def test_redirected_image_read_reaches_model_and_checkpoint(make_session, pixel_
     session.prompt("Inspect the requested images.")
     results = {m["tool_call_id"]: m for m in calls()[-1]["messages"] if m["role"] == "toolResult"}
     note, image = results["image"]["content"]
-    assert note["text"] == "Image: pixel.png (image/png, 67 bytes, 1x1)"
+    assert note["text"] == "Image: pixel.png (image/png, 67 bytes)"
     assert image == {"type": "image", "data": pixel_png, "mime_type": "image/png"}
     assert results["missing"]["is_error"]
     assert session.compact()["summary"] == "Inspected the pixel.\n\n<read-files>\npixel.png\n</read-files>"
@@ -235,16 +235,3 @@ def test_full_context_restores_original_active_branch_after_multiple_compactions
     assert compacted[0].kind == "summary" and "Latest summary" in compacted[0].text()
     assert len(compacted) == 2
     assert compacted_ids == [branch_point, final_id]
-
-
-def test_checkpoint_keeps_only_applied_file_changes(make_session):
-    changes = [{"op": "create", "path": "first.txt", "content": "ready"},
-               {"op": "move", "path": "first.txt", "destination": "second.txt"},
-               {"op": "delete", "path": "missing.txt"}]
-    session = make_session(("file_changes", {"changes": changes}), "Stopped.", "Applied some changes.",
-                           persist=True, settings={"compaction": {"keepRecentTokens": 0}})
-    session.prompt("Make the changes.")
-    session.compact()
-    assert SessionStore.load(session.store.path).last_compaction()["details"]["modified_files"] == [
-        "first.txt", "second.txt",
-    ]

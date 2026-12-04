@@ -354,7 +354,7 @@ def test_request_fallback_cannot_replay_started_hosted_work(make_session, monkey
         assert result.stop_reason == "error"
         assert result.native_started and result.text() == "Partial result"
         assert result.error_message == "disconnected"
-        assert session.main.diagnostic_access.get(result.error_details["error_id"]) is not None
+        assert session.diagnostics.lookup(result.error_details["error_id"]) is not None
     else:
         assert len(seen) == 2
         assert fallback_calls == [False]

@@ -46,7 +46,7 @@ from ..i18n import english
 from .contracts import ExtensionHost
 
 # These bundled implementations retain their reserved IDs during file discovery.
-FIXED_EXTENSIONS = ("diagnostic_get", "skills", "ask_user", "subagent", "background", "web")
+FIXED_EXTENSIONS = ("skills", "ask_user", "subagent", "background", "web")
 BUILTIN_EXTENSIONS = (*FIXED_EXTENSIONS, "mcp", "todo")
 
 ROLES_ALL = ("main", "subagent")
@@ -231,11 +231,6 @@ class ExtensionAPI:
         """
         self._add_ordered(self._session.request_sections, name, fn, order)
 
-    def declare_diagnostic_query_tool(self, tool_name: str) -> None:
-        """Declare a registered tool as a runtime diagnostic-query capability."""
-        undo = self._session.declare_diagnostic_query_tool(self.name, tool_name)
-        self._undos.append(undo)
-
     def add_request_preparer(self, name: str, fn: Callable, order: int = 50) -> None:
         """fn(Runtime, Context, Model) -> None invoked before every model or compaction request."""
         self._add_ordered(self._session.request_preparers, name, fn, order)
@@ -321,12 +316,8 @@ class ExtensionAPI:
     def report_error(self, error, **kwargs):
         return self._session.report_error(error, **kwargs)
 
-    def retain_diagnostics(self, store, records):
-        self._session.retain_diagnostics(store, records)
-
-    def notify(self, text: str, mode: str = "steer", source: str | None = None, *, store=None,
-               diagnostics=()) -> None:
-        self.session.notify(text, mode=mode, source=source or self.name, store=store, diagnostics=diagnostics)
+    def notify(self, text: str, mode: str = "steer", source: str | None = None, *, store=None) -> None:
+        self.session.notify(text, mode=mode, source=source or self.name, store=store)
 
     def rollback(self):
         self._session.cleanup_extensions(owner=self.name)

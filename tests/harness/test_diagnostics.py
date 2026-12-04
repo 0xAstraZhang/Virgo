@@ -80,7 +80,7 @@ def test_routine_shell_and_file_errors_only_surface_as_tool_results(make_session
         (shell, {"command": "exit 52"}),
         (shell, {"command": python_command(session, "import time; time.sleep(5)"), "timeout": 0.1}),
         ("read", {"path": "missing.txt"}),
-        ("edit", {"path": "example.txt", "edits": [{"old_text": "absent", "new_text": "change"}]}),
+        ("edit", {"path": "example.txt", "edits": [{"start": "1:c4", "content": "change"}]}),
     ]), faux.reply("done"))
     session.prompt("Run the checks")
 
@@ -89,18 +89,16 @@ def test_routine_shell_and_file_errors_only_surface_as_tool_results(make_session
     assert command.details["boundary"]["payload_started"] is True
     assert timeout.details["status"] == "timeout"
     assert "missing.txt" in missing.text()
-    assert "example.txt" in mismatch.text() and (project / "example.txt").read_text() == "original"
+    assert "stale anchor" in mismatch.text() and "|original" in mismatch.text() and (project / "example.txt").read_text() == "original"
     ends = [ev for ev in session.ui.events if ev.type == "tool_execution_end"]
     assert len(ends) == 4
     for message in (command, timeout, missing, mismatch):
         event = next(ev for ev in ends if ev.tool_call_id == message.tool_call_id)
         assert event.is_error and message.is_error
         assert message.content == event.result.content
-        assert "[Diagnostic evidence;" not in message.text()
         assert message.details["execution"]["outcome"] == "returned_error"
         assert "error" not in message.details
     assert not session_records(session)
-    assert not SessionStore.load(session.store.path).custom("runtime_diagnostic")
     assert not [text for text, style in notices if style == "error"]
 
 
@@ -114,7 +112,7 @@ def test_invalid_calls_return_an_inline_error_without_crash_reporting(make_sessi
     result, = tool_results(session)
     assert result.is_error and result.text()
     assert result.details["execution"]["started"] is False
-    assert not session_records(session) and not session.store.custom("runtime_diagnostic")
+    assert not session_records(session)
 
 
 @pytest.mark.parametrize(("fault", "status", "started", "effects"), [
@@ -130,25 +128,20 @@ def test_shell_fault_evidence_is_queryable_without_replay(broker_session, monkey
         launches.append(1)
         raise fault("backend fault")
 
-    def lookup(context):
-        summary = json.loads(context.messages[-1].content[-1].text.splitlines()[1])
-        return faux.reply(tools=[("diagnostic_get", {"error_id": summary["error_id"]})])
-
     session = broker_session(persist=True, refresh_models=False, approval="never")
     monkeypatch.setattr(NativeExecutor, "run_process", fail)
     faux.script("test", faux.reply(tools=[(selected(session).tool_name, {"command": "echo test"})]),
-                lookup, faux.reply("done"))
+                faux.reply("done"))
     session.prompt("run")
-    result, evidence = tool_results(session)
+    result, = tool_results(session)
     assert len(launches) == 1 and result.details["status"] == status
-    assert result.text().count("[Diagnostic evidence;") == 2
-    boundary = json.loads(result.content[-2].text.splitlines()[1])["boundary"]
+    boundary = result.details["boundary"]
     assert boundary["payload_started"] == started and boundary["side_effects"] == effects
     error = result.details["error"]
     assert error["kind"] == "fatal" and error["error_id"] in session.ui.text
     assert session_records(session)[0]["error_id"] == error["error_id"]
-    page = json.loads(evidence.text())
-    assert page["status"] == "ok" and page["error_id"] == error["error_id"]
+    session.prompt(f"/diagnostics {error['error_id']}")
+    assert "backend fault" in session.ui.text
 
 
 @pytest.mark.parametrize(("status", "cleanup", "kind"), [
@@ -164,12 +157,12 @@ def test_returned_execution_faults_and_denials_keep_scoped_evidence(make_session
     session.prompt("probe")
     result, = tool_results(session)
     assert result.details["boundary"] == boundary
-    assert json.loads(result.content[-2].text.splitlines()[1])["boundary"] == boundary
+    assert result.text() == ("Aborted" if cleanup else "Denied")
     error = result.details["error"]
     assert error["kind"] == kind
     assert (error["error_id"] in session.ui.text) == (kind == "fatal")
     assert session_records(session)[0]["error_id"] == error["error_id"]
-    assert session.main.diagnostic_access.read(error["error_id"], "summary")["status"] == "ok"
+    assert session.diagnostics.lookup(error["error_id"])["kind"] == kind
 
 
 def test_redaction_covers_credentials_payloads_urls_and_exception_override(monkeypatch):

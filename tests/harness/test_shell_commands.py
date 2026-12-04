@@ -347,10 +347,7 @@ def test_background_kill_stops_descendant_processes(session):
     wait_until((session.cwd / "started").exists, timeout=10)
     job = next(iter(session.services["jobs"].jobs.values()))
     run_turn(session, "Stop the job", tool_reply("job_kill", {"id": job.id}), "stopped")
-    deadline = time.monotonic() + 5
-    while not job.reported and time.monotonic() < deadline:
-        time.sleep(0.02)
-    assert job.reported, (job.status, result(session).text())
+    assert job.done.wait(5), (job.status, result(session).text())
     assert job.status == "killed"
     time.sleep(2.2)
     assert not (session.cwd / "orphan").exists()

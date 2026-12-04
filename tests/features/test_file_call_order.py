@@ -85,8 +85,8 @@ def _run_with_held_write(session, monkeypatch, calls):
         return result
 
     session.bus.on("tool_result", on_result)
-    create = ("file_changes", {"changes": [{"op": "create", "path": "other", "content": "independent"}]})
-    faux.script("test", faux.reply(tools=[create, *calls, ("read", {"path": "other"})]), faux.reply("done"))
+    (session.cwd / "other").write_text("independent")
+    faux.script("test", faux.reply(tools=[*calls, ("read", {"path": "other"})]), faux.reply("done"))
     runner = threading.Thread(target=session.prompt, args=("run the batch",))
     runner.start()
     try:
@@ -95,9 +95,9 @@ def _run_with_held_write(session, monkeypatch, calls):
         release.set()
         runner.join(6)
     results = tool_results(session)
-    assert len(results) == len(calls) + 2
+    assert len(results) == len(calls) + 1
     assert all(not result.is_error for result in results), [result.text() for result in results]
-    return results[1:]
+    return results[:-1]
 
 
 @pytest.mark.parametrize(("write_path", "edit_path", "read_path"), [
@@ -113,7 +113,7 @@ def test_file_batch_orders_conflicts_and_runs_unrelated_read(make_session, monke
         _symlink(session.cwd / "alias", "target")
     results = _run_with_held_write(session, monkeypatch, [
         ("write", {"path": write_path, "content": "before"}),
-        ("edit", {"path": edit_path, "edits": [{"old_text": "before", "new_text": "after"}]}),
+        ("edit", {"path": edit_path, "edits": [{"start": "1:ae", "content": "after"}]}),
         ("read", {"path": read_path}),
     ])
     assert "after" in results[2].text()
@@ -131,8 +131,8 @@ def test_alias_write_orders_searches_of_both_directories(make_session, monkeypat
         ("grep", {"path": "views", "pattern": "updated"}),
         ("grep", {"path": "store", "pattern": "updated"}),
     ])
-    assert "views/alias:1:updated" in results[1].text().replace("\\", "/")
-    assert "store/target:1:updated" in results[2].text().replace("\\", "/")
+    assert results[1].text() == "(no matches)"
+    assert "store/target:1:f7|updated" in results[2].text().replace("\\", "/")
 
 
 def test_restricted_write_batch_keeps_final_alias_unresolved(broker_session, monkeypatch):
@@ -159,18 +159,3 @@ def test_restricted_write_batch_keeps_final_alias_unresolved(broker_session, mon
     assert write.is_error and "symbolic link" in write.text()
     assert not read.is_error and "old" in read.text()
     assert not resolved_aliases
-
-
-def test_exclusive_create_preserves_an_existing_alias(make_session):
-    session = make_session()
-    (session.cwd / "target").write_text("old")
-    alias = session.cwd / "alias"
-    _symlink(alias, "target")
-    faux.script("test", faux.reply(tools=[
-        ("file_changes", {"changes": [{"op": "create", "path": "alias", "content": "new"}]}),
-        ("read", {"path": "target"}),
-    ]), faux.reply("done"))
-    session.prompt("run the batch")
-    create, read = tool_results(session)
-    assert create.is_error and alias.is_symlink()
-    assert not read.is_error and "old" in read.text()

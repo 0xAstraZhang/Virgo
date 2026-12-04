@@ -8,7 +8,6 @@ import re
 import pytest
 
 from virgo.diagnostics import capture_error, error_summary, safe_text, sanitize
-from virgo.harness.diagnostic_access import DiagnosticAccess
 from virgo.harness.diagnostics import DiagnosticLog
 
 from tests.support.diagnostics import chained_error
@@ -115,15 +114,11 @@ def test_log_preprocessing_failure_preserves_original_error_on_stderr(tmp_path, 
     assert "original failure" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("limit", [512, 1000, 4096])
-def test_large_log_record_keeps_causes_with_bounded_query_pages(tmp_path, limit):
+def test_large_log_record_keeps_causes(tmp_path):
     error = chained_error("outer cause " + "o" * 50_000, ValueError("root cause " + "r" * 20_000))
     details = capture_error(error, phase="tool.execute")
     log = DiagnosticLog(tmp_path)
     saved = log.record(details)
-    access = DiagnosticAccess(page_bytes=limit)
-    access.remember(saved)
-    assert len(json.dumps(access.read(saved["error_id"]), ensure_ascii=False, separators=(",", ":")).encode()) <= limit
     record = diagnostic_records(log.path)[0]
     assert record["error_id"] == details["error_id"]
     assert record["phase"] == "tool.execute"
@@ -144,15 +139,12 @@ def test_default_budget_keeps_full_diagnostic_stack(tmp_path):
     assert not saved.get("record_truncated")
 
 
-def test_multilingual_record_preserves_causes_and_query_byte_budget(tmp_path):
+def test_multilingual_record_preserves_causes(tmp_path):
     error = chained_error("模型调用失败，请查看诊断。" * 1000, ValueError("根因是服务器断开。" * 1000))
     details = capture_error(error, phase="tool.execute")
     log = DiagnosticLog(tmp_path)
     saved = log.record(details)
     assert "logging_error" not in saved
-    access = DiagnosticAccess(page_bytes=512)
-    access.remember(saved)
-    assert len(json.dumps(access.read(saved["error_id"]), ensure_ascii=False, separators=(",", ":")).encode()) <= 512
     assert saved["message"].startswith("模型调用失败")
     assert saved["cause_chain"][-1]["message"].startswith("根因是服务器断开")
 
@@ -175,8 +167,3 @@ def test_history_remains_queryable_after_connection_closes(tmp_path):
     with DiagnosticLog(tmp_path) as reopened:
         assert reopened.lookup(first["error_id"])["message"] == "first failure"
         assert reopened.recent() == []  # Startup delivery must not reuse historical errors.
-
-
-def test_unusable_query_budget_is_rejected():
-    with pytest.raises(ValueError, match="page_bytes"):
-        DiagnosticAccess(page_bytes=1)

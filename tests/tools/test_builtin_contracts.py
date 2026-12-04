@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import threading
+from dataclasses import asdict
 
 import pytest
 
@@ -14,14 +16,28 @@ from virgo.tools.output import MAX_LINES
 from tests.support.harness import run_turn, tool_reply, tool_results
 
 
+def test_default_main_tool_schema_budget(make_session):
+    session = make_session(settings={"execution": {}})  # Use the product default mode.
+    shell = session.services["shell"].current.tool_name
+    assert shell in {"bash", "powershell"}
+    tools = session.tools_for("main")
+    assert len(tools) == 18
+    assert {t.name for t in tools} == {
+        "read", "write", "edit", "glob", "grep", "present_file", "read_output",
+        "compact_context", "request_permissions", shell,
+        "ask_user", "job_output", "job_kill", "job_list", "agent", "todo_write", "web_search", "web_fetch",
+    }
+    assert len(json.dumps([asdict(t.spec()) for t in tools], ensure_ascii=False)) <= 12_500
+
+
 def test_all_builtin_tools_reject_unknown_arguments(make_session):
     session = make_session()
     tools = {t.name: t for t in session.tools_for("main")}
     expected = {
         "read", "write", "edit", "glob", "grep", "present_file", "read_output",
-        "current_time", "compact_context", "session_info", "history_search", "history_read",
-        "ask_user", "job_output", "job_kill", "job_input", "job_list", "agent", "agent_send",
-        "agent_list", "todo_write", "diagnostic_get", "web_search", "web_fetch",
+        "compact_context",
+        "ask_user", "job_output", "job_kill", "job_list", "agent",
+        "todo_write", "web_search", "web_fetch",
     }
     shell_names = {n for n in ("bash", "powershell") if n in tools}
     assert shell_names
@@ -163,8 +179,7 @@ def test_core_tools_have_core_owner_and_shell_diagnostics_module_exists(make_ses
         for (owner, _ns), entries in session._tools._groups.items()
         for tool, _roles in entries
     }
-    for name in ("current_time", "compact_context", "session_info", "history_search", "history_read"):
-        assert owners.get(name) == "core", f"{name} should be owned by 'core', got {owners.get(name)!r}"
+    assert owners["compact_context"] == "core"
 
 
 def test_foreground_short_command_avoids_disk_spool_and_registry_rewrite(make_session, python_command):
@@ -199,32 +214,20 @@ def test_mixed_edit_forms_reject_before_writing(make_session, project):
     original = b"alpha=1\nbeta=1\n"
     target.write_bytes(original)
     session = make_session()
-    for old, new in (("old_text", "new_text"), ("oldText", "newText")):
-        result = run_tool(session, "edit", "edit", {
-            "path": "config", "edits": [{"old_text": "alpha=1", "new_text": "alpha=2"}],
-            old: "beta=1", new: "beta=2",
-        })
-        assert result.is_error and old in result.text() and "edits" in result.text()
-        assert target.read_bytes() == original
+    result = run_tool(session, "edit", "edit", {
+        "path": "config", "edits": [{"start": "1:01", "after": "0", "content": "change"}],
+    })
+    assert result.is_error and "start" in result.text() and target.read_bytes() == original
 
 
-def test_byte_read_distinguishes_empty_eof_and_out_of_range(make_session, project):
+def test_read_distinguishes_empty_and_out_of_range(make_session, project):
     from tests.support.harness import run_tool
 
     session = make_session()
-    (project / "data").write_bytes(b"abcdef")
     (project / "empty").touch()
-    empty = run_tool(session, "read", "read", {"path": "empty", "byte_offset": 0})
-    assert not empty.is_error and "empty file" in empty.text()
-    assert "0 bytes" in empty.text()
-    (project / "unicode").write_bytes("界".encode())
-    aligned = run_tool(session, "read", "read", {"path": "unicode", "byte_offset": 1})
-    assert not aligned.is_error and "End of file" in aligned.text() and "3 bytes" in aligned.text()
-    for offset, failed in ((6, False), (100, True)):
-        result = run_tool(session, "read", "read", {"path": "data", "byte_offset": offset})
-        assert result.is_error is failed
-        assert "6" in result.text() and "empty file" not in result.text()
-        assert str(offset) in result.text()
+    assert "empty file" in run_tool(session, "read", "read", {"path": "empty"}).text()
+    result = run_tool(session, "read", "read", {"path": "empty", "offset": 100})
+    assert result.is_error and "100" in result.text() and "0 lines" in result.text()
 
 
 @pytest.mark.parametrize("invalid", [False, True], ids=["denied", "invalid-preflight"])
@@ -241,7 +244,7 @@ def test_process_order_and_failed_permission_prerequisite(broker_session, monkey
     faux.script("test", faux.reply(tools=[
         ("request_permissions", {} if invalid else {
             "permissions": {"write_paths": [str(target)]}, "reason": "Write outside workspace"}),
-        ("file_changes", {"changes": [{"op": "create", "path": "note", "content": "done"}]}),
+        ("write", {"path": "note", "content": "done"}),
         ("read", {"path": "note"}),
         (shell.name, {"command": "echo marker"}),
     ]), faux.reply("done"))
@@ -250,7 +253,7 @@ def test_process_order_and_failed_permission_prerequisite(broker_session, monkey
     assert bool(session.ui.questions) == (not invalid)
     assert request.is_error and not create.is_error and "done" in read.text()
     assert command.is_error and "request_permissions failed" in command.text() and not started
-    assert shell.sequential and session.tool("job_input").sequential
+    assert shell.sequential
 
 
 def test_explicit_saved_byte_units_and_preview_budget(make_session, project):
@@ -263,31 +266,14 @@ def test_explicit_saved_byte_units_and_preview_budget(make_session, project):
     session = make_session()
     access = session.main.execution_context
     record = save_output_bytes(b"\xff" * 12, project, "test", execution_context=access)
-    args = {"output_id": record.id, "byte_offset": 0, "byte_limit": 6}
-    page = run_tool(session, "bytes", "read_output", args)
-    assert not page.is_error and page.content[-1].text == "\ufffd" * 2
-    assert "end_offset=2" in page.text()
-    assert validate({"output_id": record.id, "offset": 1}, session.tool("read_output").parameters)[1]
+    page = run_tool(session, "lines", "read_output", {"output_id": record.id, "limit": 1})
+    assert not page.is_error and page.text() == "1|" + "\ufffd" * 12
+    assert validate({"output_id": record.id, "offset": 0}, session.tool("read_output").parameters)[1]
 
     result = ToolResult([TextContent("tag"), TextContent("x" * (2 * MAX_BYTES)), TextContent("end")])
     budget_result_text(result, project, "long", access)
     assert result.as_text().count("x") > MAX_BYTES - 1024
     assert len(result.as_text().encode()) <= MAX_BYTES
-
-
-def test_file_changes_failure_and_exact_edit_receipts(make_session, project):
-    from tests.support.harness import run_tool
-
-    session = make_session()
-    (project / "sample").write_text("a\nb\n")
-    result = run_tool(session, "edit", "file_changes", {"changes": [
-        {"op": "edit", "path": "sample", "edits": [
-            {"old_text": "a", "new_text": "a"}, {"oldText": "b", "newText": "c"},
-        ]},
-        {"op": "delete", "path": "missing"},
-    ]})
-    assert result.is_error and (project / "sample").read_text() == "a\nc\n"
-    assert "1 replacement" in result.text() and "failed_index" in result.text()
 
 
 def test_reject_conflicting_or_empty_tool_arguments(make_session):
@@ -322,26 +308,18 @@ def test_large_tail_and_image_metadata_are_visible(make_session, project):
     with (project / "log").open("wb") as stream:
         stream.write(b"a" * (11 * 1024 * 1024) + b"\nfinal\xff\n")
     result = run_tool(session, "tail", "read", {"path": "log", "tail": True, "limit": 1})
-    assert f"byte_offset={11 * 1024 * 1024 + 1}" in result.text()
+    assert result.text().startswith("final�\n") and "Line numbers unavailable" in result.text()
     png = b"\x89PNG\r\n\x1a\n" + struct.pack(">I4sII", 13, b"IHDR", 201, 102)
     (project / "fixture.png").write_bytes(png)
     image = run_tool(session, "read", "read", {"path": "fixture.png"})
-    assert "201x102" in image.text() and "image/png" in image.text() and "24 bytes" in image.text()
+    assert "image/png" in image.text() and "24 bytes" in image.text()
 
 
 def test_child_contract_is_local_to_its_own_conversation(make_session):
-    from virgo.ai.validate import validate
-
     tools = {tool.name: tool for tool in make_session().tools_for("subagent")}
-    assert {"agent", "agent_list", "agent_wait", "job_output", "job_input", "job_kill"}.isdisjoint(tools)
-    send = tools["agent_send"]
-    assert validate({"agent_id": "sibling", "message": "work"}, send.parameters)[1]
-    assert "agent_list" not in str(send.spec())
-    for name in ("history_read", "history_search"):
-        assert "agent_id" not in tools[name].parameters["properties"]
-    assert "session_info" in tools
+    assert {"agent", "job_list", "job_output", "job_kill"}.isdisjoint(tools)
     for name in {"bash", "powershell"} & tools.keys():
-        assert "yield_time" not in str(tools[name].spec())
+        assert set(tools[name].parameters["properties"]) == {"command", "timeout", "workdir"}
 
 
 def test_invalid_image_and_malformed_byte_page(project):
@@ -351,9 +329,8 @@ def test_invalid_image_and_malformed_byte_page(project):
     (project / "broken.png").write_bytes(b"not an image")
     assert READ.execute({"path": "broken.png"}, ctx).is_error
     (project / "text").write_bytes(b"\xff" * 20)
-    page = READ.execute({"path": "text", "byte_limit": 10}, ctx)
-    assert len(page.content[0].text.encode()) <= 10
-    assert page.details["next_byte_offset"] == 3
+    page = READ.execute({"path": "text", "limit": 1}, ctx)
+    assert page.as_text().endswith("|" + "�" * 20)
 
 
 def test_large_line_page_displays_known_file_size(project):
@@ -361,14 +338,15 @@ def test_large_line_page_displays_known_file_size(project):
 
     (project / "rows").write_bytes(b"hello\n" * 2000)
     result = READ.execute({"path": "rows", "limit": 2}, ToolContext("page", project, threading.Event()))
-    assert "12000" in result.as_text()
+    assert "1-2 (12000 bytes total)" in result.as_text() and result.details["total_bytes"] == 12000
 
 
 def test_new_bounds_and_job_receipt_schema(make_session):
     from virgo.ai.validate import validate
 
     tools = {tool.name: tool for tool in make_session().tools_for("main")}
-    for name, args in (("job_input", {"id": "some", "chars": ""}), ("grep", {"pattern": "q", "context": 999999}),
-                       ("glob", {"pattern": "*", "path": ""}), ("todo_write", {"todos": [], "explanation": "x"*8000})):
+    for name, args in (("job_output", {"id": []}), ("grep", {"pattern": "q", "context": 999999}),
+                       ("glob", {"pattern": "*", "path": ""}),
+                       ("todo_write", {"todos": [{"content": "x" * 8000, "status": "pending"}]})):
         assert validate(args, tools[name].parameters)[1]
-    assert not validate({"job_ids": ["job"], "timeout": 0.01}, tools["agent_wait"].parameters)[1]
+    assert not validate({"id": ["job"], "wait": 0.01}, tools["job_output"].parameters)[1]

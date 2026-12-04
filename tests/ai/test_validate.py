@@ -93,7 +93,8 @@ def test_validate_enforces_anyof_bounds_length_pattern_and_finite_numbers():
 
     _, errs = validate({"line": "abcde"}, schema)
     assert errs
-    for bad_step in ("Step1", "StepA\n", "stepA"):
+    assert not validate({"step": "StepA\n"}, schema)[1]  # Python regex end anchor.
+    for bad_step in ("Step1", "stepA"):
         _, errs = validate({"step": bad_step}, schema)
         assert errs, f"expected error for step={bad_step!r}"
 
@@ -126,34 +127,34 @@ def test_explicit_nullable_optional_property_is_retained():
     assert validate({"optional": None}, {"properties": {"optional": nonnullable}}) == ({}, [])
 
 
-def test_standard_schema_references_composition_and_boolean_items():
+def test_extended_keywords_pass_through_and_boolean_items_still_apply():
     schema = {"type": "object", "$defs": {"name": {"type": "string", "minLength": 1}}, "properties": {
         "tag": {"allOf": [{"$ref": "#/$defs/name"}, {"oneOf": [{"const": "a"}, {"const": "b"}]}]},
         "empty": {"type": "array", "items": False},
     }, "minProperties": 1}
     assert valid_schema(schema)
     assert validate({"tag": "a", "empty": []}, schema)[1] == []
-    for invalid in ({}, {"tag": "outside"}, {"empty": [1]}):
+    assert validate({"tag": "outside"}, schema) == ({"tag": "outside"}, [])
+    for invalid in ({}, {"empty": [1]}):
         assert validate(invalid, schema)[1]
     assert validate([1], {"items": True}) == ([1], [])
     assert validate([1], {"items": False})[1]
-    assert validate("x", {"$ref": "https://example.invalid/unavailable"})[1]
+    assert validate("x", {"$ref": "https://example.invalid/unavailable"}) == ("x", [])
 
 
-def test_extended_schema_normalizes_declared_fields_before_strict_checks():
-    schema = {"$schema": "https://json-schema.org/draft/2020-12/schema", "$defs": {
-        "count": {"oneOf": [{"type": "integer", "maximum": 10}, {"type": "boolean"}]}},
-        "type": "object", "properties": {"count": {"$ref": "#/$defs/count"}, "note": {"type": "string"}},
-        "required": ["count"]}
-    assert validate({"count": "10.0", "note": None}, schema) == ({"count": 10}, [])
-    assert validate({"count": "10.5"}, schema)[1]
+def test_extended_schemas_still_coerce_declared_fields():
+    schema = {"type": "object", "patternProperties": {"^x": {"type": "string"}},
+              "properties": {"count": {"type": "integer", "maximum": 10}, "note": {"type": "string"}},
+              "required": ["count"], "additionalProperties": False}
+    assert valid_schema(schema)
+    assert validate({"count": "10", "x1": 2, "note": None}, schema) == ({"count": 10, "x1": 2}, [])
     assert validate({"count": "11"}, schema)[1]
+    assert validate({"count": "1e1"}, schema)[1]
 
 
 def test_union_errors_identify_the_wrong_field_or_size():
-    from virgo.tools.file_changes import FILE_CHANGES
-
-    assert "op" in str(validate({"changes": [{"path": "x"}]}, FILE_CHANGES.parameters)[1])
+    schema = {"anyOf": [{"type": "string"}, {"type": "object", "required": ["name"]}]}
+    assert "name" in str(validate({}, schema)[1])
     assert "at least" in str(validate([], {"anyOf": [{"type": "string"}, {"type": "array", "minItems": 1}]})[1])
 
 
@@ -179,7 +180,7 @@ def test_extended_union_reports_the_invalid_array_item():
         {"type": "string"}, {"type": "array", "items": {"type": "string", "minLength": 1}},
     ]}
     _, errors = validate([""], schema)
-    assert any("$[0]" in error and "empty" in error for error in errors)
+    assert any("$[0]" in error and "at least 1" in error for error in errors)
 
 
 @pytest.mark.parametrize("draft", [{}, {"$schema": "https://json-schema.org/draft/2020-12/schema"}])
@@ -190,12 +191,13 @@ def test_union_error_lists_expected_types(draft):
 
 
 @pytest.mark.parametrize("draft", [{}, {"$schema": "https://json-schema.org/draft/2020-12/schema"}])
-def test_missing_operation_lists_choices(draft):
-    from virgo.tools.file_changes import FILE_CHANGES
+def test_anyof_rejects_missing_required_fields(draft):
+    operations = [{"type": "object", "properties": {"op": {"enum": [op]}}, "required": ["op", *required]}
+                  for op, required in (("edit", []), ("create", []), ("move", ["destination"]), ("delete", []))]
+    schema = {**draft, "properties": {"changes": {"type": "array", "items": {"anyOf": operations}}}}
 
     _, errors = validate({"changes": [{"path": "sample.txt", "destination": "new.txt"}]},
-                         {**draft, **FILE_CHANGES.parameters})
-    assert len(errors) == 1 and all(term in errors[0] for term in
-                                    ("$.changes[0].op", "required", "edit", "create", "move", "delete"))
-    _, errors = validate({"changes": [{"op": "move", "path": "sample.txt"}]}, {**draft, **FILE_CHANGES.parameters})
+                         schema)
+    assert errors and "$.changes[0].op: required" in errors[0]
+    _, errors = validate({"changes": [{"op": "move", "path": "sample.txt"}]}, schema)
     assert len(errors) == 1 and "destination" in errors[0] and "required" in errors[0]

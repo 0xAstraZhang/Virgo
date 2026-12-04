@@ -23,10 +23,6 @@ MESSAGES = {
     "features.ask_user.minute": "{count} minute",
     "features.ask_user.minutes": "{count} minutes",
     "features.ask_user.no_user": "The question was not answered: this session is not interactive.",
-    "features.ask_user.none_pending": "No question is pending.",
-    "features.ask_user.reply_hint": "Reply with /answer {id} <text or option letter>, or withdraw it with /answer cancel {id}.",
-    "features.ask_user.reply_usage": "Use /answer <pending question ID> <text or option letter>.",
-    "features.ask_user.reply_command": "Answer a pending question",
     "features.ask_user.recommended": " (recommended)",
     "features.ask_user.seconds": "{seconds:g} seconds",
     "features.ask_user.timed_out": "The user did not answer within {duration}; the question was withdrawn.",
@@ -60,12 +56,9 @@ MESSAGES = {
     "features.jobs.kind.command": "command",
     "features.jobs.kind.powershell": "powershell",
     "features.jobs.last_output": "Last output",
-    "features.jobs.missing": "No job {id}. Known: {known}",
     "features.jobs.more": "\n"
     "[{total} {unit} total — job_output id={id} retrieves the job output]",
-    "features.jobs.no_output": "(no output yet)",
     "features.jobs.no_shell": "No shell is available; use /shell to select one.",
-    "features.jobs.none": "none",
     "features.jobs.notification": "Background job {id} ({kind}: {label}) {status}{code} after {elapsed}.\n"
     "{heading}:\n"
     "{output}",

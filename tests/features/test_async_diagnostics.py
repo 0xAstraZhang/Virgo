@@ -38,7 +38,7 @@ def test_background_failure_and_failed_notification_keep_original_session(make_s
     finally:
         release.set()
     assert job.done.wait(5)
-    assert job.status == "failed" and job.reported and not jobs.unreported()
+    assert job.status == "failed" and job.done.is_set() and not jobs.unreported()
     root = job.error_details
     assert root["phase"] == "background.callable"
     assert root["context"]["session_id"] == owner.id != session.store.id
@@ -102,7 +102,7 @@ def test_command_watcher_failures_finish_and_report(make_session, monkeypatch, p
     jobs = session.services["jobs"]
     job = jobs.start_command("private command", project)
     assert job.done.wait(5)
-    assert job.reported and job.status == "failed" and not jobs.unreported()
+    assert job.done.is_set() and job.status == "failed" and not jobs.unreported()
     assert job.error_details["phase"] == phase
     assert failure + " unavailable" in job.error_details["message"]
     assert job.error_details["context"]["job_id"] == job.id
@@ -150,7 +150,7 @@ def test_cancelled_callable_is_killed_without_a_fatal_error(make_session):
     assert entered.wait(5)
     jobs.kill(job)
     assert job.done.wait(5)
-    assert job.status == "killed" and job.reported
+    assert job.status == "killed" and job.done.is_set()
     assert job.error_details["kind"] == "aborted"
     assert not any(record["kind"] == "fatal" for record in session_records(session))
 
@@ -242,30 +242,3 @@ def test_background_subagent_preserves_child_error_in_job(make_session):
     link = next(row for row in session_records(session) if row["code"] == "BACKGROUND_ERROR_LINK")
     assert link["context"]["related_error_id"] == error_id
     assert link["context"]["job_id"] == job.id and link["context"]["tool_call_id"] == "agent-origin"
-
-
-def test_diagnostic_cleanup_failure_cannot_replace_successful_delegation(make_session, monkeypatch, capsys):
-    from virgo.diagnostics import capture_error
-
-    session = make_session(
-        ("agent", {"description": "inspect", "prompt": "inspect the fixture"}),
-        "child completed successfully", "parent completed", refresh_models=False,
-    )
-
-    def prepare_cleanup_failure(runtime):
-        if runtime.role != "subagent":
-            return
-        access = runtime.diagnostic_access
-        access.remember(capture_error("retained observation", phase="fixture.cleanup"))
-
-        def fail():
-            raise OSError("diagnostic evidence cleanup unavailable")
-
-        monkeypatch.setattr(access, "_clear", fail)
-
-    session.bus.on("runtime_created", prepare_cleanup_failure)
-    session.prompt("delegate inspection")
-    result = tool_results(session)[0]
-    assert not result.is_error
-    assert "child completed successfully" in result.text()
-    assert "diagnostic evidence cleanup unavailable" in capsys.readouterr().err

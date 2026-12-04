@@ -68,10 +68,6 @@ if TYPE_CHECKING:
 _DEFAULT_EFFORT = object()
 
 
-class UnansweredAgentQuestions(RuntimeError):
-    """The parent stopped after receiving a question required to finish its task."""
-
-
 class AgentSession:
     def __init__(
         self,
@@ -129,7 +125,6 @@ class AgentSession:
         self.request_sections: list = []
         self.request_preparers: list = []
         self.request_fallbacks: list = []
-        self._diagnostic_query_tools: list[tuple[str, str]] = []
         self._permission_boundary = None
         self._reported_save_errors: set[int] = set()
         self._failed_stores: list = []
@@ -203,10 +198,6 @@ class AgentSession:
             self.cleanup_extensions()
             raise
         self.main.wakeups = self.wakeups
-        for record in self.diagnostics.initial_records():
-            context = record.get("context", {})
-            if context.get("session_id") == self.store.id and context.get("agent") in (None, "main"):
-                self.main.recovery.safely("queue", record)
         self.bus.emit("session_start", self)
         if ResourceRules.purge_legacy(self.paths.user):
             self.ui.print(
@@ -631,10 +622,7 @@ class AgentSession:
                 return
             self._child_runtimes.pop(child_key)
             runtime.release_store_handlers()
-        try:
-            self.bus.emit("runtime_closed", runtime)
-        finally:
-            runtime.diagnostic_access.close()
+        self.bus.emit("runtime_closed", runtime)
 
     def runtime_for_context(self, ctx: ToolContext) -> Runtime | None:
         """Resolve a trusted caller without borrowing the currently selected runtime."""
@@ -854,24 +842,6 @@ class AgentSession:
         """Run a read-only concurrent slash command within the UI command scope."""
         with self.ui.command_scope():
             cmd.fn(self, args)
-
-    def declare_diagnostic_query_tool(self, owner: str, tool_name: str):
-        """Register a tool name as a diagnostic-query capability with rollback support."""
-        entry = (owner, tool_name)
-        with self._lock:
-            self._diagnostic_query_tools.append(entry)
-
-        def undo() -> None:
-            with self._lock:
-                if entry in self._diagnostic_query_tools:
-                    self._diagnostic_query_tools.remove(entry)
-
-        return undo
-
-    def diagnostic_query_tool_names(self) -> frozenset[str]:
-        """Return tool names currently declared as runtime diagnostic-query tools."""
-        with self._lock:
-            return frozenset(name for _, name in self._diagnostic_query_tools)
 
     def set_permission_boundary(self, boundary: tuple[int, int]) -> None:
         self._permission_boundary = boundary
@@ -1228,21 +1198,7 @@ class AgentSession:
         """Find the originating lead, including an inactive or in-memory session."""
         return self._main_runtimes.get(store.id) if store is not None else self.main
 
-    def retain_diagnostics(self, store, records) -> None:
-        with self._lock:
-            runtime = self.runtime_for_store(store)
-            if self._shutdown_started or runtime is None:
-                return
-            for record in records:
-                # Deletion uses the same lock. Recheck after obtaining an item,
-                # too: an extension iterable may re-enter lifecycle operations.
-                if self._main_runtimes.get(runtime.store.id) is not runtime:
-                    return
-                if isinstance(record, dict):
-                    runtime.recovery.safely("queue", record)
-
-    def notify(self, text: str, mode: str = "steer", source: str | None = None, *, store=None,
-               diagnostics=()) -> None:
+    def notify(self, text: str, mode: str = "steer", source: str | None = None, *, store=None) -> None:
         """Deliver to the originating lead; never wake a different selected chat."""
         tag = f' source="{source}"' if source else ""
         msg = UserMessage([TextContent(f"<notification{tag}>\n{text}\n</notification>")], kind="notification")
@@ -1250,10 +1206,7 @@ class AgentSession:
             if self._shutdown_started:
                 return
             runtime = self.runtime_for_store(store)
-            if runtime is None:
-                return
-            self.retain_diagnostics(runtime.store, diagnostics)
-            if self._main_runtimes.get(runtime.store.id) is not runtime:
+            if runtime is None or self._main_runtimes.get(runtime.store.id) is not runtime:
                 return
             if runtime is not self.main:
                 runtime.wakeups.append(msg)
@@ -1293,39 +1246,21 @@ class AgentSession:
         return self.main.context_tokens()
 
     def wait_idle(self, timeout: float | None = None) -> bool:
-        """Drain the task. An explicit timeout bounds all waits, including joined children."""
+        """Drain pending work and notifications up to the idle deadline."""
         deadline = time.monotonic() + (600.0 if timeout is None else timeout)
-        draining_child = False
         while True:
             self._wakeup.clear()
             if not self.main.can_run():
                 return False
             remaining = deadline - time.monotonic()
-            root = self.main.origin.root
-            required = {
-                job.id for job in self.services["jobs"].unreported()
-                if job.accounting_store is root and job.required_for_completion
-            } if timeout is None else set()
-            # A completion can be queued just as an over-deadline child leaves unreported().
-            may_run = remaining > 0 or draining_child or bool(required)
-            draining_child = bool(required)
-            if may_run and self.run_pending():
+            if remaining > 0 and self.run_pending():
                 continue
             if not self.has_pending_work() and not self.wakeups:
                 return True
-            messages = self.services.get("agent_messages")
-            if required and messages is not None:
-                questions = messages.questions(root, required, announced_only=True)
-                if required == {q["job_id"] for q in questions}:
-                    # Delivery precedes announcement. Drain a question that arrived between
-                    # the initial run_pending() and taking the mailbox snapshot.
-                    if self.run_pending():
-                        continue
-                    raise UnansweredAgentQuestions(", ".join(q["message_id"] for q in questions))
-            if not required and remaining <= 0:
+            if remaining <= 0:
                 return False
             # Extensions can finish pending work without delivering a notification.
-            self._wakeup.wait(0.1 if required else min(0.1, remaining))
+            self._wakeup.wait(min(0.1, remaining))
 
     @property
     def io_bridge(self) -> AsyncSDKBridge:
@@ -1361,8 +1296,6 @@ class AgentSession:
                 try:
                     self.cleanup_empty_stores()
                 finally:
-                    for runtime in (*self._main_runtimes.values(), *self._child_runtimes.values()):
-                        runtime.diagnostic_access.close()
                     self.diagnostics.close()
 
     def cleanup_empty_stores(self) -> None:

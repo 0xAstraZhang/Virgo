@@ -10,8 +10,8 @@ Running every tool—including simple file reads, trusted Python extensions, and
 
 ## Decision
 
-- **Single deny-first policy model**: `virgo.execution_policy.PermissionPolicy` is the single immutable source of truth shared across Broker file tools and native Shell sandboxes across three explicit modes (`read-only`, `workspace-edit`, `no-limit`). Retired legacy policy keys and CLI flags fail explicitly instead of silently migrating.
-- **Broker-direct file tools**: Built-in file tools (`read`, `write`, `edit`, `glob`, `grep`, `present_file` in `virgo.tools.fs` + `virgo.file_access`) enforce `PermissionPolicy` directly inside the Broker with final-component `O_NOFOLLOW` and atomic temp-file `os.replace`, with no separate OS sandbox helper process. The Broker opens grep targets under that policy. For a general regular expression or a long case-insensitive literal, it sends the pattern and already-read text to a short-lived Python matcher. The matcher acknowledges startup and input. A cancelled, expired or failed match ends the call, and the Broker reaps the matcher before returning. Plain case-sensitive literals stay on the in-process search path.
+- **Shared execution policy.** `virgo.execution_policy.PermissionPolicy` defines the deny-first rules for Broker file access and native Shell execution in `read-only`, `workspace-edit` and `no-limit` modes.
+- **Broker file access.** `read`, `write`, `edit`, `glob`, `grep` and `present_file` use the execution context’s file operations. The Broker checks permissions directly and stages file replacements in the destination directory for atomic `os.replace`. File-only `glob` and directory `grep` can use system `rg` when no read-denied root is inside the search directory. Searches that require per-path policy checks use the in-process Python implementation. The same implementation handles unavailable `rg` and search errors.
 - **OS-sandboxed Shell only**: Arbitrary model-spawned commands execute through `SandboxExecutor.run_process(ProcessRequest, context, cancellation)` (`virgo.execution`), compiled into the platform's native sandbox in **Read-Only** and **Workspace-Edit**.
 - **Host trusted integrations**: Trusted Python extensions, command hooks, and MCP clients/stdio servers (`HostContext.unrestricted`) run on Host rather than inside the OS sandbox; trust is gated at install or explicit project approval.
 - **Immutable per-task context capture**: Each task captures its originating `HostContext` or `SandboxContext` and `ExecutionOrigin` at launch; child subagents and background jobs inherit that snapshot even if the user later changes mode, branch, or UI session.
@@ -19,7 +19,7 @@ Running every tool—including simple file reads, trusted Python extensions, and
 
 ## Tradeoffs and constraints
 
-- **Constant-time file operations**: Avoiding a file-tool sandbox helper keeps Broker `read` O(1) across repository sizes and lets out-of-scope file prompts resolve symlinks and execute immediately upon approval.
+- **Read overhead.** A single-file Broker `read` opens the approved target directly. Its cost depends on the file being read and requires no repository-wide scan or sandbox startup.
 - **Strict execution boundary invariants**: Changes to `virgo.execution` or `virgo.sandbox` must preserve startup acknowledgement, cancellation, process-tree cleanup, and no-replay semantics.
 - **Hard denies stay non-grantable**: Private credential paths cannot be overridden through `request_permissions` or saved grants.
 

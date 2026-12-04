@@ -1,6 +1,5 @@
 """Notifications in the live timeline and saved history."""
 
-import json
 
 import pytest
 
@@ -11,7 +10,7 @@ from virgo.cli.tui.app import VirgoApp
 from virgo.cli.tui.transcript import EventView, ToolView
 from virgo.harness.store import SessionStore
 
-from tests.support.harness import calls, tool_results
+from tests.support.harness import tool_results
 from tests.support.shell import selected
 from tests.support.tui import commit_message, deliver, has_reply, mounted_transcript, saved_entry, wait_for
 
@@ -40,26 +39,7 @@ async def test_compacted_permission_failures_in_live_and_reopened_transcript(ui,
         app.controller.submit("/compact")
         await wait_for(pilot, lambda: session.store.last_compaction() is not None and not app.controller.busy)
 
-        faux.push("test", faux.reply(tools=[("diagnostic_get", {"error_id": i}) for i in ids.values()]),
-                  faux.reply("Checked both diagnostics."))
-        app.controller.submit("Look up both failures")
-        await wait_for(pilot, lambda: has_reply(app, "Checked both diagnostics.") and not app.controller.busy)
-        pages = [json.loads(r.text()) for r in tool_results(session) if r.tool_name == "diagnostic_get"]
-        assert {p["error_id"] for p in pages if p["status"] == "ok"} == set(ids.values())
-
-        # Both requests in this turn carry the same single, model-visible checkpoint.
-        def checkpoints(request):
-            return [m["content"] for m in request["messages"] if m["role"] == "user"
-                    and "Retained diagnostic references" in m["content"]]
-
-        [wire] = checkpoints(calls()[-2])
-        assert checkpoints(calls()[-1]) == [wire]
-        assert wire.startswith(OPEN + "\n") and wire.endswith("\n" + CLOSE)
-        body = wire.removeprefix(OPEN + "\n").removesuffix("\n" + CLOSE)
-        assert "diagnostic_get(error_id, section)" in body
-        assert all(f"{i}: tool.permission / TOOL_PERMISSION_FAILED" in body for i in ids.values())
-
-        def check_transcript(label):
+        def check_transcript():
             rows = [row for row in app.transcript.query(ToolView) if row.status == "blocked"]
             assert len(rows) == 2 and {row.tool_name for row in rows} == set(ids)
             for row in rows:
@@ -67,22 +47,11 @@ async def test_compacted_permission_failures_in_live_and_reopened_transcript(ui,
                 assert boundary["kind"] == ("resource_denied" if row.tool_name == "read" else "high_risk_denied")
                 assert boundary["payload_started"] is False and boundary["side_effects"] == "none"
                 assert row.details["error"]["error_id"] == ids[row.tool_name]
-            [event] = [e for e in app.transcript.query(EventView) if "Retained diagnostic references" in e.text]
-            assert not event.output.display
-            assert event.header.content.plain.startswith(f"▸ {label} · Retained diagnostic references")
-            assert OPEN not in event.header.content.plain and CLOSE not in event.header.content.plain
-            assert event.kind == "diagnostics"
-            event.action_toggle()
-            assert event.output.display and event.output.content == body
-            return event
 
-        event = check_transcript("Diagnostics")
-        event.action_toggle()
-        session.set_language("zh-CN", persist=False)
-        await wait_for(pilot, lambda: event.header.content.plain.startswith("▸ 诊断 · "))
+        check_transcript()
         restored = SessionStore.load(session.store.path)
         await app.transcript.load_history(restored.branch())
-        check_transcript("诊断")
+        check_transcript()
 
 
 async def test_user_authored_diagnostic_xml_stays_literal():

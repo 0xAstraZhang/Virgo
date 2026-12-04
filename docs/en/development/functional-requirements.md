@@ -11,7 +11,7 @@
 | Route commands and ordinary user text to the intended operation | Command parsing and session/runtime facade methods | Valid commands reach their handler; steering/follow-up text is not misclassified; invalid commands preserve the active session |
 | Collect explicit decisions through an input adapter with declared capabilities | Declared confirmation/input capabilities and adapter selection (`UI`) | With the same request and answer, supported adapters preserve the approval result; missing confirmation capability prevents interactive escalation |
 | Present supported interface text in the selected language | Session-scoped translator and locale resources | Help and approval dialogs use the UI language. Virgo sends its own tool schemas, feedback, and reply-language guidance in English |
-| Ask for a decision and distinguish an answer from refusal, timeout or cancellation | `ask_user` options, interaction state and timeout policy | The tool description gives the criteria for asking. The model sees the tool only when the attached interface can accept answers. A cancelled question records no decision |
+| Ask the user for a decision | Synchronous `ask_user(question, options)` in the interactive main conversation | Wait for typed input or a selection from up to three options plus a custom answer. Dismissal, timeout and cancellation record no answer. |
 
 ## Model interaction
 
@@ -26,13 +26,13 @@
 
 | Expected behavior | Implementation | Acceptance criteria |
 | --- | --- | --- |
-| Read and locate intended file content | Broker read/search, path scope and matching rules (`tools/fs/`, `file_access.py`) | The intended content or matches are returned; denied reads and searches do not expose out-of-scope content |
-| Modify intended files without unintended changes | Broker write/edit, path admission, unique matching and atomic replacement (`tools/fs/`, `file_access.py`) | The intended content changes; denied or ambiguous edits leave files intact |
-| Run a command and observe its completion, failure, or cancellation | Shell selection, execution context, process supervision | The result describes actual execution; cancellation and cleanup follow the selected process contract |
-| Retrieve large outputs without unbounded model/UI payloads | Output byte limits, reference storage, paging/search and retention (`OutputStore`) | Bounded references are readable by the originating session; pages preserve valid UTF-8 and access scope |
+| Read and locate file content | Hashline `read`, file discovery with `glob`, and `grep` content, file and count modes | Read pages and content matches supply line anchors usable by `edit`. Directory search can use system `rg`. A nested read-denied root requires the policy-checked Python path. |
+| Modify a file | Broker `write` and `edit` with atomic replacement | `write` creates or overwrites. `edit` resolves each `start`/`end` range or `after` insertion on one original snapshot before applying `content`. Stale or overlapping anchors leave the file intact. |
+| Run a command and observe its outcome | Selected `bash` or `powershell` with `command`, `workdir`, `timeout` and optional `background` | The foreground call returns the result. A background launch returns job and output IDs. Recognized sandbox failures carry a policy-based hint. |
+| Inspect saved output | Session-scoped `OutputStore` and line-based `read_output` | `offset` starts at 1. `limit`, `tail`, `pattern` and `ignore_case` select a bounded page. Ordinary lines show up to 4,000 characters. A pattern can match beyond that prefix. |
 | Invoke configured external services and report connection/dispatch outcomes | MCP transport, configuration binding, tool schemas and result projection | Configured services expose valid tools; unavailable services do not stop unrelated startup; results preserve origin and output bounds |
 | Search for information using available authorized capabilities | Search capability selection, provider/client planning and rejection-triggered fallback (`extensions/web`, `ai/web.py`, `tools/web.py`) | Search is available or explicitly unavailable; a fallback does not duplicate already-started hosted work; applicable limits are enforced |
-| Retrieve content using available authorized capabilities | Fetch capability selection, provider/client planning and rejection-triggered fallback (`extensions/web`, `tools/web_fetch.py`) | Fetch is available or explicitly unavailable; a fallback does not duplicate already-started hosted work; applicable limits are enforced |
+| Retrieve a public page | Hosted fetch or client `web_fetch(url)` using DeepSeek or direct HTTP | Client HTTP checks public addresses and redirects and extracts Markdown from HTML. Extracted text over 32 KiB gets an output ID. Fallback respects the call deadline and hosted-work replay guard. |
 
 ## Authorization and trust control
 
@@ -49,14 +49,14 @@
 
 | Expected behavior | Implementation | Acceptance criteria |
 | --- | --- | --- |
-| Coordinate a multi-step model/tool interaction, carrying valid decisions and results to the next permitted request or explicit terminal outcome | Tool-call validation, scheduling, result ordering and loop termination rules (`agent/loop.py`, `Runtime`) | Invalid calls return errors without dispatch; concurrent completion preserves logical call order; permitted steps reach the next request or explicit terminal outcome |
+| Validate and schedule a model’s tool calls | `ai/validate.py` checks the built-in schema subset and coerces declared fields. `agent/loop.py` schedules admitted calls. | Invalid built-in arguments fail before dispatch. Extended external/MCP JSON Schema keywords pass through for the tool to enforce. Concurrent completion preserves submission order in model history. |
 | Deliver steering and follow-up input at the appropriate execution boundary | Steering/follow-up queues and delivery precedence (`agent/`) | Queued user input reaches the next permitted boundary without being misclassified or silently dropped |
 | Cancel active and queued work according to the runtime cancellation contract | Cancellation propagation, worker interruption and cleanup coordination (`agent/`, `ChildCancellation`) | Cancellation prevents further dispatch and observes the applicable worker/child lifecycle; child abort does not cancel its parent |
 | Enforce configured limits on model requests and assistant turns | Shared request-budget scope and atomic consumption, runtime turn-limit enforcement (`RequestBudget`, Agent loop) | Exhausted limits prevent further work; task, auxiliary and child requests share the configured call cap |
 | Retry or switch models only under the declared recovery conditions | Failure classification-driven retry count/wait budget, fallback model and core replay guard (`Runtime`) | Retryable failures respect limits; possible hosted execution blocks unsafe automatic replay |
-| Continue an independent child conversation across delegations | Child conversation isolation, durable history, foreground/background execution and parent–child messaging | Children run without a turn cap, retain searchable history, and observe inherited permission, budget and cancellation limits |
-| Inspect, cancel, and collect asynchronous work in the correct conversation | Job lifecycle, cancellation/result access and origin-routed notifications (`JobManager`) | Jobs reach terminal states; result lookup respects ownership; completion is delivered to the originating session |
-| Maintain an accurate task checklist across conversation boundaries | Checklist validation, successful-result journal and compaction-epoch projection (Todo) | Valid updates replace the list; invalid updates leave it intact; incomplete items survive compaction and resume. The checklist does not schedule work |
+| Continue an independent child conversation | `agent` creates a child or resumes its `agent_id` | Foreground calls return the child’s answer. `background=true` returns a job ID. Children inherit the request budget, cancellation and permission ceiling. A `read_only` child retains its tool restrictions on reuse. |
+| Inspect and stop background work | `JobManager`, `job_list`, `job_output`, `job_kill` | Shell and child jobs can be listed, inspected, waited on and cancelled within their originating main conversation. Completion notifications return to that conversation. |
+| Maintain the main conversation’s checklist | `todo_write` replaces the entire list with `content` and `status` on each item | Empty lists clear the checklist. Invalid updates preserve the last successful list. Unfinished checklists survive compaction and resume. |
 
 ## Conversation and context management
 
@@ -76,8 +76,7 @@
 | Aggregate provider-reported usage in the intended accounting scope | Per-call usage records, attribution and branch aggregation (`harness/telemetry.py`, `SessionStore`) | Retry/auxiliary/child usage is counted once in the intended scope; this is not billing reconciliation |
 | Capture useful failure identity and causes while limiting private data | Capture, redaction, field allowlists and size limits | Error IDs/causes survive; credentials and excluded payloads do not enter projected evidence |
 | Retain inspectable diagnostics independently of session persistence | Diagnostic database, deduplication and emergency reporting | Saved records remain queryable; diagnostic write/report failures retain the original failure through the fallback path rather than corrupting session history |
-| Retrieve only evidence granted to the current runtime through an available query tool | Runtime-scoped grants, paging and selection from declared query capabilities (`DiagnosticAccess`) | Foreign error IDs remain unavailable; new query references use a declared tool in the runtime tool snapshot; absent query capability is reported without inventing a tool. Arbitrary later request mutation is outside this guarantee |
-| Provide relevant evidence at existing request boundaries and after compaction | Pending evidence, checkpoint projection and delivery timing | Evidence reaches the owning runtime; a reported fault alone does not start another model turn; checkpoints retain usable query references |
+| Inspect recorded errors from the UI | `/diagnostics` reads `DiagnosticLog` by page, cursor or error ID | Users can inspect a failure after session resume. A diagnostic lookup leaves the model context intact. Recording a fault alone does not start another model turn. |
 
 ## Extensibility
 

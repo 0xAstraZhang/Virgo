@@ -10,7 +10,6 @@ from ..agent import Block, ToolContext
 from ..execution import HostContext, SandboxExecutor
 from ..execution_policy import DEFAULT_MODES, HOST_MODE, READ_ONLY_MODE
 from ..i18n import english
-from ..tools.file_changes import FILE_CHANGES
 from ..tools.fs import EDIT, GLOB, GREP, PRESENT_FILE, READ, WRITE, make_file_tool
 from ..tools.output import make_read_output_tool
 from ..tools.shell import ShellTool
@@ -140,13 +139,8 @@ class ModeExecutionProvider(HostExecutionProvider):
         if base.provider == "host" and self.session.settings.get("permissions.confirmHighRisk", False) is False:
             return None
         command = event.args.get("command", "") if isinstance(event.args, dict) else ""
-        receiving_command = ""
         cwd = event.cwd
-        if event.tool.risk_input is not None and isinstance(event.args, dict):
-            command, receiving_command, risk_cwd = event.tool.risk_input(event.args, event)
-            if risk_cwd is not None:
-                cwd = risk_cwd
-        match = detect_high_risk_command(command, cwd, base.workspace, receiving_command=receiving_command)
+        match = detect_high_risk_command(command, cwd, base.workspace)
         if match is None:
             return None
 
@@ -359,7 +353,7 @@ def install_execution(session):
     session.register_cleanup("core.execution", provider.close)
     if provider.selected_mode != HOST_MODE:
         provider.load_sandbox()
-    for tool in (READ, GLOB, GREP, WRITE, EDIT, FILE_CHANGES):
+    for tool in (READ, GLOB, GREP, WRITE, EDIT):
         session.replace_tools(f"tool:{tool.name}", [(make_file_tool(tool, provider.for_context), ("main", "subagent"))],
                               owner="core")
     session.register_tool(make_file_tool(PRESENT_FILE, provider.for_context), owner="core")

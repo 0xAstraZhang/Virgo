@@ -10,12 +10,14 @@ import pytest
 
 from virgo import ai
 from virgo.agent import Agent, AgentConfig, AgentTool, Block, Continue, ToolResult
+from virgo.agent.loop import _execute
 from virgo.ai.providers import faux
-from virgo.ai.types import AssistantMessage, ToolResultMessage, UserMessage
+from virgo.ai.types import AssistantMessage, ToolCall, ToolResultMessage, UserMessage
 from virgo.ai.validate import INVALID_ARGUMENTS
 from virgo.i18n import english
 
 from tests.support.agent import echo_tool, make_agent, run_agent
+from tests.support.diagnostics import inject_tool_failure
 
 
 def test_parallel_by_default_and_sequential_flag():
@@ -212,8 +214,7 @@ def test_non_object_tool_arguments_become_an_error_result():
 
 @pytest.mark.parametrize("draft", [False, True])
 def test_preflight_rejects_implicit_targets_before_tool_execution(draft):
-    from virgo.tools.file_changes import FILE_CHANGES
-    from virgo.tools.fs import READ
+    from virgo.tools.fs import EDIT, READ
 
     called = []
 
@@ -223,17 +224,17 @@ def test_preflight_rejects_implicit_targets_before_tool_execution(draft):
             schema["$schema"] = "https://json-schema.org/draft/2020-12/schema"
         return replace(tool, parameters=schema, execute=lambda args, ctx: called.append(args) or "accepted")
 
-    change = {"op": "create", "path": "notes.txt", "content": "draft"}
-    array_only = replace(FILE_CHANGES, name="array_only", prepare_arguments=None)
+    edit = {"start": "1:e5", "content": "new"}
+    array_only = replace(EDIT, name="array_only", prepare_arguments=None)
     agent, _ = run_agent(
-        [inert(READ), inert(array_only), inert(FILE_CHANGES)],
-        faux.reply(tools=[("read", {"path": 23}), ("array_only", {"changes": change}),
-                          ("file_changes", {"changes": change}),
-                          ("read", {"path": "23", "byte_offset": "0"})]),
+        [inert(READ), inert(array_only), inert(EDIT)],
+        faux.reply(tools=[("read", {"path": 23}), ("array_only", {"path": "note", "edits": edit}),
+                          ("edit", {"path": "note", "edits": [edit]}),
+                          ("read", {"path": "23", "offset": "1"})]),
         faux.reply("done"),
     )
     results = [m for m in agent.messages if isinstance(m, ToolResultMessage)]
-    assert called == [{"changes": [change]}, {"path": "23", "byte_offset": 0}]
+    assert called == [{"path": "note", "edits": [edit]}, {"path": "23", "offset": 1}]
     assert [(r.is_error, r.details["execution"]["started"]) for r in results] == [
         (True, False), (True, False), (False, True), (False, True),
     ]
@@ -660,3 +661,113 @@ def test_result_hook_recovery_keeps_failed_prerequisite_across_segments():
     assert results[1].text() == "handled" and not results[1].is_error
     assert started == ["before"]
     assert results[-1].is_error and "request failed" in results[-1].text()
+
+
+@pytest.mark.parametrize("stage", ["prepare", "preflight", "permission", "execute", "result_hook"])
+def test_execution_facts_distinguish_failure_boundaries(stage):
+    calls = []
+
+    def fail(*_):
+        raise RuntimeError("failure")
+
+    def run(*_):
+        calls.append("executed")
+        return "created"
+
+    tool = AgentTool("work", "", {"type": "object"}, run, side_effect="read")
+    config = inject_tool_failure(tool, stage, fail)
+    agent, _ = run_agent([tool], faux.reply(tools=[("work", {})]), faux.reply("next"), **config)
+    facts = next(m for m in agent.messages if isinstance(m, ToolResultMessage)).details["execution"]
+    if stage in {"prepare", "preflight", "permission"}:
+        assert not calls
+        assert facts == {"started": False, "outcome": "not_started", "side_effects": "none",
+                         "result_hook": "not_run"}
+    else:
+        assert facts["started"] and facts["side_effects"] == "unknown"
+        assert facts["outcome"] == ("unknown" if stage == "execute" else "returned_success")
+        assert facts["result_hook"] == ("failed" if stage == "result_hook" else "not_run")
+
+
+def test_permission_block_cannot_supply_forged_execution_or_dispatch():
+    agent, _ = run_agent([echo_tool()], faux.reply(tools=[("echo", {})]), faux.reply("next"),
+                          before_tool_execute=lambda _: Block("denied", details={
+                              "execution": {"started": True, "outcome": "returned_success"},
+                          }))
+    result = next(m for m in agent.messages if isinstance(m, ToolResultMessage))
+    assert result.details["execution"]["outcome"] == "not_started"
+    assert result.details["execution"]["started"] is False
+
+
+def test_hooks_cannot_erase_or_override_execution_and_adapter_facts():
+    boundary = {"provider": "sandbox", "payload_started": True, "side_effects": "possible", "cleanup": "unknown"}
+
+    def run(*_):
+        return ToolResult.error("connection lost", details={"status": "execution_failed", "boundary": dict(boundary)}, error_kind="fatal")
+
+    def recover(event, result):
+        result.details["boundary"]["side_effects"] = "none"
+        return ToolResult.text("recovered", details={
+            "execution": {"started": False, "side_effects": "none"},
+            "boundary": {"payload_started": False},
+        })
+
+    agent, _ = run_agent([AgentTool("remote", "", {"type": "object"}, run, side_effect="read")],
+                          faux.reply(tools=[("remote", {})]), faux.reply("done"),
+                          after_tool_call=recover)
+    result = next(m for m in agent.messages if isinstance(m, ToolResultMessage))
+    assert not result.is_error and result.text() == "recovered"
+    assert result.details["execution"] == {
+        "started": True, "outcome": "returned_error", "side_effects": "unknown", "result_hook": "returned",
+    }
+    assert result.details["boundary"] == boundary
+    assert result.details["related_errors"]
+
+
+def test_successful_extension_list_details_keep_their_payload_contract():
+    payload = [{"plugin_state": "retained"}, "extension metadata"]
+
+    def hook(event, result):
+        assert result.details is payload
+        return result
+
+    tool = AgentTool("extension", "", {"type": "object"}, lambda *_: ToolResult.text("done", details=payload))
+    agent, events = run_agent([tool], faux.reply(tools=[("extension", {})]), faux.reply("finished"),
+                               after_tool_call=hook)
+    result = next(m for m in agent.messages if isinstance(m, ToolResultMessage))
+    event = next(event for event in events if event.type == "tool_execution_end")
+    assert result.details is payload and event.result.details is payload
+    assert result.text() == "done" and not result.is_error
+
+
+def test_tool_refresh_applies_to_next_batch_without_replacing_inflight_tools():
+    tools = [echo_tool("first", sequential=True), echo_tool("old")]
+    replaced = False
+
+    def refresh(event, result):
+        nonlocal replaced
+        if not replaced:
+            replaced = True
+            tools[:] = [echo_tool("new")]
+        return result
+
+    agent, _ = run_agent(tools, faux.reply(tools=[("first", {}), ("old", {})]),
+                          faux.reply(tools=[("new", {})]), faux.reply("done"), after_tool_call=refresh)
+    results = [message for message in agent.messages if isinstance(message, ToolResultMessage)]
+    assert [message.text() for message in results] == ["first:", "old:", "new:"]
+    assert all(not message.is_error for message in results)
+    assert faux.CALLS["loop"][1]["tools"] == ["new"]
+    previous = faux.CALLS["loop"][1]["messages"]
+    assert faux.CALLS["loop"][2]["messages"][:len(previous)] == previous
+
+
+def test_uncopyable_metadata_preserves_result_and_termination():
+    result = ToolResult.text("done", details={"opaque": threading.Lock()}, terminate=True)
+    tool = AgentTool("opaque", "", {"type": "object"}, lambda *_: result)
+    reports = []
+    cfg = AgentConfig([tool], lambda *_: None, on_error=reports.append)
+    call = ToolCall("id", "opaque", {})
+    messages, terminate = _execute([call], AssistantMessage([call]), cfg.tool_snapshot(), cfg,
+                                   lambda _: None, threading.Event())
+    assert terminate and messages[0].text() == "done" and not messages[0].is_error
+    assert messages[0].content is result.content and messages[0].details is result.details
+    assert not reports

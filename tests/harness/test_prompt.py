@@ -18,10 +18,10 @@ from virgo.harness.session import Runtime
 from tests.support.harness import RecordingUI
 
 MAIN_TOOLS = {
-    "present_file", "file_changes",
+    "present_file",
     "read", "write", "edit", "glob", "grep", "read_output", "web_search", "web_fetch",
-    "agent_list", "agent_send", "agent_wait", "agent", "bash", "job_output", "job_kill", "job_input", "job_list", "diagnostic_get", "todo_write",
-    "history_search", "history_read", "session_info", "current_time", "compact_context",
+    "agent", "bash", "job_output", "job_kill", "job_list", "todo_write",
+    "compact_context",
 }
 
 
@@ -70,7 +70,7 @@ def test_chinese_ui_preserves_file_data_and_returns_english_errors(make_session,
     invalid, missing, read = results
     assert invalid.startswith("Invalid arguments:") and "path" in invalid
     assert missing.startswith("File not found: 缺失.txt")
-    assert read == "1|你好"
+    assert read == "1:41|你好"
 
 
 def test_session_read_grant_keeps_mode_defaults_in_request_prefix(broker_session, project):
@@ -97,7 +97,7 @@ def test_session_read_grant_keeps_mode_defaults_in_request_prefix(broker_session
     first, after_read, _, after_reread, after_decline = requests
     for request in (after_read, after_reread):
         result = request.messages[-1]
-        assert not result.is_error and result.text() == f"1|{content}"
+        assert not result.is_error and result.text() == "1:48|approved text"
     denied = after_decline.messages[-1]
     assert denied.is_error and denied.details["boundary"]["reason"] == "user_declined"
     assert "unapproved sibling content" not in denied.text()

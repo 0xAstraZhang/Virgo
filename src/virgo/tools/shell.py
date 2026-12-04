@@ -174,57 +174,35 @@ def make_shell_tool(shell: Shell, jobs=None, *, execution=None, on_unavailable=N
         return result
 
     def execute_with_policy(args, ctx, policy):
-        timeout = min(float(args.get("timeout") or _bash.DEFAULT_TIMEOUT), _bash.MAX_TIMEOUT)
-        yield_time = args.get("yield_time")
-        preview_kib = args.get("preview_kib", _bash.DEFAULT_PREVIEW_KIB)
-        if preview_kib != _bash.DEFAULT_PREVIEW_KIB and (args.get("background") or yield_time is not None):
-            return ToolResult.error("Custom preview_kib applies to foreground commands only. Omit it with background or yield_time.")
-        if yield_time is not None and jobs is None:
-            return ToolResult.error("yield_time requires background job support.")
-        if yield_time is not None and args.get("background"):
-            return ToolResult.error("Choose yield_time or background=true.")
-        if args.get("interactive") and not args.get("background") and yield_time is None:
-            return ToolResult.error("interactive requires background=true or yield_time.")
-        if jobs is not None and (args.get("background") or yield_time is not None):
+        if jobs is not None and args.get("background"):
             job = jobs.start_command(
                 args["command"],
                 ctx.cwd,
-                None if args.get("background") and "timeout" not in args else timeout,
+                args.get("timeout"),
                 shell=shell,
                 store=ctx.origin.root if ctx.origin is not None else None,
                 agent=ctx.agent,
                 tool_call_id=ctx.call_id,
                 execution_context=policy,
                 cancellation=ctx.signal,
-                **({"await_receipt": True} if yield_time is not None else {}),
-                **({"interactive": True} if args.get("interactive") else {}),
             )
             started = english(
                 "tools.shell.job_started", id=job.id, kind=shell.kind, version=shell.version, output_id=str(job.log),
             )
-            if yield_time is not None:
-                ended, questions = jobs.await_receipt(job, yield_time, ctx)
-                if ctx.signal.is_set():
-                    jobs.kill(job)
-                    return ToolResult.error(f"Cancelled job {job.id}.", details={"job_id": job.id, "cancelled": True})
-                return jobs.process_receipt(job, "" if ended == "completed" else started,
-                                            wait_ended=ended, questions=questions)
             return ToolResult.text(
                 started, details={"job_id": job.id, "output_id": str(job.log), "boundary": dict(job.boundary or {})},
             )
-        preview_bytes = int(preview_kib) * 1024
+        timeout = args.get("timeout", _bash.DEFAULT_TIMEOUT)
         out, code, status = _bash.run_command(
             args["command"],
             ctx.cwd,
             timeout,
             ctx.signal,
             interpreter=shell,
-            preview_bytes=preview_bytes,
-            **({"execution_context": policy} if policy is not None else {}),
+            execution_context=policy,
         )
         result = _bash.format_output(
-            out, code, status, ctx.cwd, timeout, command=args["command"], shell_kind=shell.kind,
-            preview_bytes=preview_bytes,
+            out, code, status, timeout, command=args["command"], shell_kind=shell.kind,
         )
         result.details.update(shell=shell.kind, executable=shell.executable, version=shell.version)
         if out.boundary is not None:
@@ -242,22 +220,12 @@ def make_shell_tool(shell: Shell, jobs=None, *, execution=None, on_unavailable=N
             if hint is not None:
                 boundary = dict(result.details.get("boundary") or {})
                 boundary["hint"] = hint.to_dict()
+                result.content[0].text += "\n" + hint.message
                 result.details["boundary"] = boundary
         return result
 
     params = {**_bash.BASH_PARAMS, "properties": {**_bash.BASH_PARAMS["properties"]}}
-    params["properties"]["timeout"] = {**params["properties"]["timeout"], "exclusiveMinimum": 0, "maximum": _bash.MAX_TIMEOUT}
     if jobs is not None:
-        params["properties"]["yield_time"] = {
-            "type": "number",
-            "minimum": 0,
-            "maximum": 60,
-            "description": english("tools.shell.param_yield_time"),
-        }
-        params["properties"]["interactive"] = {
-            "type": "boolean",
-            "description": english("tools.shell.param_interactive"),
-        }
         params["properties"]["background"] = {
             "type": "boolean",
             "description": english("tools.shell.param_background"),
@@ -281,7 +249,7 @@ def make_shell_tool(shell: Shell, jobs=None, *, execution=None, on_unavailable=N
             syntax=shell.syntax,
             errors=english(error_key),
             max_lines=MAX_LINES,
-            max_kb=_bash.DEFAULT_PREVIEW_KIB,
+            max_kb=_bash.MAX_BYTES // 1024,
             background=english("tools.shell.background") if jobs is not None else "",
         ),
         parameters=params,

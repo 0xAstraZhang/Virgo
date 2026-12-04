@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from ..ai.stream import EventStream, StreamEvent
-from ..ai.types import AssistantMessage, ImageContent, TextContent, ToolCall, ToolResultMessage, ToolSpec
+from ..ai.types import AssistantMessage, ImageContent, TextContent, ToolResultMessage, ToolSpec
 from ..i18n.locales.en.tools import MESSAGES as ENGLISH_TOOL_TEXT
 
 
@@ -43,8 +43,6 @@ class ToolContext:
     agent: str = "main"
     origin: Any = None  # Bound task/runtime source, never the currently selected chat.
     dispatch_event: ToolCallEvent | None = field(default=None, kw_only=True, repr=False, compare=False)
-    # Scratch state for tools cooperating within this model response's single dispatch batch.
-    batch: dict | None = field(default=None, kw_only=True, repr=False, compare=False)
 
 
 EXECUTION_SCOPES = frozenset({"file", "process", "web", "broker", "delegate", "external"})
@@ -63,7 +61,6 @@ class AgentTool:
     batch_write_target: Callable[[ToolCallEvent, Path], Path | None] | None = field(default=None, kw_only=True)
     # Calls sharing this key are ordered when either writes (e.g. tools on one MCP server).
     batch_group: Callable[[dict], str] | None = field(default=None, kw_only=True)
-    risk_input: Callable[[dict, Any], tuple[str, str, Path | None]] | None = field(default=None, kw_only=True)
     prerequisite_for: str | None = field(default=None, kw_only=True)
     sequential: bool = False  # run alone between the preceding and following calls
     prepare_arguments: Callable[[dict], dict] | None = None
@@ -210,8 +207,6 @@ class AgentConfig:
     before_tool_execute: Callable[[ToolCallEvent], Block | None] | None = None
     can_run: Callable[[], bool] | None = None
     on_error: Callable[[dict], None] | None = None
-    # Pure, optional view applied once before a result enters model history.
-    project_tool_result: Callable[[ToolCall, ToolResult], list] | None = None
     # Optional upper-layer classifier mapping a returned error ToolResult to a diagnostic kind ("fatal" | "blocked" | None).
     classify_tool_error: Callable[[ToolResult, str | None], str | None] | None = None
 

@@ -291,7 +291,7 @@ def test_multi_block_reference_requires_identical_plain_blocks_and_a_visible_ori
     body = "page body\n" * 64
 
     def pair(identifier, blocks, args=None, error=False):
-        return [AssistantMessage([ToolCall(identifier, "read_output", args or {"byte_offset": 0})]),
+        return [AssistantMessage([ToolCall(identifier, "read_output", args or {"offset": 1})]),
                 ToolResultMessage(identifier, "read_output", blocks, is_error=error)]
 
     plain = [TextContent(head), TextContent(body)]
@@ -304,7 +304,7 @@ def test_multi_block_reference_requires_identical_plain_blocks_and_a_visible_ori
                   pair("next", [TextContent(head), TextContent(body, citations=[{"url": "example"}])]),
                   pair("next", [TextContent(head), TextContent(body, native={"id": "annotation"})]),
                   pair("next", [*plain, ImageContent("YQ==", "image/png")]),
-                  pair("next", plain, {"byte_offset": 128}), pair("next", plain, error=True)):
+                  pair("next", plain, {"offset": 128}), pair("next", plain, error=True)):
         assert normalize(first + other, _ANTHROPIC)[-1].content == other[-1].content
     for blocks in ([TextContent(head), TextContent(body, native={})],
                    [TextContent(head), TextContent(body, citations=[{"url": "example"}])],

@@ -16,7 +16,6 @@ from virgo.diagnostics import capture_error
 from virgo.harness.runtime import retry_after_seconds
 
 from tests.support.harness import calls, install_responses, run_turn, tool_results
-from tests.support.persistence import fail_session_write
 
 
 def wire_text(request):
@@ -37,43 +36,6 @@ def install_failure(session):
     tool = failing_tool()
     session.register_tool(tool)
     session.main.tools.append(tool)
-
-
-def test_error_references_survive_reloading_their_own_history(make_session):
-    session = make_session(("fixture_failure", {}), "stopped", persist=True,
-                           refresh_models=False)
-    install_failure(session)
-    session.prompt("inspect")
-    record = tool_results(session)[0].details["error"]
-    path = session.store.path
-    reloaded = make_session(session=path, persist=True, refresh_models=False)
-    restored = reloaded.main.diagnostic_access.get(record["error_id"])
-    assert restored["cause_chain"][-1]["message"] == "fixture backend is unavailable"
-    stranger = make_session(refresh_models=False)
-    assert stranger.main.diagnostic_access.get(record["error_id"]) is None
-
-
-def test_compaction_retains_queryable_evidence_and_adds_one_checkpoint(make_session):
-    session = make_session(("fixture_failure", {}), "stopped " * 100,
-                           persist=True, refresh_models=False, settings={"compaction": {"keepRecentTokens": 1}})
-    install_failure(session)
-    session.prompt("original task")
-    record = tool_results(session)[0].details["error"]
-    faux.push("test", faux.reply("The user is inspecting a fixture."))
-    assert session.compact() is not None
-    run_turn(session, "continue", "continued", "later")
-    assert "Retained diagnostic references" in wire_text(calls()[-1])
-    assert record["error_id"] in wire_text(calls()[-1])
-    assert session.main.diagnostic_access.read(record["error_id"], "causes")["status"] == "ok"
-    session.prompt("one more step")
-    checkpoints = [message for message in session.main.messages
-                   if getattr(message, "kind", None) == "notification"
-                   and "Retained diagnostic references" in message.text()]
-    assert len(checkpoints) == 1
-    reloaded = make_session(session=session.store.path, persist=True, refresh_models=False)
-    assert reloaded.main.diagnostic_access.get(record["error_id"]) is not None
-    run_turn(reloaded, "continue after reload", "after reload")
-    assert wire_text(calls()[-1]).count("Retained diagnostic references") == 1
 
 
 @pytest.fixture
@@ -105,8 +67,7 @@ def fail_after_switch(session, reason):
 def test_background_failure_targets_original_runtime_after_switch(saved_task):
     original, job = fail_after_switch(saved_task, "background owner evidence")
     error_id = job.error_details["error_id"]
-    assert saved_task.main.diagnostic_access.get(error_id) is None
-    assert original.diagnostic_access.get(error_id) is not None
+    assert saved_task.diagnostics.lookup(error_id)["context"]["session_id"] == original.store.id
     saved_task.open_session(original.store.path)
     faux.push("test", faux.reply("checked failure"))
     assert saved_task.run_pending()
@@ -119,25 +80,11 @@ def test_notification_failure_retains_evidence_without_waking_another_runtime(sa
         raise RuntimeError("notification unavailable")
 
     monkeypatch.setattr(saved_task, "notify", broken_notify)
-    original, _job = fail_after_switch(saved_task, "delivery-independent evidence")
+    original, job = fail_after_switch(saved_task, "delivery-independent evidence")
     saved_task.open_session(original.store.path)
     run_turn(saved_task, "continue", "inspected")
-    assert "delivery-independent evidence" in wire_text(calls()[-1])
-
-
-def test_missing_pending_references_cannot_block_retained_evidence(make_session):
-    session = make_session("inspected", refresh_models=False)
-    recovery = session.main.recovery
-    records = [capture_error(f"cause {index}", phase="fixture.pending") for index in range(5)]
-    for record in records[:3]:
-        recovery.access.mark(record["error_id"], "pending")
-    for record in records[3:]:
-        recovery.queue(record)
-    session.prompt("inspect pending facts")
-    body = wire_text(calls()[-1])
-    assert "no longer retained" in body
-    assert records[-1]["error_id"] in body and "cause 4" in body
-    assert records[-2]["error_id"] in body and "cause 3" in body
+    assert saved_task.diagnostics.lookup(job.error_details["error_id"])["message"] == "delivery-independent evidence"
+    assert any("notification unavailable" in item["message"] for item in saved_task.diagnostics.recent())
 
 
 def test_reported_fault_does_not_start_an_extra_model_turn(make_session):
@@ -147,20 +94,17 @@ def test_reported_fault_does_not_start_an_extra_model_turn(make_session):
     assert len(calls()) == 1 and not session.ui.woken.is_set()
     assert not session.run_pending() and len(calls()) == 1
     run_turn(session, "next request", "next answer")
-    assert record["error_id"] in wire_text(calls()[-1])
+    assert record["error_id"] not in wire_text(calls()[-1])
     assert len(calls()) == 2
 
 
-def test_model_diagnostics_feature_can_be_disabled_without_disabling_logs(make_session):
+def test_tool_failure_chain_remains_available_in_diagnostic_log(make_session):
     session = make_session(("fixture_failure", {}), "stopped",
-                           refresh_models=False, settings={"extensions": {"diagnostic_get": {"enabled": False}}})
+                           refresh_models=False)
     install_failure(session)
     session.prompt("inspect")
-    assert session.tool("diagnostic_get") is None
-    # Disabling the lookup extension leaves Core's bounded diagnostic evidence on.
-    assert "Diagnostic evidence" in wire_text(calls()[-1])
-    assert "Use diagnostic_get(" not in wire_text(calls()[-1])
-    assert session.diagnostics.recent()
+    record = tool_results(session)[0].details["error"]
+    assert session.diagnostics.lookup(record["error_id"])["cause_chain"][-1]["message"] == "fixture backend is unavailable"
 
 
 def test_runtime_local_tools_survive_refresh(make_session):
@@ -172,7 +116,7 @@ def test_runtime_local_tools_survive_refresh(make_session):
     assert "local result" in wire_text(calls()[-1])
 
 
-def test_session_lifecycle_handler_failure_reaches_next_request(make_session):
+def test_session_lifecycle_handler_failure_reaches_diagnostic_log(make_session):
     session = make_session("inspected", refresh_models=False)
 
     def failed(_session):
@@ -181,20 +125,7 @@ def test_session_lifecycle_handler_failure_reaches_next_request(make_session):
     session.bus.on("session_start", failed)
     session.new_session()
     record = next(item for item in session.diagnostics.recent() if item["message"] == "session lifecycle evidence")
-    session.prompt("inspect")
-    assert record["error_id"] in wire_text(calls()[-1])
-    assert session.main.diagnostic_access.get(record["error_id"]) is not None
-
-
-def test_diagnostic_delivery_save_failure_stops_before_request_hooks(make_session, monkeypatch):
-    session = make_session("must not run", persist=True, refresh_models=False)
-    session.main.report_error(OSError("queued evidence"), phase="fixture.observation")
-    contexts = []
-    session.bus.on("context", lambda view, runtime: contexts.append(runtime) or view)
-    with fail_session_write(monkeypatch, session.store.path, containing="Runtime failure observations"):
-        session.prompt("continue")
-    assert session.store.save_error is not None
-    assert not contexts and not calls()
+    assert session.diagnostics.lookup(record["error_id"]) == record
 
 
 @pytest.mark.parametrize("value, expected", [("2", 2), ("0", 0), ("-1", None), ("nan", None),

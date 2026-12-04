@@ -21,7 +21,6 @@ from ..ai.types import (
     Context,
     StreamOptions,
     TextContent,
-    ToolResultMessage,
 )
 from ..diagnostics import capture_error, safe_text
 from ..execution_policy import normalize_approval_policy
@@ -30,10 +29,8 @@ from ..tools.shell import ShellTool
 from . import compaction as compaction_mod
 from .compaction_records import compacted_message, summary_message, summary_user_notes
 from .contracts import RuntimeHost
-from .diagnostic_view import project_tool_result
 from .origin_context import ExecutionOrigin
 from .prompt import RuntimeContext, build_system
-from .recovery import RuntimeDiagnostics, message_diagnostics
 from .runtime_limits import RequestBudget
 from .store import SessionSaveError, SessionStore
 from .telemetry import record_call
@@ -151,8 +148,6 @@ class Runtime:
         self._attempt_number = 0
         self.wakeups: deque = deque()
         self.diagnostic_id = uuid.uuid4().hex
-        self.recovery = RuntimeDiagnostics(self, messages or ())
-        self.diagnostic_access = self.recovery.access
         self.system = ""
         if execution_context is not None:
             self.execution_context = execution_context
@@ -170,7 +165,6 @@ class Runtime:
             max_turns=max_turns,
             can_run=self.can_run,
             on_error=lambda details: self.report_error(details, phase="agent.listener"),
-            project_tool_result=self._project_tool_result,
             classify_tool_error=_classify_tool_error,
         )
         self.agent = Agent(cfg, messages=list(messages or []), signal=signal)
@@ -289,7 +283,6 @@ class Runtime:
         self.ids[:] = [entry_id, *kept_ids]
         self.compacted_at = len(self.messages)
         self.rebuild_system()
-        self.recovery.after_compaction()
         self.session.bus.emit("compact", self, summary)
         if self.session.run_telemetry is not None:
             self.session.run_telemetry.compaction("summary", self.name, reason)
@@ -336,11 +329,6 @@ class Runtime:
         """Cancellation signal governing this runtime's active or next turn."""
         return self.agent.signal
 
-    def diagnostic_query_tool_name(self) -> str | None:
-        """Select a declared query tool from this runtime's current tool snapshot."""
-        names = self.session.diagnostic_query_tool_names()
-        return next((tool.name for tool in self.tools if tool.name in names), None)
-
     def matches_request_fallback(self, context: Context, failed: AssistantMessage) -> bool:
         """Return whether any registered request fallback recognizes ``failed`` without side effects."""
         for _order, _name, _handler, matches in sorted(self.session.request_fallbacks, key=lambda item: item[0]):
@@ -351,9 +339,6 @@ class Runtime:
     def _before_tool(self, ev: ToolCallEvent):
         ev.origin = self.origin
         return self.session._before_tool(ev)
-
-    def _project_tool_result(self, call, result):
-        return project_tool_result(call, result, query_tool=self.diagnostic_query_tool_name())
 
     @property
     def permission_snapshot(self):
@@ -414,14 +399,10 @@ class Runtime:
 
     def report_error(self, error, *, phase: str, context=None, notify=True, kind="fatal", code=None) -> dict:
         owner = self.store if self.role == "main" and self.store is not None else self.accounting_store
-        details = self.session.report_error(
+        return self.session.report_error(
             error, phase=phase, store=owner,
             context=self.diagnostic_context(**(context or {})), notify=notify, kind=kind, code=code,
         )
-        self.recovery.safely("remember", details)
-        if notify and details.get("kind") != "aborted":
-            self.recovery.safely("queue", details)
-        return details
 
     def record_model_error(self, message, *, purpose="agent", notify=False, context=None) -> dict | None:
         if message.stop_reason != "error":
@@ -471,7 +452,6 @@ class Runtime:
                         **details["error"],
                         "related_error_ids": [error["error_id"] for error in details["related_errors"]],
                     }
-                    self.recovery.safely("remember", details["error"])
 
     def _record_event(self, ev: AgentEvent) -> None:
         if ev.type != "message_end":
@@ -485,8 +465,6 @@ class Runtime:
             entry_id = error.entry["id"]
             self.session.report_save_error(error)
         self.ids.append(entry_id)
-        if isinstance(ev.message, ToolResultMessage):
-            self.recovery.safely("presented", message_diagnostics(ev.message))
         if self.role != "main" and isinstance(ev.message, AssistantMessage) and self._call_started is not None:
             # Loop notices (turn limit, paused search) are not model calls.
             record_call(
@@ -611,7 +589,6 @@ class Runtime:
                     yield aborted_event(AssistantMessage())
                     return
             checked_model = model_key
-            self.recovery.safely("before_request")
             if not self.can_run() or signal.is_set():
                 yield aborted_event(AssistantMessage())
                 return
@@ -715,5 +692,3 @@ class Runtime:
                 continue
             yield StreamEvent("error", failed)
             return
-
-

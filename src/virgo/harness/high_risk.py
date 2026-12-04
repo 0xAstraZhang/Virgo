@@ -372,16 +372,10 @@ def _database_risk(statement: str) -> HighRiskMatch | None:
     return None
 
 
-def detect_high_risk_command(command: str, cwd: Path, workspace: Path, *,
-                             receiving_command: str = "") -> HighRiskMatch | None:
+def detect_high_risk_command(command: str, cwd: Path, workspace: Path) -> HighRiskMatch | None:
     """Inspect a shell command and return a HighRiskMatch if it needs explicit confirmation."""
     if not isinstance(command, str) or not command.strip():
         return None
-    if receiving_command and any(
-        _invokes_db_cli(_tokenize(segment.removeprefix("& "))) for segment in _split_segments(receiving_command)
-    ):
-        if match := _database_risk(command):
-            return match
     if _has_remote_script_pipe(command):
         return HighRiskMatch(
             "remote_script_pipe",

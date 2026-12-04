@@ -7,20 +7,18 @@ from virgo.harness.diagnostics import DiagnosticLog
 
 
 def test_old_errors_survive_history_growth_and_restart(make_session):
-    session = make_session(persist=True, refresh_models=False)
+    session = make_session("ready", persist=True, refresh_models=False, first_prompt="Start a saved conversation")
     first = session.main.report_error("oldest retained failure", phase="fixture.history", notify=False)
     for number in range(1100):
         session.main.report_error(f"later failure {number}", phase="fixture.history", notify=False)
-    assert session.main.diagnostic_access.read(first["error_id"])["status"] == "ok"
     session.prompt(f"/diagnostics {first['error_id']}")
     assert "oldest retained failure" in session.ui.text
 
     restored = make_session(session=session.store.path, persist=True, refresh_models=False)
-    assert restored.main.diagnostic_access.read(first["error_id"])["status"] == "ok"
+    assert restored.diagnostics.lookup(first["error_id"]) == first
     stranger = make_session(refresh_models=False)
     stranger.prompt(f"/diagnostics {first['error_id']}")
     assert "oldest retained failure" in stranger.ui.text
-    assert stranger.main.diagnostic_access.read(first["error_id"])["status"] == "not_found"
 
 
 def test_global_history_paging_and_literal_prefixes_do_not_change_model_context(make_session):
@@ -64,8 +62,6 @@ def test_corrupt_durable_database_does_not_prevent_startup_or_replace_errors(mak
     assert original["message"] == "original operation failed"
     assert "logging_error" in original and "log_path" not in original
     assert "original operation failed" in capsys.readouterr().err
-    # Runtime snapshots remain independent of a broken global log.
-    assert session.main.diagnostic_access.read(original["error_id"])["status"] == "ok"
     session.prompt("/diagnostics")
     assert "could not be read" in session.ui.text
     assert "original operation failed" in session.ui.text
