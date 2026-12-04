@@ -58,7 +58,9 @@ def test_recover_oversized_grep_after_l1_and_reopen(make_session, broker_session
     assert read_all_output(session, saved_path) == "\n".join(f"matches.txt:{n}:{line}" for n, line in enumerate(lines, 1))
 
     foreign = broker_session(approval="never")
-    assert run_tool(foreign, "Try another session's output", "read", {"path": saved_path}).is_error
+    foreign_read = run_tool(foreign, "Read another session's output", "read", {"path": saved_path, "limit": 1})
+    assert not foreign_read.is_error and "needle 001" in foreign_read.text()
+    assert run_tool(foreign, "Write another session's output", "write", {"path": saved_path, "content": "x"}).is_error
 
 
 def test_recover_mcp_blocks_and_resource_after_l1_and_reopen(make_session, project):
