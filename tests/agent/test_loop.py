@@ -467,6 +467,68 @@ def test_length_stop_does_not_call_model_when_can_run_fails_pushing_continue():
     assert len(faux.CALLS["loop"]) == 1
 
 
+def test_empty_thinking_stop_recovers_into_tool_use():
+    agent, _ = run_agent(
+        [echo_tool()],
+        faux.reply("", thinking="163 tensors x 50 steps =", stop_reason="stop"),
+        faux.reply(tools=[("echo", {"x": "ok"})]),
+        faux.reply("finished"),
+    )
+    results = [m for m in agent.messages if isinstance(m, ToolResultMessage)]
+    assert len(results) == 1 and results[0].text() == "echo:ok"
+    assert agent.messages[-1].stop_reason == "stop" and agent.last_text == "finished"
+    second = faux.CALLS["loop"][1]["messages"]
+    assert second[-1]["kind"] == "continue" and second[-1]["content"] == english("core.agent.empty_stop_continue")
+
+
+def test_empty_thinking_stop_recovers_into_visible_text():
+    agent, _ = run_agent(
+        [],
+        faux.reply(" \n", thinking="reasoning only", stop_reason="stop"),
+        faux.reply("final answer"),
+    )
+    assert len(faux.CALLS["loop"]) == 2
+    assert agent.messages[-1].stop_reason == "stop" and agent.last_text == "final answer"
+
+
+@pytest.mark.parametrize("with_tools", [True, False])
+def test_empty_thinking_stop_exhausts_bounded_recovery_without_stop_hooks(with_tools):
+    blank = faux.reply("", thinking="private work", stop_reason="stop")
+    should_stop = Mock(return_value=Continue("keep going"))
+    tools = [echo_tool()] if with_tools else []
+    agent, _ = make_agent(tools, blank, blank, blank, faux.error("unexpected"), should_stop=should_stop)
+    agent.prompt("go")
+    prompts = [m.text() for m in agent.messages if isinstance(m, UserMessage) and m.kind == "continue"]
+    if with_tools:
+        assert prompts == [english("core.agent.empty_stop_continue"), english("core.agent.length_smaller_step")]
+        assert len(faux.CALLS["loop"]) == 3
+    else:
+        assert prompts == [english("core.agent.empty_stop_continue")]
+        assert len(faux.CALLS["loop"]) == 2
+    assert agent.messages[-1].stop_reason == "stop"
+    should_stop.assert_not_called()
+
+
+def test_empty_thinking_stop_delivers_steering_and_follow_up():
+    blank = faux.reply("", thinking="cut off", stop_reason="stop")
+    agent, _ = make_agent([], blank, blank, faux.reply("answered follow-up"))
+    agent.follow_up("next request")
+    agent.prompt("go")
+    users = [m for m in agent.messages if isinstance(m, UserMessage)]
+    assert [(m.kind, m.text()) for m in users] == [
+        (None, "go"),
+        ("continue", english("core.agent.empty_stop_continue")),
+        (None, "next request"),
+    ]
+    assert agent.last_text == "answered follow-up"
+
+
+def test_empty_stop_without_thinking_does_not_auto_continue():
+    agent, _ = run_agent([echo_tool()], faux.reply("", stop_reason="stop"), faux.error("unexpected second call"))
+    assert len(faux.CALLS["loop"]) == 1
+    assert agent.messages[-1].stop_reason == "stop" and agent.last_text == ""
+
+
 @pytest.mark.parametrize("abort_event", ["turn_end", "turn_start"])
 def test_abort_at_length_continuation_boundary_leaves_no_prompt(abort_event):
     agent, _ = make_agent([], faux.reply(thinking="reasoning", stop_reason="length"))

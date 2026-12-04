@@ -2,6 +2,8 @@
 
 MESSAGES = {
     "core.agent.aborted": "aborted by user",
+    "core.agent.empty_stop_continue": "Your last turn ended after reasoning without producing visible text or a tool call. "
+    "Issue the required tool call or give a concise answer directly.",
     "core.agent.hook_failed": "Tool call hook failed: {error}",
     "core.agent.invalid_args": "Invalid arguments:\n{errors}",
     "core.agent.invalid_json": "Tool arguments were not a valid JSON object. Re-issue the call.",

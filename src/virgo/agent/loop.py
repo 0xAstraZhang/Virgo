@@ -17,7 +17,14 @@ from graphlib import TopologicalSorter
 from pathlib import Path
 from queue import SimpleQueue
 
-from ..ai.types import AssistantMessage, TextContent, ToolCall, ToolResultMessage, UserMessage
+from ..ai.types import (
+    AssistantMessage,
+    TextContent,
+    ThinkingContent,
+    ToolCall,
+    ToolResultMessage,
+    UserMessage,
+)
 from ..ai.validate import INVALID_ARGUMENTS, validate
 from ..diagnostics import capture_error, safe_text
 from ..i18n import english
@@ -27,6 +34,18 @@ Emit = Callable[[AgentEvent], None]
 Queue = Callable[[], list]
 
 MAX_LENGTH_CONTINUES = 2
+
+
+def _is_empty_thinking_stop(msg: AssistantMessage, calls: list[ToolCall]) -> bool:
+    if msg.stop_reason != "stop" or calls or msg.text().strip():
+        return False
+    has_thinking = False
+    for block in msg.content:
+        if isinstance(block, ThinkingContent):
+            has_thinking |= bool(block.thinking or block.redacted)
+        elif not (isinstance(block, TextContent) and not block.text.strip()):
+            return False
+    return has_thinking
 
 
 def run_loop(
@@ -114,22 +133,29 @@ def run_loop(
                 return
             needs_response = bool(calls) or msg.stop_reason == "pause_turn"
             truncated = msg.stop_reason == "length" and not calls
+            empty_stop = _is_empty_thinking_stop(msg, calls)
             turn_available = cfg.max_turns is None or turns < cfg.max_turns
-            if truncated and not turn_available:
+            if (truncated or empty_stop) and not turn_available:
                 return
             # Leave queued input for the next run if this one cannot deliver it.
             pending = steering() if turn_available else []
-            if not truncated or pending:
+            if not (truncated or empty_stop) or pending:
                 length_continues = 0
                 length_fragments.clear()
-            elif length_continues < MAX_LENGTH_CONTINUES:
+            elif truncated and length_continues < MAX_LENGTH_CONTINUES:
                 fragment = msg.text()
                 length_fragments.append(fragment)
                 if fragment.strip():
                     length_prompt = "core.agent.length_continue"
                 elif recovery_used in (None, "core.agent.length_continue"):
                     length_prompt = "core.agent.length_continue_empty"
-                elif recovery_used == "core.agent.length_continue_empty" and request_tools().schemas:
+                elif recovery_used in ("core.agent.length_continue_empty", "core.agent.empty_stop_continue") and request_tools().schemas:
+                    length_prompt = "core.agent.length_smaller_step"
+            elif empty_stop and length_continues < MAX_LENGTH_CONTINUES:
+                length_fragments.clear()
+                if recovery_used in (None, "core.agent.length_continue"):
+                    length_prompt = "core.agent.empty_stop_continue"
+                elif recovery_used in ("core.agent.empty_stop_continue", "core.agent.length_continue_empty") and request_tools().schemas:
                     length_prompt = "core.agent.length_smaller_step"
             if needs_response or pending or length_prompt:
                 continue
@@ -140,8 +166,8 @@ def run_loop(
                 length_continues = 0
                 length_fragments.clear()
                 continue
-            # An unresolved truncation may resume on explicit input, but not via a stop hook.
-            if truncated:
+            # An unresolved truncation or empty thinking-only stop may resume on explicit input, not via a stop hook.
+            if truncated or empty_stop:
                 return
             cont = cfg.should_stop(messages) if cfg.should_stop else None
             if cont is not None:
