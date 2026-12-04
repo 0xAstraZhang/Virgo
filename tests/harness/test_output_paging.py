@@ -52,3 +52,26 @@ def test_read_output_conflicts_and_regex(saved_output_reader):
     assert "offset" in read(tail=True, offset=1)
     assert "pattern" in read(tail=True, pattern="x")
     assert "pattern" in read(ignore_case=False)
+
+
+def test_regex_paging_respects_line_and_byte_budgets_with_forward_progress(saved_output_reader):
+    # Exact MAX_LINES+50 matching lines and wide matching lines must stay within 50 KiB & MAX_LINES
+    # including continuation footers, and advance strictly forward until every match is visited.
+    total_matches = MAX_LINES + 50
+    rows = [f"HIT-{n:04d}-" + ("x" * 20) for n in range(1, total_matches + 1)]
+    read = saved_output_reader(("\n".join(rows) + "\n").encode())
+    seen: list[str] = []
+    offset = 1
+    for _ in range(20):
+        page = read(pattern="HIT-", offset=offset, limit=MAX_LINES)
+        assert len(page.splitlines()) <= MAX_LINES
+        assert len(page.encode("utf-8")) <= 50 * 1024
+        body, sep, footer = page.partition("\n[Showing ")
+        seen.extend(line.split(":", 1)[1] for line in body.splitlines() if ":" in line)
+        if not sep:
+            break
+        marker = "offset="
+        next_offset = int(footer.split(marker, 1)[1].split()[0].rstrip("]."))
+        assert next_offset > offset
+        offset = next_offset
+    assert seen == rows

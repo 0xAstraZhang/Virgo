@@ -109,24 +109,76 @@ def _strip_outer_quotes(token: str) -> str:
     return token
 
 
-def _tokenize(segment: str) -> list[str]:
+_SUDO_VALUE_OPTS = frozenset({
+    "-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-T", "-U",
+    "--user", "--group", "--close-from", "--chdir", "--host", "--prompt", "--role", "--type", "--other-user",
+})
+_SUDO_SHORT_VALUE_CHARS = frozenset("ugCDhprtTU")
+_ENV_VALUE_OPTS = frozenset({"-u", "--unset", "-C", "--chdir"})
+
+
+def _split_tokens(text: str) -> list[str]:
     try:
-        tokens = shlex.split(segment, posix=os.name != "nt")
+        tokens = shlex.split(text, posix=os.name != "nt")
     except ValueError:
-        tokens = segment.split()
+        tokens = text.split()
     if os.name == "nt":
         tokens = [_strip_outer_quotes(tok) for tok in tokens]
+    return tokens
+
+
+def _tokenize(segment: str) -> list[str]:
+    tokens = _split_tokens(segment)
     # Strip leading env assignments (FOO=bar) and sudo/env/command wrappers.
     idx = 0
+    expansions = 0
     while idx < len(tokens):
         tok = tokens[idx]
         if "=" in tok and not tok.startswith("-") and tok.split("=", 1)[0].isidentifier():
             idx += 1
             continue
-        if tok in {"sudo", "env", "command", "nohup", "time"}:
+        if tok == "sudo":
             idx += 1
             while idx < len(tokens) and tokens[idx].startswith("-"):
+                opt = tokens[idx]
+                if opt == "--":
+                    idx += 1
+                    break
+                if opt in _SUDO_VALUE_OPTS or (
+                    len(opt) > 2 and not opt.startswith("--") and "=" not in opt
+                    and opt[-1] in _SUDO_SHORT_VALUE_CHARS
+                    and not any(ch in _SUDO_SHORT_VALUE_CHARS for ch in opt[1:-1])
+                ):
+                    idx += 2
+                else:
+                    idx += 1
+            continue
+        if tok == "env":
+            idx += 1
+            while idx < len(tokens) and tokens[idx].startswith("-"):
+                opt = tokens[idx]
+                if opt == "--":
+                    idx += 1
+                    break
+                if opt in {"-S", "--split-string"} and idx + 1 < len(tokens) and expansions < 4:
+                    tokens = [*_split_tokens(tokens[idx + 1]), *tokens[idx + 2 :]]
+                    idx = 0
+                    expansions += 1
+                    break
+                if opt.startswith("--split-string=") and expansions < 4:
+                    tokens = [*_split_tokens(opt.partition("=")[2]), *tokens[idx + 1 :]]
+                    idx = 0
+                    expansions += 1
+                    break
+                idx += 2 if opt in _ENV_VALUE_OPTS else 1
+            continue
+        if tok in {"command", "nohup", "time"}:
+            idx += 1
+            while idx < len(tokens) and tokens[idx].startswith("-"):
+                opt = tokens[idx]
                 idx += 1
+                if opt == "--":
+                    break
             continue
         break
     return tokens[idx:]
