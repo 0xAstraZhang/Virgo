@@ -190,6 +190,10 @@ class AsyncSDKBridge:
     async def _capture_response(self, response):
         # Both SDKs expose decoded bytes here, before SSE framing and model parsing.
         request = _request.get()
+        if request is None:
+            return
+        if request.on_response is not None:
+            request.on_response(response.status_code)
         if request.response_dir is None:
             return
         request.response_count += 1
@@ -336,7 +340,8 @@ class _SDKRequest:
     end = object()
     drain_timeout = 0.2
 
-    def __init__(self, bridge, signal, open_stream, on_dispatch=None, observation_id=None, response_dir=None):
+    def __init__(self, bridge, signal, open_stream, on_dispatch=None, observation_id=None, response_dir=None,
+                 on_response=None):
         self.bridge = bridge
         self.signal = signal
         self.aborted = threading.Event()
@@ -349,6 +354,7 @@ class _SDKRequest:
         self.capture_error = None
         self.response_count = 0
         self.on_dispatch = on_dispatch
+        self.on_response = on_response
         self.items = queue.SimpleQueue()
         self.room = asyncio.Event()
         self.finished = threading.Event()
@@ -463,7 +469,8 @@ def sdk_stream(out, opts, get_client, create, parse, on_error):
 
     def events():
         bridge = opts.io_bridge or AsyncSDKBridge()
-        request = _SDKRequest(bridge, opts.signal, open_stream, opts.on_dispatch, opts.observation_id, opts.response_dir)
+        request = _SDKRequest(bridge, opts.signal, open_stream, opts.on_dispatch, opts.observation_id, opts.response_dir,
+                              on_response=opts.on_response)
         failure = terminal = None
         try:
             request.check_signal()
@@ -559,7 +566,8 @@ def _parse_events(lines) -> Iterator[dict]:
 
 @contextmanager
 def json_events(url: str, headers: dict, body: dict, signal=None, *, io_bridge=None,
-                codex_session: str | None = None, on_dispatch=None, observation_id=None, response_dir=None):
+                codex_session: str | None = None, on_dispatch=None, on_response=None, observation_id=None,
+                response_dir=None):
     """Yield the SSE iterator and a callback permitting a brief drain after successful completion."""
     async def open_stream(request, resources):
         request.check_signal()
@@ -580,7 +588,8 @@ def json_events(url: str, headers: dict, body: dict, signal=None, *, io_bridge=N
         return response.aiter_lines()
 
     bridge = io_bridge or AsyncSDKBridge()
-    request = _SDKRequest(bridge, signal, open_stream, on_dispatch, observation_id, response_dir)
+    request = _SDKRequest(bridge, signal, open_stream, on_dispatch, observation_id, response_dir,
+                          on_response=on_response)
 
     def iterate() -> Iterator[dict]:
         try:

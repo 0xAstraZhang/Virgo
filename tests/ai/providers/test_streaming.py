@@ -324,3 +324,68 @@ def test_redirect_bodies_share_one_attempt(tmp_path, monkeypatch):
     assert msg.stop_reason == "stop"
     assert (tmp_path / f"{msg.attempt_id}.1.body").read_bytes() == b"redirect"
     assert (tmp_path / f"{msg.attempt_id}.2.body").read_bytes() == complete
+
+
+@pytest.mark.parametrize("api", ["openai", "openai-responses", "anthropic", "openai-codex"])
+def test_request_observer_records_http_response_status_on_ok_and_error(server, api):
+    for status, body in ((200, None), (429, b'{"error":{"message":"rate limited"}}')):
+        if status == 200:
+            if api == "anthropic":
+                server["body"] = sse(ANTHROPIC_EVENTS, named=True)
+            elif api == "openai":
+                server["body"] = sse([openai_chunk({"content": "ok"}, finish="stop")])
+            else:
+                server["body"] = sse(
+                    [{"type": "response.completed", "response": {"status": "completed", "output": []}}],
+                    named=api == "openai-responses",
+                )
+        else:
+            server["body"] = body
+        server["status"] = status
+        observed = []
+        model = ai.Model(provider=api, id="fixture", api=api, base_url=server["url"],
+                         options={"apiKey": "test-key", "authMetadata": {"accountId": "fixture"}})
+        ai.stream(model, Context("", [UserMessage("hi")]), StreamOptions(request_observer=observed.append)).result()
+        end, = (e for e in observed if e["phase"] == "end")
+        assert end["response_received"] is True
+        assert end["http_status"] == status
+
+
+def test_request_observer_distinguishes_pre_response_drop_from_mid_stream_drop(server, sdk_stream, monkeypatch):
+    import socket
+
+    # 1. Server closes TCP socket before sending HTTP response headers -> response_received is False.
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+
+    def drop_immediately():
+        conn, _ = listener.accept()
+        try:
+            conn.recv(4096)
+        finally:
+            conn.close()
+            listener.close()
+
+    worker = threading.Thread(target=drop_immediately, daemon=True)
+    worker.start()
+    observed_pre = []
+    model = ai.Model("openai", "gpt-5", "openai", base_url=f"http://127.0.0.1:{port}", options={"apiKey": "test-key"})
+    msg_pre = ai.stream(model, Context("", [UserMessage("hi")]),
+                        StreamOptions(request_observer=observed_pre.append)).result()
+    worker.join(timeout=2)
+    assert msg_pre.stop_reason == "error" and msg_pre.error_kind == "retryable"
+    end_pre, = (e for e in observed_pre if e["phase"] == "end")
+    assert end_pre["response_received"] is False
+    assert end_pre["http_status"] is None
+
+    # 2. Server sends HTTP 200 headers then drops mid-stream -> response_received is True, http_status is 200.
+    server["drop"] = True
+    server["body"] = sse([openai_chunk({"role": "assistant", "content": "Hel"})], done=False)
+    observed_mid = []
+    msg_mid = sdk_stream("openai", request_observer=observed_mid.append).result()
+    assert msg_mid.stop_reason == "error" and msg_mid.error_kind == "retryable"
+    end_mid, = (e for e in observed_mid if e["phase"] == "end")
+    assert end_mid["response_received"] is True
+    assert end_mid["http_status"] == 200

@@ -37,6 +37,8 @@ def stream(model: Model, context: Context, options: StreamOptions | None = None)
     attempt_observer = options.attempt_observer
     request_id = uuid.uuid4().hex if request_observer or attempt_observer or options.response_dir else None
     started = None
+    response_received = False
+    http_status: int | None = None
 
     if attempt_observer is not None:
         attempt_observer({"id": request_id, "phase": "attempt_start", "api": model.api,
@@ -60,6 +62,8 @@ def stream(model: Model, context: Context, options: StreamOptions | None = None)
         if started is not None:
             dispatched_event({
                 **event, "phase": "end", "duration_s": round(time.monotonic() - started, 6),
+                "response_received": response_received,
+                "http_status": http_status,
                 "usage": getattr(observed, "reported_usage", None) or empty_usage(),
                 "provider_reported_cost_usd": None,
             })
@@ -114,8 +118,13 @@ def stream(model: Model, context: Context, options: StreamOptions | None = None)
                 "output_budget": options.dispatch_budget,
             })
 
+        def record_response(status: int | None) -> None:
+            nonlocal response_received, http_status
+            response_received = True
+            http_status = status
+
         if request_id is not None:
-            options = replace(options, on_dispatch=dispatch, observation_id=request_id)
+            options = replace(options, on_dispatch=dispatch, on_response=record_response, observation_id=request_id)
         result = impl.stream(model, context, options)
     except Exception as e:  # noqa: BLE001 - e.g. optional dependency missing
         msg = AssistantMessage(api=model.api, provider=model.provider, model=model.id, stop_reason="error")

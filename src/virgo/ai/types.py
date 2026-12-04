@@ -303,6 +303,7 @@ class StreamOptions:
     request_observer: Callable[[dict], None] | None = field(default=None, repr=False, compare=False)
     attempt_observer: Callable[[dict], None] | None = field(default=None, repr=False, compare=False)
     on_dispatch: Callable[[], None] | None = field(default=None, repr=False, compare=False)
+    on_response: Callable[[int | None], None] | None = field(default=None, repr=False, compare=False)
     response_dir: Path | None = field(default=None, repr=False, compare=False)
     observation_id: str | None = field(default=None, repr=False, compare=False)
     # ai.stream gives each observed attempt its own options before calling the adapter.

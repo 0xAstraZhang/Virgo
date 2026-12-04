@@ -114,7 +114,7 @@ SessionStore 统一分配会话目录，包含 `session.jsonl`、`outputs/` 和 
 
 每条 JSON 记录携带进程级 `run_id`、递增序号 `seq` 和相对打印界面初始化时刻的单调时间 `elapsed_s`。每次模型尝试写入 `model_attempt_start`；已派发请求在派发和结束时分别写入 `model_call_start` 和 `model_call_end`，未派发的尝试以 `model_attempt_end` 结束。请求 ID 标识单次请求，`model_call_id` 和 `attempt` 关联同一次逻辑调用中的重试。已提交的裁剪和摘要压缩另写 `compaction` 事件。突然终止时，尝试或请求可能没有结束记录。时间间隔应在同一进程的时钟范围内计算。
 
-对已派发的 HTTP 请求，`model_call_start.output_budget` 记录最终请求参数中的输出额度字段名和整数值。请求省略额度时，`field` 与 `value` 均为 null。模拟调用的预算为 null。`run_telemetry.model_calls` 保留每次派发的同一项观测。
+对已派发的 HTTP 请求，`model_call_start.output_budget` 记录最终请求参数中的输出额度字段名和整数值。请求省略额度时，`field` 与 `value` 均为 null。模拟调用的预算为 null。结束时的 `model_call_end` 同时记录 `response_received`（是否收到 HTTP 响应头）与 `http_status`（收到的状态码或 null）。`run_telemetry.model_calls` 保留每次派发的同一组观测。
 
 VIRGO_EVAL_ARTIFACTS 可指定产物根目录。设置、凭据和诊断数据库保存在 VIRGO_HOME。显式指定产物根目录时，--no-session 在 runs/<id>/ 下保留工具输出，不保存主对话日志。普通内存会话退出时清理临时输出。
 
