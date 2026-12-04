@@ -10,8 +10,10 @@
 - Install locked dependencies: `uv sync --locked --dev`.
 - Lint changed Python files with `uv run --no-sync ruff check <paths>`.
 - Run affected existing tests with `uv run --no-sync pytest -q <paths>`. Prefer assembled-session or real-process acceptance for execution changes.
+- When changing built-in tool schemas or contracts, also check and run affected `ci/` scripts (e.g., `ci/measure_permission_modes.py`, `ci/measure_path_completion.py`) alongside `pytest`.
+- For dual-backend paths with optional host binaries (e.g., `rg` fast-path + Python fallback), verify both paths explicitly (binary present and absent on `PATH`), and preserve POSIX `/` formatting for workspace-relative display paths across platforms.
 - Use the same model and reasoning effort in both arms of comparative live model evaluations, including compaction and fallback calls. Freeze both revisions, the fixtures and the acceptance criteria, and verify the model and effort at the provider boundary.
-- Run required native acceptance on real Linux, macOS, and native Windows hosts with `VIRGO_REQUIRE_SANDBOX_TESTS=1`. Linux covers the shared WSL2 backend. A separate WSL2 host check is optional. See [execution-acceptance.md](docs/en/development/execution-acceptance.md). A skipped suite or a policy-generation check does not establish isolation.
+- Run required native acceptance on real Linux, macOS, and native Windows hosts with `VIRGO_REQUIRE_SANDBOX_TESTS=1`, passing the platform's explicit test file list from [execution-acceptance.md](docs/en/development/execution-acceptance.md) rather than altering `tests/conftest.py` collection filters. Linux covers the shared WSL2 backend. A separate WSL2 host check is optional. A skipped suite or a policy-generation check does not establish isolation.
 - Preserve startup acknowledgement, cancellation, process-tree cleanup, and fail-closed behavior when changing execution. Never replay a possibly started payload automatically.
 - When retiring tests during a breaking refactor, explicitly list every deleted test and its replacement coverage in the commit message and PR description.
 
