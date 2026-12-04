@@ -179,6 +179,20 @@ def test_sandbox_backend_service_guidance_in_request_prefix(broker_session, monk
         assert "/tmp" not in guidance and "/run" not in guidance and "Mach/XPC" not in guidance
 
 
+@pytest.mark.parametrize(("preset", "expects_network_hint"), [("read-only", True), ("workspace-edit", False)])
+def test_sandbox_request_permissions_guidance_follows_mode_network_default(
+    broker_session, preset, expects_network_hint
+):
+    session = broker_session(preset=preset, ui=RecordingUI([]))
+    system = session.main.request_context([]).system
+    boundary = system.split("<execution_boundary>")[1].split("</execution_boundary>")[0]
+    descriptor, guidance = boundary.split("\n", 1)
+    assert json.loads(descriptor)["mode_defaults"]["network_allowed"] is (not expects_network_hint)
+    assert "Use request_permissions when a Shell command needs additional paths" in guidance
+    assert ("or network_allowed" in guidance) is expects_network_hint
+    assert "web_search, web_fetch" in system and "over shell commands" in system
+
+
 @pytest.mark.parametrize("ui_language", ["en", "zh-CN"])
 def test_response_language_follows_user_message_in_each_ui_locale(make_session, ui_language):
     make_session("ok", settings={"language": ui_language}, first_prompt="¿Qué hace este proyecto?")
