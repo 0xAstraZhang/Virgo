@@ -180,17 +180,23 @@ def test_sandbox_backend_service_guidance_in_request_prefix(broker_session, monk
 
     boundary = runtime.request_context([]).system.split("<execution_boundary>")[1].split("</execution_boundary>")[0]
     _, guidance = boundary.split("\n", 1)
+    session_cache = str(session.paths.session_cache(session.store.id).resolve())
+    guidance_without_cache = guidance.replace(session_cache, "")
     if backend == "seatbelt":
         assert "Mach/XPC" in guidance and "mdls" in guidance and "Keychain" in guidance
         assert "local files directly" in guidance
-        assert "/run" not in guidance and "127.0.0.1" not in guidance
+        assert "/run" not in guidance_without_cache and "127.0.0.1" not in guidance_without_cache
     elif backend == "bubblewrap":
         assert "/run" in guidance and "D-Bus" in guidance and "systemd" in guidance and "docker.sock" in guidance
-        assert "Mach/XPC" not in guidance and "127.0.0.1" not in guidance
+        assert "Mach/XPC" not in guidance_without_cache and "127.0.0.1" not in guidance_without_cache
     else:
         assert "AppContainer" in guidance and "127.0.0.1" in guidance and "[::1]" in guidance
         assert "user-profile" in guidance
-        assert "/tmp" not in guidance and "/run" not in guidance and "Mach/XPC" not in guidance
+        assert (
+            "/tmp" not in guidance_without_cache
+            and "/run" not in guidance_without_cache
+            and "Mach/XPC" not in guidance_without_cache
+        )
 
 
 @pytest.mark.parametrize(("preset", "expects_network_hint"), [("read-only", True), ("workspace-edit", False)])
