@@ -941,18 +941,21 @@ def test_mcp_schema_validation_extended_dispatch_and_missing_root_type(mcp_peer,
               "required": ["tag", "count"]}
     mcp_peer.tools = [{"name": "update", "inputSchema": schema, "annotations": {"readOnlyHint": True}}]
     session = make_session(settings={"mcpServers": {"remote": mcp_peer.config("http")}})
+    wait_until(lambda: session.tool("mcp__remote__update") is not None)
     tool = session.tool("mcp__remote__update")
     run_turn(session, "bad count", tool_reply(tool.name, {"tag": "a", "count": 0}), "Done")
     assert tool_results(session)[-1].is_error and not mcp_peer.call_started.is_set()
     mcp_peer.mode, mcp_peer.error_message = "tool-error", "Server rejected tag"
     run_turn(session, "extended", tool_reply(tool.name, {"tag": "outside", "count": "2"}), "Done")
     assert mcp_peer.call_started.is_set() and tool_results(session)[-1].is_error and "Server rejected tag" in tool_results(session)[-1].text()
+    session.shutdown()
 
     # Missing root inputSchema.type marks server unavailable and keeps its tools out of all provider requests.
     mcp_peer.mode = "ok"
     mcp_peer.tools = [{"name": "update", "inputSchema": {"properties": {"city": {"type": "string"}}}},
                       {"name": "good", "inputSchema": {"type": "object"}}]
     s_bad = make_session(refresh_models=False, settings={"mcpServers": {"remote": mcp_peer.config("http")}})
+    wait_until(lambda: _remote_state(s_bad) != "connecting")
     [row] = s_bad.tool("mcp_status").execute({}, _ctx(s_bad.main)).details["mcp_status"]
     assert row["state"] == "unavailable" and "inputSchema.type" in row["error"] and s_bad.tool("mcp__remote__update") is None
     for api, request in _serialized_requests(s_bad.main.request_context([])):

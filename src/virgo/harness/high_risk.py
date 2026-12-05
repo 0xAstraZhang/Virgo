@@ -62,7 +62,7 @@ def _segment_spans(command: str, *, split_pipes: bool):
     start = i = 0
     while i < len(command):
         ch = command[i]
-        if ch == "\\" and quote != "'":
+        if os.name != "nt" and ch == "\\" and quote != "'":
             i += 2
             continue
         if quote is not None:
@@ -119,12 +119,17 @@ _ENV_VALUE_OPTS = frozenset({"-u", "--unset", "-C", "--chdir"})
 
 def _split_tokens(text: str) -> list[str]:
     try:
-        tokens = shlex.split(text, posix=os.name != "nt")
+        lex = shlex.shlex(text, posix=True)
+        lex.whitespace_split = True
+        lex.commenters = ""
+        if os.name == "nt":
+            lex.escape = ""
+        return list(lex)
     except ValueError:
         tokens = text.split()
-    if os.name == "nt":
-        tokens = [_strip_outer_quotes(tok) for tok in tokens]
-    return tokens
+        if os.name == "nt":
+            tokens = [_strip_outer_quotes(tok) for tok in tokens]
+        return tokens
 
 
 def _tokenize(segment: str) -> list[str]:
@@ -165,8 +170,9 @@ def _tokenize(segment: str) -> list[str]:
                     idx = 0
                     expansions += 1
                     break
-                if opt.startswith("--split-string=") and expansions < 4:
-                    tokens = [*_split_tokens(opt.partition("=")[2]), *tokens[idx + 1 :]]
+                if (opt.startswith("--split-string=") or (opt.startswith("-S") and len(opt) > 2)) and expansions < 4:
+                    split_arg = opt.partition("=")[2] if opt.startswith("--split-string=") else opt[2:]
+                    tokens = [*_split_tokens(split_arg), *tokens[idx + 1 :]]
                     idx = 0
                     expansions += 1
                     break
