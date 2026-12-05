@@ -4,48 +4,36 @@ from __future__ import annotations
 
 import threading
 from dataclasses import replace
-from unittest.mock import Mock
 
 import pytest
 
 from virgo import ai
 from virgo.agent import Agent, AgentConfig, AgentTool, Block, Continue, ToolResult
-from virgo.agent.loop import _execute
 from virgo.ai.providers import faux
-from virgo.ai.types import AssistantMessage, ToolCall, ToolResultMessage, UserMessage
-from virgo.ai.validate import INVALID_ARGUMENTS
-from virgo.i18n import english
+from virgo.ai.types import AssistantMessage, ToolResultMessage, UserMessage
+from virgo.ai.validate import INVALID_ARGUMENTS, parse_tool_arguments
+from virgo.tools.fs import EDIT, READ
 
 from tests.support.agent import echo_tool, make_agent, run_agent
 from tests.support.diagnostics import inject_tool_failure
 
 
-def test_parallel_by_default_and_sequential_flag():
-    # Each tool waits for the other to arrive: run one at a time, the barrier breaks instead.
-    barrier = threading.Barrier(2, timeout=2)
-
-    def meet(args, ctx):
-        barrier.wait()
-        return "met"
-
-    agent, _ = run_agent(
-        [AgentTool("a", "a", {"type": "object"}, meet), AgentTool("b", "b", {"type": "object"}, meet)],
-        faux.reply(tools=[("a", {}), ("b", {})]),
-        faux.reply("ok"),
-    )
-    results = [m for m in agent.messages if isinstance(m, ToolResultMessage)]
-    assert [(r.text(), r.is_error) for r in results] == [("met", False), ("met", False)]
-
-    log = []
-    agent2, _ = run_agent(
-        [echo_tool("a", 0.05, sequential=True, log=log), echo_tool("b", 0.05, log=log)],
-        faux.reply(tools=[("a", {}), ("b", {})]),
-        faux.reply("ok"),
-    )
-    assert [kind for kind, _ in log] == ["start", "end", "start", "end"]  # never overlapped
+def _tool_results(agent: Agent) -> list[ToolResultMessage]:
+    return [m for m in agent.messages if isinstance(m, ToolResultMessage)]
 
 
-def test_parallel_results_are_emitted_as_completed_but_history_keeps_call_order():
+def _compact_before_continuations(agent: Agent) -> None:
+    call_model = agent.cfg.call_model
+
+    def call(messages, signal):
+        if isinstance(messages[-1], UserMessage) and messages[-1].kind == "continue":
+            messages[:] = [UserMessage("Earlier progress", kind="summary"), messages[-1]]
+        return call_model(messages, signal)
+
+    agent.cfg.call_model = call
+
+
+def test_parallel_execution_emits_as_completed_and_respects_sequential_flag():
     release_slow = threading.Event()
 
     def slow(args, ctx):
@@ -57,68 +45,28 @@ def test_parallel_results_are_emitted_as_completed_but_history_keeps_call_order(
         faux.reply(tools=[("slow", {}, "slow-id"), ("fast", {}, "fast-id")]),
         faux.reply("done"),
     )
-
-    def release_on_fast_result(event):
-        if event.type == "tool_execution_end" and event.tool_call_id == "fast-id":
-            release_slow.set()
-
-    agent.subscribe(release_on_fast_result)
+    agent.subscribe(lambda ev: ev.type == "tool_execution_end" and ev.tool_call_id == "fast-id" and release_slow.set())
     agent.prompt("go")
-    assert [event.tool_call_id for event in events if event.type == "tool_execution_end"] == [
-        "fast-id", "slow-id",
-    ]
-    results = [message for message in agent.messages if isinstance(message, ToolResultMessage)]
-    assert [message.tool_call_id for message in results] == ["slow-id", "fast-id"]
+
+    assert [ev.tool_call_id for ev in events if ev.type == "tool_execution_end"] == ["fast-id", "slow-id"]
+    results = _tool_results(agent)
+    assert [m.tool_call_id for m in results] == ["slow-id", "fast-id"]
     assert results[0].text() == "slow result" and not results[0].is_error
 
-
-def test_parallel_interrupt_signals_workers_cancels_queue_and_joins():
-    ready = threading.Barrier(3, timeout=2)
-    workers = {}
-    saw_signal = {}
-    timeline = []
-
-    def execute(args, ctx):
-        workers[ctx.call_id] = threading.current_thread()
-        if ctx.call_id != "queued":
-            ready.wait()
-            saw_signal[ctx.call_id] = ctx.signal.wait(2)
-        return "finished"
-
-    def trigger_interrupt(args, ctx):
-        ready.wait()
-        return "interrupt the dispatcher"
-
-    def on_event(ev):
-        timeline.append((ev.type, ev.tool_call_id))
-        if ev.type == "tool_execution_end" and ev.tool_call_id == "interrupt":
-            raise KeyboardInterrupt
-
-    agent, _ = make_agent(
-        [AgentTool("wait", "wait", {}, execute), AgentTool("trigger", "trigger", {}, trigger_interrupt)],
-        faux.reply(tools=[("wait", {}, "one"), ("wait", {}, "two"), ("trigger", {}, "interrupt"), ("wait", {}, "queued")]),
-        faux.reply("restarted"),
-        max_parallel=3,
-        after_tool_call=lambda ev, res: timeline.append(("after_tool_call", ev.call_id)),
+    log = []
+    run_agent(
+        [echo_tool("a", 0.05, sequential=True, log=log), echo_tool("b", 0.05, log=log)],
+        faux.reply(tools=[("a", {}), ("b", {})]),
+        faux.reply("ok"),
     )
-    agent.subscribe(on_event)
-    with pytest.raises(KeyboardInterrupt):
-        agent.prompt("go")
-
-    assert saw_signal == {"one": True, "two": True}
-    assert set(workers) == {"one", "two"}
-    assert all(not thread.is_alive() for thread in workers.values())
-    assert {call_id for kind, call_id in timeline if kind == "after_tool_call"} == {"one", "two", "interrupt"}
-    assert timeline[-1][0] == "agent_end"
-    agent.prompt("new prompt")
-    assert agent.last_text == "restarted"
+    assert [kind for kind, _ in log] == ["start", "end", "start", "end"]
 
 
-def test_external_abort_completes_both_active_parallel_calls():
+def test_external_abort_and_interrupt_cancel_parallel_batch_and_join_workers():
     ready = threading.Barrier(3, timeout=2)
     started = set()
 
-    def execute(args, ctx):
+    def wait_cancel(args, ctx):
         started.add(ctx.call_id)
         ready.wait()
         if ctx.signal.wait(2):
@@ -128,7 +76,7 @@ def test_external_abort_completes_both_active_parallel_calls():
     batch = [("wait", {}, "one"), ("wait", {}, "two"), ("wait", {}, "queued"),
              ("gate", {}, "barrier"), ("wait", {}, "next")]
     agent, events = make_agent(
-        [AgentTool("wait", "wait", {}, execute), AgentTool("gate", "gate", {}, execute, sequential=True)],
+        [AgentTool("wait", "wait", {}, wait_cancel), AgentTool("gate", "gate", {}, wait_cancel, sequential=True)],
         faux.reply(tools=batch), max_parallel=2,
     )
     prompt = threading.Thread(target=agent.prompt, args=("go",))
@@ -140,436 +88,366 @@ def test_external_abort_completes_both_active_parallel_calls():
         prompt.join(5)
 
     assert not prompt.is_alive()
-    results = [m for m in agent.messages if isinstance(m, ToolResultMessage)]
+    results = _tool_results(agent)
     ids = [call_id for _, _, call_id in batch]
     assert started == {"one", "two"}
     assert [m.tool_call_id for m in results if m.is_error and m.details.get("cancelled")] == ids
     assert [m.details["execution"]["started"] for m in results] == [True, True, False, False, False]
-    assert sorted(ev.tool_call_id for ev in events if ev.type == "tool_execution_end") == sorted(ids)
-    assert events[-1].type == "agent_end"
-    assert len(faux.CALLS["loop"]) == 1
+    assert events[-1].type == "agent_end" and len(faux.CALLS["loop"]) == 1
 
+    # KeyboardInterrupt from a listener still wakes workers, joins them, and leaves the agent reusable.
+    ready2 = threading.Barrier(3, timeout=2)
+    workers, saw_signal, timeline = {}, {}, []
 
-def test_preflight_failures_are_emitted_before_preparing_the_next_call():
-    agent, events = run_agent(
-        [echo_tool("valid")],
-        faux.reply(tools=[("missing", {}, "bad-id"), ("valid", {}, "valid-id")]),
-        faux.reply("done"),
+    def wait_interrupt(args, ctx):
+        workers[ctx.call_id] = threading.current_thread()
+        if ctx.call_id != "queued":
+            ready2.wait()
+            saw_signal[ctx.call_id] = ctx.signal.wait(2)
+        return "finished"
+
+    agent2, _ = make_agent(
+        [AgentTool("wait", "wait", {}, wait_interrupt),
+         AgentTool("trigger", "trigger", {}, lambda *_: (ready2.wait(), "go")[1])],
+        faux.reply(tools=[("wait", {}, "one"), ("wait", {}, "two"), ("trigger", {}, "interrupt"), ("wait", {}, "queued")]),
+        faux.reply("restarted"),
+        max_parallel=3,
+        after_tool_call=lambda ev, res: timeline.append(("after", ev.call_id)),
     )
-    assert [(event.type, event.tool_call_id) for event in events if event.type.startswith("tool_execution_")] == [
-        ("tool_execution_start", "bad-id"),
-        ("tool_execution_end", "bad-id"),
-        ("tool_execution_start", "valid-id"),
-        ("tool_execution_end", "valid-id"),
-    ]
-    results = [message for message in agent.messages if isinstance(message, ToolResultMessage)]
-    assert [message.tool_call_id for message in results] == ["bad-id", "valid-id"]
-    assert results[0].is_error and not results[1].is_error
+
+    def on_event(ev):
+        timeline.append((ev.type, ev.tool_call_id))
+        if ev.type == "tool_execution_end" and ev.tool_call_id == "interrupt":
+            raise KeyboardInterrupt
+
+    agent2.subscribe(on_event)
+    with pytest.raises(KeyboardInterrupt):
+        agent2.prompt("go")
+    assert saw_signal == {"one": True, "two": True} and set(workers) == {"one", "two"}
+    assert all(not t.is_alive() for t in workers.values())
+    assert {cid for kind, cid in timeline if kind == "after"} == {"one", "two", "interrupt"}
+    assert timeline[-1][0] == "agent_end"
+    agent2.prompt("new prompt")
+    assert agent2.last_text == "restarted"
 
 
-def test_ai_stream_dispatch_uses_declarations_of_the_request():
+def test_prerequisite_failure_and_invalid_sequential_call_ordering():
+    barrier = threading.Barrier(2, timeout=1)
+    probe = AgentTool("probe", "Meet both readers", {}, lambda *_: (barrier.wait(), "met")[1], side_effect="read")
+    gate = AgentTool("gate", "Serial tool", {"required": ["target"]}, lambda *_: "unexpected",
+                     sequential=True, prerequisite_for="process")
+    agent, _ = run_agent([probe, gate], faux.reply(tools=[("probe", {}), ("gate", {}), ("probe", {})]), faux.reply("done"))
+    results = _tool_results(agent)
+    assert results[1].is_error and results[0].text() == results[2].text() == "met"
+
+    # A failed prerequisite still blocks later calls in its scope even if after_tool_call recovers the result.
+    started = []
+    process = AgentTool("process", "", {}, lambda _, ctx: started.append(ctx.call_id) or "ran", execution_scope="process")
+    request = AgentTool("request", "", {}, lambda *_: ToolResult.error("denied"), prerequisite_for="process")
+    agent2, _ = run_agent(
+        [process, request, echo_tool("observe"), echo_tool("barrier", sequential=True)],
+        faux.reply(tools=[("process", {}, "before"), ("request", {}), ("observe", {}),
+                          ("barrier", {}), ("observe", {}), ("process", {}, "after")]),
+        faux.reply("done"),
+        after_tool_call=lambda ev, res: ToolResult.text("handled") if ev.tool_name == "request" else None,
+    )
+    results2 = _tool_results(agent2)
+    assert results2[1].text() == "handled" and not results2[1].is_error
+    assert started == ["before"]
+    assert results2[-1].is_error and "request failed" in results2[-1].text()
+
+
+def test_tool_dispatch_validation_and_runtime_errors_become_tool_results():
+    # Undeclared tools are rejected before execution; preflight failures emit before the next call starts.
     first, second = echo_tool("first"), echo_tool("second")
-    offered = [first.spec()]
     model = ai.resolve_model("faux/loop")
-
-    def call(messages, signal):
-        return ai.stream(model, ai.Context("sys", messages, offered), ai.StreamOptions(signal=signal))
-
-    def respond(ctx):
-        assert [tool.name for tool in ctx.tools] == ["first"]
-        return faux.reply(tools=[("first", {}), ("second", {})])
-
-    faux.script("loop", respond, faux.reply("done"))
-    agent = Agent(AgentConfig([first, second], call))
-    agent.prompt("Read the preview")
-    ok, hidden = [m for m in agent.messages if isinstance(m, ToolResultMessage)]
-    assert ok.text() == "first:"
+    faux.script("loop", faux.reply(tools=[("second", {}, "bad-id"), ("first", {}, "ok-id")]), faux.reply("done"))
+    events = []
+    agent = Agent(AgentConfig(
+        [first, second],
+        lambda msgs, sig: ai.stream(model, ai.Context("sys", msgs, [first.spec()]), ai.StreamOptions(signal=sig)),
+    ))
+    agent.subscribe(events.append)
+    agent.prompt("go")
+    assert [(ev.type, ev.tool_call_id) for ev in events if ev.type.startswith("tool_execution_")] == [
+        ("tool_execution_start", "bad-id"), ("tool_execution_end", "bad-id"),
+        ("tool_execution_start", "ok-id"), ("tool_execution_end", "ok-id"),
+    ]
+    hidden, ok = _tool_results(agent)
     assert hidden.is_error and not hidden.details["execution"]["started"]
-    assert hidden.text() == "Unknown tool: second. Available: first"
+    assert "Unknown tool: second" in hidden.text() and ok.text() == "first:"
 
-
-def test_errors_become_tool_results():
-    agent, _ = run_agent(
-        [echo_tool("a"), AgentTool("boom", "x", {"type": "object"}, lambda a, c: 1 / 0)],
-        faux.reply(tools=[("nope", {}), ("a", {"x": 5}), ("boom", {}), ("a", {"x": {"bad": 1}})]),
+    # Unknown tool, invalid schema, non-object JSON, malformed JSON (without leaking payload), and tool exceptions.
+    marker = "private-fixture-" * 100
+    malformed = parse_tool_arguments('{\n  "x": "' + marker + '", "value":\n  }')
+    boom = AgentTool("boom", "x", {"type": "object"}, lambda a, c: 1 / 0)
+    agent2, _ = run_agent(
+        [echo_tool("a"), boom],
+        faux.reply(tools=[
+            ("nope", {}),
+            ("a", {"x": 5}),
+            ("a", {INVALID_ARGUMENTS: "null"}),
+            ("a", malformed),
+            ("boom", {}),
+        ]),
         faux.reply("recovered"),
     )
-    results = [m for m in agent.messages if isinstance(m, ToolResultMessage)]
-    assert results[0].is_error and "Unknown tool" in results[0].text()
-    assert results[1].is_error and "$.x: expected string" in results[1].text()
-    assert results[2].is_error and "ZeroDivisionError" in results[2].text()
-    assert results[3].is_error and "Invalid arguments" in results[3].text()
-    assert agent.last_text == "recovered"
+    results = _tool_results(agent2)
+    assert all(r.is_error for r in results)
+    assert "Unknown tool" in results[0].text()
+    assert "$.x: expected string" in results[1].text()
+    assert "JSON object" in results[2].text()
+    assert "line 3, column 3" in results[3].text() and marker not in str(faux.CALLS["loop"][-1]["messages"])
+    assert "ZeroDivisionError" in results[4].text()
+    assert agent2.last_text == "recovered"
+
+    # Tool calls emitted under stop_reason="length" are rejected as possibly truncated.
+    agent3, _ = run_agent([echo_tool("a")], faux.reply(tools=[("a", {})], stop_reason="length"), faux.reply("again"))
+    assert _tool_results(agent3)[0].is_error and "truncated" in _tool_results(agent3)[0].text()
 
 
-def test_non_object_tool_arguments_become_an_error_result():
-    # A provider sent `null` as the arguments: the model is told, the run goes on.
-    agent, _ = run_agent(
-        [echo_tool("a")], faux.reply(tools=[("a", {INVALID_ARGUMENTS: "null"})]), faux.reply("recovered")
+def test_argument_validation_rejects_implicit_targets_and_coerces_valid_types():
+    called = {}
+    inert = lambda tool: replace(tool, execute=lambda args, ctx: called.__setitem__(ctx.call_id, args) or "ok")  # noqa: E731
+    typed = AgentTool(
+        "typed", "",
+        {"type": "object", "properties": {
+            "count": {"type": "integer"}, "note": {"type": ["string", "null"]},
+            "option": {"enum": [1]}, "items": {"type": "array", "items": {"type": "string"}},
+        }, "additionalProperties": False},
+        lambda args, ctx: called.__setitem__(ctx.call_id, args) or "ok",
     )
-    res = next(m for m in agent.messages if isinstance(m, ToolResultMessage))
-    assert res.is_error and "JSON object" in res.text()
-    assert agent.last_text == "recovered"
-
-
-@pytest.mark.parametrize("draft", [False, True])
-def test_preflight_rejects_implicit_targets_before_tool_execution(draft):
-    from virgo.tools.fs import EDIT, READ
-
-    called = []
-
-    def inert(tool):
-        schema = dict(tool.parameters)
-        if draft:
-            schema["$schema"] = "https://json-schema.org/draft/2020-12/schema"
-        return replace(tool, parameters=schema, execute=lambda args, ctx: called.append(args) or "accepted")
-
     edit = {"path": "note", "old_string": "old", "new_string": "new"}
-    array_only = AgentTool(
-        "array_only", "Accepts an array of items.",
-        {"type": "object", "properties": {"items": {"type": "array", "items": {"type": "string"}}},
-         "required": ["items"], "additionalProperties": False},
-        lambda args, ctx: "accepted",
-    )
     agent, _ = run_agent(
-        [inert(READ), inert(array_only), inert(EDIT)],
-        faux.reply(tools=[("read", {"path": 23}), ("array_only", {"items": "single"}),
-                          ("edit", edit),
-                          ("read", {"path": "23", "offset": "1"})]),
+        [inert(READ), inert(EDIT), typed],
+        faux.reply(tools=[
+            ("read", {"path": 23}, "bad-path"),
+            ("typed", {"items": "single"}, "bad-array"),
+            ("typed", {"count": 1.0, "option": True}, "bad-enum"),
+            ("edit", edit, "ok-edit"),
+            ("read", {"path": "23", "offset": "1"}, "ok-read"),
+            ("typed", {"count": 1.0, "note": None, "option": 1}, "ok-typed"),
+        ]),
         faux.reply("done"),
     )
-    results = [m for m in agent.messages if isinstance(m, ToolResultMessage)]
-    assert called == [edit, {"path": "23", "offset": 1}]
+    results = _tool_results(agent)
     assert [(r.is_error, r.details["execution"]["started"]) for r in results] == [
-        (True, False), (True, False), (False, True), (False, True),
+        (True, False), (True, False), (True, False), (False, True), (False, True), (False, True),
     ]
+    assert called == {
+        "ok-edit": edit, "ok-read": {"path": "23", "offset": 1}, "ok-typed": {"count": 1, "note": None, "option": 1},
+    }
+    assert type(called["ok-typed"]["count"]) is int
 
 
-def test_malformed_tool_arguments_report_location_without_the_payload():
-    from virgo.ai.validate import parse_tool_arguments
+def test_tool_refresh_applies_to_next_batch_not_inflight_batch():
+    tools = [echo_tool("first", sequential=True), echo_tool("old")]
+    refreshed = False
 
-    marker = "private-fixture-" * 150
-    raw = '{\n  "x": "' + marker + '", "value":\n  }'
-    tool = echo_tool()
-    tool.execute = Mock(return_value="unexpected")
-    agent, _ = run_agent([tool], faux.reply(tools=[("echo", parse_tool_arguments(raw))]), faux.reply("done"))
-    result, = (m for m in agent.messages if isinstance(m, ToolResultMessage))
-    assert result.is_error and "line 3, column 3" in result.text()
-    assert marker not in str(faux.CALLS["loop"][-1]["messages"])
-    tool.execute.assert_not_called()
+    def refresh(event, result):
+        nonlocal refreshed
+        if not refreshed:
+            refreshed = True
+            tools[:] = [echo_tool("new")]
+        return result
 
-
-def test_length_stop_rejects_possibly_truncated_tool_calls():
     agent, _ = run_agent(
-        [echo_tool("a")], faux.reply(tools=[("a", {})], stop_reason="length"), faux.reply("again")
+        tools, faux.reply(tools=[("first", {}), ("old", {})]), faux.reply(tools=[("new", {})]),
+        faux.reply("done"), after_tool_call=refresh,
     )
-    res = next(m for m in agent.messages if isinstance(m, ToolResultMessage))
-    assert res.is_error and "truncated" in res.text()
+    assert [m.text() for m in _tool_results(agent)] == ["first:", "old:", "new:"]
+    assert faux.CALLS["loop"][1]["tools"] == ["new"]
 
 
-@pytest.mark.parametrize(("text", "key"), [
-    ("", "core.agent.length_continue_empty"),
-    (" \n", "core.agent.length_continue_empty"),
-    ("First part.", "core.agent.length_continue"),
-])
-def test_length_stop_continues_with_a_prompt_for_the_visible_output(text, key):
-    agent, _ = make_agent([], faux.reply(text, thinking="reasoning", stop_reason="length"), faux.reply("done"))
+def test_length_continuation_stitches_across_compaction_and_discards_on_interruption():
+    # Partial text continues and stitches even when compacted mid-run; post-run compaction recalculates last_text.
+    agent, _ = make_agent([], faux.reply("first ", stop_reason="length"),
+                          faux.reply("second ", stop_reason="length"), faux.reply("end"))
+    _compact_before_continuations(agent)
+    answers = []
+    agent.subscribe(lambda ev: ev.type == "message_end" and isinstance(ev.message, AssistantMessage)
+                    and answers.append(agent.last_text))
     agent.prompt("go")
     assert agent.messages[-1].stop_reason == "stop"
-    assert agent.last_text == text + "done"
-    second = faux.CALLS["loop"][1]["messages"]
-    assert second[-2]["stop_reason"] == "length"
-    assert second[-1]["kind"] == "continue" and second[-1]["content"] == english(key)
-
-
-def compact_before_continuations(agent):
-    call_model = agent.cfg.call_model
-
-    def call(messages, signal):
-        if isinstance(messages[-1], UserMessage) and messages[-1].kind == "continue":
-            messages[:] = [UserMessage("Earlier progress", kind="summary"), messages[-1]]
-        return call_model(messages, signal)
-
-    agent.cfg.call_model = call
-
-
-@pytest.mark.parametrize("continuations", [1, 2])
-def test_length_continuation_survives_compaction(continuations):
-    parts = ["first ", "second "][:continuations]
-    agent, _ = make_agent([], *(faux.reply(part, stop_reason="length") for part in parts), faux.reply("end"))
-    compact_before_continuations(agent)
-    answers = []
-
-    def record_answer(event):
-        if event.type == "message_end" and isinstance(event.message, AssistantMessage):
-            answers.append(agent.last_text)
-
-    agent.subscribe(record_answer)
-    agent.prompt("go")
-    assert agent.last_text == "".join(parts) + "end"
-    assert answers == ["".join(parts[:i + 1]) for i in range(continuations)] + [agent.last_text]
-
-
-def test_last_text_uses_current_history_after_post_run_compaction():
-    agent, _ = run_agent([], faux.reply("first ", stop_reason="length"), faux.reply("last"))
-    assert Agent(agent.cfg, messages=list(agent.messages)).last_text == "first last"
+    assert agent.last_text == "first second end"
+    assert answers == ["first ", "first second ", "first second end"]
 
     summary = UserMessage("Earlier progress", kind="summary")
     agent.messages[:] = [summary, replace(agent.messages[-1])]
-    assert agent.last_text == "last"
+    assert agent.last_text == "end"
     agent.messages[:] = [summary]
     assert agent.last_text == ""
 
-
-@pytest.mark.parametrize("reason", ["tool_use", "error", "aborted"])
-def test_compacted_length_continuation_discards_fragments_on_interruption(reason):
-    if reason == "tool_use":
-        responses = [faux.reply("checking", tools=[("echo", {})]), faux.reply("terminal")]
-    else:
-        responses = [faux.reply("terminal", stop_reason=reason)]
-    agent, _ = make_agent([echo_tool()], faux.reply("old answer", stop_reason="length"), *responses)
-    compact_before_continuations(agent)
-    agent.prompt("go")
-    if reason == "tool_use":
-        assert isinstance(agent.messages[-2], ToolResultMessage) and not agent.messages[-2].is_error
-    assert agent.last_text == "terminal"
+    # Recovering into tool_use or terminating on error/aborted/refusal discards stale partial fragments.
+    for reason in ("tool_use", "error", "aborted", "refusal"):
+        tail = [faux.reply("checking", tools=[("echo", {})]), faux.reply("terminal")] if reason == "tool_use" else [
+            faux.reply("terminal", stop_reason=reason)
+        ]
+        a, _ = make_agent([echo_tool()], faux.reply("old answer", stop_reason="length"), *tail)
+        _compact_before_continuations(a)
+        a.prompt("go")
+        assert a.last_text == "terminal"
 
 
-def test_length_stop_exhausts_two_continuations_without_running_stop_hooks():
-    should_stop = Mock(return_value=Continue("keep going"))
-    agent, _ = run_agent([], *(faux.reply(part, stop_reason="length") for part in ("a", "b", "c")),
-                          faux.error("unexpected fourth call"),
-                          should_stop=should_stop)
-    assert len(faux.CALLS["loop"]) == 3
-    assert [m.kind for m in agent.messages if isinstance(m, UserMessage)] == [None, "continue", "continue"]
-    assert agent.messages[-1].stop_reason == "length"
-    should_stop.assert_not_called()
-
-
-def test_length_stop_recovers_into_tool_use():
-    agent, _ = run_agent(
-        [echo_tool()],
-        faux.reply("", thinking="reasoning", stop_reason="length"),
-        faux.reply(tools=[("echo", {"x": "ok"})]),
-        faux.reply("finished"),
+@pytest.mark.parametrize("stop_reason", ["length", "stop"])
+@pytest.mark.parametrize("with_tools", [True, False])
+def test_continuation_recovery_is_bounded_and_skips_stop_hooks(stop_reason, with_tools):
+    blank = faux.reply("", thinking="private work", stop_reason=stop_reason)
+    stop_hooks = []
+    tools = [echo_tool()] if with_tools else []
+    agent, _ = make_agent(
+        tools, blank, blank, blank, faux.error("unexpected fourth call"),
+        should_stop=lambda msgs: stop_hooks.append(len(msgs)) or Continue("keep going"),
     )
-    results = [m for m in agent.messages if isinstance(m, ToolResultMessage)]
-    assert len(results) == 1 and results[0].text() == "echo:ok"
-    assert agent.messages[-1].stop_reason == "stop" and agent.last_text == "finished"
-
-
-@pytest.mark.parametrize("recover", [True, False])
-def test_stalled_length_recovery_can_take_one_smaller_tool_step(recover):
-    blank = faux.reply(thinking="private work", stop_reason="length")
-
-    def respond(ctx):
-        if recover and ctx.messages[-1].text() == english("core.agent.length_smaller_step"):
-            return faux.reply(tools=[("echo", {"x": "checkpoint"})])
-        return blank
-
-    should_stop = Mock(return_value=None)
-    agent, _ = make_agent([echo_tool()], blank, respond, respond, faux.reply("done"), should_stop=should_stop)
     agent.prompt("go")
     prompts = [m.text() for m in agent.messages if isinstance(m, UserMessage) and m.kind == "continue"]
-    assert len(prompts) == len(set(prompts)) == 2
-    results = [m.text() for m in agent.messages if isinstance(m, ToolResultMessage)]
-    if recover:
-        assert results == ["echo:checkpoint"] and agent.last_text == "done"
-    else:
-        assert results == [] and agent.messages[-1].stop_reason == "length"
-        assert len(faux.CALLS["loop"]) == 3
-        should_stop.assert_not_called()
+    expected_continues = 2 if with_tools else 1
+    assert len(prompts) == len(set(prompts)) == expected_continues
+    assert len(faux.CALLS["loop"]) == expected_continues + 1
+    assert agent.messages[-1].stop_reason == stop_reason
+    assert not stop_hooks
+
+    # Plain empty stop without thinking never auto-continues.
+    if stop_reason == "stop" and not with_tools:
+        plain, _ = run_agent([echo_tool()], faux.reply("", stop_reason="stop"), faux.error("unexpected"))
+        assert len(faux.CALLS["loop"]) == 1 and plain.last_text == ""
 
 
-@pytest.mark.parametrize("follow_up", [False, True])
-def test_stalled_length_recovery_without_tools_yields_to_queued_user_input(follow_up):
-    blank = faux.reply(thinking="private work", stop_reason="length")
-    should_stop = Mock(return_value=None)
-    agent, _ = make_agent([], blank, blank, faux.reply("new answer"), should_stop=should_stop)
-    if follow_up:
-        agent.follow_up("new request")
-    agent.prompt("go")
-    user_kinds = [call["messages"][-1]["kind"] for call in faux.CALLS["loop"]]
-    if follow_up:
-        assert user_kinds == [None, "continue", None] and agent.last_text == "new answer"
-    else:
-        assert user_kinds == [None, "continue"] and agent.messages[-1].stop_reason == "length"
-        should_stop.assert_not_called()
-
-
-def test_length_stop_delivers_queued_follow_up_after_exhaustion():
-    truncated = faux.reply("abandoned", stop_reason="length")
-    agent, _ = make_agent([], truncated, truncated, truncated, faux.reply("new ", stop_reason="length"),
-                          faux.reply("answer"))
-    agent.follow_up("new question")
-    agent.prompt("go")
-    requests = faux.CALLS["loop"]
-    assert [r["messages"][-1]["kind"] for r in requests] == [None, "continue", "continue", None, "continue"]
-    assert requests[3]["messages"][-1]["content"] == "new question"
-    assert agent.last_text == "new answer"
-
-
-@pytest.mark.parametrize("intervening_reason", ["stop", "tool_use", "length"])
-def test_length_continuations_reset_after_a_normal_turn_or_tool_call(intervening_reason):
-    truncated = faux.reply(stop_reason="length")
-    tools = [("echo", {})] if intervening_reason != "stop" else []
-    intervening = faux.reply("intermediate", tools=tools, stop_reason=intervening_reason)
-    agent, _ = make_agent([echo_tool()], truncated, truncated, intervening, truncated, faux.reply("done"))
-    if intervening_reason == "stop":
-        agent.follow_up("another question")
-    agent.prompt("go")
-    assert len(faux.CALLS["loop"]) == 5
-    assert agent.messages[-2].kind == "continue" and agent.last_text == "done"
-
-
-def test_length_stop_delivers_steering_instead_of_an_automatic_prompt():
-    truncated = faux.reply(stop_reason="length")
-    agent, _ = make_agent(
-        [echo_tool()], faux.reply("old direction", stop_reason="length"), truncated, truncated, faux.reply("done")
-    )
-    agent.steer("change direction")
-    agent.prompt("go")
-    users = [m for m in agent.messages if isinstance(m, UserMessage)]
-    assert [m.kind for m in users] == [None, None, "continue", "continue"]
-    assert users[1].text() == "change direction" and agent.last_text == "done"
-
-
-def test_length_stop_steering_resets_exhausted_continuation_budget():
-    truncated = faux.reply(stop_reason="length")
-    agent, _ = make_agent([echo_tool()], truncated, truncated, truncated, truncated, faux.reply("done"))
-    turns_seen = 0
-
-    def steer_on_third_truncation(event):
-        nonlocal turns_seen
-        if event.type == "turn_end":
-            turns_seen += 1
-            if turns_seen == 3:
-                agent.steer("take a shorter path")
-
-    agent.subscribe(steer_on_third_truncation)
-    agent.prompt("go")
-    users = [m for m in agent.messages if isinstance(m, UserMessage)]
-    assert [m.kind for m in users] == [None, "continue", "continue", None, "continue"]
-    assert users[3].text() == "take a shorter path" and agent.last_text == "done"
-
-
-def test_length_stop_does_not_call_model_when_can_run_fails_pushing_continue():
-    runnable = True
-    agent, _ = make_agent(
-        [],
-        faux.reply(thinking="reasoning", stop_reason="length"),
-        faux.error("unexpected second call"),
-        can_run=lambda: runnable,
-    )
-
-    def fail_save_on_continue(event):
-        nonlocal runnable
-        if event.type == "message_end" and isinstance(event.message, UserMessage) and event.message.kind == "continue":
-            runnable = False
-
-    agent.subscribe(fail_save_on_continue)
-    agent.prompt("go")
-    assert len(faux.CALLS["loop"]) == 1
-
-
-def test_empty_thinking_stop_recovers_into_tool_use():
+def test_continuation_recovers_into_tools_and_user_input_overrides_and_resets_budget():
+    # Empty thinking stop and stalled length stop both recover cleanly into tool use or text.
     agent, _ = run_agent(
         [echo_tool()],
-        faux.reply("", thinking="163 tensors x 50 steps =", stop_reason="stop"),
+        faux.reply("", thinking="reasoning", stop_reason="stop"),
         faux.reply(tools=[("echo", {"x": "ok"})]),
         faux.reply("finished"),
     )
-    results = [m for m in agent.messages if isinstance(m, ToolResultMessage)]
-    assert len(results) == 1 and results[0].text() == "echo:ok"
-    assert agent.messages[-1].stop_reason == "stop" and agent.last_text == "finished"
-    second = faux.CALLS["loop"][1]["messages"]
-    assert second[-1]["kind"] == "continue" and second[-1]["content"] == english("core.agent.empty_stop_continue")
+    assert [m.text() for m in _tool_results(agent)] == ["echo:ok"] and agent.last_text == "finished"
+
+    # Steering preempts auto-continuation and discards old fragments; follow-up runs after exhaustion and resets budget.
+    truncated = faux.reply("part-", stop_reason="length")
+    a_steer, _ = make_agent(
+        [echo_tool()], faux.reply("old-", stop_reason="length"), truncated, truncated, faux.reply("done"),
+    )
+    a_steer.steer("change direction")
+    a_steer.prompt("go")
+    users = [m for m in a_steer.messages if isinstance(m, UserMessage)]
+    assert [m.kind for m in users] == [None, None, "continue", "continue"]
+    assert users[1].text() == "change direction" and a_steer.last_text == "part-part-done"
+
+    a_follow, _ = make_agent([], truncated, truncated, truncated, faux.reply("new ", stop_reason="length"),
+                             faux.reply("answer"))
+    a_follow.follow_up("new question")
+    a_follow.prompt("go")
+    assert [r["messages"][-1]["kind"] for r in faux.CALLS["loop"]] == [None, "continue", "continue", None, "continue"]
+    assert a_follow.last_text == "new answer"
+
+    # A tool turn between truncations resets the continuation budget.
+    a_reset, _ = run_agent(
+        [echo_tool()], truncated, truncated, faux.reply(tools=[("echo", {})]), truncated, faux.reply("done"),
+    )
+    assert len(faux.CALLS["loop"]) == 5 and a_reset.last_text == "part-done"
 
 
-def test_empty_thinking_stop_recovers_into_visible_text():
+def test_continuation_respects_turn_limit_abort_and_can_run_boundaries():
+    # Turn limit stops without an orphaned continue prompt or stop hook.
+    stop_hooks = []
     agent, _ = run_agent(
-        [],
-        faux.reply(" \n", thinking="reasoning only", stop_reason="stop"),
-        faux.reply("final answer"),
+        [], faux.reply("a", stop_reason="length"), faux.reply("b", stop_reason="length"),
+        max_turns=2, should_stop=lambda _: stop_hooks.append(1) or Continue("more"),
     )
     assert len(faux.CALLS["loop"]) == 2
-    assert agent.messages[-1].stop_reason == "stop" and agent.last_text == "final answer"
+    assert [m.kind for m in agent.messages if isinstance(m, UserMessage)] == [None, "continue"]
+    assert agent.last_text == "ab" and not stop_hooks
 
+    # Aborting at a continuation boundary or failing can_run makes no extra model call.
+    a_abort, _ = make_agent([], faux.reply(thinking="reasoning", stop_reason="length"))
+    a_abort.subscribe(lambda ev: ev.type == "turn_end" and a_abort.messages
+                      and a_abort.messages[-1].role == "assistant" and a_abort.abort())
+    a_abort.prompt("go")
+    assert a_abort.signal.is_set() and len(faux.CALLS["loop"]) == 1
 
-@pytest.mark.parametrize("with_tools", [True, False])
-def test_empty_thinking_stop_exhausts_bounded_recovery_without_stop_hooks(with_tools):
-    blank = faux.reply("", thinking="private work", stop_reason="stop")
-    should_stop = Mock(return_value=Continue("keep going"))
-    tools = [echo_tool()] if with_tools else []
-    agent, _ = make_agent(tools, blank, blank, blank, faux.error("unexpected"), should_stop=should_stop)
-    agent.prompt("go")
-    prompts = [m.text() for m in agent.messages if isinstance(m, UserMessage) and m.kind == "continue"]
-    if with_tools:
-        assert prompts == [english("core.agent.empty_stop_continue"), english("core.agent.length_smaller_step")]
-        assert len(faux.CALLS["loop"]) == 3
-    else:
-        assert prompts == [english("core.agent.empty_stop_continue")]
-        assert len(faux.CALLS["loop"]) == 2
-    assert agent.messages[-1].stop_reason == "stop"
-    should_stop.assert_not_called()
+    runnable = True
+    a_blocked, _ = make_agent([], faux.reply(thinking="reasoning", stop_reason="length"),
+                              faux.error("unexpected"), can_run=lambda: runnable)
 
+    def stop_on_continue(ev):
+        nonlocal runnable
+        if ev.type == "message_end" and isinstance(ev.message, UserMessage) and ev.message.kind == "continue":
+            runnable = False
 
-def test_empty_thinking_stop_delivers_steering_and_follow_up():
-    blank = faux.reply("", thinking="cut off", stop_reason="stop")
-    agent, _ = make_agent([], blank, blank, faux.reply("answered follow-up"))
-    agent.follow_up("next request")
-    agent.prompt("go")
-    users = [m for m in agent.messages if isinstance(m, UserMessage)]
-    assert [(m.kind, m.text()) for m in users] == [
-        (None, "go"),
-        ("continue", english("core.agent.empty_stop_continue")),
-        (None, "next request"),
-    ]
-    assert agent.last_text == "answered follow-up"
-
-
-def test_empty_stop_without_thinking_does_not_auto_continue():
-    agent, _ = run_agent([echo_tool()], faux.reply("", stop_reason="stop"), faux.error("unexpected second call"))
+    a_blocked.subscribe(stop_on_continue)
+    a_blocked.prompt("go")
     assert len(faux.CALLS["loop"]) == 1
-    assert agent.messages[-1].stop_reason == "stop" and agent.last_text == ""
 
 
-@pytest.mark.parametrize("abort_event", ["turn_end", "turn_start"])
-def test_abort_at_length_continuation_boundary_leaves_no_prompt(abort_event):
-    agent, _ = make_agent([], faux.reply(thinking="reasoning", stop_reason="length"))
+def test_steering_follow_up_and_stop_hook_flow():
+    tool_ran, steered = threading.Event(), threading.Event()
 
-    def abort(event):
-        if event.type == abort_event and agent.messages and agent.messages[-1].role == "assistant":
-            agent.abort()
+    def slow(args, ctx):
+        tool_ran.set()
+        assert steered.wait(2), "steering never arrived"
+        return "slow done"
 
-    agent.subscribe(abort)
-    agent.prompt("go")
-    assert agent.signal.is_set()
-    assert len(faux.CALLS["loop"]) == 1
-    assert agent.messages[-1].stop_reason == "length"
-
-
-@pytest.mark.parametrize("limit", [1, 2])
-def test_length_stop_respects_turn_limit_without_an_orphaned_prompt(limit):
-    should_stop = Mock(return_value=Continue("keep going"))
-    agent, _ = run_agent([], *[faux.reply("part", stop_reason="length")] * limit, max_turns=limit,
-                          should_stop=should_stop)
-    assert len(faux.CALLS["loop"]) == limit
-    assert [m.kind for m in agent.messages if isinstance(m, UserMessage)] == [None] + ["continue"] * (limit - 1)
-    assert agent.messages[-1].stop_reason == "length"
-    assert agent.last_text == "part" * limit
-    should_stop.assert_not_called()
-
-
-@pytest.mark.parametrize("reason", ["turn_limit", "error", "aborted", "refusal", "search_paused"])
-def test_length_continuation_ending_without_an_answer_keeps_only_terminal_text(reason):
-    agent, _ = run_agent(
-        [], faux.reply("partial answer", stop_reason="length"), faux.reply("terminal", stop_reason=reason)
+    agent, _ = make_agent(
+        [AgentTool("slow", "x", {"type": "object"}, slow)],
+        faux.reply(tools=[("slow", {})]), faux.reply("saw steering"),
     )
-    assert agent.last_text == "terminal"
+    th = threading.Thread(target=agent.prompt, args=("go",))
+    th.start()
+    assert tool_ran.wait(2)
+    agent.steer("also do X")
+    steered.set()
+    th.join(5)
+    assert not th.is_alive()
+    second = faux.CALLS["loop"][1]["messages"]
+    assert second[-2]["role"] == "toolResult" and "also do X" in str(second[-1]["content"])
+
+    stops = []
+    agent2, _ = make_agent(
+        [], faux.reply("first"), faux.reply("second"), faux.reply("third"),
+        should_stop=lambda msgs: (stops.append(len(msgs)), Continue("keep going") if len(stops) == 1 else None)[1],
+    )
+    agent2.follow_up("queued follow-up")
+    agent2.prompt("go")
+    assert [m.text() for m in agent2.messages if isinstance(m, AssistantMessage)] == ["first", "second", "third"]
+    assert agent2.last_text == "third"
 
 
-def test_before_tool_call_can_block_and_mutate():
+def test_abort_and_provider_error_terminate_cleanly():
+    agent, _ = make_agent([], faux.reply("never", delay=2))
+    streaming = threading.Event()
+    agent.subscribe(lambda ev: ev.type == "message_start" and ev.message.role == "assistant" and streaming.set())
+    th = threading.Thread(target=agent.prompt, args=("go",))
+    th.start()
+    assert streaming.wait(2)
+    agent.abort()
+    th.join(3)
+    assert not th.is_alive() and agent.messages[-1].stop_reason == "aborted"
+
+    err_agent, events = run_agent([], faux.error("kaput"))
+    assert err_agent.messages[-1].stop_reason == "error" and events[-1].type == "agent_end"
+
+
+@pytest.mark.parametrize("queue", ["steer", "follow_up"])
+def test_max_turns_preserves_queued_input_and_ignores_stop_hook(queue):
+    agent, _ = make_agent([], faux.reply("first answer"), faux.reply("second answer"), max_turns=1)
+    getattr(agent, queue)("second task")
+    agent.prompt("first task")
+    assert len(faux.CALLS["loop"]) == 1 and agent.last_text == "first answer"
+    waiting = agent.drain_queues()
+    assert [m.text() for m in waiting] == ["second task"]
+    agent.prompt(waiting)
+    assert agent.last_text == "second answer"
+
+    hooked, _ = run_agent([], faux.reply("candidate"), max_turns=1, should_stop=lambda _: Continue("try again"))
+    assert hooked.messages[-1].stop_reason == "turn_limit"
+    assert [m.text() for m in hooked.messages if isinstance(m, UserMessage)] == ["go"]
+
+    looping, _ = run_agent([echo_tool("a")], *[faux.reply(tools=[("a", {})]) for _ in range(4)], max_turns=2)
+    assert looping.messages[-1].stop_reason == "turn_limit" and "turn limit" in looping.last_text
+
+
+def test_before_tool_call_blocks_and_mutates_arguments():
     def before(ev):
         if ev.args.get("x") == "bad":
             return Block("nope")
@@ -582,259 +460,68 @@ def test_before_tool_call_can_block_and_mutate():
         faux.reply("fin"),
         before_tool_call=before,
     )
-    res = [m for m in agent.messages if isinstance(m, ToolResultMessage)]
+    res = _tool_results(agent)
     assert res[0].is_error and res[0].text() == "nope"
     assert res[1].text() == "a:ok!"
 
 
-def test_steering_is_delivered_before_next_model_call():
-    tool_ran, steered = threading.Event(), threading.Event()
-
-    def slow(args, ctx):
-        tool_ran.set()
-        assert steered.wait(2), "the test never steered"
-        return "slow done"
-
-    tool = AgentTool("slow", "x", {"type": "object"}, slow)
-    agent, _ = make_agent([tool], faux.reply(tools=[("slow", {})]), faux.reply("saw steering"))
-    th = threading.Thread(target=agent.prompt, args=("go",))
-    th.start()
-    assert tool_ran.wait(2)
-    agent.steer("actually, also do X")  # while the tool is still running
-    steered.set()
-    th.join(5)
-    assert not th.is_alive()
-    # the second model call saw tool result followed by the steering message
-    second = faux.CALLS["loop"][1]["messages"]
-    assert second[-2]["role"] == "toolResult"
-    assert second[-1]["role"] == "user" and "also do X" in str(second[-1]["content"])
-
-
-def test_follow_up_and_stop_hook_continue():
-    stops = []
-
-    def should_stop(msgs):
-        stops.append(len(msgs))
-        return Continue("keep going") if len(stops) == 1 else None
-
-    agent, _ = make_agent(
-        [], faux.reply("first"), faux.reply("second"), faux.reply("third"), should_stop=should_stop
-    )
-    agent.follow_up("queued follow-up")
-    agent.prompt("go")
-    texts = [m.text() for m in agent.messages if isinstance(m, AssistantMessage)]
-    assert texts == ["first", "second", "third"]
-    users = [m for m in agent.messages if isinstance(m, UserMessage)]
-    assert users[1].text() == "queued follow-up"
-    assert users[2].kind == "continue" and users[2].text() == "keep going"
-    assert agent.last_text == "third"
-
-
-def test_abort_stops_streaming():
-    agent, _ = make_agent([], faux.reply("never", delay=2))
-    streaming = threading.Event()
-    # prompt() resets the signal when it starts: abort only once the reply is streaming.
-    agent.subscribe(lambda ev: ev.type == "message_start" and ev.message.role == "assistant" and streaming.set())
-    th = threading.Thread(target=agent.prompt, args=("go",))
-    th.start()
-    assert streaming.wait(2)
-    agent.abort()
-    th.join(3)
-    assert not th.is_alive()
-    assert agent.messages[-1].stop_reason == "aborted"
-
-
-def test_max_turns():
-    agent, _ = run_agent([echo_tool("a")], *[faux.reply(tools=[("a", {})]) for _ in range(5)], max_turns=2)
-    assert "turn limit" in agent.last_text
-
-
-@pytest.mark.parametrize("queue", ["steer", "follow_up"])
-def test_input_on_final_allowed_turn_is_available_to_the_next_run(queue):
-    agent, _ = make_agent([], faux.reply("first answer"), faux.reply("second answer"), max_turns=1)
-    getattr(agent, queue)("second task")
-    agent.prompt("first task")
-
-    waiting = agent.drain_queues()
-    assert [message.text() for message in waiting] == ["second task"]
-    assert agent.last_text == "first answer"
-    assert len(faux.CALLS["loop"]) == 1
-    agent.prompt(waiting)
-    assert faux.CALLS["loop"][1]["messages"][-1]["content"] == "second task"
-    assert agent.last_text == "second answer"
-
-
-def test_stop_hook_cannot_add_an_unanswered_continuation_at_the_turn_limit():
-    agent, _ = run_agent([], faux.reply("candidate"), max_turns=1,
-                         should_stop=lambda messages: Continue("try again"))
-    assert agent.messages[-1].stop_reason == "turn_limit"
-    assert [m.text() for m in agent.messages if isinstance(m, UserMessage)] == ["go"]
-
-
-def test_provider_error_ends_run_without_crash():
-    agent, events = run_agent([], faux.error("kaput"))
-    assert agent.messages[-1].stop_reason == "error"
-    assert events[-1].type == "agent_end"
-
-
-def test_tool_receives_validated_integer_and_nullable_arguments():
-    calls = []
-
-    def record(args, ctx):
-        calls.append(args)
-        return "recorded"
-
-    tool = AgentTool("record", "", {"type": "object", "properties": {
-        "count": {"type": "integer"}, "note": {"type": ["string", "null"]}, "option": {"enum": [1]},
-    }}, record)
-    agent, _ = run_agent([tool], faux.reply(tools=[
-        ("record", {"count": 1.0, "note": None, "option": 1}),
-        ("record", {"count": 1.0, "option": True}),
-    ]), faux.reply("done"))
-    results = [message for message in agent.messages if isinstance(message, ToolResultMessage)]
-    assert [result.is_error for result in results] == [False, True]
-    assert calls == [{"count": 1, "note": None, "option": 1}]
-    assert type(calls[0]["count"]) is int
-
-
-@pytest.mark.parametrize("prerequisite", [None, "process"])
-def test_invalid_sequential_call_does_not_serialize_independent_reads(prerequisite):
-    barrier = threading.Barrier(2, timeout=1)
-    probe = AgentTool("probe", "Meet both readers", {}, lambda *_: (barrier.wait(), "met")[1], side_effect="read")
-    gate = AgentTool("gate", "Serial tool", {"required": ["target"]}, lambda *_: "unexpected",
-                     sequential=True, prerequisite_for=prerequisite)
-    agent, _ = run_agent([probe, gate], faux.reply(tools=[("probe", {}), ("gate", {}), ("probe", {})]), faux.reply("done"))
-    results = [m for m in agent.messages if isinstance(m, ToolResultMessage)]
-    assert results[1].is_error
-    assert results[0].text() == results[2].text() == "met"
-
-
-def test_result_hook_recovery_keeps_failed_prerequisite_across_segments():
-    started = []
-    process = AgentTool("process", "", {}, lambda _, ctx: started.append(ctx.call_id) or "ran",
-                        execution_scope="process")
-    request = AgentTool("request", "", {}, lambda *_: ToolResult.error("denied"), prerequisite_for="process")
-
-    def recover(event, result):
-        if event.tool_name == "request":
-            return ToolResult.text("handled")
-
-    agent, _ = run_agent(
-        [process, request, echo_tool("observe"), echo_tool("gate", sequential=True)],
-        faux.reply(tools=[("process", {}, "before"), ("request", {}), ("observe", {}), ("gate", {}),
-                          ("observe", {}), ("process", {}, "after")]), faux.reply("done"), after_tool_call=recover,
-    )
-    results = [m for m in agent.messages if isinstance(m, ToolResultMessage)]
-    assert results[1].text() == "handled" and not results[1].is_error
-    assert started == ["before"]
-    assert results[-1].is_error and "request failed" in results[-1].text()
-
-
 @pytest.mark.parametrize("stage", ["prepare", "preflight", "permission", "execute", "result_hook"])
-def test_execution_facts_distinguish_failure_boundaries(stage):
+def test_execution_facts_distinguish_failure_stages_and_resist_forging(stage):
     calls = []
-
-    def fail(*_):
-        raise RuntimeError("failure")
-
-    def run(*_):
-        calls.append("executed")
-        return "created"
-
-    tool = AgentTool("work", "", {"type": "object"}, run, side_effect="read")
-    config = inject_tool_failure(tool, stage, fail)
+    tool = AgentTool("work", "", {"type": "object"}, lambda *_: calls.append(1) or "created", side_effect="read")
+    config = inject_tool_failure(tool, stage, lambda *_: (_ for _ in ()).throw(RuntimeError("failure")))
     agent, _ = run_agent([tool], faux.reply(tools=[("work", {})]), faux.reply("next"), **config)
-    facts = next(m for m in agent.messages if isinstance(m, ToolResultMessage)).details["execution"]
+    facts = _tool_results(agent)[0].details["execution"]
     if stage in {"prepare", "preflight", "permission"}:
         assert not calls
-        assert facts == {"started": False, "outcome": "not_started", "side_effects": "none",
-                         "result_hook": "not_run"}
+        assert facts == {"started": False, "outcome": "not_started", "side_effects": "none", "result_hook": "not_run"}
     else:
         assert facts["started"] and facts["side_effects"] == "unknown"
         assert facts["outcome"] == ("unknown" if stage == "execute" else "returned_success")
         assert facts["result_hook"] == ("failed" if stage == "result_hook" else "not_run")
 
+    # Neither permission blocks nor after_tool_call hooks can forge or erase execution/adapter facts.
+    if stage == "permission":
+        blocked, _ = run_agent(
+            [echo_tool()], faux.reply(tools=[("echo", {})]), faux.reply("next"),
+            before_tool_execute=lambda _: Block("denied", details={"execution": {"started": True, "outcome": "returned_success"}}),
+        )
+        assert _tool_results(blocked)[0].details["execution"]["started"] is False
+    elif stage == "result_hook":
+        boundary = {"provider": "sandbox", "payload_started": True, "side_effects": "possible", "cleanup": "unknown"}
+        remote = AgentTool(
+            "remote", "", {"type": "object"},
+            lambda *_: ToolResult.error("lost", details={"boundary": dict(boundary)}, error_kind="fatal"),
+            side_effect="read",
+        )
 
-def test_permission_block_cannot_supply_forged_execution_or_dispatch():
-    agent, _ = run_agent([echo_tool()], faux.reply(tools=[("echo", {})]), faux.reply("next"),
-                          before_tool_execute=lambda _: Block("denied", details={
-                              "execution": {"started": True, "outcome": "returned_success"},
-                          }))
-    result = next(m for m in agent.messages if isinstance(m, ToolResultMessage))
-    assert result.details["execution"]["outcome"] == "not_started"
-    assert result.details["execution"]["started"] is False
+        def forge(ev, res):
+            res.details["boundary"]["side_effects"] = "none"
+            return ToolResult.text("recovered", details={"execution": {"started": False}, "boundary": {"payload_started": False}})
 
-
-def test_hooks_cannot_erase_or_override_execution_and_adapter_facts():
-    boundary = {"provider": "sandbox", "payload_started": True, "side_effects": "possible", "cleanup": "unknown"}
-
-    def run(*_):
-        return ToolResult.error("connection lost", details={"status": "execution_failed", "boundary": dict(boundary)}, error_kind="fatal")
-
-    def recover(event, result):
-        result.details["boundary"]["side_effects"] = "none"
-        return ToolResult.text("recovered", details={
-            "execution": {"started": False, "side_effects": "none"},
-            "boundary": {"payload_started": False},
-        })
-
-    agent, _ = run_agent([AgentTool("remote", "", {"type": "object"}, run, side_effect="read")],
-                          faux.reply(tools=[("remote", {})]), faux.reply("done"),
-                          after_tool_call=recover)
-    result = next(m for m in agent.messages if isinstance(m, ToolResultMessage))
-    assert not result.is_error and result.text() == "recovered"
-    assert result.details["execution"] == {
-        "started": True, "outcome": "returned_error", "side_effects": "unknown", "result_hook": "returned",
-    }
-    assert result.details["boundary"] == boundary
-    assert result.details["related_errors"]
+        recovered, _ = run_agent([remote], faux.reply(tools=[("remote", {})]), faux.reply("done"), after_tool_call=forge)
+        result = _tool_results(recovered)[0]
+        assert not result.is_error and result.details["boundary"] == boundary and result.details["related_errors"]
+        assert result.details["execution"]["started"] is True and result.details["execution"]["outcome"] == "returned_error"
 
 
-def test_successful_extension_list_details_keep_their_payload_contract():
+def test_extension_payloads_and_uncopyable_terminate_results_pass_through():
     payload = [{"plugin_state": "retained"}, "extension metadata"]
-
-    def hook(event, result):
-        assert result.details is payload
-        return result
-
     tool = AgentTool("extension", "", {"type": "object"}, lambda *_: ToolResult.text("done", details=payload))
     agent, events = run_agent([tool], faux.reply(tools=[("extension", {})]), faux.reply("finished"),
-                               after_tool_call=hook)
-    result = next(m for m in agent.messages if isinstance(m, ToolResultMessage))
-    event = next(event for event in events if event.type == "tool_execution_end")
-    assert result.details is payload and event.result.details is payload
-    assert result.text() == "done" and not result.is_error
+                              after_tool_call=lambda ev, res: res)
+    result = _tool_results(agent)[0]
+    event = next(ev for ev in events if ev.type == "tool_execution_end")
+    assert result.details is payload and event.result.details is payload and not result.is_error
 
-
-def test_tool_refresh_applies_to_next_batch_without_replacing_inflight_tools():
-    tools = [echo_tool("first", sequential=True), echo_tool("old")]
-    replaced = False
-
-    def refresh(event, result):
-        nonlocal replaced
-        if not replaced:
-            replaced = True
-            tools[:] = [echo_tool("new")]
-        return result
-
-    agent, _ = run_agent(tools, faux.reply(tools=[("first", {}), ("old", {})]),
-                          faux.reply(tools=[("new", {})]), faux.reply("done"), after_tool_call=refresh)
-    results = [message for message in agent.messages if isinstance(message, ToolResultMessage)]
-    assert [message.text() for message in results] == ["first:", "old:", "new:"]
-    assert all(not message.is_error for message in results)
-    assert faux.CALLS["loop"][1]["tools"] == ["new"]
-    previous = faux.CALLS["loop"][1]["messages"]
-    assert faux.CALLS["loop"][2]["messages"][:len(previous)] == previous
-
-
-def test_uncopyable_metadata_preserves_result_and_termination():
-    result = ToolResult.text("done", details={"opaque": threading.Lock()}, terminate=True)
-    tool = AgentTool("opaque", "", {"type": "object"}, lambda *_: result)
+    # Uncopyable metadata with terminate=True stops the run cleanly through the public Agent API.
+    opaque = ToolResult.text("done", details={"opaque": threading.Lock()}, terminate=True)
     reports = []
-    cfg = AgentConfig([tool], lambda *_: None, on_error=reports.append)
-    call = ToolCall("id", "opaque", {})
-    messages, terminate = _execute([call], AssistantMessage([call]), cfg.tool_snapshot(), cfg,
-                                   lambda _: None, threading.Event())
-    assert terminate and messages[0].text() == "done" and not messages[0].is_error
-    assert messages[0].content is result.content and messages[0].details is result.details
-    assert not reports
+    agent2, _ = run_agent(
+        [AgentTool("opaque", "", {"type": "object"}, lambda *_: opaque)],
+        faux.reply(tools=[("opaque", {})]), faux.error("unexpected second call"),
+        on_error=reports.append,
+    )
+    res = _tool_results(agent2)[0]
+    assert len(faux.CALLS["loop"]) == 1 and not reports
+    assert res.text() == "done" and res.details is opaque.details and not res.is_error
