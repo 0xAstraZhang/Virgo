@@ -14,8 +14,9 @@ import pytest
 
 from virgo.ai.providers import faux
 from virgo.cli.main import main
+from virgo.execution import FileAccessDenied
 
-from tests.support.harness import wait_until
+from tests.support.harness import run_tool, wait_until
 
 
 @pytest.mark.skipif(os.name != "posix", reason="uses Bash and POSIX process termination")
@@ -59,9 +60,38 @@ def test_no_session_retains_spilled_output_and_request_events(project, tmp_path,
     ends = {event["id"] for event in events if event["type"] == "model_call_end"}
     assert (starts[-1]["id"] in ends) is not hard_stop
     assert (events[-1]["type"] == "run_telemetry") is not hard_stop
-    [output] = artifacts.glob("cache/*/outputs/*.log")
+    [output] = artifacts.glob("runs/*/outputs/*.log")
     assert output.stat().st_size == 70_000
     assert not (Path(os.environ["VIRGO_HOME"]) / "outputs").exists()
+
+
+@pytest.mark.parametrize("persist", [True, False], ids=["saved", "no-session"])
+def test_sandboxed_eval_spill_is_readable(broker_session, tmp_path, persist):
+    artifacts = tmp_path / "evaluation"
+    session = broker_session(persist=persist, eval_artifacts=artifacts, approval="never",
+                             preset="read-only", refresh_models=False)
+    root = session.store.path.parent if persist else artifacts.resolve() / "runs" / session.store.id
+    context = session.main.execution_context
+    assert not (root / "outputs").exists()
+    payload = b"header\nbody\n"
+    with context.open_deferred_output(session.cwd, "test", spill_after=8) as spill:
+        os.write(spill.fileno(), payload)
+    path = spill.record.path
+    assert context.read_bytes(path) == payload
+    assert path.parent == root / "outputs"
+    with pytest.raises(FileAccessDenied), context.open_mutation(path, create=False):
+        pass
+    for tool, args, expected in (
+        ("read", {"path": str(path), "limit": 1}, "header"),
+        ("grep", {"path": str(path), "pattern": "header"}, "header"),
+        ("glob", {"path": str(path.parent), "pattern": "*.log"}, path.name),
+    ):
+        result = run_tool(session, "Inspect the spilled output", tool, args)
+        assert not result.is_error and expected in result.text(), result.text()
+
+    note = root / "scratch" / "note.txt"
+    result = run_tool(session, "Write a scratch note", "write", {"path": str(note), "content": "ok"})
+    assert not result.is_error and context.read_bytes(note) == b"ok"
 
 
 def test_retry_has_linked_attempts_and_diagnostics_stay_global(project, tmp_path, monkeypatch, capsys):
@@ -223,7 +253,7 @@ def test_overlapping_calls_keep_origin_after_switch(make_session, server, trash,
             record, pipe = runtime.execution_context.outputs.create()
             with pipe:
                 pipe.write(b"child output")
-            assert record.store.directory == session.paths.session_cache(first.id) / "outputs"
+            assert record.store.directory == first.path.parent / "outputs"
             return runtime.agent.last_text
         finally:
             agents.release(handle, status="done")

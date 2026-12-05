@@ -398,9 +398,18 @@ class SandboxExecutionProvider(ResourceApprovals, HostExecutionProvider):
             if not workspace.is_relative_to(path) and not path.is_relative_to(workspace)
         ]
         if not workspace.is_relative_to(session_scratch):
-            session_scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
+            session_scratch.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            session_scratch.mkdir(mode=0o700, exist_ok=True)
             extra_allow.append(PathRule(session_scratch, "read", "allow"))
             extra_allow.append(PathRule(session_scratch, "write", "allow"))
+        outputs = self.session.output_store_for(runtime.accounting_store)
+        outputs_dir = outputs.directory.parent.resolve() / outputs.directory.name
+        if (
+            not workspace.is_relative_to(outputs_dir)
+            and not outputs_dir.is_relative_to(workspace)
+            and not any(outputs_dir.is_relative_to(rule.path) for rule in extra_allow)
+        ):
+            extra_allow.append(PathRule(outputs_dir, "read", "allow"))
         effective_mode = replace(resolved_mode, policy=resolved_mode.policy.with_rules(*extra_allow, *deny_rules))
         approval = "never" if runtime.approval_policy == "never" else self.session.approval_policy
         context = SandboxContext(
@@ -409,7 +418,7 @@ class SandboxExecutionProvider(ResourceApprovals, HostExecutionProvider):
             private,
             self.executor,
             PermissionSnapshot(mode, approval, revision),
-            outputs=self.session.output_store_for(runtime.accounting_store),
+            outputs=outputs,
         )
         context.validate(runtime.cwd)
         return context

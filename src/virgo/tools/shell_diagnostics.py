@@ -96,10 +96,7 @@ def sandbox_failure_details(command: str, output_text: str, boundary: dict | Non
         or (not workspace_writable and boundary.get("mode") == "read-only")
         or (
             not workspace_writable
-            and all(
-                p.replace("\\", "/").rstrip("/").endswith("/scratch") or "/cache/" in p.replace("\\", "/")
-                for p in write_paths
-            )
+            and all(p.replace("\\", "/").rstrip("/").endswith("/scratch") for p in write_paths)
         )
     ):
         return _hint("read_only_mode", "write_paths", "windows_readonly" if windows else "readonly")

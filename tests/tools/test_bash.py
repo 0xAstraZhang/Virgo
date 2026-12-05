@@ -228,7 +228,6 @@ def test_sandbox_failure_details_classifies_policy_denials():
     for boundary in (
         {**_boundary("seatbelt", "/Users/alice/.virgo/sessions/proj/20260101_abc123/scratch"), "workspace": workspace, "mode": "read-only"},
         {**_boundary("seatbelt", "/Users/alice/.virgo/sessions/proj/20260101_abc123/scratch"), "workspace": workspace},
-        {**_boundary("seatbelt", "/Users/alice/.virgo/cache/abc123"), "workspace": workspace},
     ):
         readonly = sandbox_failure_details("touch a.txt", "touch: a.txt: Operation not permitted", boundary)
         assert readonly is not None and readonly.code == "read_only_mode"

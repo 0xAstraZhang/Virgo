@@ -200,11 +200,11 @@ def test_session_directory_recycles_all_artifacts(make_session, trash):
     session.new_session()
     session.store.append_message(UserMessage("other conversation"))
     session.trash_session(path)
+    assert len(trash) == 1
     source, destination = trash[0]
     assert source == path.parent and not source.exists()
+    assert (destination / "session.jsonl").is_file()
     assert (destination / "subagents" / (child.id + ".jsonl")).exists()
     assert (destination / "scratch" / "note.txt").read_text(encoding="utf-8") == "session scratch note"
-    cache_source, cache_dest = trash[1]
-    assert cache_source == session.paths.session_cache(store.id) and not cache_source.exists()
-    assert (cache_dest / "outputs" / (record.id + ".log")).exists()
+    assert (destination / "outputs" / (record.id + ".log")).exists()
     assert session.store.path.exists()
