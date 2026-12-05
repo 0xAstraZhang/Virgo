@@ -2,7 +2,6 @@
 
 import json
 import os
-import re
 import sys
 import threading
 from pathlib import Path
@@ -78,9 +77,9 @@ def test_repeated_saved_output_page_on_wire(make_session, server, api):
     session = make_session(refresh_models=False)
     record = save_output("a page of plain text\n" * 400, session.cwd, "fixture",
                          execution_context=session.main.execution_context)
-    args = {"output_id": record.id, "offset": 1, "limit": 20}
+    args = {"path": str(record), "offset": 1, "limit": 20}
     run_turn(session, "Read the same page twice",
-             faux.reply(tools=[("read_output", args, "page1"), ("read_output", args, "page2")]), "done")
+             faux.reply(tools=[("read", args, "page1"), ("read", args, "page2")]), "done")
     first, repeated = tool_results(session)
     assert len(first.content) == 1 and first.content == repeated.content
     assert "offset=21" in first.content[0].text
@@ -95,7 +94,7 @@ def oversized_receipt(session, server, api, result):
     wire = capture_request(server, api, session.main.request_context(session.main.messages[:-1]))
     text, = wire_receipts(wire, api)
     assert len(text.encode()) <= MAX_BYTES and len(text.splitlines()) <= MAX_LINES
-    identifier = result.details["output_id"]
+    identifier = result.details["output_path"]
     assert text == result.text() and identifier in text
     return json.loads(read_all_output(session, identifier))
 
@@ -169,7 +168,7 @@ def test_mixed_resource_receipt_preserves_metadata_and_binary_ids_on_wire(resour
         assert output.endswith("[image omitted: fixture does not accept images]")
     preview = result.content[0].text
     assert preview in output and len(preview.encode()) <= MAX_BYTES and len(preview.splitlines()) <= MAX_LINES
-    identifier = result.details["output_id"]
+    identifier = result.details["output_path"]
     assert identifier in preview
     saved = json.loads(read_all_output(session, identifier))
     assert saved["_meta"] == {"version": 7}
@@ -177,8 +176,8 @@ def test_mixed_resource_receipt_preserves_metadata_and_binary_ids_on_wire(resour
     assert entry["text"] == body and entry["mimeType"] == "text/plain" and entry["_meta"] == {"language": "zh"}
     assert image["image_index"] == 0 and image["base64_chars"] == len(pixel_png)
     assert binary["encoding"] == "base64" and binary["base64_chars"] == 4
-    assert result.details["output_ids"] == [identifier, binary["output_id"]]
-    assert read_all_output(session, binary["output_id"]) == "AAEC"
+    assert result.details["output_paths"] == [identifier, binary["output_path"]]
+    assert read_all_output(session, binary["output_path"]) == "AAEC"
 
 
 @pytest.mark.parametrize(("unit", "extra"), [("bytes", 0), ("bytes", 1), ("lines", 0), ("lines", 1)])
@@ -194,13 +193,13 @@ def test_resource_receipt_at_serialized_limits(resource_fixture, server, unit, e
     assert len(visible.encode()) <= MAX_BYTES and len(visible.splitlines()) <= MAX_LINES
     if not extra:
         receipt = json.loads(visible)
-        assert "output_id" not in result.details and not list(session.main.execution_context.outputs.directory.glob("*.log"))
+        assert "output_path" not in result.details and not list(session.main.execution_context.outputs.directory.glob("*.log"))
         assert receipt["contents"][0]["text"] == body
         assert (len(visible.encode()) == MAX_BYTES if unit == "bytes" else len(visible.splitlines()) == MAX_LINES)
     else:
-        identifier = result.details["output_id"]
+        identifier = result.details["output_path"]
         assert identifier in visible
-        saved = json.loads(read_all_output(session, identifier))
+        saved = json.loads(Path(identifier).read_text(encoding="utf-8"))
         assert saved["contents"][0]["text"] == body
 
 
@@ -223,7 +222,7 @@ def test_failed_resource_spill_keeps_error_and_image_without_replay(resource_fix
 
     monkeypatch.setattr(session.main.execution_context.outputs, "create", disk_full)
     result = invoke([{"text": "x" * MAX_BYTES}, {"blob": pixel_png, "mimeType": "image/png"}])
-    assert result.is_error and "output_id" not in result.details and result.details["error"]
+    assert result.is_error and "output_path" not in result.details and result.details["error"]
     wire = capture_request(server, "openai-responses", session.main.request_context(session.main.messages[:-1]))
     output, = wire_receipts(wire, "openai-responses")
     assert "already ran" in output[0]["text"] and output[-1]["text"] == "[Tool result: failed]"
@@ -251,7 +250,7 @@ def test_evidence_for_counting_and_output_offsets_on_wire(api, make_session, pro
     run_tool(session, "Count hits", "grep", {"pattern": "tag", "mode": "count"})
     run_tool(session, "Inspect this file", "grep", {"path": "opaque", "pattern": "tag"})
     record = save_output("ready", project, "log", execution_context=session.main.execution_context)
-    run_tool(session, "Check offset", "read_output", {"output_id": record.id, "offset": 100})
+    run_tool(session, "Check offset", "read", {"path": str(record), "offset": 100})
 
     wire = capture_request(server, api, session.main.request_context(session.main.messages[:-1]))
     specs = {s["name"]: s for item in wire["tools"] for s in [item.get("function", item)]}
@@ -372,8 +371,9 @@ def test_recovery_instructions_and_receipts_on_wire(api, make_session, server, p
     blocks = [TextContent(f"{i:02} " + "x" * 4093) for i in range(32)]
     session.register_tool(AgentTool("report", "Read a report", {"type": "object"}, lambda *_: ToolResult(blocks)))
     report = invoke("report")
-    identifier = re.search(r"Full output ID: (out_\w+)", report.text())[1]
-    invoke("read_output", output_id=identifier, offset=32, limit=1)
+    saved_path = report.details["output_path"]
+    assert f"Full output saved to: {saved_path}." in report.text()
+    invoke("read", path=saved_path, offset=32, limit=1)
 
     wire = capture_request(server, api, session.main.request_context(session.main.messages[:-1]))
     tools = {tool["name"]: tool.get("parameters", tool.get("input_schema"))
@@ -386,8 +386,8 @@ def test_recovery_instructions_and_receipts_on_wire(api, make_session, server, p
     assert "not found" in receipts["edit"][0]
     assert "1|abcdef" in receipts["read"][0] and "100" in receipts["read"][1]
     assert "rows:1:hit one" in receipts["grep"][1] and "rows:2:hit two" in receipts["grep"][2]
-    assert identifier in receipts["report"][0] and len(receipts["report"][0].encode()) <= MAX_BYTES
-    assert "31 " in receipts["read_output"][0]
+    assert saved_path in receipts["report"][0] and len(receipts["report"][0].encode()) <= MAX_BYTES
+    assert "31 " in receipts["read"][2]
 
 
 def tool_call_reply(api, calls):

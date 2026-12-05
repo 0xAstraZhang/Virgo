@@ -128,7 +128,8 @@ async def test_workspace_switch_uses_current_command_metadata(run_app, project, 
 
     target = tmp_path / 'target'
     path = saved_session(target)
-    (tmp_path / 'home' / 'settings.json').write_text(json.dumps({
+    (tmp_path / 'home' / 'private').mkdir(parents=True, exist_ok=True)
+    (tmp_path / 'home' / 'private' / 'settings.json').write_text(json.dumps({
         'extensions': {'trustedProjects': [str(project.resolve()), str(target.resolve())]},
     }), encoding='utf-8')
     for root, hint in ((project, '[first]'), (target, '[second]')):

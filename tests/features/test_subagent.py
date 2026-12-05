@@ -147,7 +147,7 @@ def test_long_foreground_answer_keeps_resume_id_visible(make_session, answer):
     session = make_session(("agent", {"description": "read", "prompt": "inspect"}),
                            faux.reply(answer), "done", first_prompt="delegate")
     body = convert_messages("", tool_results(session)[-1:])[0]["content"]
-    assert tool_results(session)[-1].details["output_id"] in body and "fixture" in body
+    assert tool_results(session)[-1].details["output_path"] in body and "fixture" in body
     assert body.endswith("[agent_id: subagent-1]")
     assert "END" not in body
 
@@ -159,7 +159,7 @@ def test_foreground_resume_id_survives_when_only_the_footer_exceeds_the_budget(m
     session = make_session(("agent", {"description": "Review", "prompt": "Inspect"}),
                            answer, "Done", first_prompt="Delegate")
     result, = tool_results(session)
-    assert result.details["output_id"] in result.text()
+    assert result.details["output_path"] in result.text()
     assert "[agent_id: subagent-1]" in result.text()
     assert len(result.text().encode()) <= MAX_BYTES
 
@@ -809,7 +809,7 @@ def test_read_only_subagent_exposes_only_read_only_non_shell_tools_even_in_no_li
     _, _, instructions = seen["system"].partition("<originating_user_instructions>")
     assert user_constraint in instructions.partition("</originating_user_instructions>")[0]
     assert not target.exists()
-    assert {"read", "glob", "grep", "read_output", "ext_read"}.issubset(seen["tools"])
+    assert {"read", "glob", "grep", "ext_read"}.issubset(seen["tools"])
     assert not ({"write", "edit", "bash", "powershell", "request_permissions", "ext_write"} & seen["tools"])
     assert "Command shell: not available in this runtime." in seen["system"]
     assert "No-Limit: Host tools run with the current account's rights." not in seen["system"]

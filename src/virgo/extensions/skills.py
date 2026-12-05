@@ -83,25 +83,13 @@ def setup(api: ExtensionAPI) -> None:
         available = catalog(access)
         if not available:
             return None
-        items = []
-        private_skills = False
-        for skill in available.values():
-            name = escape(skill.name, quote=False)
-            description = escape(skill.description, quote=False)
-            if skill.readable_by(access):
-                source = f'<location>{escape(str(skill.path), quote=False)}</location>'
-            else:
-                source = f'<user_command>/skill:{name}</user_command>'
-                private_skills = True
-            items.append(f'<skill><name>{name}</name><description>{description}</description>{source}</skill>')
-        guidance = 'Read a skill\'s SKILL.md before using it. Paths mentioned inside a skill are relative to the skill\'s directory.\n'
-        if private_skills:
-            guidance = ('Read SKILL.md for skills that show a location. '
-                        'Paths mentioned inside a skill are relative to the skill\'s directory.\n')
-            if context.role == 'subagent':
-                guidance += 'Ask the parent to have the user run a listed skill command and share the relevant instructions.\n'
-            else:
-                guidance += 'Ask the user to run a listed skill command to load a private user skill.\n'
+        items = [
+            f'<skill><name>{escape(skill.name, quote=False)}</name>'
+            f'<description>{escape(skill.description, quote=False)}</description>'
+            f'<location>{escape(str(skill.path), quote=False)}</location></skill>'
+            for skill in available.values()
+        ]
+        guidance = "Read a skill's SKILL.md before using it. Paths mentioned inside a skill are relative to the skill's directory.\n"
         entries = '\n'.join(items)
         return ('<skills>\nSkills provide optional specialized instructions. '
                 f'{guidance}<available_skills>\n{entries}\n</available_skills>\n</skills>')
@@ -141,11 +129,7 @@ def setup(api: ExtensionAPI) -> None:
             body = skill.body()
         except OSError as error:
             return Handled(f'Skill resource denied: {error}', is_error=True)
-        if skill.readable_by(access):
-            opening = f'<skill name="{skill.name}" location="{skill.path}">\nPaths are relative to {skill.path.parent}.'
-        else:
-            opening = (f'<skill name="{skill.name}">\nRelative paths refer to the private skill directory. '
-                       'Ask the user to provide any needed companion files in the workspace.')
+        opening = f'<skill name="{skill.name}" location="{skill.path}">\nPaths are relative to {skill.path.parent}.'
         block = f'{opening}\n\n{body}\n</skill>'
         return f'{block}\n\n{args.strip()}' if args.strip() else block
 

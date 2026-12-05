@@ -16,6 +16,7 @@ from ..execution_policy import (
     PermissionSnapshot,
     default_deny_rules,
     default_private_paths,
+    default_user_readable_paths,
     parse_network,
 )
 from ..file_access import resolve_read_path, resolve_write_path
@@ -79,7 +80,7 @@ def _grant_root(target: Path, workspace: Path, *, read: bool, for_process: bool)
 
 
 def manage_grants(session, command):
-    rules = ResourceRules(session.paths.user)
+    rules = ResourceRules(session.paths.private)
     project = str(session.main.execution_context.workspace)
     if command == "grants":
         rows = rules.list(project)
@@ -145,7 +146,7 @@ class ResourceApprovals:
                 or self.session.approval_policy == "never"):
             return ()
         project = str(base.workspace)
-        rules = ResourceRules(self.session.paths.user)
+        rules = ResourceRules(self.session.paths.private)
         saved = rules.match(project, snapshot.grant_mode_id)
         om_key = self._origin_mode_key(context, base)
         with self.session.state_lock:
@@ -454,7 +455,7 @@ class ResourceApprovals:
             if answer not in {"y", "a"}:
                 return self._approval_error(base, "confirmation_unavailable", missing)
             if answer == "a" and persistent:
-                ResourceRules(self.session.paths.user).allow(
+                ResourceRules(self.session.paths.private).allow(
                     str(base.workspace), base.permission_snapshot.grant_mode_id, missing,
                 )
             self._record_session_grants(context, base, missing)
@@ -481,26 +482,35 @@ class SandboxExecutionProvider(ResourceApprovals, HostExecutionProvider):
             precheck_windows_sandbox()
         workspace = Path(runtime.accounting_store.cwd).resolve()
         user_dir = self.session.paths.user.resolve()
-        state_dir = self.session.paths.state.resolve()
-        # Ensure the private state directory exists when nested inside workspace
+        private_dir = self.session.paths.private.resolve()
+        session_cache = self.session.paths.session_cache(runtime.accounting_store.id).resolve()
+        # Ensure private_dir exists when nested inside workspace
         # (e.g. workspace == $HOME on POSIX) so Linux bwrap can mask it cleanly.
-        if user_dir.is_relative_to(workspace):
-            user_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if private_dir.is_relative_to(workspace):
+            private_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         inferred_home = user_dir.parent if user_dir.name == ".virgo" else None
         raw_private = (
-            state_dir,
             *default_private_paths(user_dir),
             *(default_private_paths(user_dir, home=inferred_home) if inferred_home is not None else ()),
         )
-        # Keep user_dir always private; exclude other default home paths only if workspace is inside one.
+        # Keep private_dir always private; exclude other default home paths only if workspace is inside one.
         ancestors = execution_policy.lexical_ancestors(workspace)
         private = tuple(dict.fromkeys(
             p for p in raw_private
-            if p in (user_dir, state_dir) or p not in ancestors
+            if p == private_dir or p not in ancestors
         ))
         resolved_mode = mode.resolve(workspace)
         deny_rules = default_deny_rules(workspace, private)
-        effective_mode = replace(resolved_mode, policy=resolved_mode.policy.with_rules(*deny_rules))
+        extra_allow: list[PathRule] = [
+            PathRule(path, "read", "allow")
+            for path in default_user_readable_paths(user_dir)
+            if not workspace.is_relative_to(path)
+        ]
+        if not workspace.is_relative_to(session_cache):
+            session_cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+            extra_allow.append(PathRule(session_cache, "read", "allow"))
+            extra_allow.append(PathRule(session_cache, "write", "allow"))
+        effective_mode = replace(resolved_mode, policy=resolved_mode.policy.with_rules(*extra_allow, *deny_rules))
         approval = "never" if runtime.approval_policy == "never" else self.session.approval_policy
         context = SandboxContext(
             workspace,

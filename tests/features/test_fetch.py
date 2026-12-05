@@ -5,6 +5,7 @@ import gzip
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -403,10 +404,10 @@ def test_large_text_is_saved_with_explicit_truncation(make_session, monkeypatch,
     assert not result.is_error
     data = json.loads(result.text())
     assert data["truncated"]
-    record = s.main.execution_context.outputs.lookup(data["output_id"])
-    assert record._path.read_text() == http["body"]
+    output_path = Path(data["output_path"])
+    assert output_path.read_text() == http["body"]
     assert data["content"] == http["body"].encode()[:32 * 1024].decode(errors="ignore")
-    run_turn(s, "read the saved line", tool_reply("read_output", {"output_id": data["output_id"]}), "done")
+    run_turn(s, "read the saved line", tool_reply("read", {"path": str(output_path)}), "done")
     assert tool_results(s)[-1].text().startswith("1|" + http["body"][:4000])
 
 
@@ -428,7 +429,7 @@ def test_fetch_reports_storage_failure_after_one_retrieval(make_session, monkeyp
     assert result.is_error and result.details["backend"] == backend
     assert "retrieved" in data["error"].lower() and "save the full" in data["error"].lower()
     assert "ENOSPC" in data["error"]
-    assert "output_id" not in data and "next_offset" not in data and "output_id" not in result.details
+    assert "output_path" not in data and "next_offset" not in data and "output_path" not in result.details
     create.assert_called_once_with("web-fetch")
     assert not list(session.main.execution_context.outputs.directory.glob("*.log"))
     request, = http["requests"]
@@ -451,7 +452,7 @@ def test_provider_fetch_json_fits_budget_and_reads_full_body(make_session, monke
         create.assert_called_once_with("web-fetch")
     else:
         assert data["content"] == body
-        assert "output_id" not in data and "output_id" not in result.details
+        assert "output_path" not in data and "output_path" not in result.details
         create.assert_not_called()
 
 
@@ -463,9 +464,7 @@ def test_oversized_json_envelope_uses_normal_harness_budget(make_session, monkey
     assert not result.is_error
     visible = seen[1][1].messages[-1].text()
     assert len(visible.encode()) <= 50 * 1024 and "Output truncated" in visible
-    store = session.main.execution_context.outputs
-    with store.open_read(store.lookup(result.details["output_id"])) as (stream, _):
-        assert json.load(stream)["content"] == body
+    assert json.loads(Path(result.details["output_path"]).read_text())["content"] == body
 
 
 def test_provider_http_fetch_spills_redirected_page(make_session, monkeypatch, http):
@@ -483,7 +482,7 @@ def test_provider_http_fetch_spills_redirected_page(make_session, monkeypatch, h
     data, result, create = _bounded_fetch(session, monkeypatch, url)
     assert not result.is_error and data["truncated"]
     assert data["url"] == final_url
-    assert set(data) == {"url", "title", "content", "truncated", "output_id"}
+    assert set(data) == {"url", "title", "content", "truncated", "output_path"}
     _assert_resumable_fetch(session, monkeypatch, data, result.details, body)
     create.assert_called_once_with("web-fetch")
 
@@ -527,21 +526,19 @@ def _bounded_fetch(session, monkeypatch, url="https://example.com/article"):
 
 
 def _assert_resumable_fetch(session, monkeypatch, data, details, expected):
-    output_id = data["output_id"]
-    assert details["output_id"] == output_id
+    output_path = data["output_path"]
+    assert details["output_path"] == output_path
     assert data["content"] == expected.encode()[:32 * 1024].decode(errors="ignore")
     with monkeypatch.context() as next_turn:
         seen = install_responses(next_turn, AssistantMessage(
-            content=[ToolCall("read-lines", "read_output", {"output_id": output_id, "limit": 1})],
+            content=[ToolCall("read-lines", "read", {"path": output_path, "limit": 1})],
             stop_reason="tool_use",
         ), "Done")
         session.prompt("Read the first saved line")
     page = seen[1][1].messages[-1]
     first = expected.split("\n", 1)[0][:4000]
     assert not page.is_error and page.text().startswith("1|" + first)
-    store = session.main.execution_context.outputs
-    with store.open_read(store.lookup(output_id)) as (stream, _):
-        assert stream.read() == expected.encode()
+    assert Path(output_path).read_bytes() == expected.encode()
 
 
 def test_read_only_web_spill_uses_private_workspace_output(broker_session, monkeypatch, http):
@@ -550,10 +547,9 @@ def test_read_only_web_spill_uses_private_workspace_output(broker_session, monke
     before = list(session.cwd.iterdir())
     result, _ = fetch(session, monkeypatch)
     assert not result.is_error, result.text()
-    output_id = json.loads(result.text())["output_id"]
-    record = session.main.execution_context.outputs.lookup(output_id)
-    assert record._path.is_relative_to(session.paths.user)
-    assert record._path.read_text() == http["body"]
+    output_path = Path(json.loads(result.text())["output_path"])
+    assert output_path.is_relative_to(session.paths.cache)
+    assert output_path.read_text() == http["body"]
     assert list(session.cwd.iterdir()) == before
     assert not session.ui.questions
 

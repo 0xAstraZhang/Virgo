@@ -42,7 +42,7 @@ def test_login_model_effort(project, monkeypatch, metadata, expected):
             assert ui.lines[-1] == f"effort: {expected}"
             session.prompt("hello")
             assert server["requests"][-1]["json"]["reasoning_effort"] == expected
-            assert "effort" not in json.loads((session.paths.user / "settings.json").read_text())
+            assert "effort" not in json.loads((session.paths.private / "settings.json").read_text())
         finally:
             session.shutdown()
 

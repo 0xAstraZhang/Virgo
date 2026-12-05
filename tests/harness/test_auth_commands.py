@@ -87,7 +87,7 @@ def test_api_login_persists_switches_and_logout_removes_only_credential(project,
         assert "private-api-key" not in repr(s.model)
         s.remember_model_metadata(s.model, [CatalogModel(s.model.id, {"context_window": 120_000, "max_tokens": 4096})])
         assert (s.model.context_window, s.model.max_tokens) == (120_000, 4096)
-        assert json.loads((s.paths.user / "settings.json").read_text()) == {
+        assert json.loads((s.paths.private / "settings.json").read_text()) == {
             "execution": {"mode": default_execution_mode()},
             "model": s.model.spec,
         }
@@ -132,7 +132,7 @@ def test_account_login_dispatches_provider_and_uses_request_only_token(project, 
         expected = {"execution": {"mode": default_execution_mode()}, "model": s.model.spec}
         if provider == "anthropic":
             expected["providers"] = {"anthropic": {"baseUrl": "https://api.anthropic.com"}}
-        assert json.loads((s.paths.user / "settings.json").read_text()) == expected
+        assert json.loads((s.paths.private / "settings.json").read_text()) == expected
         _assert_authenticated_after_restart(s, AUTH_PRESETS[provider]["config"]["baseUrl"], "account-secret")
 
 
@@ -145,7 +145,7 @@ def test_custom_api_wizard_preserves_other_settings(project, api_catalog):
         assert ui.inputs == [("Provider ID", False), ("Base URL", False), ("API key", True)]
         assert s.model.spec == "local/model/name"
         assert s.model.base_url == "http://localhost:1234/v1"
-        saved = json.loads((s.paths.user / "settings.json").read_text())
+        saved = json.loads((s.paths.private / "settings.json").read_text())
         assert saved["effort"] == "high" and "other" in saved["providers"]
         assert saved["model"] == "local/model/name"
         assert saved["providers"]["local"] == {
@@ -228,7 +228,7 @@ def test_api_login_resets_custom_endpoint_and_rolls_back_a_failed_reset(project,
     ui = LoginUI(custom, "original", official + "/", "replacement", official, "replacement")
     with login_session(project, ui=ui) as s:
         s.prompt("/login api deepseek")
-        path = s.paths.user / "settings.json"
+        path = s.paths.private / "settings.json"
         assert json.loads(path.read_text()) == {
             "execution": {"mode": default_execution_mode()},
             "model": s.model.spec,
@@ -271,7 +271,7 @@ def test_login_compares_protocol_and_normalized_endpoint_to_builtin(project, mon
     ui = LoginUI("", "secret")
     with login_session(project, ui=ui) as s:
         # A user edit made since startup must also be cleared when choosing the default.
-        path = s.paths.user / "settings.json"
+        path = s.paths.private / "settings.json"
         path.write_text(json.dumps({"providers": {"deepseek": {"baseUrl": "https://old.invalid"}}}))
         s.prompt("/login api deepseek")
         assert json.loads(path.read_text())["providers"] == {"deepseek": {"api": "openai"}}
@@ -295,7 +295,7 @@ def test_relogin_preserves_manual_settings_and_resets_conflicting_connection(pro
         }
         s.settings.save_user({"providers": {provider: {**manual, "api": "anthropic", "baseUrl": "https://old.invalid"}}})
         s.prompt(f"/login {mode} {provider}")
-        assert json.loads((s.paths.user / "settings.json").read_text())["providers"] == {provider: manual}
+        assert json.loads((s.paths.private / "settings.json").read_text())["providers"] == {provider: manual}
         assert s.settings.get(f"providers.{provider}") == manual
         assert s.model.context_window == 55_555
         _assert_authenticated_after_restart(s, endpoint, "replacement" if mode == "api" else "account-secret")
@@ -310,7 +310,7 @@ def test_project_endpoint_login_stays_consistent_after_restart(project, api_cata
     with login_session(project, ui=ui, trust_project_extensions=True) as s:
         s.prompt("/login api deepseek")
         assert s.model.api_key_env == "PROJECT_API_KEY"
-        assert json.loads((s.paths.user / "settings.json").read_text())["providers"] == {
+        assert json.loads((s.paths.private / "settings.json").read_text())["providers"] == {
             "deepseek": {"baseUrl": "http://localhost:1234/v1"},
         }
         _assert_authenticated_after_restart(s, "http://localhost:1234/v1", "secret")
@@ -380,7 +380,7 @@ def test_login_fetches_the_provider_directory_once(project, monkeypatch, status,
             s.auth.set("deepseek", {"type": "api_key", "key": "old-secret"})
             s.settings.save_user({"model": s.model.spec})
             previous_model = s.model.spec
-            previous_settings = (s.paths.user / "settings.json").read_bytes()
+            previous_settings = (s.paths.private / "settings.json").read_bytes()
             s.prompt("/login api deepseek")
             assert ui.inputs == [("Base URL", False), ("API key", True)]
             assert requests == [("/v1/models", "Bearer new-secret")]
@@ -396,7 +396,7 @@ def test_login_fetches_the_provider_directory_once(project, monkeypatch, status,
                 assert any("Login failed" in line and error in line for line in ui.lines)
                 assert s.model.spec == previous_model
                 assert s.auth.all()["deepseek"]["key"] == "old-secret"
-                assert (s.paths.user / "settings.json").read_bytes() == previous_settings
+                assert (s.paths.private / "settings.json").read_bytes() == previous_settings
 
 
 @pytest.mark.parametrize("status", [404, 405, 501, 401, 403, 429, 500, 200])

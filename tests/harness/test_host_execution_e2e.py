@@ -80,7 +80,7 @@ def test_explicit_legacy_authority_never_silently_becomes_host(project, config):
                 settings.set(f'permissions.{rule}', config['permissions'][rule])
             assert not settings.get(f'permissions.{rule}')
     home = Path(os.environ["VIRGO_HOME"])
-    (home / "settings.json").write_text(json.dumps(config))
+    (home / "private" / "settings.json").write_text(json.dumps(config))
     with pytest.raises(ValueError, match="migrat|retired|execution.provider"):
         AgentSession(project, model="faux/test", session=None, refresh_models=False)
 

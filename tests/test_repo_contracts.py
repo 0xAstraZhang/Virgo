@@ -84,7 +84,8 @@ def test_settings_defaults_partitioned_by_project_trust_policy(tmp_path) -> None
         "fetch": {"backend": "deepseek"},
     }
     assert set(project_payload) == untrusted - {"plugins"}
-    (home / "settings.json").write_text(json.dumps(user_payload), encoding="utf-8")
+    (home / "private").mkdir(parents=True, exist_ok=True)
+    (home / "private" / "settings.json").write_text(json.dumps(user_payload), encoding="utf-8")
     (proj / ".virgo" / "settings.json").write_text(json.dumps(project_payload), encoding="utf-8")
 
     loaded = Settings.load(Paths(proj))

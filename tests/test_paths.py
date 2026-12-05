@@ -289,8 +289,8 @@ def test_locked_file_serializes_cross_process_append_and_read(tmp_path):
 @pytest.mark.parametrize("bad_value", [123, ["en"], {"code": "en"}, True])
 def test_startup_language_rejects_non_string_value(tmp_path, bad_value):
     user_dir = tmp_path / "user-home"
-    user_dir.mkdir()
-    (user_dir / "settings.json").write_text(json.dumps({"language": bad_value}), encoding="utf-8")
+    (user_dir / "private").mkdir(parents=True)
+    (user_dir / "private" / "settings.json").write_text(json.dumps({"language": bad_value}), encoding="utf-8")
 
     with pytest.raises(ValueError, match="language"):
         startup_language(Paths(tmp_path, home=user_dir))

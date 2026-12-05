@@ -733,7 +733,7 @@ def test_legacy_grants_db_purged_on_startup(make_session, project):
     """Legacy resource-grants.sqlite3 is removed on startup without migration."""
     from virgo.harness.resource_rules import LEGACY_GRANTS_FILENAME
 
-    user_dir = project.parent / "home"
+    user_dir = project.parent / "home" / "private"
     user_dir.mkdir(parents=True, exist_ok=True)
     legacy = user_dir / LEGACY_GRANTS_FILENAME
     legacy.write_bytes(b"legacy sqlite data")

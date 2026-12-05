@@ -44,7 +44,7 @@ def test_shell_description_exposes_capabilities_and_result_boundary(kind, versio
     assert tool.description == description
     assert "fresh non-interactive process" in tool.shell.environment()
     assert tool.shell.environment() not in description
-    guidance = ("pipelines", "scripts", "output_id", "read_output")
+    guidance = ("pipelines", "scripts", "read", "grep")
     for phrase in guidance:
         assert phrase in description
     assert "pipefail" not in description and "set -e" not in description
@@ -183,8 +183,8 @@ def test_bash_exit_codes_timeout_and_truncation(project, python_command):
     big_res = run(project, python_command(f"for i in range(1, {MAX_LINES + 101}): print(i)", shell=interpreter), interpreter=interpreter)
     big = big_res.as_text()
     assert "Output truncated" in big and big.rstrip().endswith(str(MAX_LINES + 100))
-    output_id = big_res.details["output_id"]
-    assert output_id and output_id.startswith("out_") and output_id in big
+    output_path = big_res.details["output_path"]
+    assert output_path and Path(output_path).is_file() and output_path in big
     assert not (project / ".virgo" / "outputs").exists()
 
 
@@ -366,7 +366,7 @@ def test_foreground_cleanup_timeout_preserves_output(project, monkeypatch):
     monkeypatch.setattr(bash, "spawn", spawn)
     result = run(project, "fixture", timeout=0.001)
     assert result.is_error and "captured before cleanup" in result.as_text()
-    assert result.details["boundary"]["cleanup"] == "failed" and result.details["output_id"]
+    assert result.details["boundary"]["cleanup"] == "failed" and result.details["output_path"]
 
 
 def test_unknown_powershell_version_describes_both_native_exit_behaviors():
@@ -431,8 +431,7 @@ def test_empty_cleanup_failure_keeps_correct_receipt(project, monkeypatch, defer
     assert result.is_error and result.details["boundary"]["cleanup"] == "failed"
     assert result.details["status"] == "execution_failed" and "could not confirm cleanup" in result.as_text()
     assert result.details["output_bytes"] == 0 and result.details["truncated"] is False
-    record = policy.outputs.lookup(result.details["output_id"])
-    assert policy.outputs.read(record) == (b"", 0, 0)
+    assert Path(result.details["output_path"]).read_bytes() == b""
     assert "truncated" not in result.as_text().lower()
 
 

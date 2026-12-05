@@ -25,7 +25,8 @@ def test_default_user_and_project_directories(project, tmp_path, monkeypatch):
 def test_home_and_model_overrides(project, tmp_path, monkeypatch):
     user = tmp_path / "custom-user"
     user.mkdir()
-    (user / "settings.json").write_text(json.dumps({"model": "faux/user", "effort": "low"}))
+    (user / "private").mkdir(parents=True, exist_ok=True)
+    (user / "private" / "settings.json").write_text(json.dumps({"model": "faux/user", "effort": "low"}))
     state = project / ".virgo"
     state.mkdir()
     (state / "settings.json").write_text(json.dumps({"model": "faux/project"}))
@@ -69,7 +70,7 @@ def test_subagent_model_belongs_to_user_settings(project, trusted, local_model):
 @pytest.mark.parametrize("key", ["maxTurns", "maxTotalTurns"])
 def test_retired_subagent_turn_settings_are_ignored_on_load_and_rejected_on_write(project, key):
     paths = Paths(project)
-    user_settings = paths.user / "settings.json"
+    user_settings = paths.private / "settings.json"
     user_settings.write_text(json.dumps({"subagents": {key: 1}}))
     settings = Settings.load(paths)
     assert key not in settings.get("subagents")
@@ -87,12 +88,12 @@ def test_subagent_model_rejects_invalid_setting_without_saving(project, model):
     settings = Settings.load(paths)
     with pytest.raises(ValueError, match=r"subagents\.model"):
         settings.save_user({"subagents": {"model": model}})
-    assert not (paths.user / "settings.json").exists()
+    assert not (paths.private / "settings.json").exists()
 
 
 def test_save_user_removes_provider_keys_and_prunes_only_newly_empty_parents(project):
     paths = Paths(project)
-    path = paths.user / "settings.json"
+    path = paths.private / "settings.json"
     path.write_text(json.dumps({"effort": "low", "providers": {
         "deepseek": {"baseUrl": "https://old.invalid", "apiKeyEnv": "MY_API_KEY"}, "xai": {"api": "openai"},
     }}))
@@ -110,7 +111,7 @@ def test_save_user_removes_provider_keys_and_prunes_only_newly_empty_parents(pro
 
 def test_save_user_removal_preserves_trusted_project_and_startup_values(project):
     paths = Paths(project)
-    path = paths.user / "settings.json"
+    path = paths.private / "settings.json"
     path.write_text(json.dumps({"providers": {"deepseek": {"baseUrl": "https://old.invalid", "api": "anthropic"}}}))
     paths.project.mkdir()
     (paths.project / "settings.json").write_text(json.dumps({"providers": {"deepseek": {
@@ -125,7 +126,7 @@ def test_save_user_removal_preserves_trusted_project_and_startup_values(project)
 
 def test_save_user_failed_validation_keeps_keys_on_disk_and_in_session(project):
     paths = Paths(project)
-    path = paths.user / "settings.json"
+    path = paths.private / "settings.json"
     path.write_text(json.dumps({"providers": {"deepseek": {"baseUrl": "https://old.invalid"}}}))
     settings = Settings.load(paths)
     previous_disk = path.read_bytes()
@@ -163,7 +164,8 @@ def test_legacy_permission_keys_read_through_the_canonical_spelling(project, tmp
     """Retired permissions.mode/modes keys fail clearly instead of silently migrating."""
     user = tmp_path / "legacy-user"
     user.mkdir()
-    (user / "settings.json").write_text(json.dumps({
+    (user / "private").mkdir(parents=True, exist_ok=True)
+    (user / "private" / "settings.json").write_text(json.dumps({
         "workMode": "plan",
         "permissions": {"mode": "workspace-edit", "modes": {"offline": {
             "name": "Offline", "readOnly": True, "workspaceOnly": True, "networkAllowed": False}}}}))
@@ -178,8 +180,8 @@ def test_home_directory_is_not_reread_as_project_settings(tmp_path, monkeypatch)
     monkeypatch.delenv("VIRGO_HOME")
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
     state = home / ".virgo"
-    state.mkdir()
-    (state / "settings.json").write_text(json.dumps({
+    (state / "private").mkdir(parents=True)
+    (state / "private" / "settings.json").write_text(json.dumps({
         "model": "faux/user",
         "execution": {"mode": "workspace-edit"},
     }))
@@ -193,7 +195,8 @@ def test_home_directory_is_not_reread_as_project_settings(tmp_path, monkeypatch)
 
 def test_project_layer_still_rejects_grants_when_the_paths_differ(project, tmp_path):
     home = tmp_path / "home"
-    (home / "settings.json").write_text(json.dumps({"execution": {"mode": "workspace-edit"}}))
+    (home / "private").mkdir(parents=True, exist_ok=True)
+    (home / "private" / "settings.json").write_text(json.dumps({"execution": {"mode": "workspace-edit"}}))
     (project / ".virgo").mkdir()
     (project / ".virgo/settings.json").write_text(json.dumps({"permissions": {"approval": "never"}}))
     with pytest.raises(ValueError, match="Project permissions"):
@@ -216,7 +219,8 @@ def test_retired_permission_presets_fail_at_load(project, permissions):
 def test_retired_task_configuration_is_ignored_with_a_notice(project, tmp_path, monkeypatch):
     user = tmp_path / "retired-user"
     user.mkdir()
-    (user / "settings.json").write_text(json.dumps({
+    (user / "private").mkdir(parents=True, exist_ok=True)
+    (user / "private" / "settings.json").write_text(json.dumps({
         "plan": True,
         "profile": "minimal",
         "workMode": "plan",
@@ -254,7 +258,7 @@ def test_unselected_legacy_presets_cannot_widen_to_no_limit(project):
 @pytest.mark.parametrize(("saved", "override"), [("no-limit", "workspace-edit"), ("read-only", "read-only")])
 def test_explicit_sandbox_override_keeps_its_boundary_with_a_saved_mode(project, saved, override):
     paths = Paths(project)
-    (paths.user / "settings.json").write_text(json.dumps({"execution": {"mode": saved}}))
+    (paths.private / "settings.json").write_text(json.dumps({"execution": {"mode": saved}}))
     with pytest.raises(ValueError, match="Unsupported execution setting.*provider"):
         Settings.load(paths, {"execution": {"provider": "sandbox"}})
     settings = Settings.load(paths, {"execution": {"mode": override}})
@@ -271,7 +275,7 @@ def test_explicit_sandbox_override_keeps_its_boundary_with_a_saved_mode(project,
 def test_native_settings_migrate_from_the_effective_main_policy(project, config, explicit):
     """Legacy sandbox/permissions.preset configs fail loudly instead of silently migrating."""
     paths = Paths(project)
-    (paths.user / "settings.json").write_text(json.dumps(config))
+    (paths.private / "settings.json").write_text(json.dumps(config))
     overrides = {"execution": {"mode": explicit}} if explicit else None
     with pytest.raises(ValueError, match="execution\\.mode"):
         Settings.load(paths, overrides)
@@ -283,7 +287,7 @@ def test_upgraded_user_keeps_previous_implicit_workspace_boundary(project, previ
 
     expected = default_execution_mode()
     paths = Paths(project)
-    path = paths.user / "settings.json"
+    path = paths.private / "settings.json"
     original = json.dumps(previous)
     path.write_text(original)
     assert Settings.load(paths).get("execution.mode") == expected
@@ -299,7 +303,7 @@ def test_first_user_save_preserves_fresh_default_across_projects_and_cli_overrid
     paths.project.mkdir()
     (paths.project / "settings.json").write_text(json.dumps({"effort": "low"}))
     assert Settings.load(paths).get("execution.mode") == expected
-    path = paths.user / "settings.json"
+    path = paths.private / "settings.json"
     assert not path.exists()
     settings = Settings.load(paths, {"execution": {"mode": "read-only"}})
     settings.save_user({"language": "zh-CN"})
@@ -340,7 +344,7 @@ def test_tui_session_grouping_defaults_validation_and_sibling_preservation(proje
         assert loaded.get("tui.other") == "keep"
 
     loaded.save_user({"tui": {"sessionGrouping": "workspace", "other": "keep"}})
-    saved = json.loads((paths.user / "settings.json").read_text())
+    saved = json.loads((paths.private / "settings.json").read_text())
     assert saved["tui"] == {"sessionGrouping": "workspace", "other": "keep"}
 
     loaded.set("tui.sessionGrouping", "none")
@@ -439,13 +443,13 @@ def test_concurrent_save_user_preserves_both_patches(project):
                     worker.kill()
                     worker.join()
     assert first.exitcode == second.exitcode == 0
-    saved = json.loads((Paths(project).user / "settings.json").read_text())
+    saved = json.loads((Paths(project).private / "settings.json").read_text())
     assert (saved["language"], saved["effort"]) == ("zh-CN", "high")
 
 
 def test_saving_user_defaults_respects_loaded_layers(project, monkeypatch):
     paths = Paths(project)
-    user_file = paths.user / "settings.json"
+    user_file = paths.private / "settings.json"
     user_file.write_text(json.dumps({"effort": "low", "custom": {"keep": True}}))
     paths.project.mkdir()
     (paths.project / "settings.json").write_text(json.dumps({"providers": {"demo": {"api": "openai"}}}))
@@ -498,12 +502,12 @@ def test_explicit_session_setting_survives_user_layer_shape_change(project):
 
 def test_saving_with_implicit_platform_mode_uses_loaded_platform_default(project, monkeypatch):
     paths = Paths(project)
-    (paths.user / "settings.json").write_text("{}")
+    (paths.private / "settings.json").write_text("{}")
     monkeypatch.setattr("virgo.harness.settings.default_execution_mode", lambda: "no-limit")
     settings = Settings.load(paths)
     settings.save_user({"effort": "high"})
     assert settings.get("execution.mode") == "no-limit"
-    assert json.loads((paths.user / "settings.json").read_text()) == {"effort": "high"}
+    assert json.loads((paths.private / "settings.json").read_text()) == {"effort": "high"}
 
 
 def test_session_replacement_preserves_constructor_defaults_and_tracks_sources(project):

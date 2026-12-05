@@ -59,7 +59,7 @@ def test_no_session_retains_spilled_output_and_request_events(project, tmp_path,
     ends = {event["id"] for event in events if event["type"] == "model_call_end"}
     assert (starts[-1]["id"] in ends) is not hard_stop
     assert (events[-1]["type"] == "run_telemetry") is not hard_stop
-    [output] = artifacts.glob("runs/*/outputs/*.log")
+    [output] = artifacts.glob("cache/*/outputs/*.log")
     assert output.stat().st_size == 70_000
     assert not (Path(os.environ["VIRGO_HOME"]) / "outputs").exists()
 
@@ -223,7 +223,7 @@ def test_overlapping_calls_keep_origin_after_switch(make_session, server, trash,
             record, pipe = runtime.execution_context.outputs.create()
             with pipe:
                 pipe.write(b"child output")
-            assert record.store.directory == first.path.parent / "outputs"
+            assert record.store.directory == session.paths.session_cache(first.id) / "outputs"
             return runtime.agent.last_text
         finally:
             agents.release(handle, status="done")

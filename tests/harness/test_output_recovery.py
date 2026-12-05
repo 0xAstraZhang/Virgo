@@ -36,28 +36,31 @@ def test_recover_foreground_child_answer_from_pruned_result(make_session):
     answer = "First report. " * 5000
     run_turn(session, "Delegate", ("agent", {"prompt": "Inspect", "description": "Review"}), answer, "Acknowledged")
     result, = tool_results(session)
-    identifier = result.details["output_id"]
+    identifier = result.details["output_path"]
     assert identifier in result.text() and result.text().endswith("[agent_id: subagent-1]")
     session = _prune_and_reopen(session, make_session)
     assert identifier in _stub(session, "agent")
     assert read_all_output(session, identifier) == answer
 
 
-def test_recover_oversized_grep_after_l1_and_reopen(make_session, project):
+def test_recover_oversized_grep_after_l1_and_reopen(make_session, broker_session, project):
     lines = [f"needle {n:03} {'界' * 52}" for n in range(1, 701)]
     (project / "matches.txt").write_text("\n".join(lines), encoding="utf-8")
     session = make_session(persist=True)
     result = run_tool(session, "Find every match", "grep", {"pattern": "needle", "limit": 700})
     assert not result.is_error, result.text()
-    [identifier] = re.findall(_OUTPUT_ID, result.text())
+    saved_path = result.details["output_path"]
+    assert saved_path in result.text()
     session = _prune_and_reopen(session, make_session)
 
     stub = _stub(session, "grep")
-    assert f"read_output(output_id={identifier!r})" in stub
-    assert read_all_output(session, identifier) == "\n".join(f"matches.txt:{n}:{line}" for n, line in enumerate(lines, 1))
+    assert f"output_path={saved_path}" in stub
+    assert read_all_output(session, saved_path) == "\n".join(f"matches.txt:{n}:{line}" for n, line in enumerate(lines, 1))
 
-    foreign = make_session()
-    assert run_tool(foreign, "Try another session's output", "read_output", {"output_id": identifier}).is_error
+    foreign = broker_session(approval="never")
+    foreign_read = run_tool(foreign, "Read another session's output", "read", {"path": saved_path, "limit": 1})
+    assert not foreign_read.is_error and "needle 001" in foreign_read.text()
+    assert run_tool(foreign, "Write another session's output", "write", {"path": saved_path, "content": "x"}).is_error
 
 
 def test_recover_mcp_blocks_and_resource_after_l1_and_reopen(make_session, project):
@@ -84,25 +87,25 @@ def test_recover_mcp_blocks_and_resource_after_l1_and_reopen(make_session, proje
     assert receipt.details["mcp"] and receipt.details["tool"] == name and receipt.details["server"] == "echo"
     assert receipt.content[1] == image
     assert secret not in receipt.text()
-    first_id, second_id = re.findall(_OUTPUT_ID, receipt.content[0].text + receipt.content[2].text)
+    first_path, second_path = receipt.details["output_paths"]
 
     uri = "schema://local/large"
     resource = run_tool(session, "Read the large resource", "read_mcp_resource", {"server": "schemas", "uri": uri})
     assert not resource.is_error, resource.text()
-    [resource_id] = re.findall(_OUTPUT_ID, resource.text())
+    resource_path = resource.details["output_path"]
     records = session.main.execution_context.outputs.directory
-    assert {path.stem for path in records.glob("*.log")} == {first_id, second_id, resource_id}
+    assert {str(path) for path in records.glob("*.log")} == {first_path, second_path, resource_path}
     assert (project / "dispatches").read_text().splitlines() == ["report"]
     session = _prune_and_reopen(session, make_session)
 
     stub = _stub(session, name)
-    assert f"output_id={first_id}" in stub and second_id not in stub
-    assert f"output_id={resource_id}" in _stub(session, "read_mcp_resource")
-    assert receipt.details["output_ids"] == [first_id, second_id]
-    full_resource = json.loads(read_all_output(session, resource_id))
+    assert f"output_path={first_path}" in stub and second_path not in stub
+    assert f"output_path={resource_path}" in _stub(session, "read_mcp_resource")
+    assert receipt.details["output_paths"] == [first_path, second_path]
+    full_resource = json.loads(read_all_output(session, resource_path))
     assert full_resource["contents"] == [{"uri": uri, "text": "payload" * 40_000}]
-    assert read_all_output(session, first_id) == first.replace(secret, "[redacted]")
-    assert read_all_output(session, second_id) == second
+    assert read_all_output(session, first_path) == first.replace(secret, "[redacted]")
+    assert read_all_output(session, second_path) == second
 
 
 @pytest.mark.parametrize(("text", "spills"), [
@@ -119,10 +122,10 @@ def test_session_output_budget_records_exactly_the_cut_blocks(make_session, text
     paths = list(session.main.execution_context.outputs.directory.glob("*.log"))
     if spills:
         [record] = paths
-        assert result.details["output_id"] == record.stem and "output_ids" not in result.details
+        assert result.details["output_path"] == str(record) and "output_paths" not in result.details
         assert record.read_bytes() == text.encode()
     else:
-        assert result.text() == text and not paths and "output_id" not in result.details
+        assert result.text() == text and not paths and "output_path" not in result.details
 
 
 def test_session_output_budget_preserves_primary_id_and_opaque_success_details(make_session):
@@ -133,16 +136,15 @@ def test_session_output_budget_preserves_primary_id_and_opaque_success_details(m
     image = ImageContent("AQ==", "image/png")
 
     def execute(args, _):
-        details = ["opaque", 1] if args["opaque"] else {"output_id": primary.id, "custom": "keep"}
+        details = ["opaque", 1] if args["opaque"] else {"output_path": str(primary), "custom": "keep"}
         return ToolResult([TextContent(oversized), image, TextContent(oversized + "second")], details=details)
 
     session.register_tool(AgentTool("show_text", "Return text.", {"type": "object"}, execute), roles=("main",))
     result = run_tool(session, "Read text", "show_text", {"opaque": False})
     assert not result.is_error and result.content[1] == image
-    first, second = re.findall(_OUTPUT_ID, result.content[0].text + result.content[2].text)
-    assert result.details["custom"] == "keep" and result.details["output_id"] == primary.id
-    assert result.details["output_ids"] == [primary.id, first, second]
-    assert {p.stem for p in store.directory.glob("*.log")} == {primary.id, first, second}
+    assert result.details["custom"] == "keep" and result.details["output_path"] == str(primary)
+    assert len(result.details["output_paths"]) == 3 and result.details["output_paths"][0] == str(primary)
+    assert {str(p) for p in store.directory.glob("*.log")} == set(result.details["output_paths"])
 
     opaque = run_tool(session, "Read opaque result", "show_text", {"opaque": True})
     assert not opaque.is_error and opaque.details == ["opaque", 1]
@@ -180,8 +182,8 @@ def test_failed_spill_reports_actual_execution_without_retry(make_session, monke
     records = list(store.directory.glob("*.log"))
     if keep_first:
         [record] = records
-        assert result.details["output_id"] == record.stem
-        assert read_all_output(session, record.stem) == first
+        assert result.details["output_path"] == str(record)
+        assert read_all_output(session, str(record)) == first
     else:
         assert not records
 
@@ -195,5 +197,4 @@ def test_many_small_text_blocks_share_one_recoverable_preview(make_session):
     result = run_tool(session, "read", "many_blocks", {})
     assert not result.is_error
     assert len(result.text().encode()) <= MAX_BYTES
-    [record] = re.findall(_OUTPUT_ID, result.text())
-    assert read_all_output(session, record) == "\n".join(blocks)
+    assert read_all_output(session, result.details["output_path"]) == "\n".join(blocks)

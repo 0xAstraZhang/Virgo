@@ -194,7 +194,7 @@ def test_legacy_brave_key_is_never_reused_for_deepseek(make_session, search_http
     assert session.services["search"].selection == "deepseek"
     assert not execute_search(session).is_error
     assert search_http["requests"][-1].headers["authorization"] == "Bearer ds-key"
-    saved = json.loads((session.paths.user / "settings.json").read_text())
+    saved = json.loads((session.paths.private / "settings.json").read_text())
     assert saved["search"]["apiKeyEnv"] is None
     assert "brave-secret" not in session.ui.text
 

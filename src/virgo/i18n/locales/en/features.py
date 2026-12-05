@@ -38,7 +38,7 @@ MESSAGES = {
     "features.fetch.max_tokens": "fetch.maxContentTokens must be an integer from 1 to 100000",
     "features.fetch.mode": "fetch.mode must be auto, native, builtin or off",
     "features.fetch.selection": "Fetch backend must be auto, http, deepseek or off.",
-    "features.jobs.captured": "Captured {count} bytes. [read_output output_id={output_id}]",
+    "features.jobs.captured": "Captured {count} bytes. [Output file: {output_path}]",
     "features.jobs.completion_notification": "Completion sends a notification.",
     "features.jobs.output_change": "{count} new bytes since the previous inspection.",
     "features.jobs.child_pending": "Final answer pending. Tool results returned: {count}.",

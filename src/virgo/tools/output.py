@@ -1,6 +1,6 @@
-"""Bounded tool output backed by private Broker records and opaque output IDs.
+"""Bounded tool output backed by per-session cache files under ~/.virgo/cache/<session-id>/outputs.
 
-Children receive a pipe, never the private spool descriptor or filesystem path.
+Children receive a pipe, never the Broker write descriptor.
 """
 
 from __future__ import annotations
@@ -133,24 +133,24 @@ def budget_result_text(result, cwd, name, execution_context, *, page_with_cursor
     return failure
 
 
-def output_ids(details) -> list[str]:
-    """Return the primary ID followed by any other retained output IDs."""
-    if not isinstance(details, dict) or not isinstance(primary := details.get("output_id"), str):
+def output_paths(details) -> list[str]:
+    """Return the primary output file path followed by any other retained output paths."""
+    if not isinstance(details, dict) or not isinstance(primary := details.get("output_path"), str):
         return []
-    stored = details.get("output_ids")
+    stored = details.get("output_paths")
     others = [item for item in stored if isinstance(item, str)] if isinstance(stored, list) else []
     return list(dict.fromkeys([primary, *others]))
 
 
 def add_output_records(details, records: list[OutputRecord]):
-    """Index new records without replacing existing primary IDs or opaque metadata."""
+    """Index new output paths without replacing existing primary paths or opaque metadata."""
     if not records or (details is not None and not isinstance(details, dict)):
         return details
-    identifiers = list(dict.fromkeys([*output_ids(details), *(record.id for record in records)]))
+    paths = list(dict.fromkeys([*output_paths(details), *(str(record) for record in records)]))
     result = {} if details is None else details
-    result["output_id"] = identifiers[0]
-    if len(identifiers) > 1:
-        result["output_ids"] = identifiers
+    result["output_path"] = paths[0]
+    if len(paths) > 1:
+        result["output_paths"] = paths
     return result
 
 
@@ -202,9 +202,3 @@ def display_output(output: CommandOutput, *, max_bytes: int = MAX_BYTES, reserve
     text, _ = truncate_tail(output.source_tail.decode(errors="replace") if output.source_tail is not None else output.text,
                             max_bytes=available - len(_encode(header)), max_lines=MAX_LINES - reserved_lines - 1)
     return _encode(header)[:available].decode(errors="ignore") + text
-
-
-def make_read_output_tool(resolve_context):
-    from .read_output import make_reader
-
-    return make_reader(resolve_context)

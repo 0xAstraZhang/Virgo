@@ -19,7 +19,7 @@ from tests.support.harness import RecordingUI
 
 MAIN_TOOLS = {
     "present_file",
-    "read", "write", "edit", "glob", "grep", "read_output", "web_search", "web_fetch",
+    "read", "write", "edit", "glob", "grep", "web_search", "web_fetch",
     "agent", "bash", "job_output", "job_kill", "job_list", "todo_write",
     "compact_context",
 }
@@ -112,7 +112,11 @@ def test_session_read_grant_keeps_mode_defaults_in_request_prefix(broker_session
     descriptor, guidance = boundary.split("\n", 1)
     facts = json.loads(descriptor)
     assert "effective" not in facts and "requested" not in facts
-    assert facts["mode_defaults"]["read_paths"] == facts["mode_defaults"]["write_paths"] == [str(project.resolve())]
+    assert str(project.resolve()) in facts["mode_defaults"]["read_paths"]
+    assert str(approved.resolve()) not in facts["mode_defaults"]["read_paths"]
+    assert set(facts["mode_defaults"]["write_paths"]) == {
+        str(project.resolve()), str(session.paths.session_cache(session.store.id).resolve()),
+    }
     assert "mode defaults before user grants" in guidance
     assert "File tools check access for each call and return data after any required approval" in guidance
 
@@ -287,10 +291,12 @@ def test_permission_switch_updates_requests_and_restores_the_original_prefix(bro
     sandbox.select_mode("read-only")
     restricted = session.main.request_context([])
     assert restricted.tools == original.tools
-    assert '"write_paths": []' in restricted.system
+    restricted_boundary = json.loads(restricted.system.split("<execution_boundary>")[1].split("\n", 1)[0])
+    assert str(session.cwd) not in restricted_boundary["mode_defaults"]["write_paths"]
     sandbox.select_mode(original_mode.id)
     restored = session.main.request_context([])
-    assert '"write_paths": [' in restored.system
+    restored_boundary = json.loads(restored.system.split("<execution_boundary>")[1].split("\n", 1)[0])
+    assert str(session.cwd) in restored_boundary["mode_defaults"]["write_paths"]
     assert restored.tools == original.tools
 
 
@@ -375,23 +381,24 @@ def test_environment_hides_enclosed_private_virgo_dir_on_posix(make_session, tmp
         pytest.skip("POSIX $HOME workspace")
     fake_home = tmp_path / "home-ws"
     fake_home.mkdir()
-    private_dir = fake_home / ".virgo"
-    private_dir.mkdir(mode=0o700)
-    (private_dir / "auth.json").write_text("{}", encoding="utf-8")
-    (fake_home / "notes.txt").write_text("x", encoding="utf-8")
+    virgo_dir = fake_home / ".virgo"
+    (virgo_dir / "private").mkdir(parents=True, mode=0o700)
+    (virgo_dir / "private" / "auth.json").write_text("{}", encoding="utf-8")
+    (virgo_dir / "notes.txt").write_text("x", encoding="utf-8")
 
-    monkeypatch.setenv("VIRGO_HOME", str(private_dir))
+    monkeypatch.setenv("VIRGO_HOME", str(virgo_dir))
     session = make_session(
-        cwd=fake_home,
-        home=private_dir,
+        cwd=virgo_dir,
+        home=virgo_dir,
         settings={"execution": {"mode": "workspace-edit"}},
         extensions=False,
         refresh_models=False,
     )
     try:
         env = session.main.request_context([]).system.split("<environment>")[1].split("</environment>")[0]
-        assert ".virgo" not in env
-        assert "notes.txt" in env
+        top_line = next(line for line in env.splitlines() if line.startswith("Top-level entries:"))
+        assert "private/" not in top_line
+        assert "notes.txt" in top_line
     finally:
         session.shutdown()
 

@@ -270,7 +270,7 @@ def make_web_fetch(settings, *, resolve_backend, resolve_api_key, before_fetch=N
                     reason = errno.errorcode.get(getattr(error, "errno", None), type(error).__name__)
                     return ToolResult.error(json.dumps({"error": english("tools.fetch.store_failed", reason=reason)}), details)
                 receipt["content"] = raw[:_PREVIEW_BYTES].decode("utf-8", errors="ignore")
-                receipt["output_id"] = details["output_id"] = str(record)
+                receipt["output_path"] = details["output_path"] = str(record)
             else:
                 receipt.update(url=url, final_url=final, format=fmt, backend=backend, retrieved_at=datetime.now(UTC).isoformat(),
                                characters=len(content), total_bytes=len(raw))

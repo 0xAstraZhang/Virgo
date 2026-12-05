@@ -114,7 +114,7 @@ class AgentSession:
         self.trust_project_extensions = trust_project_extensions
         self.translator = Translator(self.settings.get("language", "en"))
         self.ui.set_translator(self.translator)
-        self.auth = AuthStore(self.paths.user / "auth.json")
+        self.auth = AuthStore(self.paths.private / "auth.json")
         self.bus = EventBus(on_error=lambda m: self.ui.print(m, "error"), on_diagnostic=self._extension_error)
         self.templates: dict = {}
         self._template_paths: dict[str, Path] = {}
@@ -199,7 +199,7 @@ class AgentSession:
             raise
         self.main.wakeups = self.wakeups
         self.bus.emit("session_start", self)
-        if ResourceRules.purge_legacy(self.paths.user):
+        if ResourceRules.purge_legacy(self.paths.private):
             self.ui.print(
                 "Removed legacy saved resource grants (resource-grants.sqlite3); "
                 "previously saved approvals must be granted again.",
@@ -528,10 +528,14 @@ class AgentSession:
         return cache[store.id]
 
     def output_store_for(self, store) -> OutputStore:
-        """Return the per-session OutputStore for ``store``."""
+        """Return the per-session OutputStore under ~/.virgo/cache/<session-id>/outputs."""
         with self._lock:
-            return self._artifact_store(self._output_stores, OutputStore, store,
-                                        retain_ephemeral=self.retain_eval_outputs)
+            if store.id not in self._output_stores:
+                directory = self.paths.session_cache(store.id) / "outputs"
+                self._output_stores[store.id] = OutputStore(
+                    directory, persist=store.path is not None or self.retain_eval_outputs
+                )
+            return self._output_stores[store.id]
 
     def subagent_store_for(self, store=None) -> SubagentStore:
         """Return the per-session SubagentStore for ``store`` (defaulting to the active store)."""
@@ -715,6 +719,11 @@ class AgentSession:
             for store in stores:
                 self._main_runtimes.pop(store.id, None)
                 self._discard_artifacts(store.id, recycled=True)
+                cache_dir = self.paths.session_cache(store.id)
+                if cache_dir.exists():
+                    from send2trash import send2trash
+
+                    send2trash(str(cache_dir))
             if current:
                 self._activate_store(replacement, runtime=runtime)
 
@@ -964,7 +973,7 @@ class AgentSession:
         res = self.bus.chain("tool_result", res, ev, self)
         # Built-in file/output byte pages have an independently bounded cursor and a promised body range.
         error = budget_result_text(res, ev.cwd, ev.tool_name, ev.origin.runtime.execution_context,
-                                   page_with_cursor=ev.tool_name in {"read", "read_output"})
+                                   page_with_cursor=ev.tool_name == "read")
         if error is not None:
             storage_error = capture_error(error, phase="tool.result_hook", context={
                 "tool_name": ev.tool_name, "tool_call_id": ev.call_id,

@@ -182,12 +182,18 @@ class Paths:
     def __init__(self, cwd: Path, home: Path | None = None, state: Path | None = None):
         self.cwd = Path(cwd).resolve()
         self.user = Path(home or os.environ.get("VIRGO_HOME") or Path.home() / ".virgo")
+        self.private = self.user / "private"
         self.state = Path(state).resolve() if state is not None else self.user
+        self.cache = self.state / "cache"
         self.project = self.cwd / ".virgo"
 
     def both(self, *parts: str) -> list[Path]:
         """User-level then project-level location of the same resource."""
         return [self.user.joinpath(*parts), self.project.joinpath(*parts)]
+
+    def session_cache(self, session_id: str) -> Path:
+        """Per-session cache directory (readable and writable within that session)."""
+        return self.cache / session_id
 
     @cached_property
     def sessions(self) -> Path:
@@ -208,7 +214,7 @@ def read_settings(path: Path) -> dict | None:
 
 def startup_language(paths: Paths) -> str:
     """Read the CLI language before startup arguments can supply execution settings."""
-    for path in reversed(paths.both("settings.json")):
+    for path in (paths.project / "settings.json", paths.private / "settings.json"):
         layer = read_settings(path) or {}
         if "language" in layer:
             value = layer["language"]

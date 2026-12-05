@@ -162,7 +162,7 @@ def test_headless_discovery_and_invalid_choices_do_not_write(make_session):
     for argument in ("unknown-shell", "99999", "/missing/shell", "bash --login"):
         session.prompt(f"/shell {argument}")
         assert selected(session) == before
-    assert not (session.paths.user / "settings.json").exists()
+    assert not (session.paths.private / "settings.json").exists()
     assert not calls()
 
 
@@ -174,7 +174,7 @@ def test_plain_picker_and_cancel_use_real_terminal_selection(make_session):
     ui.write = lambda *a, **kw: None
     session.ui = ui
     session.prompt("/shell")
-    path = session.paths.user / "settings.json"
+    path = session.paths.private / "settings.json"
     saved = path.read_bytes()
     before = selected(session)
     ui.input = lambda *a, **kw: ""
@@ -194,13 +194,13 @@ def test_fullscreen_picker_select_and_cancel(make_session):
             assert choices.option_count >= 1
             await pilot.press("enter")
             await wait_for(pilot, lambda: not app.controller.busy and app.input_request is None)
-            saved = (session.paths.user / "settings.json").read_bytes()
+            saved = (session.paths.private / "settings.json").read_bytes()
             assert selected(session).executable in session.main.system
             app.controller.submit("/shell")
             await wait_for(pilot, lambda: app.input_request is not None, timeout=15)
             await pilot.press("escape")
             await wait_for(pilot, lambda: not app.controller.busy and app.input_request is None)
-            assert (session.paths.user / "settings.json").read_bytes() == saved
+            assert (session.paths.private / "settings.json").read_bytes() == saved
             assert not session.main.messages and not calls()
     asyncio.run(scenario())
 
@@ -285,8 +285,7 @@ def test_error_timeout_and_truncation_through_agent_loop(session):
     command = "1..2100 | ForEach-Object { 'line' }" if shell.tool_name == "powershell" else "i=0; while [ $i -lt 2100 ]; do echo line; i=$((i+1)); done"
     truncated = invoke(session, command)
     assert "truncated" in truncated.text().lower()
-    record = session.main.execution_context.outputs.lookup(truncated.details["output_id"])
-    assert record._path.is_file()
+    assert Path(truncated.details["output_path"]).is_file()
 
 
 @pytest.mark.parametrize("name", [n for n in SHELLS if n in ("pwsh", "powershell")])
@@ -326,7 +325,7 @@ def test_busy_switch_is_rejected_without_changing_settings(make_session):
     finally:
         session.busy = False
     assert selected(session) == shell
-    assert not (session.paths.user / "settings.json").exists()
+    assert not (session.paths.private / "settings.json").exists()
     assert "running" in session.ui.text.lower()
 
 

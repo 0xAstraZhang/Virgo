@@ -46,4 +46,4 @@ async def test_web_backend_picker_applies_selection(run_app, command, backend):
         session = app.session
         assert session.services[command].selection == backend
         assert session.model.spec == "faux/test" and not session.main.messages
-        assert json.loads((session.paths.user / "settings.json").read_text())[command]["backend"] == backend
+        assert json.loads((session.paths.private / "settings.json").read_text())[command]["backend"] == backend

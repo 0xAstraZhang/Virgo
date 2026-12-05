@@ -266,8 +266,8 @@ class Settings:
     def load(cls, paths: Paths, overrides: dict | None = None, *,
              trust_project_extensions: bool = False) -> Settings:
         notices: list[str] = []
-        user = read_settings(paths.user / "settings.json") or {}
-        shared_settings = same_directory(paths.project, paths.user)
+        user = read_settings(paths.private / "settings.json") or {}
+        shared_settings = same_directory(paths.project, paths.user) or same_directory(paths.project, paths.private)
         project = {} if shared_settings else (read_settings(paths.project / "settings.json") or {})
         trusted = _trusted_projects(user)
         project_trusted = bool(trust_project_extensions or (paths.cwd in trusted))
@@ -363,7 +363,7 @@ class Settings:
 
     def save_user(self, patch: dict | UserSettingsPatch) -> None:
         """Persist only explicit changes, preserving unrelated user configuration."""
-        path = self.paths.user / "settings.json"
+        path = self.paths.private / "settings.json"
         with sidecar_lock(path.with_suffix(".lock")):
             self._save_user(path, patch)
 

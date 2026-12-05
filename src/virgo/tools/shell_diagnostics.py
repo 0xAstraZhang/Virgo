@@ -77,7 +77,12 @@ def sandbox_failure_details(command: str, output_text: str, boundary: dict | Non
     if not windows and not any((p.rstrip("/") or "/") in {"/", "/tmp", "/private/tmp"} for p in write_paths):
         if _TMP_PATH.search(output_text) or _TMP_PATH.search(command):
             return _hint("tmp_read_only", "write_paths", "tmp")
-    if not write_paths:
+    workspace = boundary.get("workspace")
+    workspace_writable = bool(workspace) and any(
+        (ntpath.normcase(workspace) if windows else workspace) == (ntpath.normcase(p) if windows else p)
+        for p in write_paths
+    )
+    if not write_paths or (not workspace_writable and all("/cache/" in p.replace("\\", "/") for p in write_paths)):
         return _hint("read_only_mode", "write_paths", "windows_readonly" if windows else "readonly")
     return _hint("write_outside_boundary", "write_paths", "windows_write" if windows else "write")
 

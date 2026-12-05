@@ -60,7 +60,9 @@ def test_session_approval_persists_across_edits_until_revoked_and_isolates_sibli
     assert not tool_results(session)[-1].is_error
     assert len(ui.questions) == 3
     assert outside.read_text() == "three"
-    assert session.services["execution"].mode_for(session.main).write_paths == (str(session.cwd),)
+    assert set(session.services["execution"].mode_for(session.main).write_paths) == {
+        str(session.cwd), str(session.paths.session_cache(session.store.id).resolve()),
+    }
 
 
 def test_children_inherit_permission_ceilings_without_task_instructions(broker_session):
@@ -101,7 +103,9 @@ def test_review_and_human_approval_recheck_changed_mode(broker_session, tmp_path
     monkeypatch.setattr(session.ui, "confirm", confirm)
     result = request_permission(session, "write", args)
     assert result.is_error and "expired" in result.content[0].text
-    assert not session.main.execution_context.resources.write_paths
+    assert session.main.execution_context.resources.write_paths == (
+        str(session.paths.session_cache(session.store.id).resolve()),
+    )
     assert isinstance(session._before_tool(tool_call_event(session, "write", args)), Block)
 
 

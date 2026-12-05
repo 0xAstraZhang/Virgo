@@ -187,10 +187,10 @@ def make_shell_tool(shell: Shell, jobs=None, *, execution=None, on_unavailable=N
                 cancellation=ctx.signal,
             )
             started = english(
-                "tools.shell.job_started", id=job.id, kind=shell.kind, version=shell.version, output_id=str(job.log),
+                "tools.shell.job_started", id=job.id, kind=shell.kind, version=shell.version, output_path=str(job.log),
             )
             return ToolResult.text(
-                started, details={"job_id": job.id, "output_id": str(job.log), "boundary": dict(job.boundary or {})},
+                started, details={"job_id": job.id, "output_path": str(job.log), "boundary": dict(job.boundary or {})},
             )
         timeout = args.get("timeout", _bash.DEFAULT_TIMEOUT)
         out, code, status = _bash.run_command(

@@ -21,7 +21,7 @@ def test_present_verified_path_and_refuse_typo_or_directory(broker_session, proj
 
 def test_present_file_obeys_protected_reads(broker_session):
     session = broker_session()
-    target = session.paths.user / "auth.json"
+    target = session.paths.private / "auth.json"
     run_turn(session, "Present this file.", tool_reply("present_file", {"path": str(target)}), "Done")
     result, = tool_results(session)
     assert result.is_error
