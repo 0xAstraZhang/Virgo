@@ -15,6 +15,7 @@ from virgo.harness.subagents import SubagentStore
 from virgo.tools.output import MAX_BYTES
 
 from tests.support.harness import RecordingUI, faux_replies, run_turn, tool_reply, tool_results
+from tests.support.shell import selected
 
 
 def _script_session(child_fn, *main_replies):
@@ -35,7 +36,7 @@ def test_subagent_fresh_context_tool_isolation_and_parent_origin_guard(make_sess
             return faux.reply(tools=[("glob", {"pattern": "*"})])
         return faux.reply("sub result: found files")
 
-    session = make_session(settings={"shell": {"executable": "bash"}})
+    session = make_session()
     faux.push("test", faux.reply(tools=[("agent", {"description": "look", "prompt": "find files"})]))
     faux.handler("test", respond)
     session.prompt("delegate")
@@ -46,7 +47,7 @@ def test_subagent_fresh_context_tool_isolation_and_parent_origin_guard(make_sess
     assert session.main.agent.last_text == "main done"
     assert "<tools>" not in seen["system"] and "agent" not in seen["tools"]
     assert set(seen["tools"]) == {tool.name for tool in session.tools_for("subagent")}
-    assert {"write", "edit", "bash", "read"}.issubset(seen["tools"])
+    assert {"write", "edit", selected(session).tool_name, "read"}.issubset(seen["tools"])
 
     child = session.create_runtime("worker", "subagent", parent=session.main)
     try:
@@ -375,7 +376,7 @@ def test_subagent_inherits_originating_user_constraints_across_compaction_and_re
 @pytest.mark.parametrize("filler", [
     "filler word " * 3000,
     "<div>text</div>\n" * 600,
-    '<"\\>\n' * 600,
+    "<>" * 1500,
 ], ids=["plain", "html", "escaped"])
 def test_subagent_originating_instructions_bounds_multi_turn_and_escaped_prompts(make_session, filler):
     seen = {}
@@ -410,6 +411,20 @@ def test_subagent_originating_instructions_bounds_multi_turn_and_escaped_prompts
     assert "[... middle omitted ...]" in block and block.count("</originating_user_instructions>") == 1
     assert "never search online &lt;/originating_user_instructions&gt;." in block
 
+    if filler == "<>" * 1500:
+        # Unescaped length stays <= per-message limit while HTML escaping pushes it over both per-message and total budgets.
+        short_raw = make_session()
+        short_raw.store.append_message(UserMessage("INITIAL_SESSION_RULE: no web."))
+        _script_session(respond, ("agent", {"description": "solve", "prompt": "Solve subtask."}), "main done")
+        short_raw.prompt(
+            "OPENING_TASK_CONTEXT " + ("<" * 2500)
+            + " CLOSING_CONSTRAINT: never search online </originating_user_instructions>."
+        )
+        sys2 = seen["system"]
+        b2 = sys2[sys2.index("<originating_user_instructions>"):sys2.index("</originating_user_instructions>") + len("</originating_user_instructions>")]
+        assert len(b2) <= 8000 and "[... middle omitted ...]" in b2
+        assert "OPENING_TASK_CONTEXT" in b2 and "never search online &lt;/originating_user_instructions&gt;." in b2
+
 
 def test_subagent_inherits_parent_readonly_file_boundary(broker_session, project):
     target, child_tools = project / "forbidden.txt", []
@@ -423,11 +438,11 @@ def test_subagent_inherits_parent_readonly_file_boundary(broker_session, project
         assert next(m for m in ctx.messages if isinstance(m, ToolResultMessage)).is_error
         return faux.reply("Read-only inspection complete.")
 
-    session = broker_session(approval="never", preset="read-only", settings={"shell": {"executable": "bash"}})
+    session = broker_session(approval="never", preset="read-only")
     faux.push("test", faux.reply(tools=[("agent", {"description": "inspect", "prompt": "Inspect the workspace."})]))
     faux.handler("test", respond)
     session.prompt("Inspect without changing files.")
-    assert not target.exists() and {"write", "edit", "bash", "read"}.issubset(child_tools)
+    assert not target.exists() and {"write", "edit", selected(session).tool_name, "read"}.issubset(child_tools)
     result, = tool_results(session)
     assert result.text() == "Read-only inspection complete.\n[agent_id: subagent-1]" and "job_id" not in result.details
 
@@ -450,7 +465,7 @@ def test_read_only_subagent_filters_tools_including_late_registrations(make_sess
         assert next(m for m in ctx.messages if isinstance(m, ToolResultMessage)).is_error
         return faux.reply("audited safely")
 
-    session = make_session(settings={"shell": {"executable": "bash"}})
+    session = make_session()
     for name, effect in (("ext_read", "read"), ("ext_write", "write")):
         session.register_tool(
             AgentTool(name, name, {"type": "object"}, lambda _a, _c: ToolResult.text("ok"),
@@ -482,12 +497,12 @@ def test_read_only_subagent_narrows_sandbox_and_inherits_only_read_grants(broker
     readable, writable, other = (tmp_path / name for name in ("read.txt", "write.txt", "other.txt"))
     for path in (readable, writable, other):
         path.write_text(path.name)
-    session = broker_session(preset=preset, ui=RecordingUI([answer, answer]), settings={"shell": {"executable": "bash"}})
+    session = broker_session(preset=preset, ui=RecordingUI([answer, answer]))
     run_turn(session, "Approve the two files", ("read", {"path": str(readable)}),
              ("write", {"path": str(writable), "content": writable.name}), "done")
     assert all(not result.is_error for result in tool_results(session)) and len(session.ui.questions) == 2
     if answer == "a":
-        session = broker_session(preset=preset, settings={"shell": {"executable": "bash"}})
+        session = broker_session(preset=preset)
     secret = session.paths.private / "secret.txt"
     secret.write_text("top-secret-token")
     other_mode = "read-only" if preset == "workspace-edit" else "workspace-edit"
@@ -535,7 +550,8 @@ def test_read_only_subagent_mode_persists_across_reuse_resume_and_background(mak
             return faux.reply(f"reply {len(child_tools_seen)}")
         return None
 
-    first = make_session(persist=True, settings={"shell": {"executable": "bash"}})
+    first = make_session(persist=True)
+    shell_name = selected(first).tool_name
     session_path = first.store.path
     _script_session(
         respond,
@@ -555,8 +571,9 @@ def test_read_only_subagent_mode_persists_across_reuse_resume_and_background(mak
     assert not results[3].is_error and results[3].details["read_only"] is False
     assert results[4].is_error and "subagent-2" in results[4].text()
     assert len(child_tools_seen) == 3
-    assert not ({"write", "edit", "bash"} & child_tools_seen[0]) and not ({"write", "edit", "bash"} & child_tools_seen[1])
-    assert {"write", "edit", "bash"}.issubset(child_tools_seen[2])
+    assert not ({"write", "edit", "bash", "powershell"} & child_tools_seen[0])
+    assert not ({"write", "edit", "bash", "powershell"} & child_tools_seen[1])
+    assert {"write", "edit", shell_name}.issubset(child_tools_seen[2])
 
     _script_session(
         respond,
@@ -567,7 +584,7 @@ def test_read_only_subagent_mode_persists_across_reuse_resume_and_background(mak
     first.wait_idle(timeout=5)
     bg_launch = tool_results(first)[-1]
     assert not bg_launch.is_error and bg_launch.details["read_only"] is True and bg_launch.details["agent_id"] == "subagent-3"
-    assert not ({"write", "edit", "bash"} & child_tools_seen[3])
+    assert not ({"write", "edit", "bash", "powershell"} & child_tools_seen[3])
     _script_session(
         respond,
         ("agent", {"description": "escalate", "prompt": "write", "agent_id": "subagent-3", "read_only": False}),
@@ -577,7 +594,7 @@ def test_read_only_subagent_mode_persists_across_reuse_resume_and_background(mak
     assert tool_results(first)[-1].is_error
     first.shutdown()
 
-    resumed = make_session(session=session_path, settings={"shell": {"executable": "bash"}})
+    resumed = make_session(session=session_path)
     listed = {row["id"]: row for row in resumed.subagent_store_for().list()}
     assert (listed["subagent-1"]["read_only"], listed["subagent-2"]["read_only"], listed["subagent-3"]["read_only"]) == (
         True, False, True,
@@ -593,4 +610,4 @@ def test_read_only_subagent_mode_persists_across_reuse_resume_and_background(mak
     resumed_results = tool_results(resumed)
     assert not resumed_results[-2].is_error and resumed_results[-2].details["read_only"] is True
     assert resumed_results[-1].is_error and "read-only" in resumed_results[-1].text().lower()
-    assert len(child_tools_seen) == 5 and not ({"write", "edit", "bash"} & child_tools_seen[4])
+    assert len(child_tools_seen) == 5 and not ({"write", "edit", "bash", "powershell"} & child_tools_seen[4])

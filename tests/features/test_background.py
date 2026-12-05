@@ -63,12 +63,13 @@ def test_background_shell_lifecycle_eof_list_and_notification(make_session, pyth
     assert json.loads(run_tool(s, "list other", "job_list", {}).text()) == []
 
     # A command that fails to spawn must not leave a pending job or orphaned output log.
-    before_logs = list((s.cwd / ".virgo" / "outputs").glob("*.log"))
+    outputs_dir = s.main.execution_context.outputs.directory
+    before_logs = list(outputs_dir.glob("*.log"))
     monkeypatch.setattr(supervision, "spawn", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("no shell")))
     with pytest.raises(OSError):
         s.services["jobs"].start_command("echo hi", s.cwd)
     assert set(s.services["jobs"].jobs) == {job_id} and not pending_work(s)
-    assert list((s.cwd / ".virgo" / "outputs").glob("*.log")) == before_logs
+    assert list(outputs_dir.glob("*.log")) == before_logs
 
 
 @pytest.mark.parametrize(("job_timeout", "idle_timeout", "should_finish"), [
@@ -87,8 +88,8 @@ def test_wait_idle_respects_pending_deadlines_and_stops_on_expiry(
             session.bus.on("pending_deadline", lambda _session, value=invalid: value)
     body = "import time; time.sleep(0.3); print('built')" if should_finish else "import time; time.sleep(2)"
     command = python_command(body, shell=selected(session))
-    started = time.monotonic()
     job = session.services["jobs"].start_command(command, session.cwd, timeout=job_timeout)
+    started = time.monotonic()
     assert session.wait_idle(timeout=idle_timeout) is should_finish
     if should_finish:
         assert job.status == "completed" and job.id in last_message_text(calls()[-1])
@@ -109,23 +110,26 @@ def test_wait_idle_deadline_window_refresh_vs_explicit_expiry(make_session, monk
         if arrivals and now >= arrivals[0][0]:
             session.notify(arrivals.pop(0)[1], source="jobs")
 
-    monkeypatch.setattr(session_mod, "time", SimpleNamespace(monotonic=lambda: now))
-    monkeypatch.setattr(session_mod, "DEFAULT_IDLE_TIMEOUT", 0.5)
-    monkeypatch.setattr(session._wakeup, "wait", wait)
-    session.bus.on("pending_work", lambda _session: bool(arrivals))
+    with monkeypatch.context() as mp:
+        mp.setattr(session_mod, "time", SimpleNamespace(monotonic=lambda: now))
+        mp.setattr(session_mod, "DEFAULT_IDLE_TIMEOUT", 0.5)
+        mp.setattr(session._wakeup, "wait", wait)
+        session.bus.on("pending_work", lambda _session: bool(arrivals))
+        if timeout is None:
+            assert session.wait_idle()
+            first, second = calls()
+            assert "first job done" in last_message_text(first)
+            assert "second job done" in last_message_text(second)
+        else:
+            assert not session.wait_idle(timeout)
+            assert now == timeout and len(calls()) == 1
+
     if timeout is None:
-        assert session.wait_idle()
-        first, second = calls()
-        assert "first job done" in last_message_text(first)
-        assert "second job done" in last_message_text(second)
         race = make_session("race received")
         unsub = race.bus.on("pending_work", lambda _s: (unsub(), race.notify("ready", source="jobs"))[1])
         race.wait_idle(timeout=0.08)
         assert race.main.agent.last_text == "race received"
         return
-
-    assert not session.wait_idle(timeout)
-    assert now == timeout and len(calls()) == 1
 
     # Draining the last queued notification succeeds even if its turn exceeds timeout; remaining work stops it.
     for remaining in (False, True):

@@ -97,6 +97,8 @@ def test_background_child_persists_model_and_mode_before_worker_starts(make_sess
 @pytest.mark.parametrize(
     ("child_model", "faux_models", "parent_effort", "child_effort", "expected_effort", "expected_error"),
     [
+        (None, {"test": {"reasoning": True}}, "high", None, "high", None),
+        (None, {"test": {"reasoning": True}}, "high", "low", "low", None),
         ("faux/test", {"test": {"reasoning": True}}, "high", None, "high", None),
         ("faux/test", {"test": {"reasoning": True}}, "high", "low", "low", None),
         ("faux/plain", {}, "high", None, None, None),
@@ -112,11 +114,26 @@ def test_subagent_model_and_effort_resolution(
     if faux_models:
         settings["providers"] = {"faux": {"models": faux_models}}
     session = make_session(settings=settings)
-    session.settings.save_user({"subagents": {"model": child_model}})
+    if child_model is not None:
+        session.settings.save_user({"subagents": {"model": child_model}})
 
     wire_efforts = []
     stream = faux.stream
     monkeypatch.setattr(faux, "stream", lambda m, c, o: (wire_efforts.append((m.spec, o.effort)), stream(m, c, o))[1])
+    if child_model is None:
+        faux.push("test", faux.reply(tools=[("agent", {"description": "inspect", "prompt": "work"})]),
+                  faux.reply("child done"), faux.reply("main done"))
+        session.prompt("delegate")
+        assert wire_efforts == [
+            ("faux/test", parent_effort),
+            ("faux/test", expected_effort),
+            ("faux/test", parent_effort),
+        ]
+        [call] = session.store.custom("model_call")
+        assert (call["agent"], call["model"], call["effort"]) == ("subagent-1", "faux/test", expected_effort)
+        assert session.effort == parent_effort
+        return
+
     result = session.services["subagents"].run("work", "inspect", None)
     if expected_error:
         assert result.is_error and expected_error in result.as_text()
