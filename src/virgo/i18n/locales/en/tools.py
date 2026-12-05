@@ -50,7 +50,7 @@ MESSAGES = {
     "tools.fetch.size_config": "fetch.maxBytes must be an integer from 1 to 16777216.",
     "tools.fetch.store_failed": "The page was retrieved. Virgo could not save the full page text to local storage ({reason}).",
     "tools.fetch.timeout": "Web fetch timed out before a complete page was received. A later request may succeed.",
-    "tools.fetch.timeout_config": "fetch.timeout must be positive and at most 60 seconds.",
+    "tools.fetch.timeout_config": "fetch.timeout must be a positive number of seconds.",
     "tools.fetch.unknown": "unknown",
     "tools.fetch.url_format": "url must be HTTP(S), have a valid host/port and contain no username or password.",
     "tools.fetch.url_size": "url must be a nonempty HTTP(S) URL of at most 8192 characters.",
@@ -105,10 +105,11 @@ MESSAGES = {
     "tools.job_kill.description": "Request cancellation of a background job.",
     "tools.job_kill.parameters.properties.id.description": "Job ID.",
     "tools.job_kill.label": "Stop job",
-    "tools.job_output.description": "Inspect output or tool activity immediately. With multiple IDs, wait for any and list completed/pending jobs.",
+    "tools.job_output.description": "Inspect running jobs' output or tool activity immediately, or wait this turn. Multiple IDs wait for any and list completed/pending jobs. "
+    "Jobs notify you on completion. If idle, end your turn without tool calls. Avoid polling with short waits or shell sleep.",
     "tools.job_output.label": "Background output",
     "tools.job_output.parameters.properties.id.description": "Job ID or list of IDs.",
-    "tools.job_output.parameters.properties.wait.description": "Wait seconds (0–600, default 0).",
+    "tools.job_output.parameters.properties.wait.description": "Wait seconds (default 0).",
     "tools.output.aborted": "{text}\n\n[Command aborted]",
     "tools.output.budget": "{shown}\n\n[Output truncated: showing the {where} {count} of {total} lines. Full output saved to: {path}. Use read, grep, or shell tools to inspect.]",
     "tools.output.empty": "(no output)",
@@ -165,7 +166,8 @@ MESSAGES = {
     "tools.search.rate_limit": "Search service rate limit reached. Try again later.",
     "tools.search.timeout": "Web search timed out. Try again later.",
     "tools.search.timeout_config": "search.timeout must be a positive number of seconds.",
-    "tools.shell.background": " Background child processes (e.g. &) are terminated when the foreground command exits; for long tasks use background=true without redirecting stdout (returns job_id and live output_path, no default timeout).",
+    "tools.shell.background": " Children (&) are terminated on foreground exit. Raise foreground timeout for long commands whose result you need before continuing. "
+    "Use background=true without redirecting stdout only for concurrent work or persistent services (returns job_id and live output_path).",
     "tools.shell.description": "Run {syntax} pipelines or scripts.{errors} Stdin reads EOF. Merged stdout/stderr, last {max_lines} lines/{max_kb} KiB. Oversized output is saved to a file readable with read, grep, or shell tools.{background}",
     "tools.shell.environment": "Command tool: {tool}\n"
     "Shell: {kind} {version}\n"
@@ -182,7 +184,7 @@ MESSAGES = {
     "/shell.",
     "tools.shell.param_command": "Command in this shell's syntax.",
     "tools.shell.param_background": "Run as a background job.",
-    "tools.shell.param_timeout": "Seconds (foreground default {default}, max {maximum}).",
+    "tools.shell.param_timeout": "Seconds (foreground default {default}, no default in background).",
     "tools.shell.param_unsandboxed": "Run once outside the sandbox with host permissions after user approval.",
     "tools.shell.param_workdir": "Working directory for this call.",
     "tools.shell.powershell_version": "PowerShell requires Windows PowerShell 5.1 or PowerShell 7+.",

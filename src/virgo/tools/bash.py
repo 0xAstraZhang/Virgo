@@ -25,7 +25,6 @@ from .output import (
 from .shell_env import shell_environment
 
 DEFAULT_TIMEOUT = 120
-MAX_TIMEOUT = 3600
 _STATUS_RESERVE = 256
 
 BASH_PARAMS = {
@@ -37,8 +36,7 @@ BASH_PARAMS = {
         "timeout": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": MAX_TIMEOUT,
-            "description": english("tools.shell.param_timeout", default=DEFAULT_TIMEOUT, maximum=MAX_TIMEOUT),
+            "description": english("tools.shell.param_timeout", default=DEFAULT_TIMEOUT),
         },
     },
     "required": ["command"],

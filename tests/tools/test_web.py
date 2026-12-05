@@ -313,12 +313,13 @@ def test_removed_backend_never_sends_request(context, transport):
     assert not transport["requests"]
 
 
-@pytest.mark.parametrize("timeout", [0, -1, float("nan"), "wrong"])
+@pytest.mark.parametrize("timeout", [0, -1, float("nan"), float("inf"), True, False, "wrong"])
 def test_invalid_timeout_never_sends_request(context, transport, timeout):
     assert search(context, {"timeout": timeout}).is_error
     assert not transport["requests"]
 
 
-def test_timeout_clamped(context, transport):
-    assert not search(context, {"timeout": 1000}).is_error
-    assert transport["timeout"] == 30
+@pytest.mark.parametrize(("settings", "expected"), [({}, 15), ({"timeout": 1000}, 1000)])
+def test_timeout_passed_to_transport(context, transport, settings, expected):
+    assert not search(context, settings).is_error
+    assert transport["timeout"] == expected

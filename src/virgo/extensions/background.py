@@ -171,7 +171,7 @@ def setup(api: ExtensionAPI) -> None:
             "id": {"anyOf": [{"type": "string", "minLength": 1},
                              {"type": "array", "items": {"type": "string", "minLength": 1},
                               "minItems": 1, "maxItems": 64}]},
-            "wait": {"type": "number", "minimum": 0, "maximum": 600},
+            "wait": {"type": "number", "minimum": 0},
         },
         required=["id"], additional_properties=False, side_effect="read", execution_scope="broker",
     ), roles=("main",))

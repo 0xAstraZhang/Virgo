@@ -65,6 +65,23 @@ def fetch_tool(project):
     return execute
 
 
+def test_large_timeout_reaches_http_transport(project, http, monkeypatch):
+    monkeypatch.setattr(web_fetch, "time", SimpleNamespace(monotonic=lambda: 10.0))
+    tool = web_fetch.make_web_fetch({"timeout": 120}, resolve_backend=lambda _: "http", resolve_api_key=lambda _: None)
+    result = tool.execute({"url": "https://example.com/article"}, ToolContext("fetch", project, threading.Event()))
+    assert not result.is_error, result.as_text()
+    request, = http["requests"]
+    assert request.extensions["timeout"]["read"] == 120
+
+
+@pytest.mark.parametrize("timeout", [0, -1, float("nan"), float("inf"), True, False])
+def test_invalid_timeout_skips_http(project, http, timeout):
+    tool = web_fetch.make_web_fetch({"timeout": timeout}, resolve_backend=lambda _: "http", resolve_api_key=lambda _: None)
+    result = tool.execute({"url": "https://example.com/article"}, ToolContext("fetch", project, threading.Event()))
+    assert result.is_error and json.loads(result.as_text())["error"] == english("tools.fetch.timeout_config")
+    assert not http["requests"]
+
+
 def test_cancel_while_dns_is_pending_skips_http(fetch_tool, monkeypatch):
     signal, resolving, release, finished = (threading.Event() for _ in range(4))
     original = web_fetch._http
