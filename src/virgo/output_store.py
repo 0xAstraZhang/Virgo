@@ -22,12 +22,16 @@ from .paths import SessionArtifacts, atomic_text_writer
 _REGISTRY_FILE = "registry.json"
 
 
-def _harden_dir(path: Path) -> None:
+def _reject_dir_symlink(path: Path) -> None:
     if path.is_symlink():
         raise ExecutionUnavailable(
             f"Output directory must not be a symlink: {path}",
             reason="invalid_output_dir",
         )
+
+
+def _harden_dir(path: Path) -> None:
+    _reject_dir_symlink(path)
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
     if os.name == "posix":
         try:
@@ -295,9 +299,14 @@ class OutputStore(SessionArtifacts):
             raise ValueError("Output store belongs to a deleted session")
         # Fail closed before starting the command if the private output directory is invalid or unwritable.
         _harden_dir(self.directory.parent)
-        _harden_dir(self.directory)
-        if not os.access(self.directory, os.W_OK | os.X_OK):
-            raise PermissionError(f"Output directory is not writable: {self.directory}")
+        _reject_dir_symlink(self.directory)
+        if self.directory.exists():
+            _harden_dir(self.directory)
+            destination = self.directory
+        else:
+            destination = self.directory.parent
+        if not os.access(destination, os.W_OK | os.X_OK):
+            raise PermissionError(f"Output directory is not writable: {destination}")
         return DeferredOutputPipe(self, prefix, spill_after=spill_after)
 
     def lookup(self, identifier: str) -> OutputRecord:
