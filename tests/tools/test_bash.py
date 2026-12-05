@@ -5,8 +5,10 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -51,8 +53,14 @@ def _boundary(backend="seatbelt", *write_paths, read_paths=("/workspace",), netw
     return {"provider": "sandbox", "backend": backend, "effective": {"native_process": native}}
 
 
-def test_auto_selection_uses_platform_preference_over_discovery_order():
-    order = ("pwsh", "powershell", "bash", "sh") if os.name == "nt" else ("bash", "zsh", "sh", "dash", "pwsh")
+@pytest.mark.parametrize(("platform", "order"), [
+    ("darwin", ("zsh", "bash", "sh", "dash", "pwsh")),
+    ("linux", ("bash", "zsh", "sh", "dash", "pwsh")),
+    ("win32", ("pwsh", "powershell", "bash", "sh")),
+])
+def test_auto_selection_uses_platform_preference_over_discovery_order(monkeypatch, platform, order):
+    monkeypatch.setattr("virgo.tools.shell_env.os", SimpleNamespace(name="nt" if platform == "win32" else "posix"))
+    monkeypatch.setattr(sys, "platform", platform)
     catalog = [Shell(kind, kind, "") for kind in reversed(order)]
     for kind in order:
         selected = default_shell(catalog)
@@ -208,13 +216,31 @@ def test_sandbox_failure_details_classifies_policy_denials():
          _boundary("seatbelt", workspace, "/tmp"), ("write_paths",), ("Host /tmp is read-only",)),
         ("touch a.txt", "touch: a.txt: Operation not permitted", _boundary("seatbelt"), ("read-only", "$TMPDIR"), ()),
         ("Set-Content a.txt hi", "UnauthorizedAccessException: Access to the path is denied.",
-         _boundary("windows-appcontainer"), ("$env:TMPDIR", "$env:TEMP", "%TEMP%"), ("/tmp",)),
+         _boundary("windows-appcontainer"), ("$env:TMPDIR", "$TMPDIR", "$env:TEMP", "%TEMP%", "write_paths"),
+         ("/tmp", "(no write_paths)")),
         (r"Set-Content C:\outside.txt hi", "Access is denied.",
          _boundary("windows-appcontainer", r"C:\work\proj"), ("$env:TMPDIR", "$env:TEMP", "write_paths"), ("/tmp",)),
     ]
     for cmd, diag, policy, required, absent in cases:
         hint = sandbox_failure_hint(cmd, diag, policy)
         assert hint is not None and all(p in hint for p in required) and all(p not in hint for p in absent), (cmd, hint)
+
+    cache_only = _boundary("seatbelt", "/Users/alice/.virgo/cache/abc123")
+    cache_only["workspace"] = workspace
+    readonly = sandbox_failure_details("touch a.txt", "touch: a.txt: Operation not permitted", cache_only)
+    assert readonly is not None and readonly.code == "read_only_mode"
+    assert readonly.message_key == "tools.output.sandbox_readonly_hint"
+    assert "write_paths" in readonly.message and "(no write_paths)" not in readonly.message
+
+    for diagnostic in (
+        "/bin/bash: cannot create temp file for here document: Operation not permitted",
+        "sh: cannot create temp file for here-document",
+        "sh: here-document in /tmp: Read-only file system",
+    ):
+        hint = sandbox_failure_details("cat <<'EOF'\nhello\nEOF", diagnostic, cache_only)
+        assert hint is not None and hint.code == "heredoc_tmp_denied" and hint.dimension == "write_paths"
+        assert hint.message_key == "tools.output.sandbox_heredoc_hint"
+        assert "unsandboxed=true" not in hint.message
 
     win = _boundary("windows-appcontainer", workspace, read_paths=(r"C:\work",))
     for cmd, diag, suffix in (
@@ -247,6 +273,9 @@ def test_sandbox_failure_details_classifies_policy_denials():
     assert "protects" in sandbox_failure_hint("helper", "/tmp/private: Permission denied", precedence)
 
     for cmd, diag, policy in (
+        ("cat <<EOF", "sh: cannot create temp file for here-document", _boundary("bubblewrap", "/tmp")),
+        ("cat <<EOF", "sh: cannot create temp file for here-document", win),
+        ("cat <<EOF", "sh: cannot create temp file for here-document: No space left on device", cache_only),
         ('curl -sS "https://example.com" -o /tmp/kv.xml', "curl: (52) Empty reply from server", seatbelt),
         ("cat /tmp/missing.txt", "cat: /tmp/missing.txt: No such file or directory", seatbelt),
         ("mdls example", "mdls: could not find example", seatbelt),

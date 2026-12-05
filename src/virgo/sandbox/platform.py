@@ -399,6 +399,7 @@ class NativePolicy:
             clean_env.update(
                 HOME=str(sandbox_home),
                 TMPDIR=str(scratch_path),
+                TMPPREFIX=str(scratch_path / "zsh"),
                 TMP=str(scratch_path),
                 TEMP=str(scratch_path),
                 VIRGO="1",

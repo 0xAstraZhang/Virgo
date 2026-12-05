@@ -25,6 +25,10 @@ _PERMISSION_RE = re.compile(
 )
 _WINDOWS_PATH = re.compile(r"""(?:[a-z]:[/\\]|\\\\)[^'"<>|:\r\n]+""", re.I)
 _TMP_PATH = re.compile(r"""(?:^|[\s"'=:(>])/(?:private/)?tmp(?:/|[\s"'&;|):]|$)""")
+_HEREDOC_TMP_RE = re.compile(
+    r"cannot create temp file for here[- ]document[ \t]*$"
+    r"|\bhere[- ]document\b[^\n]*(?:operation not permitted|permission denied|read-only file system)", re.I | re.M,
+)
 
 
 @dataclass(frozen=True)
@@ -57,10 +61,15 @@ def sandbox_failure_details(command: str, output_text: str, boundary: dict | Non
     ):
         return _hint("host_service_restricted", "host_services", "service")
 
-    write_error = _WRITE_ERROR_RE.search(output_text)
-    if not write_error and not _PERMISSION_RE.search(output_text):
-        return None
     windows = backend == "windows-appcontainer"
+    write_paths = effective.get("write_paths") or []
+    tmp_read_only = not windows and not any(
+        (p.rstrip("/") or "/") in {"/", "/tmp", "/private/tmp"} for p in write_paths
+    )
+    heredoc_tmp_denied = tmp_read_only and _HEREDOC_TMP_RE.search(output_text)
+    write_error = _WRITE_ERROR_RE.search(output_text)
+    if not (heredoc_tmp_denied or write_error or _PERMISSION_RE.search(output_text)):
+        return None
     output = ntpath.normcase(output_text) if windows else output_text
     if any((ntpath.normcase(p) if windows else p) in output for p in effective.get("read_deny_paths", [])):
         return _hint("read_protected_path", "read_paths", "private_read")
@@ -73,10 +82,10 @@ def sandbox_failure_details(command: str, output_text: str, boundary: dict | Non
                     if not any(path.is_relative_to(root) for root in roots):
                         return _hint("read_outside_boundary", "read_paths", "read")
 
-    write_paths = effective.get("write_paths") or []
-    if not windows and not any((p.rstrip("/") or "/") in {"/", "/tmp", "/private/tmp"} for p in write_paths):
-        if _TMP_PATH.search(output_text) or _TMP_PATH.search(command):
-            return _hint("tmp_read_only", "write_paths", "tmp")
+    if heredoc_tmp_denied:
+        return _hint("heredoc_tmp_denied", "write_paths", "heredoc")
+    if tmp_read_only and (_TMP_PATH.search(output_text) or _TMP_PATH.search(command)):
+        return _hint("tmp_read_only", "write_paths", "tmp")
     workspace = boundary.get("workspace")
     workspace_writable = bool(workspace) and any(
         (ntpath.normcase(workspace) if windows else workspace) == (ntpath.normcase(p) if windows else p)

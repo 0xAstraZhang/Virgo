@@ -117,13 +117,16 @@ MESSAGES = {
     "tools.output.first": "first",
     "tools.output.store_failed": "The tool already ran, but its oversized output could not be stored.",
     "tools.output.last": "last",
-    "tools.output.sandbox_readonly_hint": "[Sandbox hint: This sandbox is read-only (no write_paths). Only $TMPDIR "
-    "is writable for per-command temporary files; retry with unsandboxed=true if you need to write outside the sandbox.]",
+    "tools.output.sandbox_readonly_hint": "[Sandbox hint: The workspace is read-only. Only $TMPDIR (for per-command "
+    "files) and declared session write_paths are writable. If you need to write elsewhere, retry with unsandboxed=true.]",
+    "tools.output.sandbox_heredoc_hint": "[Sandbox hint: Some shells, including macOS /bin/bash 3.2, ignore $TMPDIR "
+    "for here-documents and try /var/tmp, /tmp, or the working directory. Use a pipe, python3 -c, or a file in "
+    "$TMPDIR, or switch shells with /shell zsh.]",
     "tools.output.sandbox_tmp_hint": "[Sandbox hint: Host /tmp is read-only in the sandbox. Write per-command "
     "temporary files to $TMPDIR (or a writable workspace path if they must persist across calls).]",
-    "tools.output.sandbox_windows_readonly_hint": "[Sandbox hint: This sandbox is read-only (no write_paths). Only "
-    "$env:TMPDIR ($TMPDIR in Bash) for per-command files and $env:TEMP (%TEMP% in cmd) for session-scoped files are "
-    "writable; retry with unsandboxed=true if you need to write outside the sandbox.]",
+    "tools.output.sandbox_windows_readonly_hint": "[Sandbox hint: The workspace is read-only. Only $env:TMPDIR "
+    "($TMPDIR in Bash) for per-command files, $env:TEMP (%TEMP% in cmd) for session files, and declared session "
+    "write_paths are writable. If you need to write elsewhere, retry with unsandboxed=true.]",
     "tools.output.sandbox_windows_write_hint": "[Sandbox hint: Sandboxed commands can only write to allowed "
     "write_paths, $env:TMPDIR ($TMPDIR in Bash), and $env:TEMP (%TEMP% in cmd) (private credential roots and "
     "unapproved .virgo are write-denied). If the command needs to write outside the sandbox, retry with unsandboxed=true.]",
