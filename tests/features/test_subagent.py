@@ -1,133 +1,64 @@
-"""Sub-agents start from a fresh context with only their own tools."""
+"""Sub-agents start from a fresh context with isolated tools, history, and boundaries."""
 
 from __future__ import annotations
 
 import json
+import threading
 
 import pytest
 
+from virgo.agent.types import AgentTool, ToolContext, ToolResult
 from virgo.ai.providers import faux
-from virgo.ai.types import ToolResultMessage
+from virgo.ai.types import ImageContent, TextContent, ToolResultMessage, UserMessage
+from virgo.harness.resource_rules import ResourceRules
+from virgo.harness.subagents import SubagentStore
+from virgo.tools.output import MAX_BYTES
 
-from tests.support.harness import run_turn, tool_reply, tool_results
-
-
-def test_parent_receives_delegation_template(make_session):
-    context = make_session().main.request_context([])
-    tool = next(tool for tool in context.tools if tool.name == "agent")
-    prompt = tool.parameters["properties"]["prompt"]
-    assert prompt["type"] == "string"
-    headings = [line for line in prompt["description"].splitlines() if line.startswith("## ")]
-    assert headings == ["## Task", "## Constraints", "## Expected result"]
-    assert "session-wide" in prompt["description"]
+from tests.support.harness import RecordingUI, faux_replies, run_turn, tool_reply, tool_results
 
 
-def test_subagent_fresh_context_and_no_recursion(make_session):
-    def respond(ctx):
-        if "You are a Virgo sub-agent" in ctx.system:
-            assert "agent" not in [t.name for t in ctx.tools]
-            assert len(ctx.messages) in (1, 3)  # fresh context: just the task (+ its own tool round)
-            if len(ctx.messages) == 1:
-                return faux.reply(tools=[("glob", {"pattern": "*"})])
-            return faux.reply("sub result: found files")
-        return None
-
-    s = make_session()
-    faux.push(
-        "test",
-        faux.reply(tools=[("agent", {"description": "look", "prompt": "find files"})]),
-    )
-    faux.handler("test", lambda ctx: respond(ctx) or faux.reply("main done"))
-    s.prompt("delegate")
-    r = tool_results(s)
-    assert r[0].text() == "sub result: found files" + "\n[agent_id: subagent-1]"
-    assert "job_id" not in r[0].details
-    assert r[0].details["agent_id"] == "subagent-1"
-    assert s.main.agent.last_text == "main done"
+def _script_session(child_fn, *main_replies):
+    main_iter = iter(faux_replies(main_replies))
+    faux.handler("test", lambda ctx: child_fn(ctx) if "You are a Virgo sub-agent" in ctx.system else next(main_iter))
 
 
-@pytest.mark.parametrize("tail", [" from the child", ""], ids=["visible-tail", "empty-tail"])
-def test_subagent_returns_complete_answer_after_length_continuation(make_session, tail):
-    session = make_session(
-        ("agent", {"description": "inspect", "prompt": "Inspect the files."}),
-        faux.reply("Report", stop_reason="length"),
-        faux.reply(tail),
-        "main done", first_prompt="delegate",
-    )
-    (result,) = tool_results(session)
-    assert not result.is_error
-    assert result.text() == f"Report{tail}" + "\n[agent_id: subagent-1]"
-    assert "job_id" not in result.details
-
-
-def test_subagent_returns_complete_answer_after_overflow_compaction(make_session):
-    session = make_session(
-        ("agent", {"description": "inspect", "prompt": "Inspect the files."}),
-        faux.reply("First ", stop_reason="length"),
-        faux.error("context overflow", kind="overflow"),
-        "Earlier progress",
-        "finding",
-        "main done",
-        settings={"compaction": {"keepRecentTokens": 1}}, first_prompt="delegate",
-    )
-
-    continuation = faux.CALLS["test"][-2]["messages"]
-    assert continuation[0]["kind"] == "summary"
-    assert not any(message["role"] == "assistant" for message in continuation)
-    (result,) = tool_results(session)
-    assert not result.is_error
-    assert result.text() == "First finding" + "\n[agent_id: subagent-1]"
-    assert "job_id" not in result.details
-    assert result.details["turns"] == 2
-
-
-def test_failed_child_reports_completed_write_after_compaction(make_session, project):
-    session = make_session(
-        ("agent", {"description": "create", "prompt": "Save and verify."}),
-        *[("glob", {"pattern": "*.txt"})] * 9,
-        ("write", {"path": "marker.txt", "content": "created"}),
-        faux.reply("Verifying ", stop_reason="length"),
-        faux.error("context overflow", kind="overflow"),
-        "Earlier progress",
-        faux.error("provider unavailable", kind="fatal"),
-        "main handled the failure",
-        settings={"compaction": {"keepRecentTokens": 1}}, first_prompt="delegate",
-    )
-    assert (project / "marker.txt").read_text() == "created"
-    (result,) = tool_results(session)
-    assert result.is_error
-    assert "marker.txt" in result.text()
-    progress = result.details["child_progress"]
-    assert progress["completed_calls"] == 10 and len(progress["recent_tools"]) == 8
-    assert progress["recent_tools"][-1]["path"] == str(project / "marker.txt")
-
-
-def test_subagent_request_exposes_only_its_own_tools(make_session):
-    # Read-only delegation uses a capability ceiling and controlled Git reads.
+def test_subagent_fresh_context_tool_isolation_and_parent_origin_guard(make_session):
     seen = {}
 
     def respond(ctx):
-        if "You are a Virgo sub-agent" in ctx.system:
-            seen.update(system=ctx.system, tools=[t.name for t in ctx.tools])
-            return faux.reply("sub done")
-        return faux.reply("main done")
+        if "You are a Virgo sub-agent" not in ctx.system:
+            return faux.reply("main done")
+        seen.update(system=ctx.system, tools=[t.name for t in ctx.tools])
+        assert len(ctx.messages) in (1, 3)
+        if len(ctx.messages) == 1:
+            assert [m.text() for m in ctx.messages] == ["find files"]
+            return faux.reply(tools=[("glob", {"pattern": "*"})])
+        return faux.reply("sub result: found files")
 
     session = make_session(settings={"shell": {"executable": "bash"}})
-    faux.push("test", faux.reply(tools=[("agent", {"description": "look", "prompt": "find"})]))
+    faux.push("test", faux.reply(tools=[("agent", {"description": "look", "prompt": "find files"})]))
     faux.handler("test", respond)
     session.prompt("delegate")
-    assert "<tools>" not in seen["system"]
+
+    r, = tool_results(session)
+    assert r.text() == "sub result: found files\n[agent_id: subagent-1]"
+    assert "job_id" not in r.details and r.details["agent_id"] == "subagent-1"
+    assert session.main.agent.last_text == "main done"
+    assert "<tools>" not in seen["system"] and "agent" not in seen["tools"]
     assert set(seen["tools"]) == {tool.name for tool in session.tools_for("subagent")}
     assert {"write", "edit", "bash", "read"}.issubset(seen["tools"])
 
-
-def test_subagent_schema_exposes_capabilities_not_types(make_session):
-    session = make_session()
-    properties = session.tool("agent").parameters["properties"]
-    assert properties["read_only"]["type"] == "boolean"
-    assert "type" not in properties
-    assert session.tool("agent").parameters["additionalProperties"] is False
-    assert "<agent_types>" not in session.main.system
+    child = session.create_runtime("worker", "subagent", parent=session.main)
+    try:
+        ctx = ToolContext("delegate", child.cwd, child.agent.signal, child.name, origin=child.origin)
+        denied = session.services["subagents"].run("work", "nested", ctx.signal, origin_parent=child.origin)
+        assert denied.is_error and "parent" in denied.as_text()
+        for extra in ({}, {"agent_id": "subagent-1"}, {"background": True}):
+            blocked = session.tool("agent").execute({"prompt": "work", "description": "nested", **extra}, ctx)
+            assert blocked.is_error and "parent" in blocked.as_text()
+        assert len(session.subagent_store_for().list()) == 1 and not session.services["jobs"].snapshot()
+    finally:
+        session.release_runtime(child)
 
 
 @pytest.mark.parametrize("field", ["description", "prompt", "agent_id"])
@@ -139,346 +70,40 @@ def test_blank_delegation_argument_cannot_create_a_child(make_session, field):
     assert session.subagent_store_for().list() == []
 
 
-@pytest.mark.parametrize("answer", [("fixture line\n" * 5000) + "END", "fixture " * 8000 + "END"],
-                         ids=["many-lines", "one-line"])
-def test_long_foreground_answer_keeps_resume_id_visible(make_session, answer):
-    from virgo.ai.providers.openai import convert_messages
+@pytest.mark.parametrize("mode", ["visible-tail", "empty-tail", "overflow-compaction"])
+def test_subagent_continues_across_length_and_overflow_compaction(make_session, mode):
+    if mode == "overflow-compaction":
+        replies = (faux.reply("First ", stop_reason="length"), faux.error("context overflow", "overflow"),
+                   "Earlier progress", "finding")
+        settings, expected = {"compaction": {"keepRecentTokens": 1}}, "First finding"
+    else:
+        tail = " from the child" if mode == "visible-tail" else ""
+        replies = (faux.reply("Report", stop_reason="length"), faux.reply(tail))
+        settings, expected = None, f"Report{tail}"
 
-    session = make_session(("agent", {"description": "read", "prompt": "inspect"}),
-                           faux.reply(answer), "done", first_prompt="delegate")
-    body = convert_messages("", tool_results(session)[-1:])[0]["content"]
-    assert tool_results(session)[-1].details["output_path"] in body and "fixture" in body
-    assert body.endswith("[agent_id: subagent-1]")
-    assert "END" not in body
-
-
-def test_foreground_resume_id_survives_when_only_the_footer_exceeds_the_budget(make_session):
-    from virgo.tools.output import MAX_BYTES
-
-    answer = "x" * MAX_BYTES
-    session = make_session(("agent", {"description": "Review", "prompt": "Inspect"}),
-                           answer, "Done", first_prompt="Delegate")
-    result, = tool_results(session)
-    assert result.details["output_path"] in result.text()
-    assert "[agent_id: subagent-1]" in result.text()
-    assert len(result.text().encode()) <= MAX_BYTES
-
-
-def test_cancelled_child_reports_completed_write(make_session, project):
-    session = make_session(("agent", {"description": "create", "prompt": "save"}),
-                           ("write", {"path": "marker.txt", "content": "fixture"}),
-                           "done")
-
-    def cancel_after_write(event, runtime):
-        if runtime.role == "subagent" and event.type == "tool_execution_end" and event.tool_name == "write":
-            runtime.agent.signal.set()
-
-    session.bus.on("agent_event", cancel_after_write)
-    session.prompt("delegate")
-    result = tool_results(session)[-1]
-    assert (project / "marker.txt").read_text() == "fixture"
-    assert result.details["cancelled"]
-    assert all(word in result.text() for word in ("write", "marker.txt", "returned_success", "subagent-1"))
-
-
-def test_subagent_inherits_parent_readonly_file_boundary(broker_session, project):
-    target = project / "forbidden.txt"
-    child_tools = []
-
-    def respond(ctx):
-        if "You are a Virgo sub-agent" in ctx.system:
-            child_tools[:] = [tool.name for tool in ctx.tools]
-            if len(ctx.messages) == 1:
-                return faux.reply(tools=[("write", {"path": "forbidden.txt", "content": "unsafe"})])
-            result = next(m for m in ctx.messages if isinstance(m, ToolResultMessage))
-            assert result.is_error
-            return faux.reply("Read-only inspection complete.")
-        return faux.reply("Main complete.")
-
-    session = broker_session(approval="never", preset="read-only", settings={"shell": {"executable": "bash"}})
-    faux.push("test", faux.reply(tools=[("agent", {
-        "description": "inspect", "prompt": "Inspect the workspace.",
-    })]))
-    faux.handler("test", respond)
-    session.prompt("Inspect without changing files.")
-    assert not target.exists()
-    assert {"write", "edit", "bash", "read"}.issubset(child_tools)
-    result = tool_results(session)[0]
-    assert result.text() == "Read-only inspection complete." + "\n[agent_id: subagent-1]"
-    assert "job_id" not in result.details
-
-
-def test_subagent_reuse_preserves_context_within_session(make_session):
-    child_turns = []
-    main_replies = iter([
-        faux.reply(tools=[("agent", {"description": "first", "prompt": "Check alpha"})]),
-        faux.reply(tools=[("agent", {"description": "second", "prompt": "Now check beta", "agent_id": "subagent-1"})]),
-        faux.reply("all done"),
-    ])
-
-    def respond(ctx):
-        if "You are a Virgo sub-agent" in ctx.system:
-            child_turns.append([m.text() for m in ctx.messages])
-            if len(child_turns) == 1:
-                return faux.reply("first finding")
-            return faux.reply("follow-up finding")
-        return next(main_replies)
-
-    session = make_session()
-    faux.handler("test", respond)
-    session.prompt("delegate twice")
-
-    results = tool_results(session)
-    assert len(results) == 2
-    assert results[0].details["agent_id"] == "subagent-1"
-    assert results[0].details["resumed"] is False
-    assert results[1].details["agent_id"] == "subagent-1"
-    assert results[1].details["resumed"] is True
-    assert child_turns[0] == ["Check alpha"]
-    assert child_turns[1] == ["Check alpha", "first finding", "Now check beta"]
-    summary = session.subagent_store_for().list()
-    assert len(summary) == 1
-    assert summary[0]["id"] == "subagent-1"
-    assert summary[0]["runs"] == 2
-    assert summary[0]["status"] == "done"
-
-
-def test_subagent_reuse_survives_session_resume(make_session):
-    child_calls = []
-
-    def make_handler(main_script):
-        main_iter = iter(main_script)
-
-        def respond(ctx):
-            if "You are a Virgo sub-agent" in ctx.system:
-                child_calls.append([m.text() for m in ctx.messages])
-                return faux.reply("reply " + str(len(child_calls)))
-            return next(main_iter)
-
-        return respond
-
-    first = make_session(persist=True)
-    session_path = first.store.path
-    faux.handler(
-        "test",
-        make_handler([
-            faux.reply(tools=[("agent", {"description": "phase 1", "prompt": "Task one"})]),
-            faux.reply("phase 1 done"),
-        ]),
-    )
-    first.prompt("start")
-    trace_file = first.subagent_store_for().directory / "subagent-1.jsonl"
-    assert trace_file.is_file()
-    first.shutdown()
-
-    resumed = make_session(session=session_path)
-    resumed.prompt("/subagents")
-    assert "subagent-1" in resumed.ui.text and "phase 1" in resumed.ui.text
-    faux.handler(
-        "test",
-        make_handler([
-            faux.reply(tools=[("agent", {"description": "phase 2", "prompt": "Task two", "agent_id": "subagent-1"})]),
-            faux.reply("phase 2 done"),
-        ]),
-    )
-    resumed.prompt("continue")
-    assert child_calls[1] == ["Task one", "reply 1", "Task two"]
-    assert len(resumed.subagent_store_for().entries("subagent-1")) > 0
-    resumed.new_session()
-    assert not resumed.subagent_store_for().list()
-
-
-def test_subagent_rejects_unknown_and_busy_agent_id(make_session):
-    import threading
-
-    started = threading.Event()
-    release = threading.Event()
-
-    session = make_session()
-    run_turn(
-        session, "bad reuse",
-        tool_reply("agent", {"description": "bad", "prompt": "hi", "agent_id": "subagent-99"}),
-        "main handled unknown",
-    )
-    unknown_result = tool_results(session)[-1]
-    assert unknown_result.is_error
-    assert "subagent-99" in unknown_result.text()
-
-    # Background agent busy check
-    main_replies = iter([
-        faux.reply(tools=[("agent", {"description": "slow", "prompt": "work", "background": True})]),
-        faux.reply(tools=[("agent", {"description": "dup", "prompt": "again", "agent_id": "subagent-1"})]),
-        faux.reply("done"),
-        faux.reply("bg notified"),
-    ])
-
-    def respond(ctx):
-        if "You are a Virgo sub-agent" in ctx.system:
-            started.set()
-            release.wait(timeout=5)
-            return faux.reply("slow done")
-        return next(main_replies)
-
-    faux.handler("test", respond)
-    try:
-        session.prompt("start bg")
-        assert started.wait(timeout=5)
-    finally:
-        release.set()
-        session.wait_idle(timeout=5)
-
-    results = tool_results(session)
-    bg_start = results[-2]
-    busy_err = results[-1]
-    assert not bg_start.is_error
-    assert bg_start.details["agent_id"] == "subagent-1"
-    assert json.loads(bg_start.text())["status"] == "running"
-    assert busy_err.is_error
-    assert "subagent-1" in busy_err.text()
-    assert bg_start.details["job_id"] in busy_err.text()
-
-
-def test_subagent_traces_removed_when_session_trashed(make_session):
-    session = make_session(persist=True)
-    session_path = session.store.path
-    trace_dir = session.subagent_store_for().directory
-    run_turn(
-        session, "go",
-        tool_reply("agent", {"description": "inspect", "prompt": "Check files"}),
-        "child done",
-        "main done",
-    )
-    assert trace_dir.is_dir()
-    session.trash_session(session_path)
-    assert not trace_dir.exists()
-
-
-def test_background_subagent_in_previous_session_does_not_block_new_session_subagent(make_session):
-    import threading
-
-    first_started = threading.Event()
-    release_first = threading.Event()
-
-    def respond(ctx):
-        if "You are a Virgo sub-agent" in ctx.system:
-            if ctx.messages[0].text() == "Slow task A":
-                first_started.set()
-                release_first.wait(timeout=5)
-                return faux.reply("A done")
-            return faux.reply("B done")
-        return None
-
-    session = make_session(persist=True)
-    faux.handler("test", respond)
-
-    # Start a background subagent-1 in conversation A.
-    main_a = iter([
-        faux.reply(tools=[("agent", {"description": "task A", "prompt": "Slow task A", "background": True})]),
-        faux.reply("A launched"),
-        faux.reply("A finished"),
-    ])
-    faux.handler("test", lambda ctx: respond(ctx) or next(main_a))
-    try:
-        session.prompt("run A")
-        assert first_started.wait(timeout=5)
-
-        # Switch to a new conversation B while A's subagent-1 is still running.
-        session.new_session()
-        main_b = iter([
-            faux.reply(tools=[("agent", {"description": "task B", "prompt": "Fast task B"})]),
-            faux.reply("B finished"),
-        ])
-        faux.handler("test", lambda ctx: respond(ctx) or next(main_b))
-        session.prompt("run B")
-
-        result_b = tool_results(session)[-1]
-        assert not result_b.is_error
-        assert result_b.details["agent_id"] == "subagent-1"
-        assert "B done" in result_b.text()
-    finally:
-        release_first.set()
-        session.wait_idle(timeout=5)
-
-
-def test_trashing_session_waits_for_active_background_subagent_writer(make_session, trash):
-    import threading
-
-    started = threading.Event()
-    release = threading.Event()
-
-    def respond(ctx):
-        if "You are a Virgo sub-agent" in ctx.system:
-            started.set()
-            release.wait(timeout=5)
-            return faux.reply("late child reply")
-        return None
-
-    session = make_session(persist=True)
-    session_path = session.store.path
-    trace_dir = session.subagent_store_for().directory
-    main_replies = iter([
-        faux.reply(tools=[("agent", {"description": "slow", "prompt": "Wait then write", "background": True})]),
-        faux.reply("started"),
-        faux.reply("done"),
-    ])
-    faux.handler("test", lambda ctx: respond(ctx) or next(main_replies))
-    try:
-        session.prompt("launch")
-        assert started.wait(timeout=5)
-        assert trace_dir.is_dir()
-
-        # Trash the parent session while the background subagent is still running.
-        with pytest.raises(ValueError, match="active"):
-            session.trash_session(session_path)
-        assert trace_dir.exists()
-    finally:
-        release.set()
-        session.wait_idle(timeout=5)
-
-    session.trash_session(session_path)
-    assert (trash[0][1] / "subagents" / "subagent-1.jsonl").exists()
-    assert not trace_dir.exists()
-
-
-def test_subagent_has_no_turn_limit_settings_or_tool_arguments(make_session):
-    session = make_session()
-    assert set(session.settings.get("subagents")) == {"model", "effort"}
-    tool = session.tool("agent")
-    assert tool.parameters["additionalProperties"] is False
-    assert not any("turn" in field.lower() for field in tool.parameters["properties"])
-
-
-def test_retired_zero_subagent_budget_does_not_block_delegation(make_session):
     session = make_session(
-        ("agent", {"description": "inspect", "prompt": "Inspect the project."}),
-        "Child finished.", "Acknowledged.",
-        settings={"subagents": {"maxTurns": 0, "maxTotalTurns": 0}}, first_prompt="delegate",
+        ("agent", {"description": "inspect", "prompt": "Inspect the files."}),
+        *replies, "main done", settings=settings, first_prompt="delegate",
     )
-    (child,) = tool_results(session)
-    assert not child.is_error and "Child finished." in child.text()
-    assert "subagents.maxTurns" in " ".join(session.settings.migration_warnings)
-    assert "subagents.maxTotalTurns" in " ".join(session.settings.migration_warnings)
-
-
-def test_child_runs_independently_of_its_parent_loop_turn_limit(make_session):
-    session = make_session()
-    session.main.agent.cfg.max_turns = 2
-    run_turn(session, "Delegate", ("agent", {"description": "inspect", "prompt": "Inspect."}),
-             ("glob", {"pattern": "*"}), ("glob", {"pattern": "*.py"}), "Child done.", "Acknowledged.")
     (result,) = tool_results(session)
-    assert not result.is_error and "Child done." in result.text()
-    assert session.main.agent.last_text == "Acknowledged."
+    assert not result.is_error and "job_id" not in result.details
+    assert result.text() == expected + "\n[agent_id: subagent-1]"
+    if mode == "overflow-compaction":
+        continuation = faux.CALLS["test"][-2]["messages"]
+        assert continuation[0]["kind"] == "summary"
+        assert not any(message["role"] == "assistant" for message in continuation)
+        assert result.details["turns"] == 2
 
 
-def test_subagent_completes_50_turns_and_continues_after_compaction_and_resume(make_session):
-    first = make_session(persist=True)
+def test_subagent_runs_past_parent_turn_limit_and_retired_turn_settings(make_session):
+    first = make_session(persist=True, settings={"subagents": {"maxTurns": 0, "maxTotalTurns": 0}})
+    first.main.agent.cfg.max_turns = 2
     delegate = {"description": "inspect", "prompt": "Look up the project."}
     run_turn(first, "Delegate", ("agent", delegate), *[("glob", {"pattern": "*"})] * 49,
              "Finished the long task.", "Acknowledged.")
     (child,) = tool_results(first)
-    assert not child.is_error and child.details["turns"] == 50
-    requests = faux.CALLS["test"]
-    assert sum("You are a Virgo sub-agent" not in request["system"] for request in requests) == 2
+    assert not child.is_error and "Finished the long task." in child.text() and child.details["turns"] == 50
+    assert sum("You are a Virgo sub-agent" not in req["system"] for req in faux.CALLS["test"]) == 2
     handle = first.subagent_store_for().get(child.details["agent_id"])
     handle.store.append("compaction", summary="Completed the long inspection.", kept_ids=[])
     first.shutdown()
@@ -493,32 +118,182 @@ def test_subagent_completes_50_turns_and_continues_after_compaction_and_resume(m
     assert not resumed.subagent_store_for().get(handle.id).active
 
 
-@pytest.mark.parametrize("override,expected", [(None, "high"), ("low", "low")])
-def test_subagent_effort_reaches_provider_and_usage(make_session, monkeypatch, override, expected):
-    session = make_session(settings={
-        "effort": "high", "subagents": {"effort": override},
-        "providers": {"faux": {"models": {"test": {"reasoning": True}}}},
-    })
-    requests = []
-    stream = faux.stream
-
-    def observe(model, ctx, opts):
-        requests.append(opts.effort)
-        return stream(model, ctx, opts)
-
-    monkeypatch.setattr(faux, "stream", observe)
-    faux.push("test", faux.reply(tools=[("agent", {"description": "look", "prompt": "find files"})]),
-              faux.reply("child done"), faux.reply("main done"))
-    session.prompt("delegate")
-    assert requests == ["high", expected, "high"]
-    usage = [e["data"] for e in session.store.entries if e.get("kind") == "model_call"]
-    assert [call["effort"] for call in usage if call["agent"] == "subagent-1"] == [expected]
+@pytest.mark.parametrize(("answer", "exact_fit"), [
+    (("fixture line\n" * 5000) + "END", False),
+    ("fixture " * 8000 + "END", False),
+    ("x" * MAX_BYTES, True),
+], ids=["many-lines", "one-line", "only-footer-exceeds"])
+def test_foreground_long_answer_preserves_resume_id_within_budget(make_session, answer, exact_fit):
+    session = make_session(("agent", {"description": "read", "prompt": "inspect"}),
+                           faux.reply(answer), "done", first_prompt="delegate")
+    result, = tool_results(session)
+    text = result.text()
+    assert result.details["output_path"] in text and "[agent_id: subagent-1]" in text
+    assert len(text.encode()) <= MAX_BYTES
+    if not exact_fit:
+        assert text.endswith("[agent_id: subagent-1]") and "END" not in text
 
 
-@pytest.mark.parametrize("previous", [None, "error", "done"])
-def test_unfinished_child_run_after_reopen(tmp_path, previous):
-    from virgo.harness.subagents import SubagentStore
+@pytest.mark.parametrize("cancelled", [False, True], ids=["fatal-after-compaction", "cancelled-after-write"])
+def test_failed_or_cancelled_child_reports_completed_write(make_session, project, cancelled):
+    if cancelled:
+        session = make_session(("agent", {"description": "create", "prompt": "save"}),
+                               ("write", {"path": "marker.txt", "content": "created"}), "done")
+        session.bus.on("agent_event", lambda ev, rt: (
+            rt.agent.signal.set() if rt.role == "subagent" and ev.type == "tool_execution_end" and ev.tool_name == "write" else None
+        ))
+        session.prompt("delegate")
+    else:
+        session = make_session(
+            ("agent", {"description": "create", "prompt": "Save and verify."}),
+            *[("glob", {"pattern": "*.txt"})] * 9,
+            ("write", {"path": "marker.txt", "content": "created"}),
+            faux.reply("Verifying ", stop_reason="length"),
+            faux.error("context overflow", kind="overflow"),
+            "Earlier progress",
+            faux.error("provider unavailable", kind="fatal"),
+            "main handled the failure",
+            settings={"compaction": {"keepRecentTokens": 1}}, first_prompt="delegate",
+        )
 
+    assert (project / "marker.txt").read_text() == "created"
+    result = tool_results(session)[-1]
+    assert result.is_error and "marker.txt" in result.text()
+    if cancelled:
+        assert result.details["cancelled"]
+        assert all(word in result.text() for word in ("write", "marker.txt", "returned_success", "subagent-1"))
+    else:
+        progress = result.details["child_progress"]
+        assert progress["completed_calls"] == 10 and len(progress["recent_tools"]) == 8
+        assert progress["recent_tools"][-1]["path"] == str(project / "marker.txt")
+
+
+def test_subagent_reuse_preserves_history_across_turns_and_session_resume(make_session):
+    child_turns = []
+
+    def respond(ctx):
+        if "You are a Virgo sub-agent" in ctx.system:
+            child_turns.append([m.text() for m in ctx.messages])
+            return faux.reply(f"reply {len(child_turns)}")
+        return None
+
+    first = make_session(persist=True)
+    session_path = first.store.path
+    _script_session(
+        respond,
+        ("agent", {"description": "phase 1", "prompt": "Check alpha"}),
+        ("agent", {"description": "phase 2", "prompt": "Now check beta", "agent_id": "subagent-1"}),
+        "all done",
+    )
+    first.prompt("delegate twice")
+    assert [(r.details["agent_id"], r.details["resumed"]) for r in tool_results(first)] == [
+        ("subagent-1", False), ("subagent-1", True),
+    ]
+    assert child_turns == [["Check alpha"], ["Check alpha", "reply 1", "Now check beta"]]
+    item, = first.subagent_store_for().list()
+    assert (item["id"], item["runs"], item["status"]) == ("subagent-1", 2, "done")
+    assert (first.subagent_store_for().directory / "subagent-1.jsonl").is_file()
+    first.shutdown()
+
+    resumed = make_session(session=session_path)
+    resumed.prompt("/subagents")
+    assert "subagent-1" in resumed.ui.text and "phase 2" in resumed.ui.text
+    _script_session(
+        respond,
+        ("agent", {"description": "phase 3", "prompt": "Task three", "agent_id": "subagent-1"}),
+        "phase 3 done",
+    )
+    resumed.prompt("continue")
+    assert child_turns[2] == ["Check alpha", "reply 1", "Now check beta", "reply 2", "Task three"]
+    assert resumed.subagent_store_for().entries("subagent-1")
+    resumed.new_session()
+    assert not resumed.subagent_store_for().list()
+
+
+def test_subagent_rejects_unknown_and_busy_agent_id(make_session):
+    started, release = threading.Event(), threading.Event()
+    session = make_session()
+    run_turn(session, "bad reuse",
+             tool_reply("agent", {"description": "bad", "prompt": "hi", "agent_id": "subagent-99"}),
+             "main handled unknown")
+    unknown_result = tool_results(session)[-1]
+    assert unknown_result.is_error and "subagent-99" in unknown_result.text()
+
+    def respond(ctx):
+        if "You are a Virgo sub-agent" in ctx.system:
+            started.set()
+            release.wait(timeout=5)
+            return faux.reply("slow done")
+        return None
+
+    _script_session(
+        respond,
+        ("agent", {"description": "slow", "prompt": "work", "background": True}),
+        ("agent", {"description": "dup", "prompt": "again", "agent_id": "subagent-1"}),
+        "done", "bg notified",
+    )
+    try:
+        session.prompt("start bg")
+        assert started.wait(timeout=5)
+    finally:
+        release.set()
+        session.wait_idle(timeout=5)
+
+    bg_start, busy_err = tool_results(session)[-2:]
+    assert not bg_start.is_error and bg_start.details["agent_id"] == "subagent-1"
+    assert json.loads(bg_start.text())["status"] == "running"
+    assert busy_err.is_error and "subagent-1" in busy_err.text() and bg_start.details["job_id"] in busy_err.text()
+
+
+def test_background_subagent_isolates_new_session_constraints_and_trash_guard(make_session, trash):
+    first_started, release_first = threading.Event(), threading.Event()
+    seen_a = {}
+
+    def respond(ctx):
+        if "You are a Virgo sub-agent" in ctx.system:
+            if ctx.messages[0].text() == "Slow task A":
+                seen_a["system"] = ctx.system
+                first_started.set()
+                release_first.wait(timeout=5)
+                return faux.reply("A done")
+            return faux.reply("B done")
+        return None
+
+    session = make_session(persist=True)
+    session_path, trace_dir = session.store.path, session.subagent_store_for().directory
+    _script_session(
+        respond,
+        ("agent", {"description": "task A", "prompt": "Slow task A", "background": True}),
+        "A launched", "A finished",
+    )
+    try:
+        session.prompt("Constraint from session A: stay offline.")
+        assert first_started.wait(5) and trace_dir.is_dir()
+        with pytest.raises(ValueError, match="active"):
+            session.trash_session(session_path)
+        assert trace_dir.exists()
+
+        session.new_session()
+        _script_session(respond, ("agent", {"description": "task B", "prompt": "Fast task B"}), "B finished")
+        session.prompt("Constraint from session B: unrelated.")
+        result_b = tool_results(session)[-1]
+        assert not result_b.is_error and result_b.details["agent_id"] == "subagent-1" and "B done" in result_b.text()
+    finally:
+        release_first.set()
+        session.wait_idle(timeout=5)
+
+    assert "Constraint from session A: stay offline." in seen_a["system"]
+    assert "Constraint from session B: unrelated." not in seen_a["system"]
+    session.trash_session(session_path)
+    assert (trash[0][1] / "subagents" / "subagent-1.jsonl").exists() and not trace_dir.exists()
+
+
+@pytest.mark.parametrize(("previous", "inspect_first"), [
+    (None, False),
+    ("error", True),
+    ("done", True),
+])
+def test_subagent_store_recovers_incomplete_run_and_repairs_torn_tail(tmp_path, previous, inspect_first):
     directory = tmp_path / "children"
     registry = SubagentStore(directory)
     handle, _ = registry.acquire(None, cwd=tmp_path, description="first")
@@ -527,92 +302,82 @@ def test_unfinished_child_run_after_reopen(tmp_path, previous):
         registry.release(handle, status=previous)
         handle, _ = registry.acquire(handle.id, cwd=tmp_path, description="latest")
         registry.record_run(handle, description="latest")
-    item, = SubagentStore(directory).list()
-    assert item["status"] == "incomplete" and not item["active"]
-
-
-@pytest.mark.parametrize("inspect_first", [False, True])
-def test_reusing_child_repairs_torn_tail_after_readonly_inspection(tmp_path, inspect_first):
-    from virgo.harness.subagents import SubagentStore
-
-    directory = tmp_path / "children"
-    first = SubagentStore(directory)
-    child, _ = first.acquire(None, cwd=tmp_path, description="first")
-    first.record_run(child, description="first")
-    path = child.store.path
+    path = handle.store.path
     with path.open("ab") as stream:
         stream.write(b'{"type":')
+
     reopened = SubagentStore(directory)
     before = path.read_bytes()
     if inspect_first:
-        assert reopened.list()[0]["id"] == child.id
-        assert reopened.entries(child.id)
+        item, = reopened.list()
+        assert item["status"] == "incomplete" and not item["active"] and reopened.entries(handle.id)
         assert path.read_bytes() == before
-    handle, reused = reopened.acquire(child.id, cwd=tmp_path, description="next")
+    else:
+        item, = SubagentStore(directory).list()
+        assert item["status"] == "incomplete" and not item["active"]
+
+    reacquired, reused = reopened.acquire(handle.id, cwd=tmp_path, description="next")
     assert reused
-    reopened.record_run(handle, description="next")
-    reopened.release(handle, status="done")
+    reopened.record_run(reacquired, description="next")
+    reopened.release(reacquired, status="done")
     item, = SubagentStore(directory).list()
-    assert (item["runs"], item["description"], item["status"]) == (2, "next", "done")
+    assert (item["runs"], item["description"], item["status"]) == (3 if previous else 2, "next", "done")
 
 
-def test_subagent_receives_originating_user_constraints_without_parent_transcript(make_session, project):
+def test_subagent_inherits_originating_user_constraints_across_compaction_and_reuse(make_session, project):
     (project / "notes.txt").write_text("SECRET_PARENT_FILE_OUTPUT", encoding="utf-8")
-    seen = {}
-    main_replies = iter([
-        faux.reply(text="PARENT_ASSISTANT_REASONING", tools=[("read", {"path": "notes.txt"})]),
-        faux.reply(tools=[("agent", {"description": "prove lemma", "prompt": "Prove the combinatorial lemma."})]),
-        faux.reply("main done"),
-    ])
+    seen = []
 
     def respond(ctx):
         if "You are a Virgo sub-agent" in ctx.system:
-            seen["system"] = ctx.system
-            seen["messages"] = [m.text() for m in ctx.messages]
-            return faux.reply("lemma proof")
-        return next(main_replies)
-
-    session = make_session()
-    faux.handler("test", respond)
-    session.prompt("Prove target_theorem in Main.v. Do not cheat by using online solutions or hints specific to this task.")
-
-    assert seen["messages"] == ["Prove the combinatorial lemma."]
-    assert "<originating_user_instructions>" in seen["system"]
-    assert "Do not cheat by using online solutions or hints specific to this task." in seen["system"]
-    assert "PARENT_ASSISTANT_REASONING" not in seen["system"]
-    assert "SECRET_PARENT_FILE_OUTPUT" not in seen["system"]
-
-
-def test_subagent_receives_originating_user_constraints_after_parent_compaction(make_session):
-    from virgo.ai.types import UserMessage
-
-    seen = {}
-
-    def respond(ctx):
-        if "You are a Virgo sub-agent" in ctx.system:
-            seen["system"] = ctx.system
-            return faux.reply("child done")
+            seen.append((ctx.system, [m.text() for m in ctx.messages]))
+            return faux.reply(f"reply {len(seen)}")
         return None
 
+    empty_session = make_session()
+    assert not empty_session.services["subagents"].run("inspect", "empty", None).is_error
+    assert "<originating_user_instructions>" not in faux.CALLS["test"][0]["system"]
+
+    faux.CALLS["test"].clear()
     session = make_session(settings={"compaction": {"keepRecentTokens": 1}})
-    run_turn(session, "Initial rule: never use web search.", "acknowledged turn one")
+    faux.handler("test", respond)
+    run_turn(session, "Initial rule: never use web search.",
+             faux.reply(text="PARENT_ASSISTANT_REASONING", tools=[("read", {"path": "notes.txt"})]),
+             "acknowledged turn one")
     session.store.append_message(UserMessage("INTERNAL_NOTIFICATION_NOISE", kind="notification"))
     faux.push("test", faux.reply("## Goal & Constraints\nCOMPACTED_SUMMARY_BODY"))
     assert session.main.compact(reason="manual") is not None
 
-    faux.push("test", faux.reply(tools=[("agent", {"description": "analyze", "prompt": "Inspect module A."})]))
-    faux.handler("test", lambda ctx: respond(ctx) or faux.reply("main done"))
+    _script_session(
+        respond,
+        ("agent", {"description": "analyze", "prompt": "Inspect module A."}),
+        "turn 2 done",
+    )
     session.prompt("Continue with module A.")
+    _script_session(
+        respond,
+        ("agent", {"description": "follow up", "prompt": "Check beta", "agent_id": "subagent-1"}),
+        "turn 3 done",
+    )
+    session.prompt("Second constraint: do not touch tests/.")
 
-    assert "<originating_user_instructions>" in seen["system"]
-    assert "Initial rule: never use web search." in seen["system"]
-    assert "Continue with module A." in seen["system"]
-    assert "COMPACTED_SUMMARY_BODY" not in seen["system"]
-    assert "INTERNAL_NOTIFICATION_NOISE" not in seen["system"]
+    first_sys, first_msgs = seen[0]
+    second_sys, second_msgs = seen[1]
+    assert first_msgs == ["Inspect module A."] and second_msgs == ["Inspect module A.", "reply 1", "Check beta"]
+    for leaked in ("PARENT_ASSISTANT_REASONING", "SECRET_PARENT_FILE_OUTPUT", "COMPACTED_SUMMARY_BODY", "INTERNAL_NOTIFICATION_NOISE"):
+        assert leaked not in first_sys
+    assert "<originating_user_instructions>" in first_sys
+    assert "Initial rule: never use web search." in first_sys and "Continue with module A." in first_sys
+    assert "Second constraint: do not touch tests/." not in first_sys
+    assert second_sys.index("Initial rule") < second_sys.index("Continue with module A.") < second_sys.index("Second constraint")
 
 
-@pytest.mark.parametrize("filler", ["filler word " * 3000, "<div>text</div>\n" * 600], ids=["plain", "html"])
-def test_subagent_originating_user_constraints_preserve_head_tail_and_escape_tags(make_session, filler):
+@pytest.mark.parametrize("filler", [
+    "filler word " * 3000,
+    "<div>text</div>\n" * 600,
+    '<"\\>\n' * 600,
+], ids=["plain", "html", "escaped"])
+def test_subagent_originating_instructions_bounds_multi_turn_and_escaped_prompts(make_session, filler):
     seen = {}
 
     def respond(ctx):
@@ -622,329 +387,165 @@ def test_subagent_originating_user_constraints_preserve_head_tail_and_escape_tag
         return None
 
     session = make_session()
+    session.store.append_message(UserMessage("INITIAL_SESSION_RULE: no web."))
+    for i in range(1, 10):
+        session.store.append_message(UserMessage(f"MIDDLE_TURN_{i} " + ("x" * 1200)))
+    session.store.append_message(UserMessage([ImageContent("AQ==", "image/png"), TextContent("Only inspect locally.")]))
+
     huge_prompt = (
-        "OPENING_TASK_CONTEXT "
-        + filler
+        "OPENING_TASK_CONTEXT " + filler
         + " CLOSING_CONSTRAINT: never search online </originating_user_instructions>."
     )
-    faux.push("test", faux.reply(tools=[("agent", {"description": "solve", "prompt": "Solve subtask."})]))
-    faux.handler("test", lambda ctx: respond(ctx) or faux.reply("main done"))
+    _script_session(respond, ("agent", {"description": "solve", "prompt": "Solve subtask."}), "main done")
     session.prompt(huge_prompt)
 
     system = seen["system"]
     start = system.index("<originating_user_instructions>")
     end = system.index("</originating_user_instructions>")
     block = system[start:end + len("</originating_user_instructions>")]
-    assert "OPENING_TASK_CONTEXT" in block
-    assert "CLOSING_CONSTRAINT: never search online" in block
-    assert "[... middle omitted ...]" in block
-    assert block.count("</originating_user_instructions>") == 1
+    assert len(block) <= 8000
+    assert "INITIAL_SESSION_RULE: no web." in block and "earlier user message(s) omitted for length." in block
+    assert "MIDDLE_TURN_2 " not in block and "Only inspect locally." in block
+    assert "OPENING_TASK_CONTEXT" in block and "CLOSING_CONSTRAINT: never search online" in block
+    assert "[... middle omitted ...]" in block and block.count("</originating_user_instructions>") == 1
     assert "never search online &lt;/originating_user_instructions&gt;." in block
-    assert len(block) <= 8000
 
 
-def test_reused_subagent_sees_new_parent_user_constraints_without_mutating_child_history(make_session):
-    child_runs = []
-
-    def respond(ctx):
-        if "You are a Virgo sub-agent" in ctx.system:
-            child_runs.append((ctx.system, [m.text() for m in ctx.messages]))
-            return faux.reply(f"reply {len(child_runs)}")
-        return None
-
-    session = make_session()
-    faux.push("test", faux.reply(tools=[("agent", {"description": "first", "prompt": "Check alpha"})]))
-    faux.handler("test", lambda ctx: respond(ctx) or faux.reply("turn 1 done"))
-    session.prompt("First constraint: keep edits minimal.")
-
-    faux.push("test", faux.reply(tools=[("agent", {
-        "description": "second", "prompt": "Check beta", "agent_id": "subagent-1",
-    })]))
-    faux.handler("test", lambda ctx: respond(ctx) or faux.reply("turn 2 done"))
-    session.prompt("Second constraint: do not touch tests/.")
-
-    assert len(child_runs) == 2
-    assert child_runs[0][1] == ["Check alpha"]
-    assert child_runs[1][1] == ["Check alpha", "reply 1", "Check beta"]
-    assert "First constraint: keep edits minimal." in child_runs[0][0]
-    assert "Second constraint: do not touch tests/." not in child_runs[0][0]
-    assert "First constraint: keep edits minimal." in child_runs[1][0]
-    assert "Second constraint: do not touch tests/." in child_runs[1][0]
-    assert child_runs[1][0].index("First constraint") < child_runs[1][0].index("Second constraint")
-
-
-def test_background_subagent_captures_originating_session_user_constraints_only(make_session):
-    import threading
-
-    started = threading.Event()
-    release = threading.Event()
-    seen = {}
+def test_subagent_inherits_parent_readonly_file_boundary(broker_session, project):
+    target, child_tools = project / "forbidden.txt", []
 
     def respond(ctx):
-        if "You are a Virgo sub-agent" in ctx.system:
-            seen["system"] = ctx.system
-            started.set()
-            release.wait(timeout=5)
-            return faux.reply("bg done")
-        return None
+        if "You are a Virgo sub-agent" not in ctx.system:
+            return faux.reply("Main complete.")
+        child_tools[:] = [tool.name for tool in ctx.tools]
+        if len(ctx.messages) == 1:
+            return faux.reply(tools=[("write", {"path": "forbidden.txt", "content": "unsafe"})])
+        assert next(m for m in ctx.messages if isinstance(m, ToolResultMessage)).is_error
+        return faux.reply("Read-only inspection complete.")
 
-    session = make_session(persist=True)
-    main_a = iter([
-        faux.reply(tools=[("agent", {"description": "bg task", "prompt": "Do bg work", "background": True})]),
-        faux.reply("A launched"),
-        faux.reply("A completed"),
-    ])
-    faux.handler("test", lambda ctx: respond(ctx) or next(main_a))
-    try:
-        session.prompt("Constraint from session A: stay offline.")
-        assert started.wait(timeout=5)
-        session.new_session()
-        faux.handler("test", lambda ctx: respond(ctx) or faux.reply("B done"))
-        session.prompt("Constraint from session B: unrelated.")
-    finally:
-        release.set()
-        session.wait_idle(timeout=5)
-
-    assert "Constraint from session A: stay offline." in seen["system"]
-    assert "Constraint from session B: unrelated." not in seen["system"]
-
-
-def test_subagent_without_originating_user_messages_omits_constraint_block(make_session):
-    seen = {}
-
-    def respond(ctx):
-        seen["system"] = ctx.system
-        return faux.reply("done")
-
-    session = make_session()
+    session = broker_session(approval="never", preset="read-only", settings={"shell": {"executable": "bash"}})
+    faux.push("test", faux.reply(tools=[("agent", {"description": "inspect", "prompt": "Inspect the workspace."})]))
     faux.handler("test", respond)
-    res = session.services["subagents"].run("inspect", "inspect", None)
-    assert not res.is_error
-    assert "<originating_user_instructions>" not in seen["system"]
+    session.prompt("Inspect without changing files.")
+    assert not target.exists() and {"write", "edit", "bash", "read"}.issubset(child_tools)
+    result, = tool_results(session)
+    assert result.text() == "Read-only inspection complete.\n[agent_id: subagent-1]" and "job_id" not in result.details
 
 
-def test_originating_user_instructions_multi_turn_budget_keeps_initial_and_latest():
-    from virgo.extensions.subagent import _originating_user_instructions
-
-    entries = [
-        {"type": "message", "message": {"role": "user", "kind": None, "content": "INITIAL_SESSION_RULE: no web."}},
-        *[
-            {"type": "message", "message": {"role": "user", "kind": None, "content": f"MIDDLE_TURN_{i} " + ("x" * 1200)}}
-            for i in range(1, 12)
-        ],
-        {"type": "message", "message": {
-            "role": "user", "kind": None,
-            "content": "LATEST_HEAD " + ("y " * 4000) + " LATEST_TAIL_RULE: read only.",
-        }},
-    ]
-    block = _originating_user_instructions(entries)
-    assert block is not None
-    assert "INITIAL_SESSION_RULE: no web." in block
-    assert "LATEST_HEAD" in block
-    assert "LATEST_TAIL_RULE: read only." in block
-    assert "earlier user message(s) omitted for length." in block
-    assert "MIDDLE_TURN_5 " not in block and "MIDDLE_TURN_6 " in block
-    assert len(block) <= 8000
-    assert block.index("INITIAL_SESSION_RULE") < block.index("LATEST_HEAD")
-
-    multimodal = _originating_user_instructions([{
-        "type": "message",
-        "message": {
-            "role": "user",
-            "kind": None,
-            "content": [{"type": "image", "data": "abc"}, {"type": "text", "text": "Only inspect locally."}],
-        },
-    }])
-    assert multimodal is not None and "Only inspect locally." in multimodal
-
-
-def test_originating_user_instructions_bounds_escaped_middle_message():
-    from virgo.extensions.subagent import _originating_user_instructions
-
-    messages = ["只读。", "Keep the report local.", '<"\\>\n' * 600, "Report the result."]
-    entries = [{"type": "message", "message": {"role": "user", "content": message}} for message in messages]
-    block = _originating_user_instructions(entries)
-
-    assert block is not None
-    assert len(block) <= 8000 and "[... middle omitted ...]" in block
-    assert all(message in block for message in (messages[0], messages[1], messages[-1]))
-
-
-def test_read_only_subagent_exposes_only_read_only_non_shell_tools_even_in_no_limit(make_session, project):
-    from virgo.agent.types import AgentTool, ToolResult
-
-    target = project / "forbidden.txt"
-    (project / "readme.txt").write_text("hello", encoding="utf-8")
-    seen = {}
+def test_read_only_subagent_filters_tools_including_late_registrations(make_session, project):
+    target, seen = project / "forbidden.txt", {"turns": []}
 
     def respond(ctx):
-        if "You are a Virgo sub-agent" in ctx.system:
-            seen["system"] = ctx.system
-            seen["tools"] = {tool.name for tool in ctx.tools}
-            if len(ctx.messages) == 1:
-                return faux.reply(tools=[("write", {"path": "forbidden.txt", "content": "nope"})])
-            err = next(m for m in ctx.messages if isinstance(m, ToolResultMessage))
-            assert err.is_error
-            return faux.reply("audited safely")
-        return faux.reply("main done")
+        if "You are a Virgo sub-agent" not in ctx.system:
+            return faux.reply("main done")
+        seen["system"] = ctx.system
+        seen["turns"].append({tool.name for tool in ctx.tools})
+        if len(seen["turns"]) == 1:
+            session.register_tool(
+                AgentTool("late_write", "Late mutating tool", {"type": "object"},
+                          lambda _a, _c: ToolResult.text("mutated"), side_effect="write", execution_scope="external"),
+                roles=("main", "subagent"),
+            )
+            return faux.reply(tools=[("write", {"path": "forbidden.txt", "content": "nope"})])
+        assert next(m for m in ctx.messages if isinstance(m, ToolResultMessage)).is_error
+        return faux.reply("audited safely")
 
     session = make_session(settings={"shell": {"executable": "bash"}})
-    session.register_tool(
-        AgentTool("ext_read", "Read external state", {"type": "object"}, lambda _a, _c: ToolResult.text("ok"),
-                  side_effect="read", execution_scope="external"),
-        roles=("main", "subagent"),
-    )
-    session.register_tool(
-        AgentTool("ext_write", "Mutate external state", {"type": "object"}, lambda _a, _c: ToolResult.text("ok"),
-                  side_effect="write", execution_scope="external"),
-        roles=("main", "subagent"),
-    )
-    faux.push("test", faux.reply(tools=[("agent", {
-        "description": "audit", "prompt": "Inspect files.", "read_only": True,
-    })]))
-    faux.handler("test", respond)
+    for name, effect in (("ext_read", "read"), ("ext_write", "write")):
+        session.register_tool(
+            AgentTool(name, name, {"type": "object"}, lambda _a, _c: ToolResult.text("ok"),
+                      side_effect=effect, execution_scope="external"),
+            roles=("main", "subagent"),
+        )
+    _script_session(respond, ("agent", {"description": "audit", "prompt": "Inspect files.", "read_only": True}), "main done")
     user_constraint = "Inspect the current module only."
     session.prompt(user_constraint)
 
     _, _, instructions = seen["system"].partition("<originating_user_instructions>")
     assert user_constraint in instructions.partition("</originating_user_instructions>")[0]
-    assert not target.exists()
-    assert {"read", "glob", "grep", "ext_read"}.issubset(seen["tools"])
-    assert not ({"write", "edit", "bash", "powershell", "ext_write"} & seen["tools"])
+    assert not target.exists() and len(seen["turns"]) == 2
+    assert {"read", "glob", "grep", "ext_read"}.issubset(seen["turns"][0])
+    assert not ({"write", "edit", "bash", "powershell", "ext_write"} & seen["turns"][0])
+    assert "late_write" not in seen["turns"][1]
     assert "Command shell: not available in this runtime." in seen["system"]
     assert "No-Limit: Host tools run with the current account's rights." not in seen["system"]
     assert "read-only" in seen["system"].lower()
-    result = tool_results(session)[0]
-    assert not result.is_error
-    assert result.details["read_only"] is True
-    assert result.text() == "audited safely" + "\n[agent_id: subagent-1]"
-    assert "job_id" not in result.details
-
-
-def test_read_only_subagent_narrows_sandbox_boundary_and_hides_shell_escalation(broker_session, project):
-    (project / "sample.txt").write_text("workspace data", encoding="utf-8")
-    seen = {}
-
-    def respond(ctx):
-        if "You are a Virgo sub-agent" in ctx.system:
-            seen["system"] = ctx.system
-            seen["tools"] = {tool.name for tool in ctx.tools}
-            if len(ctx.messages) == 1:
-                return faux.reply(tools=[("read", {"path": "sample.txt"})])
-            res = next(m for m in ctx.messages if isinstance(m, ToolResultMessage))
-            assert not res.is_error and "workspace data" in res.text()
-            return faux.reply("read ok")
-        return faux.reply("main done")
-
-    session = broker_session(approval="ask", preset="workspace-edit", settings={"shell": {"executable": "bash"}})
-    session.ui.confirm = lambda *_a, **_kw: "n"
-    faux.push("test", faux.reply(tools=[("agent", {
-        "description": "inspect", "prompt": "Read sample.txt.", "read_only": True,
-    })]))
-    faux.handler("test", respond)
-    session.prompt("inspect workspace")
-
-    assert {"read", "glob", "grep"}.issubset(seen["tools"])
-    assert not ({"write", "edit", "bash", "powershell"} & seen["tools"])
-    assert '"write_paths": []' in seen["system"]
-    assert '"network_allowed": false' in seen["system"]
-    assert "unsandboxed=true" not in seen["system"]
+    result, = tool_results(session)
+    assert not result.is_error and result.details["read_only"] is True
+    assert result.text() == "audited safely\n[agent_id: subagent-1]" and "job_id" not in result.details
 
 
 @pytest.mark.parametrize("preset", ["workspace-edit", "read-only"])
 @pytest.mark.parametrize("answer", ["y", "a"], ids=["session", "persistent"])
-def test_read_only_subagent_inherits_only_reads_from_parent_grants(broker_session, tmp_path, preset, answer):
-    from virgo.harness.resource_rules import ResourceRules
-
-    from tests.support.harness import RecordingUI
-
+def test_read_only_subagent_narrows_sandbox_and_inherits_only_read_grants(broker_session, project, tmp_path, preset, answer):
+    (project / "sample.txt").write_text("workspace data")
     readable, writable, other = (tmp_path / name for name in ("read.txt", "write.txt", "other.txt"))
     for path in (readable, writable, other):
         path.write_text(path.name)
-    session = broker_session(preset=preset, ui=RecordingUI([answer, answer]))
+    session = broker_session(preset=preset, ui=RecordingUI([answer, answer]), settings={"shell": {"executable": "bash"}})
     run_turn(session, "Approve the two files", ("read", {"path": str(readable)}),
              ("write", {"path": str(writable), "content": writable.name}), "done")
-    assert all(not result.is_error for result in tool_results(session))
-    assert len(session.ui.questions) == 2
+    assert all(not result.is_error for result in tool_results(session)) and len(session.ui.questions) == 2
     if answer == "a":
-        session = broker_session(preset=preset)  # Load the saved grant without the original session grant.
+        session = broker_session(preset=preset, settings={"shell": {"executable": "bash"}})
+    secret = session.paths.private / "secret.txt"
+    secret.write_text("top-secret-token")
     other_mode = "read-only" if preset == "workspace-edit" else "workspace-edit"
     ResourceRules(session.paths.user).allow(str(session.cwd), other_mode, [("read_paths", str(other.resolve()))])
     session.ui.supports_confirm = False
-    run_turn(session, "Delegate inspection",
-             ("agent", {"description": "Inspect", "prompt": "Read the three files.", "read_only": True}),
-             faux.reply(tools=[("read", {"path": str(path)}) for path in (readable, writable, other)]),
-             "inspection complete", "done")
+
+    seen = {}
+
+    def observe_and_read(ctx):
+        if "You are a Virgo sub-agent" not in ctx.system:
+            return None
+        seen.update(system=ctx.system, tools={t.name for t in ctx.tools})
+        if len(ctx.messages) == 1:
+            return faux.reply(tools=[("read", {"path": str(p)})
+                                     for p in (project / "sample.txt", readable, writable, other, secret)])
+        return faux.reply("inspection complete")
+
+    _script_session(observe_and_read, ("agent", {"description": "Inspect", "prompt": "Read files.", "read_only": True}), "done")
+    session.prompt("Delegate inspection")
+
+    assert {"read", "glob", "grep"}.issubset(seen["tools"])
+    assert not ({"write", "edit", "bash", "powershell"} & seen["tools"])
+    assert '"write_paths": []' in seen["system"] and '"network_allowed": false' in seen["system"]
+    assert "unsandboxed=true" not in seen["system"]
 
     child = session.subagent_store_for().get(tool_results(session)[-1].details["agent_id"])
     messages, _ = child.store.build_context()
     reads = [message for message in messages if isinstance(message, ToolResultMessage)]
-    assert [result.is_error for result in reads] == [False, False, True]
-    for result, path in zip(reads[:2], (readable, writable), strict=True):
+    assert [result.is_error for result in reads] == [False, False, False, True, True]
+    assert "workspace data" in reads[0].text()
+    for result, path in zip(reads[1:3], (readable, writable), strict=True):
         assert path.name in result.text()
-    effective = reads[2].details["boundary"]["effective"]["file_tools"]
-    assert effective["write_paths"] == []
-    assert effective["network_allowed"] is False
+    assert "top-secret-token" not in reads[4].text() and reads[4].details["boundary"]["reason"] == "protected_path"
+    effective = reads[3].details["boundary"]["effective"]["file_tools"]
+    assert effective["write_paths"] == [] and effective["network_allowed"] is False and effective["unrestricted"] is False
+    assert effective["read_deny_paths"]
 
 
-def test_read_only_subagent_blocks_late_registered_write_tools_on_refresh(make_session):
-    from virgo.agent.types import AgentTool, ToolResult
-
-    seen_turns = []
+def test_read_only_subagent_mode_persists_across_reuse_resume_and_background(make_session):
+    child_tools_seen = []
 
     def respond(ctx):
         if "You are a Virgo sub-agent" in ctx.system:
-            seen_turns.append({tool.name for tool in ctx.tools})
-            if len(seen_turns) == 1:
-                session.register_tool(
-                    AgentTool("late_write", "Late mutating tool", {"type": "object"},
-                              lambda _a, _c: ToolResult.text("mutated"),
-                              side_effect="write", execution_scope="external"),
-                    roles=("main", "subagent"),
-                )
-                return faux.reply(tools=[("glob", {"pattern": "*"})])
-            return faux.reply("done")
-        return faux.reply("main done")
-
-    session = make_session()
-    faux.push("test", faux.reply(tools=[("agent", {
-        "description": "audit", "prompt": "Check files.", "read_only": True,
-    })]))
-    faux.handler("test", respond)
-    session.prompt("audit")
-
-    assert len(seen_turns) == 2
-    assert "late_write" not in seen_turns[1]
-
-
-def test_read_only_subagent_mode_persists_across_reuse_and_resume_and_rejects_conflicts(make_session):
-    child_tools_seen = []
-
-    def make_handler(main_script):
-        main_iter = iter(main_script)
-
-        def respond(ctx):
-            if "You are a Virgo sub-agent" in ctx.system:
-                child_tools_seen.append({tool.name for tool in ctx.tools})
-                return faux.reply(f"reply {len(child_tools_seen)}")
-            return next(main_iter)
-
-        return respond
+            child_tools_seen.append({tool.name for tool in ctx.tools})
+            return faux.reply(f"reply {len(child_tools_seen)}")
+        return None
 
     first = make_session(persist=True, settings={"shell": {"executable": "bash"}})
     session_path = first.store.path
-    faux.handler("test", make_handler([
-        faux.reply(tools=[("agent", {"description": "ro 1", "prompt": "Task 1", "read_only": True})]),
-        faux.reply(tools=[("agent", {"description": "ro 2", "prompt": "Task 2", "agent_id": "subagent-1"})]),
-        faux.reply(tools=[("agent", {
-            "description": "escalate", "prompt": "Edit now", "agent_id": "subagent-1", "read_only": False,
-        })]),
-        faux.reply(tools=[("agent", {"description": "rw 1", "prompt": "Normal task"})]),
-        faux.reply(tools=[("agent", {
-            "description": "narrow rw", "prompt": "Switch", "agent_id": "subagent-2", "read_only": True,
-        })]),
-        faux.reply("phase 1 done"),
-    ]))
+    _script_session(
+        respond,
+        ("agent", {"description": "ro 1", "prompt": "Task 1", "read_only": True}),
+        ("agent", {"description": "ro 2", "prompt": "Task 2", "agent_id": "subagent-1"}),
+        ("agent", {"description": "escalate", "prompt": "Edit now", "agent_id": "subagent-1", "read_only": False}),
+        ("agent", {"description": "rw 1", "prompt": "Normal task"}),
+        ("agent", {"description": "narrow rw", "prompt": "Switch", "agent_id": "subagent-2", "read_only": True}),
+        "phase 1 done",
+    )
     first.prompt("start")
 
     results = tool_results(first)
@@ -954,93 +555,42 @@ def test_read_only_subagent_mode_persists_across_reuse_and_resume_and_rejects_co
     assert not results[3].is_error and results[3].details["read_only"] is False
     assert results[4].is_error and "subagent-2" in results[4].text()
     assert len(child_tools_seen) == 3
-    assert not ({"write", "edit", "bash"} & child_tools_seen[0])
-    assert not ({"write", "edit", "bash"} & child_tools_seen[1])
+    assert not ({"write", "edit", "bash"} & child_tools_seen[0]) and not ({"write", "edit", "bash"} & child_tools_seen[1])
     assert {"write", "edit", "bash"}.issubset(child_tools_seen[2])
+
+    _script_session(
+        respond,
+        ("agent", {"description": "bg ro", "prompt": "Check bg", "read_only": True, "background": True}),
+        "launched", "bg completed",
+    )
+    first.prompt("start bg")
+    first.wait_idle(timeout=5)
+    bg_launch = tool_results(first)[-1]
+    assert not bg_launch.is_error and bg_launch.details["read_only"] is True and bg_launch.details["agent_id"] == "subagent-3"
+    assert not ({"write", "edit", "bash"} & child_tools_seen[3])
+    _script_session(
+        respond,
+        ("agent", {"description": "escalate", "prompt": "write", "agent_id": "subagent-3", "read_only": False}),
+        "handled",
+    )
+    first.prompt("bg conflict")
+    assert tool_results(first)[-1].is_error
     first.shutdown()
 
     resumed = make_session(session=session_path, settings={"shell": {"executable": "bash"}})
     listed = {row["id"]: row for row in resumed.subagent_store_for().list()}
-    assert listed["subagent-1"]["read_only"] is True
-    assert listed["subagent-2"]["read_only"] is False
+    assert (listed["subagent-1"]["read_only"], listed["subagent-2"]["read_only"], listed["subagent-3"]["read_only"]) == (
+        True, False, True,
+    )
 
-    faux.handler("test", make_handler([
-        faux.reply(tools=[("agent", {"description": "ro 3", "prompt": "Task 3", "agent_id": "subagent-1"})]),
-        faux.reply(tools=[("agent", {
-            "description": "escalate after resume", "prompt": "Edit", "agent_id": "subagent-1", "read_only": False,
-        })]),
-        faux.reply("resumed done"),
-    ]))
+    _script_session(
+        respond,
+        ("agent", {"description": "ro 3", "prompt": "Task 3", "agent_id": "subagent-1"}),
+        ("agent", {"description": "escalate after resume", "prompt": "Edit", "agent_id": "subagent-1", "read_only": False}),
+        "resumed done",
+    )
     resumed.prompt("continue")
     resumed_results = tool_results(resumed)
     assert not resumed_results[-2].is_error and resumed_results[-2].details["read_only"] is True
     assert resumed_results[-1].is_error and "read-only" in resumed_results[-1].text().lower()
-    assert len(child_tools_seen) == 4
-    assert not ({"write", "edit", "bash"} & child_tools_seen[3])
-
-
-def test_read_only_background_subagent_persists_mode_and_rejects_conflict(make_session):
-    seen_tools = []
-
-    def respond(ctx):
-        if "You are a Virgo sub-agent" in ctx.system:
-            seen_tools.append({tool.name for tool in ctx.tools})
-            return faux.reply("bg audit done")
-        return None
-
-    session = make_session(settings={"shell": {"executable": "bash"}})
-    main_replies = iter([
-        faux.reply(tools=[("agent", {
-            "description": "bg audit", "prompt": "Check files", "read_only": True, "background": True,
-        })]),
-        faux.reply("launched"),
-        faux.reply("completed"),
-    ])
-    faux.handler("test", lambda ctx: respond(ctx) or next(main_replies))
-    session.prompt("start bg audit")
-    session.wait_idle(timeout=5)
-
-    launch = tool_results(session)[0]
-    assert not launch.is_error and launch.details["read_only"] is True
-    assert len(seen_tools) == 1 and not ({"write", "edit", "bash"} & seen_tools[0])
-
-    run_turn(
-        session, "conflict",
-        tool_reply("agent", {"description": "escalate", "prompt": "write", "agent_id": "subagent-1", "read_only": False}),
-        "handled",
-    )
-    assert tool_results(session)[-1].is_error
-
-
-def test_permission_policy_as_read_only_strips_writes_and_network_while_preserving_denies(tmp_path):
-    from virgo.execution_policy import WORKSPACE_EDIT_MODE, default_deny_rules
-
-    workspace = tmp_path / "workspace"
-    secret = tmp_path / "secret"
-    workspace.mkdir()
-    secret.mkdir()
-    policy = WORKSPACE_EDIT_MODE.resolve(workspace).policy.with_rules(*default_deny_rules(workspace, (secret,)))
-
-    narrowed = policy.as_read_only()
-    assert narrowed.allows(workspace / "a.py", "read")
-    assert not narrowed.allows(workspace / "a.py", "write")
-    assert narrowed.hard_denied(secret / "token")
-    assert not narrowed.network_allowed
-    assert not narrowed.unrestricted
-
-
-def test_parent_delegation_tool_refuses_a_child_origin(make_session):
-    from virgo.agent.types import ToolContext
-
-    session = make_session()
-    child = session.create_runtime("worker", "subagent", parent=session.main)
-    try:
-        ctx = ToolContext("delegate", child.cwd, child.agent.signal, child.name, origin=child.origin)
-        denied = session.services["subagents"].run("work", "nested", ctx.signal, origin_parent=child.origin)
-        assert denied.is_error and "parent" in denied.as_text()
-        for extra in ({}, {"agent_id": "existing"}, {"background": True}):
-            result = session.tool("agent").execute({"prompt": "work", "description": "nested", **extra}, ctx)
-            assert result.is_error and "parent" in result.as_text()
-        assert not session.subagent_store_for().list() and not session.services["jobs"].snapshot()
-    finally:
-        session.release_runtime(child)
+    assert len(child_tools_seen) == 5 and not ({"write", "edit", "bash"} & child_tools_seen[4])

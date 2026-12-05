@@ -67,28 +67,6 @@ def test_legacy_child_recovers_original_model_or_pins_origin_parent(make_session
     assert not faux.CALLS["new-default"]
 
 
-@pytest.mark.parametrize("override,expected", [("high", "Unsupported subagents.effort"), (None, None)])
-def test_non_reasoning_child_validates_inherited_and_explicit_effort(make_session, override, expected):
-    session = make_session(settings={"effort": "high", "subagents": {"effort": override}})
-    session.settings.save_user({"subagents": {"model": "faux/plain"}})
-    run = session.services["subagents"].run("work", "plain", None)
-    if expected:
-        assert run.is_error and expected in run.as_text() and "faux/plain" in run.as_text()
-        assert not faux.CALLS["plain"]
-    else:
-        assert not run.is_error
-        [call] = session.store.custom("model_call")
-        assert (call["model"], call["effort"]) == ("faux/plain", None)
-
-
-def test_unknown_child_provider_cannot_fall_back_to_parent(make_session):
-    session = make_session()
-    session.settings.save_user({"subagents": {"model": "unconfigured/model"}})
-    result = session.services["subagents"].run("work", "invalid", None)
-    assert result.is_error and "unknown provider" in result.as_text()
-    assert not faux.CALLS["test"]
-
-
 def test_background_child_persists_model_and_mode_before_worker_starts(make_session, monkeypatch):
     from virgo.harness.subagents import SubagentStore
 
@@ -116,15 +94,37 @@ def test_background_child_persists_model_and_mode_before_worker_starts(make_sess
     assert not result.is_error and len(faux.CALLS["before"]) == 1 and not faux.CALLS["after"]
 
 
-def test_incompatible_parent_effort_uses_declared_child_default(make_session):
-    session = make_session(settings={
-        "effort": "max",
-        "providers": {"faux": {"models": {"test": {"supportedReasoningLevels": ["max"]}}}},
-    })
-    # Known metadata gives this child a declared default of medium. Its normal
-    # automatic choice in the absence of an explicit directory override is high.
-    session.settings.save_user({"subagents": {"model": "faux/gpt-6.2-sol"}})
+@pytest.mark.parametrize(
+    ("child_model", "faux_models", "parent_effort", "child_effort", "expected_effort", "expected_error"),
+    [
+        ("faux/test", {"test": {"reasoning": True}}, "high", None, "high", None),
+        ("faux/test", {"test": {"reasoning": True}}, "high", "low", "low", None),
+        ("faux/plain", {}, "high", None, None, None),
+        ("faux/plain", {}, "high", "high", None, "Unsupported subagents.effort"),
+        ("faux/gpt-6.2-sol", {"test": {"supportedReasoningLevels": ["max"]}}, "max", None, "medium", None),
+        ("unconfigured/model", {}, "high", None, None, "unknown provider"),
+    ],
+)
+def test_subagent_model_and_effort_resolution(
+    make_session, monkeypatch, child_model, faux_models, parent_effort, child_effort, expected_effort, expected_error,
+):
+    settings = {"effort": parent_effort, "subagents": {"effort": child_effort}}
+    if faux_models:
+        settings["providers"] = {"faux": {"models": faux_models}}
+    session = make_session(settings=settings)
+    session.settings.save_user({"subagents": {"model": child_model}})
+
+    wire_efforts = []
+    stream = faux.stream
+    monkeypatch.setattr(faux, "stream", lambda m, c, o: (wire_efforts.append((m.spec, o.effort)), stream(m, c, o))[1])
     result = session.services["subagents"].run("work", "inspect", None)
-    assert not result.is_error
-    [call] = session.store.custom("model_call")
-    assert call["effort"] == "medium"
+    if expected_error:
+        assert result.is_error and expected_error in result.as_text()
+        if child_model == "faux/plain":
+            assert child_model in result.as_text() and not faux.CALLS["plain"]
+        assert not wire_efforts and not faux.CALLS["test"]
+    else:
+        assert not result.is_error and wire_efforts == [(child_model, expected_effort)]
+        [call] = session.store.custom("model_call")
+        assert (call["model"], call["effort"]) == (child_model, expected_effort)
+        assert session.effort == parent_effort
