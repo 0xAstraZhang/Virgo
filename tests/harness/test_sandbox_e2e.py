@@ -1092,9 +1092,10 @@ def test_sandbox_status_reports_effective_read_only(broker_session):
     session = broker_session(preset='read-only', first_prompt='/permissions show')
     state = json.JSONDecoder().raw_decode(session.ui.text[session.ui.text.index('{'):])[0]
     assert state['provider'] == 'sandbox'
-    cache_dir = str(session.paths.session_cache(session.store.id).resolve())
-    assert state['requested']['write_paths'] == [cache_dir]
-    assert state['effective']['file_tools']['write_paths'] == [cache_dir]
+    assert state['mode'] == 'read-only'
+    scratch_dir = str(session.session_scratch_dir(session.store))
+    assert state['requested']['write_paths'] == [scratch_dir]
+    assert state['effective']['file_tools']['write_paths'] == [scratch_dir]
     assert state['effective']['native_process'] is None
     assert state['native_support'] == 'checked_at_launch'
     assert state['state'] != 'established'
@@ -1630,8 +1631,13 @@ def test_declined_unsandboxed_shell_blocks_same_turn_retry_before_launch(native,
 
 
 @pytest.mark.native
-def test_native_user_dir_layout_private_skills_and_session_cache(native, project):
-    """~/.virgo/private is hard-denied; non-private entries (including sibling caches) are read-only; own session cache is read-write."""
+def test_native_user_dir_layout_private_skills_and_session_cache(make_session, project):
+    """~/.virgo/private is hard-denied; skills, session.jsonl, and cache/outputs are read-only; session scratch/ is read-write."""
+    native = native_session(make_session, {"linux", "darwin"}, persist=True)
+    assert native.store.path is not None and native.store.path.exists()
+    scratch_dir = native.session_scratch_dir(native.store)
+    assert scratch_dir == (native.store.path.parent / "scratch").resolve()
+
     private_auth = native.paths.private / "auth.json"
     private_auth.parent.mkdir(parents=True, exist_ok=True)
     private_auth.write_text('{"api_key": "top-secret"}', encoding="utf-8")
@@ -1655,8 +1661,10 @@ def test_native_user_dir_layout_private_skills_and_session_cache(native, project
     grep_res = run_tool(native, "Search saved output", "grep", {"path": str(saved_path), "pattern": "row-1234", "context": 1})
     assert not grep_res.is_error and "row-1233" in grep_res.text() and "row-1234" in grep_res.text()
 
-    # 2. Verify native sandbox enforces private deny, skills & sibling cache read-only, and own session cache read-write.
-    scratch_file = native.paths.session_cache(native.store.id) / "scratch.txt"
+    # 2. Verify native sandbox enforces private deny, skills/cache/session journal read-only, and session scratch read-write.
+    scratch_file = scratch_dir / "scratch.txt"
+    cache_tamper = saved_path.parent / "tampered.txt"
+    journal_tamper = native.store.path
     probe = f"""from pathlib import Path
 def ok(fn):
     try: fn(); return True
@@ -1668,6 +1676,8 @@ assert ok(lambda: Path({str(other_cache)!r}).write_text('tampered')) is False
 assert Path({str(skill_file)!r}).read_text() == '# Demo Skill\\n'
 assert ok(lambda: Path({str(skill_file)!r}).write_text('tampered')) is False
 assert 'row-0' in Path({str(saved_path)!r}).read_text()
+assert ok(lambda: Path({str(cache_tamper)!r}).write_text('tampered')) is False
+assert ok(lambda: Path({str(journal_tamper)!r}).write_text('tampered')) is False
 Path({str(scratch_file)!r}).write_text('session-scratch')
 assert Path({str(scratch_file)!r}).read_text() == 'session-scratch'
 print('layout-verified')

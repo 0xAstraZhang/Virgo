@@ -323,7 +323,7 @@ def test_children_share_budget_permission_ceiling_and_cancellation(broker_sessio
     child.agent.prompt("write")
     assert not (project / "forbidden.txt").exists()
     assert child.execution_context.resources.write_paths == (
-        str(session.paths.session_cache(session.store.id).resolve()),
+        str(session.session_scratch_dir(session.store)),
     )
     session.prompt("a third request would exceed the shared budget")
     assert len(calls()) == 2

@@ -121,13 +121,17 @@ def test_user_skill_guidance_matches_both_callers_access(make_session, broker_se
 
 def test_project_only_skill_preserves_request_fragment_and_tool_definitions(make_session, project):
     _skill(project / ".agents" / "skills", "probe", "project skill body")
-    baseline = make_session(settings={"extensions": {"skills": {"enabled": False}}}).main.request_context([])
-    actual = make_session().main.request_context([])
+    baseline_session = make_session(settings={"extensions": {"skills": {"enabled": False}}})
+    actual_session = make_session()
+    baseline = baseline_session.main.request_context([])
+    actual = actual_session.main.request_context([])
     path = project / ".agents" / "skills" / "probe" / "SKILL.md"
     assert actual.tools == baseline.tools
     leading, _, section = actual.system.partition("\n\n<skills>")
     fragment, _, trailing = section.partition("</skills>")
-    assert leading + trailing == baseline.system
+    assert (leading + trailing).replace(str(actual_session.session_scratch_dir()), "<session-scratch>") == (
+        baseline.system.replace(str(baseline_session.session_scratch_dir()), "<session-scratch>")
+    )
     assert fragment == (
         "\nSkills provide optional specialized instructions. Read a skill's SKILL.md before using it. "
         "Paths mentioned inside a skill are relative to the skill's directory.\n"

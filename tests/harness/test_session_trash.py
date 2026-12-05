@@ -194,12 +194,16 @@ def test_session_directory_recycles_all_artifacts(make_session, trash):
     agents = session.subagent_store_for(store)
     child, _ = agents.acquire(None, description="inspect", cwd=store.cwd)
     child.store.append_message(UserMessage("child history"))
+    scratch_note = session.session_scratch_dir(store) / "note.txt"
+    scratch_note.parent.mkdir(parents=True, exist_ok=True)
+    scratch_note.write_text("session scratch note", encoding="utf-8")
     session.new_session()
     session.store.append_message(UserMessage("other conversation"))
     session.trash_session(path)
     source, destination = trash[0]
     assert source == path.parent and not source.exists()
     assert (destination / "subagents" / (child.id + ".jsonl")).exists()
+    assert (destination / "scratch" / "note.txt").read_text(encoding="utf-8") == "session scratch note"
     cache_source, cache_dest = trash[1]
     assert cache_source == session.paths.session_cache(store.id) and not cache_source.exists()
     assert (cache_dest / "outputs" / (record.id + ".log")).exists()

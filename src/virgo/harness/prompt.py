@@ -329,6 +329,19 @@ def build_system(
     shell = next((getattr(tool, "shell", None) for tool in tools if getattr(tool, "shell", None)), None)
     shell_info = shell.environment() if shell else "Command shell: not available in this runtime."
     env_lines = [f"Working directory: {cwd}"]
+    owner = (context.accounting_store or context.store) if context is not None else getattr(session, "store", None)
+    if owner is not None and hasattr(session, "session_scratch_dir"):
+        session_dir = session.session_scratch_dir(owner)
+        can_write_scratch = (
+            (authority is None or authority.provider == "host")
+            and (role == "main" or any(not tool.read_only or tool.execution_scope == "process" for tool in tools))
+        ) or (
+            authority is not None
+            and authority.provider != "host"
+            and str(session_dir) in authority.resources.write_paths
+        )
+        if can_write_scratch:
+            env_lines.append(f"Session directory: {session_dir}")
     branch = _git_branch(cwd, workspace, access)
     if branch:
         env_lines.append(f"Git branch: {branch}")

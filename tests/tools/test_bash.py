@@ -225,19 +225,27 @@ def test_sandbox_failure_details_classifies_policy_denials():
         hint = sandbox_failure_hint(cmd, diag, policy)
         assert hint is not None and all(p in hint for p in required) and all(p not in hint for p in absent), (cmd, hint)
 
-    cache_only = _boundary("seatbelt", "/Users/alice/.virgo/cache/abc123")
-    cache_only["workspace"] = workspace
-    readonly = sandbox_failure_details("touch a.txt", "touch: a.txt: Operation not permitted", cache_only)
-    assert readonly is not None and readonly.code == "read_only_mode"
-    assert readonly.message_key == "tools.output.sandbox_readonly_hint"
-    assert "write_paths" in readonly.message and "(no write_paths)" not in readonly.message
+    for boundary in (
+        {**_boundary("seatbelt", "/Users/alice/.virgo/sessions/proj/20260101_abc123/scratch"), "workspace": workspace, "mode": "read-only"},
+        {**_boundary("seatbelt", "/Users/alice/.virgo/sessions/proj/20260101_abc123/scratch"), "workspace": workspace},
+        {**_boundary("seatbelt", "/Users/alice/.virgo/cache/abc123"), "workspace": workspace},
+    ):
+        readonly = sandbox_failure_details("touch a.txt", "touch: a.txt: Operation not permitted", boundary)
+        assert readonly is not None and readonly.code == "read_only_mode"
+        assert readonly.message_key == "tools.output.sandbox_readonly_hint"
+        assert "write_paths" in readonly.message and "(no write_paths)" not in readonly.message
 
+    granted_workspace = {**_boundary("seatbelt", workspace, "/Users/alice/.virgo/sessions/proj/20260101_abc123/scratch"), "workspace": workspace, "mode": "read-only"}
+    outside = sandbox_failure_details("touch /outside.txt", "touch: /outside.txt: Operation not permitted", granted_workspace)
+    assert outside is not None and outside.code == "write_outside_boundary"
+
+    scratch_only = {**_boundary("seatbelt", "/Users/alice/.virgo/sessions/proj/20260101_abc123/scratch"), "workspace": workspace, "mode": "read-only"}
     for diagnostic in (
         "/bin/bash: cannot create temp file for here document: Operation not permitted",
         "sh: cannot create temp file for here-document",
         "sh: here-document in /tmp: Read-only file system",
     ):
-        hint = sandbox_failure_details("cat <<'EOF'\nhello\nEOF", diagnostic, cache_only)
+        hint = sandbox_failure_details("cat <<'EOF'\nhello\nEOF", diagnostic, scratch_only)
         assert hint is not None and hint.code == "heredoc_tmp_denied" and hint.dimension == "write_paths"
         assert hint.message_key == "tools.output.sandbox_heredoc_hint"
         assert "unsandboxed=true" not in hint.message
@@ -275,7 +283,7 @@ def test_sandbox_failure_details_classifies_policy_denials():
     for cmd, diag, policy in (
         ("cat <<EOF", "sh: cannot create temp file for here-document", _boundary("bubblewrap", "/tmp")),
         ("cat <<EOF", "sh: cannot create temp file for here-document", win),
-        ("cat <<EOF", "sh: cannot create temp file for here-document: No space left on device", cache_only),
+        ("cat <<EOF", "sh: cannot create temp file for here-document: No space left on device", scratch_only),
         ('curl -sS "https://example.com" -o /tmp/kv.xml', "curl: (52) Empty reply from server", seatbelt),
         ("cat /tmp/missing.txt", "cat: /tmp/missing.txt: No such file or directory", seatbelt),
         ("mdls example", "mdls: could not find example", seatbelt),

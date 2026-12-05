@@ -49,7 +49,7 @@ def assert_stays_absent(path, seconds):
     assert not path.exists()
 
 
-def native_session(make_session, platforms):
+def native_session(make_session, platforms, *, persist: bool = False):
     required = os.environ.get("VIRGO_REQUIRE_SANDBOX_TESTS") == "1"
     if sys.platform not in platforms:
         if required:
@@ -70,6 +70,7 @@ def native_session(make_session, platforms):
         assert executable, "PowerShell 7 is required by native Windows acceptance"
         settings["shell"] = {"executable": executable}
     session = make_session(
+        persist=persist,
         settings=settings,
         refresh_models=False,
     )
