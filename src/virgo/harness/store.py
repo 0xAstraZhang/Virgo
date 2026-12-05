@@ -678,16 +678,6 @@ class SessionStore:
         ]
         return [m for m, _ in pairs], [i for _, i in pairs]
 
-    def recent_tool_results(self, name: str):
-        """Yield this tool's results newest first, including pre-compaction history."""
-        with self._lock:
-            leaf = self.leaf
-        for entry in self._ancestors(leaf):
-            if entry["type"] == "message":
-                message = entry["message"]
-                if message.get("role") == "toolResult" and message.get("tool_name") == name:
-                    yield message_from_dict(message)
-
     def custom(self, kind: str) -> list:
         return [e["data"] for e in self.branch() if e["type"] == "custom" and e.get("kind") == kind]
 

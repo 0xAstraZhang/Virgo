@@ -1,19 +1,21 @@
 """Required, single-owner execution provider binding for an AgentSession."""
 from __future__ import annotations
 
+import copy
 import json
 from dataclasses import replace
 from pathlib import Path
 from threading import Event
 
 from ..agent import Block, ToolContext
+from ..ai.validate import validate
 from ..execution import HostContext, SandboxExecutor
 from ..execution_policy import DEFAULT_MODES, HOST_MODE, READ_ONLY_MODE
 from ..i18n import english
 from ..tools.fs import EDIT, GLOB, GREP, READ, WRITE, make_file_tool
 from ..tools.shell import ShellTool
 from .high_risk import detect_high_risk_command
-from .resource_approvals import HostExecutionProvider
+from .resource_approvals import HostExecutionProvider, _as_block
 
 _BACKEND_UNAVAILABLE_REASONS = frozenset({
     "backend_unavailable",
@@ -34,7 +36,7 @@ class ModeExecutionProvider(HostExecutionProvider):
         self.startup_mode = session.settings.get("execution.mode")
         self.executor = SandboxExecutor()
         self.sandbox = None
-        self.resource_tool = None
+        self._once_host_grants: dict[tuple[int, int, str], HostContext] = {}
 
     @property
     def selected_mode_id(self):
@@ -54,26 +56,24 @@ class ModeExecutionProvider(HostExecutionProvider):
 
     def load_sandbox(self):
         if self.sandbox is None:
-            from .extensions import ExtensionAPI
-            from .resource_approvals import SandboxExecutionProvider, install_resource_tool
+            from .resource_approvals import SandboxExecutionProvider
 
-            provider = SandboxExecutionProvider(self.session, self.executor)
-            api = ExtensionAPI(self.session, "core:execution")
-            try:
-                self.resource_tool = install_resource_tool(api, provider)
-            except BaseException:
-                api.rollback()
-                raise
-            self.sandbox = provider
+            self.sandbox = SandboxExecutionProvider(self.session, self.executor)
         return self.sandbox
 
-    def can_request_permissions(self, runtime) -> bool:
-        return self.sandbox is not None and self.sandbox.can_request_permissions(runtime)
+    def can_escalate_shell(self, runtime) -> bool:
+        return self.sandbox is not None and self.sandbox.can_escalate_shell(runtime)
 
     def filter_tools(self, runtime, tools):
-        if self.resource_tool is None or self.can_request_permissions(runtime):
+        if self.can_escalate_shell(runtime):
             return tools
-        return [tool for tool in tools if tool is not self.resource_tool]
+        visible = []
+        for tool in tools:
+            if isinstance(tool, ShellTool) and "unsandboxed" in tool.parameters["properties"]:
+                properties = {k: v for k, v in tool.parameters["properties"].items() if k != "unsandboxed"}
+                tool = replace(tool, parameters={**tool.parameters, "properties": properties})
+            visible.append(tool)
+        return visible
 
     def mode_for(self, runtime):
         return runtime.execution_context.resources if runtime.permission_snapshot else HOST_MODE
@@ -108,8 +108,23 @@ class ModeExecutionProvider(HostExecutionProvider):
                 runtime.rebuild_system()
 
     def for_context(self, event):
+        runtime = self.session.runtime_for_context(event)
         base = super().for_context(event)
-        return base if base.provider == "host" else self.sandbox.for_context(event)
+        if base.provider == "host":
+            return base
+        call_id = getattr(event, "call_id", None)
+        if runtime is not None and call_id is not None:
+            with self.session.state_lock:
+                grant = self._once_host_grants.pop((id(runtime), id(base), call_id), None)
+            if grant is not None:
+                return grant
+        return self.sandbox.for_context(event)
+
+    def discard_finished_grant(self, event, runtime):
+        # Also covers cancellation after admission but before tool.execute is entered.
+        if event.type == "tool_execution_end":
+            with self.session.state_lock:
+                self._once_host_grants.pop((id(runtime), id(runtime.execution_context), event.tool_call_id), None)
 
     def read_only_context(self, context):
         """Monotonically narrow a sandbox execution context to read-only file access."""
@@ -220,10 +235,70 @@ class ModeExecutionProvider(HostExecutionProvider):
             outputs=self.session.output_store_for(runtime.accounting_store),
         )
 
+    def _admit_unsandboxed(self, event, base, *, confirm: bool):
+        cwd = Path(event.cwd).resolve()
+        if "workdir" in event.args and base.private_path(cwd):
+            return _as_block(self.sandbox._denial(
+                base, f"Working directory is inside private Virgo storage: {cwd}",
+                "protected_path", cwd, reason="protected_path",
+            ))
+
+        command = event.args.get("command", "")
+        missing = (("unsandboxed", f"{cwd}\n{command}"),)
+
+        def deny(reason):
+            return _as_block(self.sandbox._approval_error(base, reason, missing))
+
+        caller = self.session.ui.confirmation_handler(prefer_persistent=False)
+        blocker = self._confirmation_blocker(base, event.signal, caller)
+        if blocker or event.signal is None:
+            return deny(blocker or "confirmation_unavailable")
+        if self.sandbox._run_denied(event, missing):
+            return deny("already_denied_this_turn")
+        if not confirm:
+            return None
+
+        _, errors = validate(copy.deepcopy(event.args), event.tool.parameters)
+        if errors:
+            return _as_block(self.sandbox._denial(base, "; ".join(errors), *missing[0]))
+        runtime = self.session.runtime_for_context(event)
+        match = detect_high_risk_command(command, cwd, base.workspace)
+        with self.session.state_lock:
+            if runtime is None or event.signal is None or base is not runtime.execution_context:
+                return deny("cancelled_or_expired")
+            if blocker := self._confirmation_blocker(base, event.signal, caller):
+                return deny(blocker)
+            revision = self.revision
+            question = self.session.t(
+                "ui.approval.unsandboxed_high_risk" if match else "ui.approval.unsandboxed",
+                command=command, cwd=cwd, mode=self.mode_for(runtime).name,
+                **({"category": match.category, "risk": match.reason} if match else {}),
+            )
+        answer = caller(question, event.agent)
+        with self.session.state_lock:
+            if expired := self._confirmation_expiry(runtime, base, event.signal, revision):
+                return deny(expired)
+            runtime.origin.root.append("custom", kind="permission_request", data={
+                "tool": event.tool_name, "permissions": (("unsandboxed", command),),
+                "approved": answer == "y", "scope": "once",
+            })
+            if answer == "n":
+                self.sandbox._record_run_denials(runtime, missing)
+                return deny("user_declined")
+            if answer != "y":
+                return deny("confirmation_unavailable")
+            self._once_host_grants[(id(runtime), id(base), event.call_id)] = HostContext(
+                base.workspace, executor=self.executor, outputs=self.session.output_store_for(runtime.accounting_store),
+                fallback="user_approved_unsandboxed",
+            )
+        return None
+
     def preflight(self, event):
         if isinstance(event.tool, ShellTool) and "workdir" in event.args:
             event = replace(event, cwd=event.tool.working_directory(event.args, event.cwd))
         base = super().for_context(event)
+        if isinstance(event.tool, ShellTool) and event.args.get("unsandboxed") is True and base.provider != "host":
+            return self._admit_unsandboxed(event, base, confirm=False)
         if base.provider != "host":
             block = self.sandbox.preflight(event)
             if block is not None:
@@ -238,6 +313,8 @@ class ModeExecutionProvider(HostExecutionProvider):
             event.args["workdir"] = str(cwd)
             event = replace(event, cwd=cwd)
         base = super().for_context(event)
+        if isinstance(event.tool, ShellTool) and event.args.get("unsandboxed") is True and base.provider != "host":
+            return self._admit_unsandboxed(event, base, confirm=True)
         block = self._check_high_risk(event, base, confirm=True)
         if block is not None:
             return block
@@ -260,8 +337,10 @@ class ModeExecutionProvider(HostExecutionProvider):
         return self.sandbox.instructions(runtime)
 
     def revoke(self):
-        if self.sandbox is not None:
-            self.sandbox.revoke()
+        with self.session.state_lock:
+            self._once_host_grants.clear()
+            if self.sandbox is not None:
+                self.sandbox.revoke()
 
     def close(self):
         self.executor.close()
@@ -352,6 +431,7 @@ class ModeExecutionProvider(HostExecutionProvider):
 def install_execution(session):
     provider = ModeExecutionProvider(session)
     session.services["execution"] = provider
+    session.bus.on("agent_event", provider.discard_finished_grant, owner="core:execution")
     session.set_permission_boundary(session.bus.boundary(100))
     # Registered before JobManager so LIFO shutdown drains background jobs first,
     # then tears down session-scoped Windows AppContainer profiles and ACLs.

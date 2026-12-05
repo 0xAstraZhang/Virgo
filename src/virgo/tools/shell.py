@@ -208,7 +208,9 @@ def make_shell_tool(shell: Shell, jobs=None, *, execution=None, on_unavailable=N
         if status == "ok" and code:
             effective_boundary = {**(policy.describe() if policy is not None else {}), **(out.boundary or {})}
             evidence = out.text
-            if effective_boundary.get("provider") == "sandbox" and out.truncated and out.path and policy is not None:
+            if effective_boundary.get("provider") != "sandbox":
+                return result
+            if out.truncated and out.path and policy is not None:
                 try:
                     prefix, _, _ = policy.outputs.read(out.path, limit=8192)
                 except OSError:

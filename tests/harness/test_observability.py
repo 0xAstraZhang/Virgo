@@ -13,7 +13,7 @@ from virgo.ai.types import AssistantMessage, TextContent, Usage, UserMessage
 from virgo.harness.session import Runtime
 from virgo.harness.store import SessionStore
 
-from tests.support.execution import request_permission
+from tests.support.execution import admit_inline
 from tests.support.harness import RecordingUI, tool_call_event
 
 
@@ -89,8 +89,8 @@ def test_permission_audit_records_review_and_final_decision(broker_session, tmp_
     ui = RecordingUI(answers=[answer])
     session = broker_session(ui=ui, approval=approval, persist=True)
     args = {"path": str(tmp_path / "outside"), "content": "private payload"}
-    result = request_permission(session, "write", args)
-    assert result.is_error is (decision == "deny")
+    result = admit_inline(session, "write", args)
+    assert (result is not None) is (decision == "deny")
     audit = session.store.custom("permission_request")
     assert len(audit) == (1 if approval == "ask" else 0)
     if audit:

@@ -62,7 +62,6 @@ class RuntimeHost(Protocol):
     bus: Any
     store: Any
     services: dict
-    request_sections: list
     request_preparers: list
     request_fallbacks: list
     io_bridge: Any
@@ -121,7 +120,6 @@ class ExtensionHost(Protocol):
     loaded_extensions: list[str]
     trust_project_extensions: bool
     runtime_sections: list
-    request_sections: list
     request_preparers: list
     request_fallbacks: list
 

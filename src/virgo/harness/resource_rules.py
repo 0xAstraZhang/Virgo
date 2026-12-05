@@ -106,10 +106,6 @@ class ResourceRules:
         rows = self._cached_rows(project, mode)
         matched: list[tuple[str, str]] = []
         for kind, target in rows:
-            if kind == "network_allowed":
-                if target == "true":
-                    matched.append((kind, "true"))
-                continue
             if kind == "external_tool":
                 if target:
                     matched.append((kind, target))
@@ -133,8 +129,8 @@ class ResourceRules:
                 """INSERT OR IGNORE INTO resource_grants (project, mode, resource, target)
                    VALUES (?, ?, ?, ?)""",
                 (
-                    (project, mode, kind, "true" if kind == "network_allowed" else str(target))
-                    for kind, target in resources
+                    (project, mode, kind, str(target))
+                    for kind, target in resources if kind in {"read_paths", "write_paths", "external_tool"}
                 ),
             )
         _invalidate_cache(self.path)

@@ -51,10 +51,8 @@ async def test_initial_viewport_identifies_requested_parent(broker_session, tmp_
     directory = root / "outside_docs"
     directory.mkdir()
     session = broker_session(ui=FullscreenUI(), settings={"language": language}, cwd=workspace)
-    request = ("request_permissions", {
-        "tool": "read", "permissions": {"read_paths": ["../outside_docs"]},
-        "reason": "Read outside_docs/note_deny.txt for the user.",
-    })
+    args = {"path": "../outside_docs"}
+    request = ("read", args)
 
     async with approval(session, request, (120, 36)) as (app, _, picker, options):
         question = picker.query_one("#approval-question")
@@ -65,8 +63,8 @@ async def test_initial_viewport_identifies_requested_parent(broker_session, tmp_
         assert "".join(viewport.split()).startswith("".join(grant.split()))
         assert "read {}" not in viewport and "Project:" not in viewport
         assert picker.confirmation.question.splitlines() == [
-            grant, session.t("ui.approval.operation", operation="read"),
-            session.t("ui.approval.reason", reason=request[1]["reason"]),
+            grant, session.t("ui.approval.operation", operation=f"read {json.dumps(args)}"),
+            session.t("ui.approval.reason", reason=f"Sandbox read is outside the permitted filesystem scope: {directory.resolve()}"),
             session.t("ui.approval.cwd", cwd=workspace.resolve()),
         ]
         assert rendered_rows(app, options.region) == RESOURCE_CHOICES[language]
@@ -75,12 +73,9 @@ async def test_initial_viewport_identifies_requested_parent(broker_session, tmp_
 @pytest.mark.parametrize("language", RESOURCE_CHOICES)
 async def test_paging_shows_full_details_and_keeps_choices_visible(broker_session, language):
     session = broker_session(ui=FullscreenUI(), preset="read-only", settings={"language": language})
-    shell = selected(session).tool_name
-    args = {"command": "echo " + "abcdefghij " * 10 + "终点", "timeout": 30}
-    reason = "Review the network request and the complete command before deciding."
-    request = ("request_permissions", {
-        "tool": shell, "arguments": args, "permissions": {"network_allowed": True}, "reason": reason,
-    })
+    args = {"path": "note.txt", "content": "abcdefghij " * 10 + "终点"}
+    reason = f"No write grant for {(session.cwd / 'note.txt').resolve()}"
+    request = ("write", args)
 
     async with approval(session, request, (40, 16)) as (app, pilot, picker, options):
         question = picker.query_one("#approval-question")
@@ -106,7 +101,7 @@ async def test_paging_shows_full_details_and_keeps_choices_visible(broker_sessio
             await pilot.wait_for_scheduled_animations()
             assert question.scroll_offset.y > first
         visible = "".join("".join(seen[i] for i in range(len(seen))).split())
-        operation = f"{shell} {json.dumps(args, ensure_ascii=False)}"
+        operation = f"write {json.dumps(args, ensure_ascii=False)}"
         details = (session.t("ui.approval.operation", operation=operation)
                    + session.t("ui.approval.reason", reason=reason)
                    + session.t("ui.approval.cwd", cwd=session.cwd.resolve()))
@@ -143,6 +138,25 @@ async def test_single_operation_picker(broker_session, language, once, deny, sco
             ending = "允许执行这一次命令吗？" if command.startswith("git") else "可用 /permissions no-limit 永久切换。）"
         assert " ".join(rendered_rows(app, question.scrollable_content_region)).endswith(ending)
         assert "[y/n]" not in picker.confirmation.question.lower()
+
+
+@pytest.mark.parametrize("language", RESOURCE_CHOICES)
+@pytest.mark.parametrize("high_risk", [False, True])
+async def test_unsandboxed_picker_offers_only_once_or_deny(broker_session, language, high_risk):
+    session = broker_session(ui=FullscreenUI(), preset="read-only", settings={"language": language})
+    command = "git reset --hard" if high_risk else "echo ready"
+    operation = (selected(session).tool_name, {"command": command, "unsandboxed": True})
+    async with approval(session, operation, (120, 36)) as (app, pilot, picker, options):
+        assert picker.confirmation.once_only and options.highlighted == 1
+        assert rendered_rows(app, options.region) == [
+            session.t("ui.approval.once"), "› " + session.t("ui.approval.deny"),
+        ]
+        question = picker.confirmation.question
+        assert "[y/n]" not in question.lower()
+        assert all(text in question for text in (command, str(session.cwd), "No-Limit", "Read-Only", "/permissions no-limit"))
+        assert (("High-risk" if language == "en" else "高风险") in question) == high_risk
+        await pilot.press("enter")
+        await wait_for(pilot, lambda: not picker.display and not app.controller.busy)
 
 
 async def test_short_question_with_cli_hint_fits_without_scrollbar(make_app):

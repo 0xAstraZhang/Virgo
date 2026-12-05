@@ -308,10 +308,7 @@ async def test_layout_keeps_input_and_status_visible_after_resize(run_app):
 async def test_resource_approval_controls_one_file_write(ui, broker_session, project, keys, answer):
     target = project.parent / "approved.txt"
     args = {"path": str(target), "content": "first"}
-    request = ("request_permissions", {"tool": "write", "arguments": args,
-               "permissions": {"write_paths": [str(target)]}, "reason": "Write requested result"})
-    session = broker_session(faux.reply(tools=[request]), ("write", args),
-                             "finished", ui=ui)
+    session = broker_session(("write", args), "finished", ui=ui)
     app = VirgoApp(session, ui, initial="write file")
     async with app.run_test(size=(80, 24)) as pilot:
         picker = app.query_one(ApprovalPicker)

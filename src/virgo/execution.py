@@ -161,6 +161,7 @@ class HostContext(_BrokerFiles):
     executor: SandboxExecutor = field(default_factory=SandboxExecutor, compare=False, repr=False)
     resources: ExecutionMode = HOST_MODE
     outputs: OutputStore = field(default_factory=private_output_store, compare=False, repr=False)
+    fallback: str | None = None
 
     @classmethod
     def unrestricted(cls, workspace: Path, executor: SandboxExecutor | None = None,
@@ -190,6 +191,7 @@ class HostContext(_BrokerFiles):
         return {
             "provider": "host", "state": "host", "workspace": str(self.workspace),
             "requested": "host", "effective": "host operating-system authority",
+            **({"fallback": self.fallback} if self.fallback is not None else {}),
         }
 
 

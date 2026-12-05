@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
-from virgo.agent.types import ToolContext
+from virgo.agent.types import ToolCallEvent
 from virgo.execution import SandboxContext
 from virgo.execution_policy import (
     ExecutionMode,
@@ -54,10 +54,9 @@ def child_runtime(session, name, *, parent, **options):
         session.release_runtime(runtime)
 
 
-def request_permission(session, tool, arguments, *, permissions=None, call_id="request"):
-    context = ToolContext(call_id, session.cwd, threading.Event(), origin=session.main.origin)
-    return session.tool("request_permissions").execute({
-        "tool": tool, "arguments": arguments,
-        "permissions": permissions or {"write_paths": [arguments["path"]]},
-        "reason": "Run this exact operation outside the default boundary",
-    }, context)
+def admit_inline(session, tool, args, *, runtime=None):
+    """Exercise inline admission without starting a new turn or executing the payload."""
+    runtime = runtime or session.main
+    event = ToolCallEvent("approval", tool, args, session.tool(tool), runtime.name, runtime.cwd,
+                          signal=threading.Event(), origin=runtime.origin)
+    return session._before_tool(event) or session._before_tool_execute(event)

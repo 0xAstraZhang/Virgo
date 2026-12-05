@@ -8,7 +8,7 @@ import pytest
 
 from virgo.agent.types import Block, ToolCallEvent, ToolContext
 
-from tests.support.execution import request_permission
+from tests.support.execution import admit_inline
 from tests.support.harness import RecordingUI, tool_call_event
 
 
@@ -21,7 +21,7 @@ def test_session_grant_survives_benign_context_and_inode_changes(
     target = tmp_path / "external.txt"
     target.write_text("original")
     args = {"path": str(target), "content": "ok"}
-    assert not request_permission(session, "write", args).is_error
+    assert admit_inline(session, "write", args) is None
 
     event = tool_call_event(session, "write", args.copy())
     event.signal = threading.Event()
@@ -52,7 +52,7 @@ def test_session_grant_does_not_leak_across_session_mode_revoke_or_sibling(
     session.main.prepare_run()
     granted = tmp_path / "granted.txt"
     args = {"path": str(granted), "content": "ok"}
-    assert not request_permission(session, "write", args).is_error
+    assert admit_inline(session, "write", args) is None
 
     provider = session.services["execution"]
     check_path = str(granted)
@@ -83,7 +83,7 @@ def test_overlapping_dispatches_share_session_grants_cleanly(broker_session, tmp
         path = (tmp_path / filename).resolve()
         paths.append(str(path))
         args = {"path": str(path)}
-        assert not request_permission(session, "read", args, permissions={"read_paths": [str(path)]}).is_error
+        assert admit_inline(session, "read", args) is None
         event = ToolCallEvent("label", "read", args, session.tool("read"), "main", session.cwd,
                               origin=runtime.origin, signal=signal)
         assert session._before_tool_execute(event) is None

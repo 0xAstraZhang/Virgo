@@ -8,36 +8,12 @@ from virgo.cli.console import ConsoleBroker, TerminalUI
 from virgo.i18n import english
 
 from tests.support.execution import child_runtime, profile_session
-from tests.support.harness import RecordingUI, calls, run_turn, tool_results
+from tests.support.harness import RecordingUI, run_tool, run_turn, tool_results
 
 
-def request(tool="write", arguments=None, **flags):
-    return ("request_permissions", {"tool": tool, "arguments": arguments or {"path": "result.txt", "content": "ok"},
-                                    "permissions": flags, "reason": "Finish the requested operation"})
-
-
-def test_explicit_permission_request_persists_in_session_and_does_not_change_mode(broker_session):
-    args = {"path": "result.txt", "content": "ok"}
-    updated = {"path": "result.txt", "content": "updated"}
-    session = broker_session(
-        faux.reply(tools=[request(write_paths=["result.txt"]), ("write", args)]),
-        ("write", updated),
-        ("write", {"path": "unapproved.txt", "content": "no"}),
-        "done",
-        ui=RecordingUI(["y", "n"]), preset="read-only",
-    )
-    session.prompt("Write the requested file after my permission")
-    results = tool_results(session)
-    assert [result.is_error for result in results] == [False, False, False, True]
-    assert (session.cwd / "result.txt").read_text() == "updated"
-    assert not (session.cwd / "unapproved.txt").exists()
-    assert session.services["execution"].mode_for(session.main).write_paths == (
-        str(session.paths.session_cache(session.store.id).resolve()),
-    )
-    assert len(session.ui.questions) == 2
-    assert results[-1].details["boundary"]["dimension"] == "write_paths"
-    assert "request_permissions" in calls()[0]["tools"]
-    assert "write" in calls()[0]["tools"]
+def shell_schema(session):
+    name = session.services["shell"].current.tool_name
+    return next(tool.parameters for tool in session.main.request_context([]).tools if tool.name == name)
 
 
 @pytest.mark.parametrize("ui_adapter", ["recording", "terminal"])
@@ -77,11 +53,15 @@ def test_direct_file_approval_persists_in_session_and_preserves_the_mode(
         assert f"Write access: {path.resolve()}" in question.removeprefix("? ").splitlines()
         assert str(session.cwd) in question and "Reason:" in question
     assert session.main.permission_snapshot.mode.id == "read-only"
+    assert session.services["execution"].mode_for(session.main).write_paths == (
+        str(session.paths.session_cache(session.store.id).resolve()),
+    )
+    assert tool_results(session)[-1].details["boundary"]["dimension"] == "write_paths"
 
 
 def test_changed_arguments_cannot_consume_another_path_permission(broker_session):
     session = broker_session(
-        request(write_paths=["result.txt"]),
+        ("write", {"path": "result.txt", "content": "initial"}),
         ("write", {"path": "other.txt", "content": "ok"}),
         ("write", {"path": "result.txt", "content": "ok"}), "done",
         ui=RecordingUI(["y", "n"]), preset="read-only", first_prompt="Write only the requested file",
@@ -93,27 +73,26 @@ def test_changed_arguments_cannot_consume_another_path_permission(broker_session
 
 def test_permission_request_cannot_grant_a_whole_child_runtime(broker_session):
     session = broker_session(
-        request("agent", {"description": "Implement", "prompt": "Write a file"},
-                                  write_paths=["result.txt"]), "done",
+        ("agent", {"description": "Implement", "prompt": "Write a file", "unsandboxed": True}), "done",
         ui=RecordingUI(["y"]), preset="read-only", first_prompt="Request an operation exception",
     )
     result = tool_results(session)[0]
     assert result.is_error
-    assert "not a child task" in result.text()
+    assert "unsandboxed" in result.text() and not result.details["execution"]["started"]
     assert not session.ui.questions
     assert not session.services["execution"].sandbox._session_grants
 
 
 def test_deny_and_noninteractive_policy_prevent_escalation(broker_session):
-    session = broker_session(request(write_paths=["result.txt"]), "done",
+    session = broker_session(("write", {"path": "result.txt", "content": "initial"}), "done",
                              approval="never", ui=RecordingUI(["y"]), preset="read-only")
     session.prompt("Request extra permission")
     assert tool_results(session)[0].is_error
     assert not session.ui.questions
 
 
-def test_permission_change_during_confirmation_expires_request(broker_session, monkeypatch):
-    session = broker_session(request(write_paths=["result.txt"]), "done",
+def test_next_mode_selection_during_confirmation_preserves_current_task(broker_session, monkeypatch):
+    session = broker_session(("write", {"path": "result.txt", "content": "initial"}), "done",
                            preset="read-only")
     manager = session.services["execution"]
 
@@ -187,20 +166,20 @@ def test_default_profile_is_workspace_edit_with_resource_approval(project):
     from virgo.execution import default_execution_mode
 
     expected = default_execution_mode()
-    with profile_session(project) as session:
+    with profile_session(project, ui=RecordingUI()) as session:
         assert session.services["execution"].selected_mode_id == expected
         if expected == "no-limit":
             assert session.services["execution"].name == "host"
-            assert "request_permissions" not in {t.name for t in session.main.tools}
+            assert "unsandboxed" not in shell_schema(session)["properties"]
         else:
             assert session.services["execution"].name == "sandbox"
-            assert "request_permissions" in {t.name for t in session.main.tools}
+            assert "unsandboxed" in shell_schema(session)["properties"]
 
 
 def test_explicit_no_limit_profile_is_host_without_resource_approval(project):
     with profile_session(project, settings={"execution": {"mode": "no-limit"}}) as session:
         assert session.services["execution"].name == "host"
-        assert "request_permissions" not in {t.name for t in session.main.tools}
+        assert "unsandboxed" not in shell_schema(session)["properties"]
 
 
 def test_no_limit_sandbox_switch_preserves_the_active_host_and_child(broker_session):
@@ -217,12 +196,12 @@ def test_no_limit_sandbox_switch_preserves_the_active_host_and_child(broker_sess
         assert child.execution_context.provider == "host"
         main.prepare_run()
         main.refresh_tools()
-        assert "request_permissions" in [t.name for t in main.request_context([]).tools]
+        assert "unsandboxed" in shell_schema(session)["properties"]
         assert main.permission_snapshot.mode.id == "read-only"
         router.select_mode("no-limit")
         main.prepare_run()
         assert main.execution_context.provider == "host"
-        assert "request_permissions" not in [t.name for t in main.request_context([]).tools]
+        assert "unsandboxed" not in shell_schema(session)["properties"]
 
 
 @pytest.mark.parametrize("legacy", ["workspace-write", "read-only", "disabled"])
@@ -259,7 +238,7 @@ def test_child_approval_ceiling_survives_nested_creation_and_new_runs(broker_ses
         child_runtime(session, "grandchild", parent=child, approval_policy="ask") as grandchild,
     ):
         for runtime in (child, grandchild):
-            faux.push("test", faux.reply(tools=[request(write_paths=["result.txt"])]), faux.reply("done"))
+            faux.push("test", faux.reply(tools=[("write", {"path": "result.txt", "content": "initial"})]), faux.reply("done"))
             runtime.agent.prompt("Request permission for the next operation")
             assert runtime.permission_snapshot.approval == "never"
             assert not session.ui.questions
@@ -295,7 +274,7 @@ def test_queued_child_uses_submitting_runs_approval_and_resources(broker_session
         session.services["execution"].select_mode("workspace-edit")
         owner.refresh_permission_snapshot()
         session.new_session()
-        faux.push("test", faux.reply(tools=[request(write_paths=["result.txt"])]), faux.reply("done"))
+        faux.push("test", faux.reply(tools=[("write", {"path": "result.txt", "content": "initial"})]), faux.reply("done"))
         release.set()
         assert job.done.wait(10)
         child, = captured
@@ -353,34 +332,35 @@ def test_child_grant_respects_scope_of_changes_in_other_conversation(broker_sess
 
         if change_at == "confirmation":
             monkeypatch.setattr(session.ui, "confirm", switch)
-        faux.push("test", faux.reply(tools=[request(write_paths=["result.txt"])]), dispatch, faux.reply("done"))
+        faux.push("test", faux.reply(tools=[("write", {"path": "result.txt", "content": "initial"})]), dispatch, faux.reply("done"))
         child.agent.prompt("Create the approved file")
         assert child.permission_snapshot.mode.id == "read-only"
         target = session.cwd / "result.txt"
-        assert (target.read_text() if target.exists() else None) == ("ok" if allowed else None)
+        if allowed:
+            assert target.read_text() == "ok"
+        elif change_at == "dispatch":
+            assert target.read_text() == "initial"
+        else:
+            assert not target.exists()
 
 
-def test_request_permissions_hidden_when_escalation_disabled(broker_session, project):
+@pytest.mark.parametrize("disabled", ["no-limit", "never", "headless"])
+def test_shell_schema_rejects_forced_escalation_when_disabled(broker_session, disabled):
     from virgo.harness.ui import UI
 
-    # Interactive sandbox session exposes request_permissions and guidance.
-    interactive = broker_session(preset="read-only", approval="ask")
-    ctx = interactive.main.request_context([])
-    assert "request_permissions" in [t.name for t in ctx.tools]
-    assert "Use request_permissions" in ctx.system
-
-    # approval="never" hides request_permissions and updates boundary guidance.
-    never = broker_session(preset="read-only", approval="never")
-    never_ctx = never.main.request_context([])
-    assert "request_permissions" not in [t.name for t in never_ctx.tools]
-    assert "Use request_permissions" not in never_ctx.system
-    assert "escalation is disabled" in never_ctx.system
-
-    # Headless UI without confirm() also hides request_permissions.
-    headless = broker_session(preset="read-only", approval="ask", ui=UI())
-    headless_ctx = headless.main.request_context([])
-    assert "request_permissions" not in [t.name for t in headless_ctx.tools]
-    assert "Use request_permissions" not in headless_ctx.system
+    session = broker_session(preset="no-limit" if disabled == "no-limit" else "read-only",
+                             approval="never" if disabled == "never" else "ask",
+                             ui=UI() if disabled == "headless" else RecordingUI(["y"]))
+    schema = shell_schema(session)
+    assert "unsandboxed" not in schema["properties"] and schema["additionalProperties"] is False
+    system = session.main.request_context([]).system
+    assert "unsandboxed=true" not in system
+    if disabled != "no-limit":
+        assert "escalation is disabled" in system
+    result = run_tool(session, "Force the parameter", session.services["shell"].current.tool_name,
+                      {"command": "echo started", "unsandboxed": True})
+    assert result.is_error and "unsandboxed" in result.text() and not result.details["execution"]["started"]
+    assert not getattr(session.ui, "questions", [])
 
 
 def test_execution_scope_validation_and_sandbox_layering():
@@ -414,7 +394,7 @@ def test_output_and_permission_guidance_in_chinese_ui(broker_session):
     session = broker_session(preset="read-only", settings={"language": "zh-CN"})
     specs = {tool.name: tool for tool in session.main.request_context([]).tools}
     assert "read_output" not in specs
-    assert "network access" in specs["request_permissions"].description
+    assert "after user approval" in shell_schema(session)["properties"]["unsandboxed"]["description"]
     assert "read, grep, or shell tools" in specs[session.services["shell"].current.tool_name].description
     assert "numbered text lines" in english("tools.read.description")
 
@@ -483,56 +463,130 @@ def test_request_path_resolution_error_is_recoverable_and_atomic(broker_session,
         return resolve(value, *args, **kwargs)
 
     monkeypatch.setattr(approvals, resolver, resolve_input)
-    run_turn(session, "Request paths", request(**{access: ["note.txt", "unavailable"]}), "done")
+    tool, args = ("read", {}) if access == "read_paths" else ("write", {"content": "sample"})
+    run_turn(session, "Use unavailable path", (tool, {"path": "unavailable", **args}), "done")
     result, = tool_results(session)
     assert result.is_error and "component is not a directory" in result.text()
     assert "error" not in result.details and not session.ui.questions
     assert not session.services["execution"].sandbox._session_grants
 
 
-def test_request_with_explicit_network_default_then_separate_shell(broker_session, monkeypatch):
-    from tests.support.shell import selected
+@pytest.mark.parametrize("high_risk", [False, True])
+def test_unsandboxed_outside_workdir_prompts_once_and_audits_command(broker_session, tmp_path, monkeypatch, high_risk):
+    session = broker_session(preset="read-only", ui=RecordingUI(["y"]))
+    shell = session.tool(session.services["shell"].current.tool_name)
+    provider = session.services["execution"]
+    cwd = tmp_path / "outside"
+    cwd.mkdir()
+    command = "git reset --hard" if high_risk else "echo report"
+    launched = []
 
-    session = broker_session(preset="read-only", ui=RecordingUI(["y", "y"]))
-    shell = session.tool(selected(session).tool_name)
-    launches = []
-    other = session.cwd / "another-report"
-    other.mkdir()
-
-    def execute(_args, context):
-        policy = session.services["execution"].for_context(context).policy
-        assert policy.allows(other, "write") and not policy.network_allowed
-        launches.append(len(session.ui.questions))
+    def observe(_args, ctx):
+        launched.append(provider.for_context(ctx).describe())
         return "ran"
 
-    monkeypatch.setattr(shell, "execute", execute)
-    target = session.cwd / "report"
-    target.mkdir()
-    args = {"command": "echo report"}
-    permission = request(shell.name, args, write_paths=[str(target)], network_allowed=False)
-    run_turn(session, "Grant access", permission, "done")
-    result, = tool_results(session)
-    assert not result.is_error and not launches and len(session.ui.questions) == 1
-    assert result.details["grants"] == [{"resource": "write_paths", "target": str(target)}]
-    another = request(shell.name, args, write_paths=[str(other)], network_allowed=False)
-    run_turn(session, "Run once", faux.reply(tools=[another, (shell.name, args)]), "done")
-    assert [r.is_error for r in tool_results(session)] == [False, False, False]
-    assert launches == [2]
-    run_turn(session, "Empty request", request(network_allowed=False), "done")
-    assert "at least one" in tool_results(session)[-1].text() and len(session.ui.questions) == 2
+    monkeypatch.setattr(shell, "execute", observe)
+    result = run_tool(session, "Run once", shell.name, {"command": command, "workdir": str(cwd), "unsandboxed": True})
+    assert not result.is_error and launched[0]["fallback"] == "user_approved_unsandboxed"
+    question, = session.ui.questions
+    assert ("High-risk" in question) == high_risk
+    if high_risk:
+        from virgo.harness.high_risk import detect_high_risk_command
+
+        match = detect_high_risk_command(command, cwd, session.cwd)
+        assert match.category in question and match.reason in question
+    assert f"Command: {command}" in question and f"Working directory: {cwd.resolve()}" in question
+    assert all(text in question for text in ("outside the sandbox", "No-Limit (Host)", "Read-Only", "/permissions no-limit"))
+    audit, = session.store.custom("permission_request")
+    assert audit["tool"] == shell.name and list(map(tuple, audit["permissions"])) == [("unsandboxed", command)]
+    assert audit["scope"] == "once" and audit["approved"]
+    assert not provider.sandbox._session_grants and not provider._once_host_grants
+    ordinary = run_tool(session, "Check the directory", "glob", {"pattern": "*", "path": str(cwd)})
+    assert ordinary.is_error and ordinary.details["boundary"]["reason"] == "user_declined"
 
 
-def test_registered_permission_description_explains_execution_order(broker_session):
-    session = broker_session()
-    spec = next(t for t in session.main.request_context([]).tools if t.name == "request_permissions")
-    assert "grant only" in spec.description.lower()
-    assert "separate" in spec.description.lower() and "same turn" in spec.description.lower()
+def test_unsandboxed_grant_discarded_if_launch_fails_before_context_lookup(broker_session, monkeypatch):
+    from virgo.execution_types import InvalidWorkingDirectory
+
+    session = broker_session(preset="read-only", ui=RecordingUI(["y"]))
+    shell = session.tool(session.services["shell"].current.tool_name)
+    provider = session.services["execution"]
+
+    def fail_before_lookup(_args, _ctx):
+        assert provider._once_host_grants
+        raise InvalidWorkingDirectory("directory disappeared")
+
+    monkeypatch.setattr(shell, "execute", fail_before_lookup)
+    result = run_tool(session, "Run once", shell.name, {"command": "echo report", "unsandboxed": True})
+    assert result.is_error and "directory disappeared" in result.text()
+    assert not provider._once_host_grants
 
 
-@pytest.mark.parametrize("access", ["read_paths", "write_paths"])
-def test_permission_request_rejects_non_directory_component(broker_session, access):
+@pytest.mark.parametrize("unsandboxed", [False, True])
+def test_shell_rejects_non_directory_workdir(broker_session, unsandboxed):
     session = broker_session(preset="read-only", ui=RecordingUI(["y"]))
     (session.cwd / "report.txt").touch()
-    run_turn(session, "Request paths", request(**{access: ["report.txt/page"]}), "done")
-    result, = tool_results(session)
-    assert result.is_error and "error" not in result.details and not session.ui.questions
+    result = run_tool(session, "Run in directory", session.services["shell"].current.tool_name,
+                      {"workdir": "report.txt/page", "command": "echo started", "unsandboxed": unsandboxed})
+    assert result.is_error and result.details["status"] == "invalid_workdir"
+    assert result.details["boundary"]["payload_started"] is False
+    assert not session.services["execution"]._once_host_grants
+
+
+def test_revoke_discards_an_approved_unused_host_grant(broker_session, monkeypatch):
+    session = broker_session(preset="read-only", ui=RecordingUI(["y"]))
+    shell = session.tool(session.services["shell"].current.tool_name)
+    provider = session.services["execution"]
+
+    def revoke_before_lookup(_args, ctx):
+        assert provider._once_host_grants
+        session.prompt("/permissions revoke")
+        assert not provider._once_host_grants
+        return provider.for_context(ctx).provider
+
+    monkeypatch.setattr(shell, "execute", revoke_before_lookup)
+    result = run_tool(session, "Run once", shell.name, {"command": "echo ok", "unsandboxed": True})
+    assert not result.is_error and result.text() == "sandbox"
+
+
+def test_unsandboxed_disallows_persistent_answer(broker_session):
+    from virgo.harness.resource_rules import ResourceRules
+
+    session = broker_session(ui=RecordingUI(["a"]))
+    provider = session.services["execution"]
+    result = run_tool(session, "Request one command", session.services["shell"].current.tool_name,
+                      {"command": "echo ok", "unsandboxed": True})
+    assert result.is_error and result.details["boundary"]["reason"] == "confirmation_unavailable"
+    assert not result.details["execution"]["started"] and not provider._once_host_grants
+    assert not ResourceRules(session.paths.private).list(str(session.cwd))
+    audit, = session.store.custom("permission_request")
+    assert audit["approved"] is False and audit["scope"] == "once"
+
+
+def test_unsandboxed_grant_is_scoped_to_originating_runtime(broker_session):
+    import threading
+
+    from virgo.agent.types import AgentEvent, ToolCallEvent, ToolContext
+
+    session = broker_session(preset="read-only", ui=RecordingUI(["y"]))
+    provider = session.services["execution"]
+    shell = session.tool(session.services["shell"].current.tool_name)
+    with child_runtime(session, "worker", parent=session.main) as child:
+        assert child.execution_context is session.main.execution_context
+        shared_call_id = "call_1"
+        event = ToolCallEvent(
+            shared_call_id, shell.name, {"command": "echo parent", "unsandboxed": True},
+            shell, session.main.name, session.cwd, threading.Event(), session.main.origin,
+        )
+        assert session._before_tool(event) is None
+        assert session._before_tool_execute(event) is None
+
+        # A child sharing base and the same call_id cannot consume or discard the parent's grant.
+        child_ctx = ToolContext(shared_call_id, session.cwd, threading.Event(), child.name, origin=child.origin)
+        assert provider.for_context(child_ctx).provider == "sandbox"
+        provider.discard_finished_grant(AgentEvent("tool_execution_end", child.name, tool_call_id=shared_call_id), child)
+
+        parent_ctx = ToolContext(shared_call_id, session.cwd, threading.Event(), session.main.name, origin=session.main.origin)
+        granted = provider.for_context(parent_ctx)
+        assert granted.provider == "host" and granted.fallback == "user_approved_unsandboxed"
+        assert not provider._once_host_grants

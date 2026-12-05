@@ -184,16 +184,6 @@ class Runtime:
             unregister()
         self._store_unsubs.clear()
 
-    @property
-    def compaction_epoch(self) -> tuple[object, str | None] | None:
-        """Stable identifier for the active summary checkpoint, or None when uncompacted."""
-        if not self.messages:
-            return None
-        first = self.messages[0]
-        if getattr(first, "kind", None) != "summary":
-            return None
-        return (first, self.ids[0] if self.ids else None)
-
     def descends_from(self, ancestor: Runtime) -> bool:
         parent = self.parent
         while parent is not None:
@@ -364,7 +354,6 @@ class Runtime:
         if ev.type == "message_end" and isinstance(ev.message, AssistantMessage):
             self.compactor.on_usage(ev.message)
         if ev.type == "agent_end":
-            self.compactor.finish_run()
             self.execution_active = False
         if ev.type == "agent_start":
             if not self._prepared_run:
@@ -494,13 +483,9 @@ class Runtime:
         filter_tools = getattr(execution_provider, "filter_tools", None)
         visible_tools = filter_tools(self, tools) if callable(filter_tools) else tools
         interactive = getattr(s.ui, "interactive", False)
-        specs = [tool.spec() for tool in visible_tools if (interactive or not tool.requires_interactive_ui)
-                 and (tool.name != "compact_context" or self.compaction and s.settings.get("compaction.enabled", True))]
+        specs = [tool.spec() for tool in visible_tools if interactive or not tool.requires_interactive_ui]
         if instructions := execution_provider.instructions(self):
             system += "\n\n" + instructions
-        for _order, _name, section in sorted(s.request_sections, key=lambda item: item[0]):
-            if instructions := section(self):
-                system += "\n\n" + instructions
         return Context(system, messages, specs)
 
     def request_context(self, messages: list, model=None) -> Context:

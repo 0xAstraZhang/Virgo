@@ -245,13 +245,14 @@ def test_abort_during_permission_does_not_ask_for_remaining_tools(ui, broker_ses
     session = broker_session(
         faux.reply(
             tools=[
-                ("request_permissions", {"tool": "write", "arguments": {"path": str(first), "content": "one"}, "permissions": {"write_paths": [str(first)]}, "reason": "one"}),
-                ("request_permissions", {"tool": "write", "arguments": {"path": str(second), "content": "two"}, "permissions": {"write_paths": [str(second)]}, "reason": "two"}),
+                ("write", {"path": str(first), "content": "one"}),
+                ("write", {"path": str(second), "content": "two"}),
             ]
         ),
         ui=ui,
         preset="read-only",
     )
+    session.main.agent.cfg.max_parallel = 1  # Abort while the second write is still queued.
     controller = RunController(session, ui)
     controller.start("write two files")
     before = pump(controller, lambda c: bool(ui._waiting))
