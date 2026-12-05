@@ -19,8 +19,7 @@ from tests.support.harness import RecordingUI
 
 MAIN_TOOLS = {
     "read", "write", "edit", "glob", "grep", "web_search", "web_fetch",
-    "agent", "bash", "job_output", "job_kill", "job_list", "todo_write",
-    "compact_context",
+    "agent", "bash", "job_output", "job_kill", "job_list",
 }
 
 
@@ -223,7 +222,7 @@ def test_user_system_and_project_context_survive_for_their_roles(make_session, p
         for text in ("project appendix", "user context", "project context"):
             assert text in context.system
         if role != "main":
-            assert not {"agent", "ask_user", "memory", "todo_write", "team_spawn"} & {t.name for t in context.tools}
+            assert not {"agent", "ask_user", "memory", "team_spawn"} & {t.name for t in context.tools}
 
 
 @pytest.mark.parametrize("relative_path,linked_part", [

@@ -20,7 +20,6 @@
       "tests/cli/tui/test_preferences.py": 11,
       "tests/cli/tui/test_argument_hints.py": 9,
       "tests/cli/tui/test_history_load.py": 8,
-      "tests/features/test_todo.py": 8,
       "tests/features/test_fetch.py": 8,
       "tests/cli/test_main.py": 7,
       "tests/tools/test_shell_runtime.py": 6,
@@ -56,7 +55,6 @@
       "tests/harness/test_session.py": 10,
       "tests/cli/tui/test_history_load.py": 10,
       "tests/cli/tui/test_preferences.py": 10,
-      "tests/features/test_todo.py": 9,
       "tests/features/test_fetch.py": 9,
       "tests/cli/tui/test_command_completion.py": 8,
       "tests/harness/test_guardrails.py": 8

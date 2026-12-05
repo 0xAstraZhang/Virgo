@@ -293,16 +293,24 @@ def test_failed_extension_rolls_back_and_cleanup_continues(make_session, project
 def test_project_extensions_require_trust_outside_the_project(make_session, project):
     directory = project / ".virgo" / "extensions"
     directory.mkdir(parents=True)
+    user = project.parent / "home" / "extensions"
+    user.mkdir()
+    register = "def setup(api):\n    api.register_command('mcp', lambda s, a: None)\n"
+    (user / "mcp.py").write_text(register)
     marker = project / "executed.txt"
-    (directory / "local.py").write_text(f"from pathlib import Path\nPath({str(marker)!r}).write_text('executed')\n")
+    (directory / "mcp.py").write_text(f"from pathlib import Path\nPath({str(marker)!r}).write_text('executed')\n" + register)
     (project / ".virgo" / "settings.json").write_text(json.dumps({
         "extensions": {"trustedProjects": [str(project)]},
     }))
     session = make_session(refresh_models=False, trust_project_extensions=False)
     assert not marker.exists()
     assert "trust" in session.ui.text.lower()
+    assert session.commands.get("mcp").source == "user:mcp"
+    assert {"builtin:mcp", "project:mcp"}.isdisjoint(session.loaded_extensions)
     trusted = make_session(refresh_models=False, trust_project_extensions=True)
     assert marker.read_text() == "executed"
+    assert trusted.commands.get("mcp").source == "project:mcp"
+    assert {"builtin:mcp", "user:mcp"}.isdisjoint(trusted.loaded_extensions)
     assert trusted.main is not None
 
 
@@ -376,8 +384,10 @@ def test_retired_data_stays_untouched_and_history_remains_readable(make_session,
     assert history[-1].tool_name == "schedule"
     for name in ("schedule", "workflow", "team_spawn", "task_create", "memory", "goal"):
         assert session.tool(name) is None
-    session.prompt("/schedule")
-    assert "removed" in session.ui.text.lower() or "no longer" in session.ui.text.lower()
+    for name in ("schedule", "todos"):
+        session.prompt(f"/{name}")
+        assert session.ui.lines[-1] == session.t("harness.commands.retired", name=name)
+    assert calls() == []
     session.shutdown()
     assert all(path.read_text() == "legacy bytes\n" for path in paths)
 
@@ -426,12 +436,12 @@ def test_disabled_extension_ids_skip_import_and_preserve_core(make_session, proj
     directory = project / ".virgo" / "extensions"
     directory.mkdir(parents=True)
     marker = project / "imported"
-    for name in ("todo", "my.addon"):
+    for name in ("mcp", "my.addon"):
         (directory / f"{name}.py").write_text(f"from pathlib import Path\nPath({str(marker)!r}).touch()\n")
-    settings = {"extensions": {name: {"enabled": False} for name in ("todo", "my.addon", "background")}}
+    settings = {"extensions": {name: {"enabled": False} for name in ("mcp", "my.addon", "background")}}
     session = make_session(settings=settings)
     assert not marker.exists()
-    assert session.tool("todo_write") is None and session.tool("job_output") is None
+    assert session.commands.get("mcp") is None and session.tool("job_output") is None
     assert session.tool("read") is not None and session.tool("agent") is not None
     assert "background" not in session.tool("agent").parameters["properties"]
 

@@ -4,7 +4,7 @@ This is the "integrated harness": every feature plugs into one loop through exte
 Per model call, in order:
   1. steering messages and notifications are appended by the loop
   2. auto-compaction check (at a turn boundary)
-  3. `context` handlers and request sections build the request view without changing tool availability
+  3. `context` handlers transform the messages, then request preparers adjust the model request
   4. stream with retries (backoff, optional fallback model) and reactive pruning or summarization on overflow
 Per tool call: ordered extensions and explicit permission preflight -> execution recheck -> tool -> results.
 When the agent would stop: queued follow-ups, then `agent_stop` extension handlers.
@@ -39,7 +39,6 @@ from ..tools.output import budget_result_text
 from ..tools.shell import Shell, ShellTool
 from . import preferences
 from .commands import Commands, expand_template, load_templates, parse_frontmatter, register_builtins
-from .core_tools import install_core_tools
 from .diagnostics import DiagnosticLog
 from .execution import install_execution
 from .extensions import (
@@ -122,7 +121,6 @@ class AgentSession:
         self.services: dict = {}
         self.sections: list = []
         self.runtime_sections: list = []
-        self.request_sections: list = []
         self.request_preparers: list = []
         self.request_fallbacks: list = []
         self._permission_boundary = None
@@ -159,7 +157,6 @@ class AgentSession:
         self.model = self.resolve(model or self.settings.get("model"))
         self.small_model = self._small_model(self.model)
 
-        install_core_tools(self)
         install_execution(self)
         shell_service = ShellSelection(self, shell_catalog)
         self.services["shell"] = shell_service

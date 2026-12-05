@@ -22,11 +22,11 @@ def test_default_main_tool_schema_budget(make_session):
     shell = session.services["shell"].current.tool_name
     assert shell in {"bash", "powershell"}
     tools = session.tools_for("main")
-    assert len(tools) == 16
+    assert len(tools) == 14
     assert {t.name for t in tools} == {
         "read", "write", "edit", "glob", "grep",
-        "compact_context", "request_permissions", shell,
-        "ask_user", "job_output", "job_kill", "job_list", "agent", "todo_write", "web_search", "web_fetch",
+        "request_permissions", shell,
+        "ask_user", "job_output", "job_kill", "job_list", "agent", "web_search", "web_fetch",
     }
     assert len(json.dumps([asdict(t.spec()) for t in tools], ensure_ascii=False)) <= 12_500
 
@@ -36,9 +36,8 @@ def test_all_builtin_tools_reject_unknown_arguments(make_session):
     tools = {t.name: t for t in session.tools_for("main")}
     expected = {
         "read", "write", "edit", "glob", "grep",
-        "compact_context",
         "ask_user", "job_output", "job_kill", "job_list", "agent",
-        "todo_write", "web_search", "web_fetch",
+        "web_search", "web_fetch",
     }
     shell_names = {n for n in ("bash", "powershell") if n in tools}
     assert shell_names
@@ -180,7 +179,9 @@ def test_core_tools_have_core_owner_and_shell_diagnostics_module_exists(make_ses
         for (owner, _ns), entries in session._tools._groups.items()
         for tool, _roles in entries
     }
-    assert owners["compact_context"] == "core"
+    for name in ("read", "write", "edit", "glob", "grep"):
+        assert owners[name] == "core"
+    assert {"compact_context", "todo_write"}.isdisjoint(owners)
 
 
 def test_foreground_short_command_avoids_disk_spool_and_registry_rewrite(make_session, python_command):
@@ -347,7 +348,6 @@ def test_new_bounds_and_job_receipt_schema(make_session):
 
     tools = {tool.name: tool for tool in make_session().tools_for("main")}
     for name, args in (("job_output", {"id": []}), ("grep", {"pattern": "q", "context": 999999}),
-                       ("glob", {"pattern": "*", "path": ""}),
-                       ("todo_write", {"todos": [{"content": "x" * 8000, "status": "pending"}]})):
+                       ("glob", {"pattern": "*", "path": ""})):
         assert validate(args, tools[name].parameters)[1]
     assert not validate({"id": ["job"], "wait": 0.01}, tools["job_output"].parameters)[1]
