@@ -124,11 +124,9 @@ def test_account_login_dispatches_provider_and_uses_request_only_token(project, 
         expected_small = f"{provider}/{small_id}" if small_id else s.model.spec
         assert s.small_model.spec == expected_small
         request = authenticated_model(s.model)
-        assert request.options["apiKey"] == "account-secret"
-        assert request.options["authType"] == "oauth"
+        assert request.options["apiKey"] == "account-secret" and request.options["authType"] == "oauth"
         assert authenticated_model(s.small_model).options["apiKey"] == "account-secret"
-        assert "account-secret" not in repr(s.model)
-        assert "refresh-secret" not in repr(request)
+        assert "account-secret" not in repr(s.model) and "refresh-secret" not in repr(request)
         expected = {"execution": {"mode": default_execution_mode()}, "model": s.model.spec}
         if provider == "anthropic":
             expected["providers"] = {"anthropic": {"baseUrl": "https://api.anthropic.com"}}
@@ -136,29 +134,28 @@ def test_account_login_dispatches_provider_and_uses_request_only_token(project, 
         _assert_authenticated_after_restart(s, AUTH_PRESETS[provider]["config"]["baseUrl"], "account-secret")
 
 
-def test_custom_api_wizard_preserves_other_settings(project, api_catalog):
+def test_custom_api_login_preserves_settings_and_ignores_legacy_small_model(project, api_catalog):
     api_catalog["local"] = [CatalogModel("model/name"), CatalogModel("another-model")]
     ui = LoginUI("API — Connect with an API key", "Custom", "local", "OpenAI compatible", "http://localhost:1234/v1", "secret")
     with login_session(project, ui=ui) as s:
         s.settings.save_user({"effort": "high", "providers": {"other": {"baseUrl": "https://other.test"}}})
         s.prompt("/login")
         assert ui.inputs == [("Provider ID", False), ("Base URL", False), ("API key", True)]
-        assert s.model.spec == "local/model/name"
-        assert s.model.base_url == "http://localhost:1234/v1"
+        assert s.model.spec == "local/model/name" and s.model.base_url == "http://localhost:1234/v1"
         saved = json.loads((s.paths.private / "settings.json").read_text())
-        assert saved["effort"] == "high" and "other" in saved["providers"]
-        assert saved["model"] == "local/model/name"
+        assert saved["effort"] == "high" and "other" in saved["providers"] and saved["model"] == "local/model/name"
         assert saved["providers"]["local"] == {
             "api": "openai", "baseUrl": "http://localhost:1234/v1", "apiKeyEnv": "VIRGO_LOCAL_API_KEY",
         }
 
-
-def test_relogin_keeps_current_model_when_it_is_still_listed(make_session, api_catalog):
-    s = make_session(ui=LoginUI("", "secret"), refresh_models=False)
-    s.set_model("deepseek/another-model")
-    s.prompt("/login api deepseek")
-    assert s.model.spec == "deepseek/another-model"
-    assert s.auth.all()["deepseek"]["key"] == "secret"
+    api_catalog["local"] = [CatalogModel("claude-test")]
+    with login_session(project, ui=LoginUI("local", "Anthropic Messages", "http://localhost:1234", "secret")) as s:
+        s.prompt("/login api custom")
+        assert s.model.spec == "local/claude-test" and s.small_model.spec == s.model.spec
+        s.settings.set("smallModel", "other/summary")
+        s.set_model(s.model.spec)
+        assert s.small_model is s.model
+        assert authenticated_model(s.small_model).options["apiKey"] == "secret"
 
 
 def test_slow_startup_directory_cannot_replace_new_logins_models(make_session, monkeypatch, api_catalog):
@@ -183,46 +180,7 @@ def test_slow_startup_directory_cannot_replace_new_logins_models(make_session, m
     ]
 
 
-def test_custom_anthropic_uses_main_model_and_ignores_legacy_small_model_setting(project, api_catalog):
-    api_catalog["local"] = [CatalogModel("claude-test")]
-    ui = LoginUI("local", "Anthropic Messages", "http://localhost:1234", "secret")
-    with login_session(project, ui=ui) as s:
-        s.prompt("/login api custom")
-        assert s.model.spec == "local/claude-test"
-        assert s.small_model.spec == s.model.spec
-        s.settings.set("smallModel", "other/summary")
-        s.set_model(s.model.spec)
-        assert s.small_model is s.model
-        assert authenticated_model(s.small_model).options["apiKey"] == "secret"
-
-
-def test_custom_provider_cannot_use_logout_all_keyword(project):
-    ui = LoginUI("all")
-    with login_session(project, ui=ui) as s:
-        s.auth.set("deepseek", {"type": "api_key", "key": "existing"})
-        s.prompt("/login api custom")
-        assert list(s.auth.all()) == ["deepseek"]
-        assert any("Login failed" in line for line in ui.lines)
-
-
-def test_failed_settings_save_rolls_back_existing_login(project, monkeypatch, api_catalog):
-    ui = LoginUI("", "replacement")
-    with login_session(project, ui=ui) as s:
-        previous_model = s.model.spec
-        previous = {"type": "api_key", "key": "original"}
-        s.auth.set("deepseek", previous)
-
-        def fail(patch):
-            raise OSError("Cannot save settings")
-
-        monkeypatch.setattr(s.settings, "save_user", fail)
-        s.prompt("/login api deepseek")
-        assert s.auth.all()["deepseek"] == previous
-        assert s.model.spec == previous_model
-        assert any("Cannot save settings" in line for line in ui.lines)
-
-
-def test_api_login_resets_custom_endpoint_and_rolls_back_a_failed_reset(project, monkeypatch, api_catalog):
+def test_api_login_resets_custom_endpoint_and_rolls_back_failed_saves(project, monkeypatch, api_catalog):
     custom = "http://localhost:1234/v1"
     official = "https://api.deepseek.com"
     ui = LoginUI(custom, "original", official + "/", "replacement", official, "replacement")
@@ -249,16 +207,11 @@ def test_api_login_resets_custom_endpoint_and_rolls_back_a_failed_reset(project,
             m.setattr(os, "replace", fail_settings_write)
             s.prompt("/login api deepseek")
         assert any("Cannot replace settings" in line for line in ui.lines)
-        assert s.auth.all() == previous_auth
-        assert path.read_bytes() == previous_settings
-        assert s.settings.data == previous_data
-        assert authenticated_model(s.model).base_url == custom
+        assert s.auth.all() == previous_auth and path.read_bytes() == previous_settings
+        assert s.settings.data == previous_data and authenticated_model(s.model).base_url == custom
 
         s.prompt("/login api deepseek")
-        assert json.loads(path.read_text()) == {
-            "execution": {"mode": default_execution_mode()},
-            "model": s.model.spec,
-        }
+        assert json.loads(path.read_text()) == {"execution": {"mode": default_execution_mode()}, "model": s.model.spec}
         assert "deepseek" not in s.settings.get("providers", {})
         _assert_authenticated_after_restart(s, official, "replacement")
 
@@ -270,7 +223,6 @@ def test_login_compares_protocol_and_normalized_endpoint_to_builtin(project, mon
     })
     ui = LoginUI("", "secret")
     with login_session(project, ui=ui) as s:
-        # A user edit made since startup must also be cleared when choosing the default.
         path = s.paths.private / "settings.json"
         path.write_text(json.dumps({"providers": {"deepseek": {"baseUrl": "https://old.invalid"}}}))
         s.prompt("/login api deepseek")
@@ -314,7 +266,6 @@ def test_project_endpoint_login_stays_consistent_after_restart(project, api_cata
             "deepseek": {"baseUrl": "http://localhost:1234/v1"},
         }
         _assert_authenticated_after_restart(s, "http://localhost:1234/v1", "secret")
-        # Explicitly selecting a conflicting endpoint fails before asking for a key.
         s.ui = ui = LoginUI("https://api.deepseek.com")
         s.commands.get("login").fn(s, "api deepseek")
         assert ui.inputs == [("Base URL", False)]
@@ -325,19 +276,7 @@ def test_project_endpoint_login_stays_consistent_after_restart(project, api_cata
             authenticated_model(s.model)
 
 
-def test_cancellation_and_invalid_input_do_not_save(project):
-    ui = LoginUI("", None)
-    with login_session(project, ui=ui) as s:
-        initial = s.model.spec
-        s.prompt("/login api deepseek")
-        assert s.auth.all() == {} and s.model.spec == initial
-        assert "Login cancelled." in ui.lines
-        s.prompt("/login api deepseek secret-on-command-line")
-        assert "secret-on-command-line" not in "\n".join(ui.lines)
-        assert s.auth.all() == {}
-
-
-def test_logout_all_keeps_environment_and_headless_login_does_not_prompt(project, monkeypatch):
+def test_login_logout_cancellation_invalid_inputs_and_headless_mode(project, monkeypatch):
     monkeypatch.setenv("DEEPSEEK_API_KEY", "shell-secret")
     with login_session(project) as s:
         s.prompt("/login")
@@ -345,10 +284,19 @@ def test_logout_all_keeps_environment_and_headless_login_does_not_prompt(project
         s.auth.set("deepseek", {"type": "api_key", "key": "saved"})
         s.auth.set("kimi", {"type": "api_key", "key": "saved"})
         s.prompt("/logout all")
-        assert s.auth.all() == {}
-        assert os.environ["DEEPSEEK_API_KEY"] == "shell-secret"
-        assert not s.commands.get("login").concurrent
-        assert not s.commands.get("logout").concurrent
+        assert s.auth.all() == {} and os.environ["DEEPSEEK_API_KEY"] == "shell-secret"
+        assert not s.commands.get("login").concurrent and not s.commands.get("logout").concurrent
+
+    ui = LoginUI("", None, "all")
+    with login_session(project, ui=ui) as s:
+        initial = s.model.spec
+        s.prompt("/login api deepseek")
+        assert s.auth.all() == {} and s.model.spec == initial and "Login cancelled." in ui.lines
+        s.prompt("/login api deepseek secret-on-command-line")
+        assert "secret-on-command-line" not in "\n".join(ui.lines) and s.auth.all() == {}
+        s.auth.set("deepseek", {"type": "api_key", "key": "existing"})
+        s.prompt("/login api custom")
+        assert list(s.auth.all()) == ["deepseek"] and any("Login failed" in line for line in ui.lines)
 
 
 @contextmanager
@@ -385,17 +333,20 @@ def test_login_fetches_the_provider_directory_once(project, monkeypatch, status,
             assert ui.inputs == [("Base URL", False), ("API key", True)]
             assert requests == [("/v1/models", "Bearer new-secret")]
             if error is None:
-                assert s.model.spec == "deepseek/fresh-model"
-                assert s.model.context_window == 64000
+                assert s.model.spec == "deepseek/fresh-model" and s.model.context_window == 64000
                 assert [c.spec for c in model_choices(s) if c.spec.startswith("deepseek/")] == [
                     "deepseek/fresh-model", "deepseek/other-model",
                 ]
                 assert any("2 models available" in line for line in ui.lines)
                 _assert_authenticated_after_restart(s, f"{url}/v1", "new-secret")
+                # Relogin preserves the current model when it remains listed.
+                s.set_model("deepseek/other-model")
+                s.ui = LoginUI(f"{url}/v1", "newer-secret")
+                s.prompt("/login api deepseek")
+                assert s.model.spec == "deepseek/other-model" and s.auth.all()["deepseek"]["key"] == "newer-secret"
             else:
                 assert any("Login failed" in line and error in line for line in ui.lines)
-                assert s.model.spec == previous_model
-                assert s.auth.all()["deepseek"]["key"] == "old-secret"
+                assert s.model.spec == previous_model and s.auth.all()["deepseek"]["key"] == "old-secret"
                 assert (s.paths.private / "settings.json").read_bytes() == previous_settings
 
 
@@ -408,32 +359,26 @@ def test_custom_login_only_prompts_when_directory_is_unsupported(make_session, m
         assert requests == [("/models", "Bearer secret")]
         if status in (404, 405, 501):
             assert ui.inputs == [*inputs, (s.t("harness.auth.manual_model", status=status), False)]
-            assert s.model.spec == "local/manual/model"
-            assert s.auth.all()["local"]["key"] == "secret"
+            assert s.model.spec == "local/manual/model" and s.auth.all()["local"]["key"] == "secret"
         else:
-            assert ui.inputs == inputs
-            assert s.auth.all() == {}
+            assert ui.inputs == inputs and s.auth.all() == {}
             assert any("Login failed" in line for line in ui.lines)
 
 
-def test_custom_login_does_not_prompt_for_model_if_a_later_directory_page_is_missing(make_session, monkeypatch):
+def test_custom_manual_model_rejection_and_paginated_directory_error(make_session, monkeypatch):
     first_page = {"data": [{"id": "first"}], "last_id": "first", "has_more": True}
     with directory_server(monkeypatch, 200, first_page, next_status=404) as (url, _):
         ui = LoginUI("local", "OpenAI compatible", url, "secret")
         s = make_session(ui=ui, refresh_models=False, first_prompt="/login api custom")
         assert ui.inputs == [("Provider ID", False), ("Base URL", False), ("API key", True)]
-        assert any("Login failed" in line and "404" in line for line in ui.lines)
-        assert s.auth.all() == {}
+        assert any("Login failed" in line and "404" in line for line in ui.lines) and s.auth.all() == {}
 
-
-@pytest.mark.parametrize("answer, message", [(None, "Login cancelled"), ("two words", "whitespace")])
-def test_custom_manual_model_cancellation_and_invalid_input_keep_previous_login(make_session, monkeypatch, answer, message):
     with directory_server(monkeypatch, 405, {}) as (url, _):
-        ui = LoginUI("local", "OpenAI compatible", url, "new-key", answer)
-        s = make_session(ui=ui, refresh_models=False)
-        s.auth.set("local", {"type": "api_key", "key": "previous-key"})
-        original_model = s.model.spec
-        s.prompt("/login api custom")
-        assert any(message in line for line in ui.lines)
-        assert s.auth.all()["local"]["key"] == "previous-key"
-        assert s.model.spec == original_model
+        for answer, message in ((None, "Login cancelled"), ("two words", "whitespace")):
+            ui = LoginUI("local", "OpenAI compatible", url, "new-key", answer)
+            s = make_session(ui=ui, refresh_models=False)
+            s.auth.set("local", {"type": "api_key", "key": "previous-key"})
+            original_model = s.model.spec
+            s.prompt("/login api custom")
+            assert any(message in line for line in ui.lines)
+            assert s.auth.all()["local"]["key"] == "previous-key" and s.model.spec == original_model

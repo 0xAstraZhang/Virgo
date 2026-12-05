@@ -16,9 +16,9 @@ from copy import deepcopy
 
 import pytest
 
-from virgo.agent import AgentEvent, AgentTool, ToolResult
+from virgo.agent import AgentTool, ToolResult
 from virgo.ai.providers import faux
-from virgo.ai.stream import StreamEvent
+from virgo.ai.stream import EventStream, StreamEvent
 from virgo.ai.types import (
     AssistantMessage,
     ImageContent,
@@ -35,7 +35,8 @@ from virgo.ai.types import (
 from virgo.cli import main as cli
 from virgo.harness.session import AgentSession, Runtime
 from virgo.harness.settings import Paths
-from virgo.harness.store import SessionSaveError, SessionStore, _locked_file
+from virgo.harness.store import SessionSaveError, SessionStore
+from virgo.paths import locked_file
 
 from tests.support import REPO_ROOT
 from tests.support.harness import (
@@ -71,9 +72,7 @@ def test_offline_session_runs_without_loading_http_transport(project):
 
 
 def test_session_persists_and_resumes(make_session, project):
-    s = make_session(
-        ("read", {"path": "nope.txt"}), "first answer", persist=True
-    )
+    s = make_session(("read", {"path": "nope.txt"}), "first answer", persist=True)
     s.prompt("hello")
     path = s.store.path
     lines = [json.loads(x) for x in path.read_text().splitlines()]
@@ -81,8 +80,15 @@ def test_session_persists_and_resumes(make_session, project):
         e["parent_id"] == lines[i]["id"] for i, e in enumerate(lines[2:], 1)
     )
     faux.script("test", faux.reply("second answer"))
+    # Pre-refactor sessions persisted `search_started` instead of `native_started`.
+    first, second = [r["message"] for r in lines if r["type"] == "message" and r["message"]["role"] == "assistant"]
+    first["search_started"] = False
+    second["search_started"] = True
+    second.pop("native_started", None)
+    path.write_text("\n".join(json.dumps(row) for row in lines) + "\n", encoding="utf-8")
     s2 = AgentSession(project, ui=RecordingUI(), model="faux/test", session=path, approval_policy="never")
     assert [type(m).__name__ for m in s2.main.messages] == [type(m).__name__ for m in s.main.messages]
+    assert [m.native_started for m in s2.main.messages if isinstance(m, AssistantMessage)] == [False, True]
     s2.prompt("again")
     assert s2.main.agent.last_text == "second answer"
     assert SessionStore.list(path.parent.parent)[0]["title"] == "hello"
@@ -108,7 +114,9 @@ def test_resumed_image_read_reaches_destination(make_session, pixel_png, monkeyp
 
     assert resumed.main.messages[:-2] == before
     _, _, result, _ = before
-    assert result.content == session.main.messages[2].content == [TextContent("Image: pixel.png (image/png, 67 bytes)"), ImageContent(pixel_png, "image/png")]
+    assert result.content == session.main.messages[2].content == [
+        TextContent("Image: pixel.png (image/png, 67 bytes)"), ImageContent(pixel_png, "image/png"),
+    ]
     entries = SessionStore.load(session.store.path).entries
     stored_users = [e["message"]["content"] for e in entries if e["type"] == "message" and e["message"]["role"] == "user"]
     assert stored_users == ["inspect", "continue"]
@@ -133,7 +141,8 @@ def test_resumed_image_read_reaches_destination(make_session, pixel_png, monkeyp
         _, call, reply, _, _ = request["json"]["input"]
         assert call["call_id"] == reply["call_id"] == "read-1"
         assert reply["output"] == [
-            {"type": "input_text", "text": "Image: pixel.png (image/png, 67 bytes)"}, {"type": "input_image", "image_url": url, "detail": "auto"},
+            {"type": "input_text", "text": "Image: pixel.png (image/png, 67 bytes)"},
+            {"type": "input_image", "image_url": url, "detail": "auto"},
         ]
 
 
@@ -172,14 +181,11 @@ def test_tool_completion_order_survives_reload_without_changing_model_history(ma
     assert isinstance(result.content[1], ImageContent)
     assert result.details["duration"] >= 0 and not result.is_error
     context, ids = restored.build_context()
-    assert context == runtime.messages
-    assert ids == runtime.ids
-    assert [message.tool_call_id for message in context if isinstance(message, ToolResultMessage)] == [
-        "slow-id", "fast-id",
-    ]
+    assert context == runtime.messages and ids == runtime.ids
+    assert [m.tool_call_id for m in context if isinstance(m, ToolResultMessage)] == ["slow-id", "fast-id"]
 
 
-def test_sandbox_boundaries_are_compact_only_on_disk(project, tmp_path):
+def test_store_compacts_sandbox_boundaries_on_disk_and_preserves_opaque_details(project, tmp_path):
     store = SessionStore.new(tmp_path / "sessions", project)
     grants = {
         "read_paths": ["/project", "/shared/docs"], "write_paths": ["/project"],
@@ -225,21 +231,22 @@ def test_sandbox_boundaries_are_compact_only_on_disk(project, tmp_path):
     for message in messages:
         assert message.details == {"duration": 0.5, "boundary": {**audit, "effective": {"native_process": grants}}}
 
-
-def test_store_preserves_extension_result_payloads(project, tmp_path):
-    store = SessionStore.new(tmp_path / "sessions", project)
+    # Opaque/non-standard extension details round-trip unchanged.
+    ext = SessionStore.new(tmp_path / "ext-sessions", project)
     for details in (["extension", {"requested": [1]}], {"boundary": ["custom"]}, {"custom": {"effective": 3}}):
-        message = ToolResultMessage("id", "extension", [], details=details)
-        store.append_message(message)
-        store.append("custom", kind="transcript_tool_result", data={"message": message_to_dict(message)})
-    store.append("custom", kind="extension", data={"message": {"details": {"boundary": {"requested": [1]}}}})
-    assert SessionStore.load(store.path).entries == store.entries
+        msg = ToolResultMessage("id", "extension", [], details=details)
+        ext.append_message(msg)
+        ext.append("custom", kind="transcript_tool_result", data={"message": message_to_dict(msg)})
+    ext.append("custom", kind="extension", data={"message": {"details": {"boundary": {"requested": [1]}}}})
+    assert SessionStore.load(ext.path).entries == ext.entries
 
 
 def test_run_boundaries_preserve_notification_runs_without_entering_context(make_session):
     session = make_session("First answer", "Notification answer", persist=True, first_prompt="First request")
     session.notify("Background task finished", source="jobs")
+    assert session.ui.woken.is_set() and len(session.wakeups) == 1
     assert session.run_pending()
+    assert '<notification source="jobs">' in calls()[-1]["messages"][2]["content"][0]["text"]
     restored = SessionStore.load(session.store.path)
     assert [entry.get("kind", entry["type"]) for entry in restored.branch()] == [
         "transcript_run_start", "message", "model_attempt_start", "request_header", "transcript_stream",
@@ -250,74 +257,110 @@ def test_run_boundaries_preserve_notification_runs_without_entering_context(make
     assert restored.custom("transcript_run_start") == [{"agent": "main"}, {"agent": "main"}]
     assert restored.custom("transcript_run_end") == [{"agent": "main"}, {"agent": "main"}]
     messages, ids = restored.build_context()
-    assert messages == session.main.messages
-    assert ids == session.main.ids
+    assert messages == session.main.messages and ids == session.main.ids
     assert len(messages) == 4 and messages[2].kind == "notification"
 
 
-def test_stream_history_records_block_arrival_and_native_completion_without_token_snapshots(make_session):
+def test_stream_history_records_block_arrival_and_isolates_child_streams(make_session, monkeypatch):
     session = make_session(persist=True)
-    message = AssistantMessage()
+    call_index = 0
 
-    def emit(kind, index):
-        session.main._on_event(AgentEvent(
-            "message_update", stream_event=StreamEvent(kind, message, index),
-        ))
+    def scripted_stream(model, _ctx, _opts):
+        nonlocal call_index
+        call_index += 1
+        out = AssistantMessage(api="faux", provider=model.provider, model=model.id)
+        if call_index == 1:
+            def events():
+                yield StreamEvent("start", out)
+                out.stop_reason = "error"
+                out.error_kind = "retryable"
+                out.error_message = "temporary"
+                yield StreamEvent("error", out)
+            return EventStream(events(), out)
+        if call_index == 2:
+            native = RawContent("openai-responses", {
+                "type": "web_search_call", "id": "search", "status": "in_progress", "action": {"query": "news"},
+            })
 
-    message.content.append(ThinkingContent("Plan"))
-    emit("thinking_start", 0)
-    emit("thinking_delta", 0)
-    message.content.append(TextContent("Checking"))
-    emit("text_start", 1)
-    message.content.append(ToolCall("local", "read", {"path": "file.txt"}))
-    emit("toolcall_start", 2)
-    native = RawContent("openai-responses", {
-        "type": "web_search_call", "id": "search", "status": "in_progress", "action": {"query": "news"},
-    })
-    message.content.append(native)
-    emit("native_tool_start", 3)
-    message.content.append(TextContent("While the search runs"))
-    emit("text_start", 4)
-    native.data["status"] = "searching"
-    emit("native_tool_delta", 3)
-    native.data["status"] = "completed"
-    emit("native_tool_end", 3)
-    for kind, index in (("text_delta", 4), ("text_end", 4), ("toolcall_delta", 2), ("thinking_end", 0)):
-        emit(kind, index)
-    emit("retry", -1)
-    session.main._on_event(AgentEvent("message_end", message=message))
+            def events():
+                yield StreamEvent("start", out)
+                out.content.append(ThinkingContent("Plan"))
+                yield StreamEvent("thinking_start", out, 0)
+                yield StreamEvent("thinking_delta", out, 0)
+                out.content.append(TextContent("Checking"))
+                yield StreamEvent("text_start", out, 1)
+                out.content.append(ToolCall("local", "agent", {"description": "Inspect", "prompt": "Check"}))
+                yield StreamEvent("toolcall_start", out, 2)
+                out.content.append(native)
+                yield StreamEvent("native_tool_start", out, 3)
+                out.content.append(TextContent("While the search runs"))
+                yield StreamEvent("text_start", out, 4)
+                native.data["status"] = "searching"
+                yield StreamEvent("native_tool_delta", out, 3)
+                native.data["status"] = "completed"
+                yield StreamEvent("native_tool_end", out, 3)
+                for kind, index in (("text_delta", 4), ("text_end", 4), ("toolcall_delta", 2), ("toolcall_end", 2), ("thinking_end", 0)):
+                    yield StreamEvent(kind, out, index)
+                out.stop_reason = "tool_use"
+                yield StreamEvent("done", out)
+            return EventStream(events(), out)
+        reply_text = "Child reply" if call_index == 3 else "Main done"
+
+        def events():
+            yield StreamEvent("start", out)
+            out.content.append(TextContent(reply_text))
+            yield StreamEvent("text_start", out, 0)
+            yield StreamEvent("text_delta", out, 0, reply_text)
+            yield StreamEvent("text_end", out, 0)
+            out.stop_reason = "stop"
+            yield StreamEvent("done", out)
+        return EventStream(events(), out)
+
+    monkeypatch.setattr(faux, "stream", scripted_stream)
+    session.prompt("go")
+    assert call_index == 4 and session.main.agent.last_text == "Main done"
 
     restored = SessionStore.load(session.store.path)
     records = restored.custom("transcript_stream")
     assert [(record["stream_type"], record["index"]) for record in records] == [
+        ("retry", -1),
         ("thinking_start", 0), ("text_start", 1), ("toolcall_start", 2),
         ("native_tool_start", 3), ("text_start", 4), ("native_tool_delta", 3),
-        ("native_tool_end", 3), ("retry", -1),
+        ("native_tool_end", 3),
+        ("text_start", 0),
     ]
-    assert all(set(record) == {"agent", "stream_type", "index", "block"} for record in records)
-    assert [records[index]["block"]["data"]["status"] for index in (3, 5, 6)] == [
-        "in_progress", "searching", "completed",
+    assert all(record["agent"] == "main" and set(record) == {"agent", "stream_type", "index", "block"} for record in records)
+    assert records[0]["block"] is None
+    assert [records[index]["block"]["data"]["status"] for index in (4, 6, 7)] == ["in_progress", "searching", "completed"]
+
+    context, _ = restored.build_context()
+    assert [type(m).__name__ for m in context] == ["UserMessage", "AssistantMessage", "ToolResultMessage", "AssistantMessage"]
+    assert context[1].content == [
+        ThinkingContent("Plan"),
+        TextContent("Checking"),
+        ToolCall("local", "agent", {"description": "Inspect", "prompt": "Check"}),
+        RawContent("openai-responses", {
+            "type": "web_search_call", "id": "search", "status": "completed", "action": {"query": "news"},
+        }),
+        TextContent("While the search runs"),
     ]
-    assert records[-1]["block"] is None
-    assert restored.build_context()[0] == [message]
+    assert "Child reply" in context[2].text()
 
-
-def test_child_stream_events_do_not_enter_main_transcript_history(make_session, project):
-    session = make_session()
-    child_store = SessionStore.new(None, project)
-    child = Runtime(session, "worker", "subagent", store=child_store, tools=[])
-    child._on_event(AgentEvent("message_update", agent="worker", stream_event=StreamEvent(
-        "text_start", AssistantMessage([TextContent("Child reply")]), 0,
-    )))
-    assert len(child_store.custom("transcript_stream")) == 1
-    assert not session.store.custom("transcript_stream")
+    # Child stream events stay in the child store without polluting main transcript history.
+    children = session.subagent_store_for(session.store).list()
+    assert len(children) == 1
+    child_store = SessionStore.load(children[0]["path"])
+    child_records = child_store.custom("transcript_stream")
+    assert len(child_records) == 1 and child_records[0]["agent"] == children[0]["id"]
+    assert child_records[0]["block"]["type"] == "text" and child_records[0]["block"]["text"] == "Child reply"
+    assert child_store.build_context()[0][-1].text() == "Child reply"
 
 
 def test_session_numbers_outside_the_list_are_rejected(make_session, project, monkeypatch, capsys):
     s = make_session("one", persist=True, first_prompt="first conversation")
     saved = s.store.path
     s.new_session()
-    for choice in ("0", "-1", "2", "x"):  # 0 and -1 used to open the last listed session
+    for choice in ("0", "-1", "2", "x"):
         s.prompt(f"/sessions {choice}")
         assert s.store.path != saved
     assert s.ui.text.count("Invalid session number.") == 4
@@ -353,10 +396,8 @@ def test_moved_version_one_session_resumes(make_session, project, tmp_path):
 
 def test_requests_are_append_only(make_session):
     s = make_session(
-        ("bash", {"command": "echo 1"}),
-        "done",
-        ("glob", {"pattern": "*"}),
-        "done again", first_prompt="one",
+        ("bash", {"command": "echo 1"}), "done",
+        ("glob", {"pattern": "*"}), "done again", first_prompt="one",
     )
     s.notify("job finished", source="jobs")
     s.run_pending()
@@ -372,13 +413,9 @@ def test_mode_change_applies_to_next_run_not_dispatched_batch(broker_session, pr
         ("write", {"path": "first.txt", "content": "one"}),
         ("write", {"path": "second.txt", "content": "two"}),
     ]), "Done", approval="never")
-    def select_next(event, session):
-        if event.args.get("path") == "second.txt":
-            session.services["execution"].select_mode("read-only")
-    s.bus.on("tool_call", select_next)
+    s.bus.on("tool_call", lambda ev, sess: sess.services["execution"].select_mode("read-only") if ev.args.get("path") == "second.txt" else None)
     s.prompt("write two files")
-    assert (project / "first.txt").read_text() == "one"
-    assert (project / "second.txt").read_text() == "two"
+    assert (project / "first.txt").read_text() == "one" and (project / "second.txt").read_text() == "two"
     faux.script("test", faux.reply(tools=[("write", {"path": "next.txt", "content": "blocked"})]), faux.reply("done"))
     s.prompt("new run")
     assert not (project / "next.txt").exists()
@@ -386,91 +423,83 @@ def test_mode_change_applies_to_next_run_not_dispatched_batch(broker_session, pr
     assert result.is_error and result.details["boundary"]["dimension"] == "write_paths"
 
 
-def test_commands_and_templates(make_session, project):
-    (project / ".virgo" / "prompts").mkdir(parents=True)
-    (project / ".virgo" / "prompts" / "fix.md").write_text(
-        "---\ndescription: fix an issue\n---\nFix issue $1 in ${2:-main}. $@"
-    )
+def test_commands_and_prompt_templates(make_session, project):
+    prompts = project / ".virgo" / "prompts"
+    prompts.mkdir(parents=True)
+    (prompts / "fix.md").write_text("---\ndescription: fix an issue\n---\nFix issue $1 in ${2:-main}. $@", encoding="utf-8")
+    (prompts / "bad0.md").write_text("$0", encoding="utf-8")
+    (prompts / "baddef.md").write_text("${0:-default}", encoding="utf-8")
+
     s = make_session("ok", first_prompt="/help")
     assert "/fix" in s.ui.text and "/compact" in s.ui.text
+    for cmd, placeholder in (("/bad0", "$0"), ("/baddef", "${0:-default}")):
+        s.prompt(cmd)
+        assert calls() == [] and s.command_exit_code == 1
+        assert f"{cmd}: Cannot expand {placeholder}" in s.ui.text
+
     s.prompt("/fix 42")
-    assert calls()[0]["messages"][0]["content"] == "Fix issue 42 in main. 42"
+    assert s.command_exit_code == 0 and calls()[0]["messages"][0]["content"] == "Fix issue 42 in main. 42"
     s.prompt("/nope")
     assert "Unknown command" in s.ui.text
 
 
-@pytest.mark.parametrize("placeholder", ["$0", "${0:-default}"])
-def test_empty_template_position_zero_reports_error_and_session_continues(make_session, project, placeholder):
-    prompts = project / ".virgo" / "prompts"
-    prompts.mkdir(parents=True)
-    (prompts / "bad.md").write_text(placeholder, encoding="utf-8")
-    session = make_session("ok")
-
-    session.prompt("/bad")
-
-    assert calls() == []
-    assert session.command_exit_code == 1
-    assert f"/bad: Cannot expand {placeholder}" in session.ui.text
-    session.prompt("continue")
-    assert session.command_exit_code == 0
-    assert len(calls()) == 1
-    assert session.main.agent.last_text == "ok"
-
-
-def test_command_hooks(make_session, python_command):
-    hook = python_command(
-        textwrap.dedent("""
+def test_command_hooks_enforce_pre_block_and_post_feedback(make_session, pixel_png, python_command):
+    pre_hook = python_command(textwrap.dedent("""
         import json, sys
         data = json.load(sys.stdin)
         if "forbidden" in data["tool_input"].get("command", ""):
             print("no forbidden commands", file=sys.stderr)
             sys.exit(2)
-    """)
-    )
-    settings = {"hooks": {"PreToolUse": [{"matcher": "bash|powershell", "command": hook}]}}
+    """))
+    post_read = python_command("import sys; print('checked', file=sys.stderr); sys.exit(2)")
+    post_finish = python_command("import sys; print('noted', file=sys.stderr); sys.exit(2)")
+    settings = {"hooks": {
+        "PreToolUse": [{"matcher": "bash|powershell", "command": pre_hook}],
+        "PostToolUse": [{"matcher": "read", "command": post_read}, {"matcher": "finish", "command": post_finish}],
+    }}
     s = make_session(settings=settings)
+    s.register_tool(AgentTool(
+        "finish", "End the turn", {"type": "object", "properties": {}},
+        lambda args, ctx: ToolResult.text("finished", terminate=True),
+    ))
+    s.main.tools[:] = s.tools_for("main")
+
     tool_name = selected(s).tool_name
-    run_turn(
-        s, "go",
-        faux.reply(tools=[(tool_name, {"command": "echo forbidden"}), (tool_name, {"command": "echo fine"})]),
-        "ok",
-    )
-    r = tool_results(s)
-    assert r[0].is_error and "no forbidden commands" in r[0].text()
-    assert r[1].text() == "fine"
+    run_turn(s, "go", faux.reply(tools=[
+        (tool_name, {"command": "echo forbidden"}),
+        (tool_name, {"command": "echo fine"}),
+        ("read", {"path": "pixel.png"}),
+    ]), "ok")
+    blocked, ok, img = tool_results(s)
+    assert blocked.is_error and "no forbidden commands" in blocked.text()
+    assert ok.text() == "fine"
+    assert any(isinstance(b, ImageContent) for b in img.content) and img.text().endswith("\n\n[hook feedback] checked")
+
+    faux.script("test", faux.reply(tools=[("finish", {})]))
+    s.prompt("wrap up")
+    finish_res = tool_results(s)[-1]
+    assert finish_res.text().endswith("\n\n[hook feedback] noted")
+    assert len(calls()) == 1  # terminate survived PostToolUse hook: no follow-up model call.
 
 
 def test_user_extension_registers_tool_and_hook(make_session, project):
     ext = project / ".virgo" / "extensions"
     ext.mkdir(parents=True)
-    (ext / "hello.py").write_text(
-        textwrap.dedent("""
+    (ext / "hello.py").write_text(textwrap.dedent("""
         from virgo.agent import AgentTool, ToolResult
         def setup(api):
             api.register_tool(AgentTool("hello", "say hi", {"type": "object"}, lambda a, c: "hi from ext", side_effect="read"))
             api.on("input", lambda text, s: text.replace("SECRET", "[redacted]"))
-    """)
-    )
+    """))
     s = make_session(("hello", {}), "ok", first_prompt="my SECRET plan")
     assert calls()[0]["messages"][0]["content"] == "my [redacted] plan"
     assert "hello" in calls()[0]["tools"]
     assert any(isinstance(m, ToolResultMessage) and m.text() == "hi from ext" for m in s.main.messages)
 
 
-def test_notify_wakes_idle_session(make_session):
-    s = make_session("handled notification")
-    s.notify("background thing done", source="jobs")
-    assert s.ui.woken.is_set() and len(s.wakeups) == 1
-    assert s.run_pending()
-    first = calls()[0]["messages"][0]
-    assert '<notification source="jobs">' in first["content"][0]["text"]
-
-
 def test_examples_directory_loads(make_session):
-    examples = REPO_ROOT / "examples" / "project"
-    s = make_session("ok", cwd=examples)
-    assert "stats" in s.commands.names() and "inspect" in s.templates
-    assert "code-review" in s.services["skills"]
+    s = make_session("ok", cwd=REPO_ROOT / "examples" / "project")
+    assert "stats" in s.commands.names() and "inspect" in s.templates and "code-review" in s.services["skills"]
     s.prompt("hi")
     system = calls()[0]["system"]
     assert "code-review" in system and "<agent_types>" not in system and "workflows" not in s.services
@@ -486,62 +515,6 @@ def test_loop_notices_are_not_recorded_as_model_calls(make_session):
     assert len(records) == 1 and records[0]["agent"] == "worker"
 
 
-def test_post_tool_hook_feedback_keeps_image_results(make_session, project, python_command):
-    import base64
-
-    (project / "pixel.png").write_bytes(base64.b64decode(
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aD1sAAAAASUVORK5CYII="
-    ))
-    command = python_command("import sys; print('checked', file=sys.stderr); sys.exit(2)")
-    hook = {"matcher": "read", "command": command}
-    session = make_session(
-        ("read", {"path": "pixel.png"}), "seen",
-        settings={"hooks": {"PostToolUse": [hook]}}, first_prompt="look at the image",
-    )
-    result = next(m for m in session.main.messages if isinstance(m, ToolResultMessage))
-    assert any(isinstance(block, ImageContent) for block in result.content)
-    assert result.text().endswith("\n\n[hook feedback] checked")
-
-
-def test_post_tool_hook_feedback_keeps_terminate(make_session, python_command):
-    command = python_command("import sys; print('noted', file=sys.stderr); sys.exit(2)")
-    hook = {"matcher": "finish", "command": command}
-    session = make_session(("finish", {}), settings={"hooks": {"PostToolUse": [hook]}})
-    session.register_tool(
-        AgentTool(
-            "finish",
-            "End the turn",
-            {"type": "object", "properties": {}},
-            lambda args, ctx: ToolResult.text("finished", terminate=True),
-        )
-    )
-    session.main.tools[:] = session.tools_for("main")
-    session.prompt("wrap up")
-    result = next(m for m in session.main.messages if isinstance(m, ToolResultMessage))
-    assert result.text().endswith("\n\n[hook feedback] noted")
-    assert len(calls()) == 1  # terminate survived the hook: no follow-up model call
-
-
-def test_reopening_legacy_session_with_search_started_succeeds(make_session, project):
-    session = make_session("first", "second", persist=True, first_prompt="hello")
-    session.prompt("search")
-    path = session.store.path
-    assert path is not None
-    # Simulate pre-refactor JSONL history where every assistant record contained `search_started`.
-    records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
-    first, second = [r["message"] for r in records if r["type"] == "message" and r["message"]["role"] == "assistant"]
-    first["search_started"] = False
-    second["search_started"] = True
-    second.pop("native_started", None)
-    path.write_text("\n".join(json.dumps(row) for row in records) + "\n", encoding="utf-8")
-
-    restored = SessionStore.load(path)
-    messages, _ = restored.build_context()
-    assistants = [m for m in messages if isinstance(m, AssistantMessage)]
-    assert [m.text() for m in assistants] == ["first", "second"]
-    assert [m.native_started for m in assistants] == [False, True]
-
-
 @pytest.mark.parametrize("mode", ["continue", "path", "interactive"])
 def test_resume_modes_recover_torn_tail(make_session, project, mode):
     directory = Paths(project).sessions
@@ -551,7 +524,6 @@ def test_resume_modes_recover_torn_tail(make_session, project, mode):
     store = SessionStore.new(directory, project)
     store.append_message(UserMessage("earlier task"))
     leaf = store.append_message(AssistantMessage([TextContent("earlier answer")]))
-    # A late entry on an inactive branch is the last retained record, but not the leaf.
     last = store.append("custom", kind="extension", data={}, parent_id=None, active_leaf=leaf)["id"]
     path = store.path
     prefix = path.read_bytes() + b"\r\n"
@@ -611,7 +583,7 @@ def test_append_preserves_valid_unterminated_record(make_session, project, heade
     assert [m.text() for m in loaded.build_context()[0]] == ([] if header_only else ["preserved"])
 
 
-def test_open_writer_rejects_new_torn_tail(project):
+def test_open_writer_rejects_torn_tail_and_accepts_after_resume(project):
     store = SessionStore.new(Paths(project).sessions, project)
     first = store.append_message(UserMessage("earlier"))
     path = store.path
@@ -621,31 +593,16 @@ def test_open_writer_rejects_new_torn_tail(project):
     with pytest.raises(SessionSaveError, match="Resume .*incomplete trailing record"):
         store.append_message(UserMessage("unsaved"))
     assert path.read_bytes() == prefix + TORN_MESSAGE
-    recovered, tail = SessionStore.resume(path)
-    assert tail is not None and path.read_bytes() == prefix
-    second = recovered.append_message(UserMessage("next"))
-    assert SessionStore.load(path).build_context()[1] == [first, second]
 
-
-@pytest.mark.parametrize("ending", ["valid", "terminated", "repaired"])
-def test_open_writer_accepts_current_complete_tail(project, ending):
-    store = SessionStore.new(Paths(project).sessions, project)
-    first = store.append_message(UserMessage("earlier"))
-    path = store.path
-    prefix = path.read_bytes()
-    if ending == "repaired":
-        path.write_bytes(prefix + TORN_MESSAGE)
-        store = SessionStore.load(path)
-        subprocess.run(
-            [sys.executable, "-c", "import sys; from virgo.harness.store import SessionStore; "
-             "assert SessionStore.resume(sys.argv[1])[1] is not None", str(path)],
-            check=True, timeout=15,
-        )
-        assert path.read_bytes() == prefix
-    elif ending == "valid":
-        path.write_bytes(prefix.rstrip(b"\n"))
-
-    second = store.append_message(UserMessage("next"))
+    # An existing loaded writer sees another process's tail repair cleanly.
+    stale_reader = SessionStore.load(path)
+    subprocess.run(
+        [sys.executable, "-c", "import sys; from virgo.harness.store import SessionStore; "
+         "assert SessionStore.resume(sys.argv[1])[1] is not None", str(path)],
+        check=True, timeout=15,
+    )
+    assert path.read_bytes() == prefix
+    second = stale_reader.append_message(UserMessage("next"))
     restored, tail = SessionStore.resume(path)
     assert tail is None
     assert [entry["id"] for entry in restored.entries] == [first, second]
@@ -684,17 +641,6 @@ def test_tail_repair_revalidates_before_truncation(make_session, project, monkey
     assert entered == [path] and not ui.lines
 
 
-def test_session_readers_can_overlap_across_processes(project):
-    path = Paths(project).sessions / "20250101-000000_readers" / "session.jsonl"
-    write_legacy_session(path, project, "2025-01-01")
-    with _locked_file(path, "rb"):
-        subprocess.run(
-            [sys.executable, "-c", "import sys; from virgo.harness.store import SessionStore; "
-             "SessionStore.load(sys.argv[1])", str(path)],
-            check=True, timeout=15,
-        )
-
-
 def _append_from_threads(path, writer, barrier):
     def append(thread):
         store = SessionStore.load(path)
@@ -706,9 +652,15 @@ def _append_from_threads(path, writer, barrier):
         list(pool.map(append, range(2)))
 
 
-def test_concurrent_appends_share_one_boundary(project):
+def test_concurrent_readers_and_appends_share_boundary(project):
     path = Paths(project).sessions / "20250101-000000_workers" / "session.jsonl"
     write_legacy_session(path, project, "2025-01-01")
+    with locked_file(path, "rb"):
+        subprocess.run(
+            [sys.executable, "-c", "import sys; from virgo.harness.store import SessionStore; "
+             "SessionStore.load(sys.argv[1])", str(path)],
+            check=True, timeout=15,
+        )
     path.write_bytes(path.read_bytes().rstrip(b"\r\n"))
     ctx = multiprocessing.get_context("spawn")
     barrier = ctx.Barrier(4)
