@@ -1360,6 +1360,38 @@ def test_native_sandbox_runs_asyncio_event_loop(native, project):
 
 
 @pytest.mark.native
+def test_native_readonly_heredoc(native):
+    native.services["execution"].select_mode("read-only")
+    probe = "import sys\nprint(sys.stdin.read(), end='')"
+    if sys.platform == "darwin":
+        probe += (
+            "\nimport fcntl, os\n"
+            "print(os.environ['TMPDIR'])\n"
+            "path = fcntl.fcntl(0, fcntl.F_GETPATH, bytes(1024))\n"
+            "print(os.fsdecode(path.split(b'\\0', 1)[0]))"
+        )
+    heredoc = " <<'EOF'\nheredoc-ok\nEOF"
+    result = run(native, python_command(native, probe) + heredoc)
+    assert not result.is_error, result.text()
+    lines = result.text().splitlines()
+    assert lines[0] == "heredoc-ok"
+    if sys.platform == "darwin":
+        assert selected(native).kind == "zsh"
+        scratch, backing_file = map(Path, lines[1:])
+        assert backing_file.parent == scratch
+        substitution = run(native, 'test "$(dirname =(printf ok))" = "$TMPDIR"')
+        assert not substitution.is_error, substitution.text()
+
+        native.prompt("/shell /bin/bash")
+        assert selected(native).executable == "/bin/bash"
+        denied = run(native, "cat" + heredoc)
+        assert denied.is_error, denied.text()
+        hint = denied.details["boundary"]["hint"]
+        assert hint["code"] == "heredoc_tmp_denied"
+        assert hint["message_key"] == "tools.output.sandbox_heredoc_hint"
+
+
+@pytest.mark.native
 @pytest.mark.parametrize("mode, fragment, code, message_key", [
     pytest.param("workspace-edit", "/tmp", "tmp_read_only", "tools.output.sandbox_tmp_hint", id="host-tmp"),
     pytest.param("read-only", "read-only", "read_only_mode", "tools.output.sandbox_readonly_hint", id="read-only-workspace"),
