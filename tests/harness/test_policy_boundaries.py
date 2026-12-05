@@ -74,8 +74,8 @@ def test_posix_home_as_workspace_carves_out_private_dir(make_session, tmp_path, 
         extensions=False, refresh_models=False,
     )
     try:
-        cache = session.paths.session_cache(session.store.id).resolve()
-        roots = {str(fake_home.resolve()), str(cache)}
+        scratch = session.session_scratch_dir(session.store)
+        roots = {str(fake_home.resolve()), str(scratch)}
         assert set(session.main.execution_context.resources.read_paths) == roots
         system = session.main.request_context([]).system
         boundary = json.loads(system.split("<execution_boundary>")[1].split("\n", 1)[0])
@@ -86,18 +86,18 @@ def test_posix_home_as_workspace_carves_out_private_dir(make_session, tmp_path, 
                 ("read", {"path": "notes.txt"}),
                 ("read", {"path": ".virgo/private/auth.json"}),
                 ("write", {"path": "created.txt", "content": "ok"}),
-                ("write", {"path": str(cache / "working.txt"), "content": "cached"}),
+                ("write", {"path": str(scratch / "working.txt"), "content": "cached"}),
                 ("glob", {"pattern": "**/*"}),
             ]),
             "done",
             reset=True,
         )
-        read_ok, read_priv, write_ok, cache_write, glob_ok = tool_results(session)
+        read_ok, read_priv, write_ok, scratch_write, glob_ok = tool_results(session)
         assert not read_ok.is_error and "hello home" in read_ok.text()
         assert read_priv.is_error and read_priv.details["status"] == "resource_denied"
         assert read_priv.details["boundary"]["reason"] == "protected_path"
         assert not write_ok.is_error and (fake_home / "created.txt").read_text() == "ok"
-        assert not cache_write.is_error and (cache / "working.txt").read_text() == "cached"
+        assert not scratch_write.is_error and (scratch / "working.txt").read_text() == "cached"
         assert not glob_ok.is_error and "auth.json" not in glob_ok.text()
     finally:
         session.shutdown()

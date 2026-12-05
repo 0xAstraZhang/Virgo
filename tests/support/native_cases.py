@@ -143,9 +143,9 @@ def readonly_shell_grant_writes_one_existing_file(native, project):
     assert denied.is_error and denied.details["boundary"]["state"] == "established"
     assert denied.details["boundary"]["provider"] == "sandbox" and target.read_text() == "after"
     assert len(native.ui.questions) == 1 and native.main.permission_snapshot.mode.id == "read-only"
-    cache_dir = str(native.paths.session_cache(native.store.id).resolve())
-    assert native.main.execution_context.resources.write_paths == (cache_dir,)
-    assert denied.details["boundary"]["effective"]["native_process"]["write_paths"] == [cache_dir]
+    scratch_dir = str(native.session_scratch_dir(native.store))
+    assert native.main.execution_context.resources.write_paths == (scratch_dir,)
+    assert denied.details["boundary"]["effective"]["native_process"]["write_paths"] == [scratch_dir]
 
 
 def live_workspace_reader_observes_edit(native, project):

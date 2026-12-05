@@ -270,6 +270,7 @@ class SandboxContext(_BrokerFiles):
     def describe(self) -> dict:
         return {
             "provider": "sandbox",
+            "mode": self.resources.id,
             "backend": self.executor.backend,
             "workspace": str(self.workspace),
             "requested": self.resources.flags(),

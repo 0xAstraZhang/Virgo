@@ -423,22 +423,44 @@ class SessionStore:
         Model choices and leaf moves alone do not change a resumed session.
         Keep every other entry, including unknown extension state, and re-read
         the file so another instance's already-written messages are retained.
+        An empty non-symlink ``scratch/`` directory created by the sandbox does
+        not keep an otherwise empty session alive, whereas any file inside
+        ``scratch/`` preserves it.
         """
         with self._lock:
             if (self.save_error is not None or self.path is None or self.path.name != "session.jsonl"
                     or any(entry.get("type") not in _DISCARDABLE_ENTRY_TYPES for entry in self.entries)):
                 return False
             try:
-                _register_workspace(self.path.parent.parent, self.cwd)
+                session_dir = self.path.parent
+                if not self.path.exists() and not session_dir.exists():
+                    return False
+                _register_workspace(session_dir.parent, self.cwd)
                 with self._cleanup_lock():
-                    saved = self.load(self.path)
-                    if (saved._tail is not None or saved.id != self.id
-                            or any(entry.get("type") not in _DISCARDABLE_ENTRY_TYPES for entry in saved.entries)):
+                    journal_exists = self.path.exists()
+                    if journal_exists:
+                        saved = self.load(self.path)
+                        if (saved._tail is not None or saved.id != self.id
+                                or any(entry.get("type") not in _DISCARDABLE_ENTRY_TYPES for entry in saved.entries)):
+                            return False
+                    elif not session_dir.exists():
                         return False
-                    if any(item != self.path for item in self.path.parent.iterdir()):
+                    scratch = session_dir / "scratch"
+                    has_empty_scratch = False
+                    for item in session_dir.iterdir():
+                        if item == self.path:
+                            continue
+                        if item == scratch and not item.is_symlink() and item.is_dir():
+                            if next(item.iterdir(), None) is not None:
+                                return False
+                            has_empty_scratch = True
+                            continue
                         return False
-                    self.path.unlink()
-                    self.path.parent.rmdir()
+                    if has_empty_scratch:
+                        scratch.rmdir()
+                    if journal_exists:
+                        self.path.unlink()
+                    session_dir.rmdir()
                     return True
             except (OSError, UnicodeError, ValueError, TypeError, KeyError, AttributeError):
                 return False

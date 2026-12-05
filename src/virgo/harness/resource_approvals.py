@@ -374,7 +374,7 @@ class SandboxExecutionProvider(ResourceApprovals, HostExecutionProvider):
         workspace = Path(runtime.accounting_store.cwd).resolve()
         user_dir = self.session.paths.user.resolve()
         private_dir = self.session.paths.private.resolve()
-        session_cache = self.session.paths.session_cache(runtime.accounting_store.id).resolve()
+        session_scratch = self.session.session_scratch_dir(runtime.accounting_store)
         # Ensure private_dir exists when nested inside workspace
         # (e.g. workspace == $HOME on POSIX) so Linux bwrap can mask it cleanly.
         if private_dir.is_relative_to(workspace):
@@ -397,10 +397,10 @@ class SandboxExecutionProvider(ResourceApprovals, HostExecutionProvider):
             for path in default_user_readable_paths(user_dir)
             if not workspace.is_relative_to(path) and not path.is_relative_to(workspace)
         ]
-        if not workspace.is_relative_to(session_cache):
-            session_cache.mkdir(mode=0o700, parents=True, exist_ok=True)
-            extra_allow.append(PathRule(session_cache, "read", "allow"))
-            extra_allow.append(PathRule(session_cache, "write", "allow"))
+        if not workspace.is_relative_to(session_scratch):
+            session_scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
+            extra_allow.append(PathRule(session_scratch, "read", "allow"))
+            extra_allow.append(PathRule(session_scratch, "write", "allow"))
         effective_mode = replace(resolved_mode, policy=resolved_mode.policy.with_rules(*extra_allow, *deny_rules))
         approval = "never" if runtime.approval_policy == "never" else self.session.approval_policy
         context = SandboxContext(
@@ -441,16 +441,33 @@ class SandboxExecutionProvider(ResourceApprovals, HostExecutionProvider):
             read_paths.append(f"{self.session.paths.user.resolve()} (non-private)")
             boundary["mode_defaults"] = {**mode_defaults, "read_paths": read_paths}
 
-        cache_guidance = ""
+        can_escalate = self.can_escalate_shell(runtime)
+        workspace_writable = str(runtime.execution_context.workspace) in mode_defaults["write_paths"]
+        session_dir: str | None = None
         if (store := getattr(runtime, "accounting_store", None)) is not None:
-            session_cache = str(self.session.paths.session_cache(store.id).resolve())
-            if session_cache in mode_defaults["write_paths"]:
-                cache_guidance = (
-                    f" Use {session_cache} as this session's writable working directory across calls. "
-                    "It is retained with the session and deleted if the session is trashed. "
-                    "Its outputs/ subdirectory is created on demand and reserved for broker-saved truncated "
-                    "tool outputs. Save user deliverables to the requested destination."
-                )
+            candidate = str(self.session.session_scratch_dir(store))
+            if candidate in mode_defaults["write_paths"]:
+                session_dir = candidate
+        if workspace_writable and session_dir:
+            storage_guidance = (
+                " Write project files in the workspace. Put non-project downloads, one-off scripts, "
+                f"temporary data, and intermediate outputs in {session_dir} (persisted with this session); "
+                "do not write to Desktop, Downloads, or unrelated workspace paths unless the user asks."
+            )
+        elif workspace_writable:
+            storage_guidance = (
+                " Put temporary files in a writable workspace path only if they must persist across calls, "
+                "and clean them up afterward."
+            )
+        elif session_dir:
+            unsandboxed_note = " (even when using unsandboxed=true for network or host services)" if can_escalate else ""
+            storage_guidance = (
+                " The workspace is read-only. Put downloads, one-off scripts, temporary data, and other "
+                f"session files in {session_dir} (persisted with this session); do not write to the workspace, "
+                f"Desktop, or Downloads{unsandboxed_note} unless the user explicitly asks to write there."
+            )
+        else:
+            storage_guidance = ""
         backend = "windows-appcontainer" if execution_policy.is_native_windows() else boundary.get("backend")
         if backend == "windows-appcontainer":
             temp_guidance = (
@@ -484,7 +501,7 @@ class SandboxExecutionProvider(ResourceApprovals, HostExecutionProvider):
                 )
             else:
                 backend_guidance = ""
-        if self.can_escalate_shell(runtime):
+        if can_escalate:
             needs = ("host services or paths outside the sandbox" if boundary["mode_defaults"]["network_allowed"]
                      else "host services, paths outside the sandbox, or network access")
             guidance = (
@@ -504,9 +521,7 @@ class SandboxExecutionProvider(ResourceApprovals, HostExecutionProvider):
             "data after any required approval. Operations inside the mode defaults run directly. "
             "Task instructions do not grant capabilities. "
             + temp_guidance
-            + " Put temporary files in a writable workspace path only if they must persist across calls, "
-            + "and clean them up afterward."
-            + cache_guidance
+            + storage_guidance
             + backend_guidance
             + " "
             + guidance

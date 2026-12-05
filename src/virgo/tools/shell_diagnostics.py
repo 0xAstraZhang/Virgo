@@ -91,7 +91,17 @@ def sandbox_failure_details(command: str, output_text: str, boundary: dict | Non
         (ntpath.normcase(workspace) if windows else workspace) == (ntpath.normcase(p) if windows else p)
         for p in write_paths
     )
-    if not write_paths or (not workspace_writable and all("/cache/" in p.replace("\\", "/") for p in write_paths)):
+    if (
+        not write_paths
+        or (not workspace_writable and boundary.get("mode") == "read-only")
+        or (
+            not workspace_writable
+            and all(
+                p.replace("\\", "/").rstrip("/").endswith("/scratch") or "/cache/" in p.replace("\\", "/")
+                for p in write_paths
+            )
+        )
+    ):
         return _hint("read_only_mode", "write_paths", "windows_readonly" if windows else "readonly")
     return _hint("write_outside_boundary", "write_paths", "windows_write" if windows else "write")
 

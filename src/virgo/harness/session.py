@@ -12,6 +12,7 @@ When the agent would stop: queued follow-ups, then `agent_stop` extension handle
 
 from __future__ import annotations
 
+import shutil
 import sys
 import threading
 import time
@@ -526,6 +527,14 @@ class AgentSession:
             cache[store.id] = kind(directory, persist=store.path is not None or retain_ephemeral)
         return cache[store.id]
 
+    def session_scratch_dir(self, store=None) -> Path:
+        """Return the per-session writable scratch directory."""
+        target = store if store is not None else self.store
+        if target is not None and (scratch := target.artifact_path("scratch")) is not None:
+            return scratch.resolve()
+        session_id = target.id if target is not None else "ephemeral"
+        return (self.paths.session_cache(session_id) / "scratch").resolve()
+
     def output_store_for(self, store) -> OutputStore:
         """Return the per-session OutputStore under ~/.virgo/cache/<session-id>/outputs."""
         with self._lock:
@@ -713,6 +722,7 @@ class AgentSession:
                     # The prepared replacement was never activated. Do not
                     # retain a notification destination for a failed deletion.
                     self._main_runtimes.pop(replacement.id, None)
+                    replacement.discard_if_empty()
                 raise
             self._retained_sessions.pop(path, None)
             for store in stores:
@@ -1321,8 +1331,17 @@ class AgentSession:
                 ephemeral = store.path is None
                 if not ephemeral:
                     store.discard_if_empty()
-                    if store.path.exists():
+                    if store.path.exists() or store.path.parent.exists():
                         continue
                 self._discard_artifacts(store.id, keep_outputs=ephemeral and self.retain_eval_outputs)
+                if ephemeral and not self.retain_eval_outputs:
+                    cache_dir = self.paths.session_cache(store.id)
+                    scratch_dir = cache_dir / "scratch"
+                    if scratch_dir.exists() and not scratch_dir.is_symlink():
+                        shutil.rmtree(scratch_dir, ignore_errors=True)
+                    try:
+                        cache_dir.rmdir()
+                    except OSError:
+                        pass
             except OSError as error:
                 self.report_error(error, phase="session.cleanup", store=store)
