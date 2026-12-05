@@ -187,11 +187,11 @@ def test_prepared_empty_tool_set_survives_dispatch(make_session):
 
 
 @pytest.mark.parametrize("withdrawn", [False, True], ids=["hidden", "withdrawn"])
-def test_failed_prerequisite_still_blocks_dependent_call(make_session, withdrawn):
+def test_hidden_or_withdrawn_sequential_tool_leaves_independent_call_runnable(make_session, withdrawn):
     session = make_session(refresh_models=False, extensions=False)
     api = ExtensionAPI(session, "fixture")
     executed = []
-    request = AgentTool("request", "", {}, lambda *_: "ok", prerequisite_for="process")
+    request = AgentTool("request", "", {}, lambda *_: "ok", sequential=True)
     process = AgentTool("run_fixture", "", {}, lambda *_: executed.append(True) or "ok", execution_scope="process")
     api.register_tool(process)
     api.replace_tools("gate", [(request, ("main",))])
@@ -208,10 +208,10 @@ def test_failed_prerequisite_still_blocks_dependent_call(make_session, withdrawn
 
     api.add_request_preparer("gate", prepare)
     faux.script("test", respond, faux.reply("done"))
-    session.prompt("Run after the prerequisite")
+    session.prompt("Run both tools")
     gate, dependent = tool_results(session)
     assert gate.is_error and not gate.details["execution"]["started"]
-    assert executed == [] and dependent.is_error and not dependent.details["execution"]["started"]
+    assert executed == [True] and not dependent.is_error and dependent.details["execution"]["started"]
 
 
 def test_validation_retains_schema_sent_before_tool_parameters_change(make_session):

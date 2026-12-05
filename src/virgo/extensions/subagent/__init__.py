@@ -209,7 +209,7 @@ class Subagents:
             child_tools = None
             if handle.read_only:
                 child_tools = [t for t in api.tools_for("subagent")
-                               if t.read_only and t.execution_scope != "process" and t.name != "request_permissions"]
+                               if t.read_only and t.execution_scope != "process"]
                 execution = api.services["execution"].read_only_context(execution)
                 instructions = "This sub-agent is restricted to read-only tools." + ("\n\n" + instructions if instructions else "")
             rt = api.create_runtime(

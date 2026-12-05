@@ -61,7 +61,6 @@ class AgentTool:
     batch_write_target: Callable[[ToolCallEvent, Path], Path | None] | None = field(default=None, kw_only=True)
     # Calls sharing this key are ordered when either writes (e.g. tools on one MCP server).
     batch_group: Callable[[dict], str] | None = field(default=None, kw_only=True)
-    prerequisite_for: str | None = field(default=None, kw_only=True)
     sequential: bool = False  # run alone between the preceding and following calls
     prepare_arguments: Callable[[dict], dict] | None = None
     config_fingerprint: str | None = field(default=None, kw_only=True)
@@ -121,10 +120,7 @@ class AgentTool:
 
 @dataclass
 class RequestTools:
-    """Keep the advertised schemas and their original implementations.
-
-    The catalog retains scheduling metadata for hidden or withdrawn prerequisites.
-    """
+    """Keep the advertised schemas and their original implementations."""
 
     catalog: dict[str, AgentTool] = field(default_factory=dict)
     schemas: dict[str, dict] = field(default_factory=dict)

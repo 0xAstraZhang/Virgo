@@ -23,7 +23,7 @@ from virgo.ai.providers import faux
 from virgo.harness.extensions import ExtensionAPI
 
 from tests.support import native_cases
-from tests.support.harness import run_turn, tool_reply, tool_results, wait_until
+from tests.support.harness import run_turn, tool_results, wait_until
 from tests.support.sandbox import (
     assert_stays_absent,
     cancel_after_ready,
@@ -1417,15 +1417,11 @@ def test_workspace_edit_allows_git_and_docs_while_confirming_virgo_and_shielding
             ("write", {"path": ".git/config", "content": "[core]\n"}),
             ("write", {"path": ".virgo/settings.json", "content": "{}"}),
             ("read", {"path": str(private_secret)}),
-            ("request_permissions", {
-                "permissions": {"read_paths": [str(private_secret)]},
-                "reason": "Attempt to escalate private Virgo credentials",
-            }),
         ]),
         faux.reply("done"),
     )
     native.prompt("Update docs and git metadata, test .virgo confirmation, and verify credential hard-deny")
-    agents_res, claude_res, git_res, virgo_res, priv_read, priv_req = tool_results(native)[-6:]
+    agents_res, claude_res, git_res, virgo_res, priv_read = tool_results(native)[-5:]
     assert not agents_res.is_error and (project / "AGENTS.md").read_text() == "# Repo guide\n"
     assert not claude_res.is_error and (project / "CLAUDE.md").read_text() == "# Claude guide\n"
     assert not git_res.is_error and (project / ".git/config").read_text() == "[core]\n"
@@ -1434,7 +1430,6 @@ def test_workspace_edit_allows_git_and_docs_while_confirming_virgo_and_shielding
     assert not (project / ".virgo/settings.json").exists()
     assert priv_read.is_error and priv_read.details["boundary"]["dimension"] == "protected_path"
     assert priv_read.details["boundary"]["escalation_available"] is False
-    assert priv_req.is_error and "Protected resources cannot be granted" in priv_req.text()
     # Only .virgo/settings.json triggered a confirmation prompt!
     assert len(native.ui.questions) == 1 and ".virgo" in native.ui.questions[0]
 
@@ -1461,46 +1456,24 @@ def test_workspace_edit_allows_git_and_docs_while_confirming_virgo_and_shielding
 
 
 @pytest.mark.native
-def test_session_shell_write_grant_persists_in_session_until_revoked(native, project, tmp_path):
-    """Session Shell grant ('y') allows multiple commands in the same session until revoked."""
-    outside = tmp_path / "external-out"
-    outside.mkdir()
-    shell = selected(native).tool_name
-    op1 = {"command": python_command(
-        native,
-        f"from pathlib import Path; Path({str(outside / 'stamp.txt')!r}).write_text('first')",
-    )}
-    op2 = {"command": python_command(
-        native,
-        f"from pathlib import Path; Path({str(outside / 'stamp.txt')!r}).write_text('second')",
-    )}
-    native.ui.answers.append("y")
-    # request_permissions works without requiring tool/arguments and can be batched in the same turn!
-    run_turn(
-        native, "Grant session write access and run two shell writes",
-        faux.reply(tools=[
-            ("request_permissions", {
-                "permissions": {"write_paths": [str(outside)]},
-                "reason": "Write external output files in this session",
-            }),
-            (shell, op1),
-        ]),
-        tool_reply(shell, op2),
-        "done",
-        reset=True,
-    )
-    req_res, first_run, second_run = tool_results(native)[-3:]
-    assert not req_res.is_error, req_res.text()
-    assert not first_run.is_error, first_run.text()
-    assert not second_run.is_error, second_run.text()
-    assert (outside / "stamp.txt").read_text() == "second"
+def test_unsandboxed_foreground_and_background_each_require_one_approval(native, tmp_path):
+    target = tmp_path / "external-out"
+    native.ui.answers.extend(["y", "y"])
+    command = python_command(native, f"from pathlib import Path; Path({str(target)!r}).open('a').write('x')")
+    first = run(native, command, unsandboxed=True)
+    assert not first.is_error and target.read_text() == "x", first.text()
     assert len(native.ui.questions) == 1
-
-    # Revoking clears session grants; a subsequent Shell write to outside fails.
-    native.services["execution"].revoke()
-    third_run = run(native, op1["command"])
-    assert third_run.is_error
-    assert (outside / "stamp.txt").read_text() == "second"
+    second = run(native, command, unsandboxed=True, background=True)
+    assert not second.is_error, second.text()
+    for result in (first, second):
+        boundary = result.details["boundary"]
+        assert boundary["provider"] == "host" and boundary["fallback"] == "user_approved_unsandboxed"
+    done = run_tool(native, "Wait for the write", "job_output", {"id": second.details["job_id"], "wait": 10})
+    assert done.details["status"] == "completed" and target.read_text() == "xx"
+    denied = run(native, command)
+    assert denied.is_error and denied.details["boundary"]["provider"] == "sandbox"
+    assert len(native.ui.questions) == 2 and target.read_text() == "xx"
+    assert not native.services["execution"].sandbox._session_grants
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Linux bwrap argument generation requires POSIX paths")
@@ -1612,19 +1585,16 @@ def test_bubblewrap_startup_cancellation(project, monkeypatch, before_launch):
 
 
 @pytest.mark.native
-def test_declined_shell_grant_leaves_workspace_untouched(native, project, tmp_path):
-    outside = tmp_path / "external"
-    outside.mkdir()
-    marker = project / "started"
+def test_declined_unsandboxed_shell_blocks_same_turn_retry_before_launch(native, project):
     command = python_command(native, "from pathlib import Path; Path('started').touch()")
-    run_turn(native, "Require approval before starting", faux.reply(tools=[
-        ("request_permissions", {"permissions": {"write_paths": [str(outside)]}, "reason": "Write external results"}),
-        (selected(native).tool_name, {"command": command}),
-    ]), "done")
-    request, shell = tool_results(native)[-2:]
-    assert native.ui.questions and request.is_error
-    assert shell.is_error and not shell.details["execution"]["started"]
-    assert not marker.exists()
+    shell = (selected(native).tool_name, {"command": command, "unsandboxed": True})
+    run_turn(native, "Require approval before starting", shell, shell, "done")
+    for result, reason in zip(tool_results(native)[-2:], ("user_declined", "already_denied_this_turn"), strict=True):
+        assert result.is_error and not result.details["execution"]["started"]
+        boundary = result.details["boundary"]
+        assert boundary["reason"] == reason and boundary["payload_started"] is False
+        assert boundary["side_effects"] == "none"
+    assert len(native.ui.questions) == 1 and not (project / "started").exists()
 
 
 @pytest.mark.native

@@ -25,23 +25,18 @@ def test_macos_tmp_symlink_grant_and_real_path_dialog(make_session):
         sample.write_text("from-tmp")
 
         shell = selected(native).tool_name
-        cmd = {"command": python_command(native, f"from pathlib import Path; print(Path({str(raw_path / 'data.txt')!r}).read_text())")}
+        cmd = {"command": python_command(native, "from pathlib import Path; print(Path('data.txt').read_text())"),
+               "workdir": str(raw_path)}
         native.ui.answers.extend(["y", "y"])
         run_turn(
             native, "Read via /tmp symlink and run approved shell command",
             tool_reply("read", {"path": str(raw_path / "data.txt")}),
-            tool_reply("request_permissions", {
-                "tool": shell, "arguments": cmd,
-                "permissions": {"read_paths": [str(raw_path)]},
-                "reason": "Read temporary fixture via /tmp path",
-            }),
             tool_reply(shell, cmd),
             "done",
             reset=True,
         )
-        read_res, req_res, shell_res = tool_results(native)[-3:]
+        read_res, shell_res = tool_results(native)[-2:]
         assert not read_res.is_error and "from-tmp" in read_res.text(), read_res.text()
-        assert not req_res.is_error, req_res.text()
         assert not shell_res.is_error and "from-tmp" in shell_res.text(), shell_res.text()
         # Both approval dialogs must display the resolved real path (/private/tmp/...).
         assert len(native.ui.questions) == 2

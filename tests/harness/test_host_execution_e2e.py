@@ -57,7 +57,8 @@ def test_host_executes_when_native_backend_is_unavailable(project, tmp_path, mon
         assert not ui.questions
         assert (project.parent / "outside.txt").read_text() == "host"
         assert (project / "child.txt").read_text() == "child-host"
-        assert "request_permissions" not in [tool.name for tool in session.main.tools]
+        schema = next(t.parameters for t in session.main.request_context([]).tools if t.name == shell.tool_name)
+        assert "unsandboxed" not in schema["properties"]
         session.prompt("/permissions show")
         assert "Host" in ui.text
     finally:

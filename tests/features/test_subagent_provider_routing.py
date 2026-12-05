@@ -64,7 +64,7 @@ def test_delegation_reopens_signed_tool_history_on_locked_provider(make_session,
         assert "fallbacks" not in request
         names = {tool["name"] for tool in request["tools"]}
         assert "read" in names
-        assert names.isdisjoint({"write", "edit", "bash", "powershell", "request_permissions", "agent"})
+        assert names.isdisjoint({"write", "edit", "bash", "powershell", "agent"})
     initial_history = requests[1]["messages"]
     thinking, _, call = initial_history[1]["content"]
     assert thinking == {"type": "thinking", "thinking": "Let me think.", "signature": "sig-abc"}

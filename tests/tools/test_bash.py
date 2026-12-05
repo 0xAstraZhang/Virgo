@@ -320,6 +320,18 @@ def test_shell_records_structured_write_hint_in_boundary_details(project, monkey
     assert workspace_boundary == original
 
 
+def test_host_fallback_failure_skips_sandbox_diagnostics(project, monkeypatch):
+    policy = HostContext(project, fallback="user_approved_unsandboxed")
+    output = CommandOutput("Permission denied", boundary={"provider": "host"})
+    monkeypatch.setattr("virgo.tools.bash.run_command", lambda *a, **kw: (output, 1, "ok"))
+    monkeypatch.setattr("virgo.tools.shell.sandbox_failure_details",
+                        lambda *_: pytest.fail("Host commands must skip sandbox diagnostics"))
+    tool = make_shell_tool(Shell("bash", "bash", "unknown"), execution=lambda _: policy)
+    result = tool.execute({"command": "fixture", "unsandboxed": True}, ctx(project))
+    assert result.is_error and result.details["boundary"]["fallback"] == "user_approved_unsandboxed"
+    assert "hint" not in result.details["boundary"]
+
+
 def test_unrestricted_sandbox_omits_write_hint(workspace_boundary):
     workspace_boundary["effective"]["native_process"]["unrestricted"] = True
     assert sandbox_failure_hint("touch /tmp/out", "touch: /tmp/out: Permission denied", workspace_boundary) is None
@@ -328,7 +340,7 @@ def test_unrestricted_sandbox_omits_write_hint(workspace_boundary):
 def test_network_and_service_hints_require_matching_boundary_and_failure(workspace_boundary):
     native = workspace_boundary["effective"]["native_process"]
     native["network_allowed"] = False
-    assert "network_allowed" in sandbox_failure_hint("curl https://example.org", "curl: (6) Could not resolve host", workspace_boundary)
+    assert "unsandboxed=true" in sandbox_failure_hint("curl https://example.org", "curl: (6) Could not resolve host", workspace_boundary)
     native["network_allowed"] = True
     assert sandbox_failure_hint("curl https://example.org", "curl: (6) Could not resolve host", workspace_boundary) is None
     assert "service" in sandbox_failure_hint("mdls example", "mdls: couldn't communicate with server", workspace_boundary)
@@ -338,7 +350,7 @@ def test_network_and_service_hints_require_matching_boundary_and_failure(workspa
     assert sandbox_failure_hint("cat /other", "cat: /other: permission denied", workspace_boundary) == english("tools.output.sandbox_write_hint")
     assert "protects" in sandbox_failure_hint("cat /private-input/key", "cat: /private-input/key: permission denied", workspace_boundary)
     workspace_boundary["backend"] = "windows-appcontainer"
-    assert "read_paths" in sandbox_failure_hint(r"Get-Content C:\outside", r"Access to the path 'C:\outside' is denied.", workspace_boundary)
+    assert "outside the declared read paths" in sandbox_failure_hint(r"Get-Content C:\outside", r"Access to the path 'C:\outside' is denied.", workspace_boundary)
 
 
 def test_foreground_cleanup_timeout_preserves_output(project, monkeypatch):
@@ -381,7 +393,8 @@ def test_shell_schema_exposes_only_supported_parameters(kind):
     shell = Shell(kind, kind, "unknown")
     for jobs in (None, object()):
         schema = make_shell_tool(shell, jobs).spec().parameters
-        expected = {"command", "timeout", "workdir"}
+        expected = {"command", "timeout", "workdir", "unsandboxed"}
+        assert schema["properties"]["unsandboxed"]["type"] == "boolean"
         if jobs is not None:
             expected.add("background")
         assert set(schema["properties"]) == expected and schema["required"] == ["command"]
@@ -438,7 +451,7 @@ def test_empty_cleanup_failure_keeps_correct_receipt(project, monkeypatch, defer
 def test_network_and_service_denials_precede_filesystem_hints(workspace_boundary):
     policy = workspace_boundary["effective"]["native_process"]
     policy.update(network_allowed=False, read_deny_paths=["/tmp/private"])
-    assert "network_allowed" in sandbox_failure_hint("client", "connect /tmp/private: Permission denied", workspace_boundary)
+    assert "Shell network access is disabled" in sandbox_failure_hint("client", "connect /tmp/private: Permission denied", workspace_boundary)
     assert "host services" in sandbox_failure_hint("/usr/bin/mdls /tmp/private", "Permission denied", workspace_boundary)
     assert "protects" in sandbox_failure_hint("helper", "/tmp/private: Permission denied", workspace_boundary)
 

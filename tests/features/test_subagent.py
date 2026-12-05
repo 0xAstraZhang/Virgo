@@ -810,7 +810,7 @@ def test_read_only_subagent_exposes_only_read_only_non_shell_tools_even_in_no_li
     assert user_constraint in instructions.partition("</originating_user_instructions>")[0]
     assert not target.exists()
     assert {"read", "glob", "grep", "ext_read"}.issubset(seen["tools"])
-    assert not ({"write", "edit", "bash", "powershell", "request_permissions", "ext_write"} & seen["tools"])
+    assert not ({"write", "edit", "bash", "powershell", "ext_write"} & seen["tools"])
     assert "Command shell: not available in this runtime." in seen["system"]
     assert "No-Limit: Host tools run with the current account's rights." not in seen["system"]
     assert "read-only" in seen["system"].lower()
@@ -821,7 +821,7 @@ def test_read_only_subagent_exposes_only_read_only_non_shell_tools_even_in_no_li
     assert "job_id" not in result.details
 
 
-def test_read_only_subagent_narrows_sandbox_boundary_and_hides_request_permissions(broker_session, project):
+def test_read_only_subagent_narrows_sandbox_boundary_and_hides_shell_escalation(broker_session, project):
     (project / "sample.txt").write_text("workspace data", encoding="utf-8")
     seen = {}
 
@@ -845,10 +845,10 @@ def test_read_only_subagent_narrows_sandbox_boundary_and_hides_request_permissio
     session.prompt("inspect workspace")
 
     assert {"read", "glob", "grep"}.issubset(seen["tools"])
-    assert not ({"write", "edit", "bash", "powershell", "request_permissions"} & seen["tools"])
+    assert not ({"write", "edit", "bash", "powershell"} & seen["tools"])
     assert '"write_paths": []' in seen["system"]
     assert '"network_allowed": false' in seen["system"]
-    assert "Use request_permissions" not in seen["system"]
+    assert "unsandboxed=true" not in seen["system"]
 
 
 @pytest.mark.parametrize("preset", ["workspace-edit", "read-only"])
@@ -856,17 +856,16 @@ def test_read_only_subagent_narrows_sandbox_boundary_and_hides_request_permissio
 def test_read_only_subagent_inherits_only_reads_from_parent_grants(broker_session, tmp_path, preset, answer):
     from virgo.harness.resource_rules import ResourceRules
 
-    from tests.support.execution import request_permission
     from tests.support.harness import RecordingUI
 
     readable, writable, other = (tmp_path / name for name in ("read.txt", "write.txt", "other.txt"))
     for path in (readable, writable, other):
         path.write_text(path.name)
-    session = broker_session(preset=preset, ui=RecordingUI([answer]))
-    grant = request_permission(session, "read", {"path": str(readable)}, permissions={
-        "read_paths": [str(readable)], "write_paths": [str(writable)], "network_allowed": True,
-    })
-    assert not grant.is_error
+    session = broker_session(preset=preset, ui=RecordingUI([answer, answer]))
+    run_turn(session, "Approve the two files", ("read", {"path": str(readable)}),
+             ("write", {"path": str(writable), "content": writable.name}), "done")
+    assert all(not result.is_error for result in tool_results(session))
+    assert len(session.ui.questions) == 2
     if answer == "a":
         session = broker_session(preset=preset)  # Load the saved grant without the original session grant.
     other_mode = "read-only" if preset == "workspace-edit" else "workspace-edit"

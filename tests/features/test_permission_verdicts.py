@@ -6,7 +6,7 @@ from string import Formatter
 
 import pytest
 
-from virgo.agent.types import AgentTool, Block, ToolContext
+from virgo.agent.types import AgentTool, Block
 from virgo.ai.providers import faux
 from virgo.ai.types import TextContent, ToolResultMessage, UserMessage
 from virgo.i18n.locales.en.features import MESSAGES as EN
@@ -15,9 +15,8 @@ from virgo.i18n.locales.zh_CN.features import MESSAGES as ZH_CN
 from tests.support.harness import RecordingUI, run_turn, tool_call_event, tool_results
 
 
-def _path_request(access, path):
-    return ("request_permissions", {"tool": access, "permissions": {f"{access}_paths": [str(path)]},
-                                    "reason": "Access the requested path"})
+def _write(path):
+    return "write", {"path": str(path), "content": "x"}
 
 
 def _run_operations(session, *operations):
@@ -43,7 +42,7 @@ def test_denied_inline_read_then_parent_request(broker_session, tmp_path, langua
     ui = RecordingUI(["n", "y"])
     session = broker_session(ui=ui, settings={"language": language})
     read = ("read", {"path": str(target)})
-    parent_request = _path_request("read", directory)  # A2 omits the optional arguments field.
+    parent_request = ("glob", {"path": str(directory), "pattern": "*"})
     first, second = _run_operations(session, read, parent_request)
     assert len(ui.questions) == 1
     assert first.is_error and second.is_error
@@ -69,13 +68,13 @@ def test_only_covering_path_grants_are_blocked(broker_session, tmp_path):
     read = ("read", {"path": str(target)})
     ui = RecordingUI(["n", "y", "y"])
     session = broker_session(ui=ui)
-    denied, exact_read, exact_grant, write, parent_write, other, prefix = _run_operations(
-        session, read, read, _path_request("read", target), _path_request("write", target),
-        _path_request("write", similar / ".." / directory.name),
-        _path_request("read", sibling), _path_request("read", similar),
+    sibling.write_text("other")
+    denied, exact_read, write, parent_write, other, prefix = _run_operations(
+        session, read, read, _write(target), _write(similar / ".." / directory.name),
+        ("read", {"path": str(sibling)}), ("glob", {"path": str(similar), "pattern": "*"}),
     )
     _assert_denial(denied.details, "user_declined")
-    for result in (exact_read, exact_grant, write, parent_write):
+    for result in (exact_read, write, parent_write):
         _assert_denial(result.details, "already_denied_this_turn")
     assert not other.is_error and not prefix.is_error
     assert len(ui.questions) == 3
@@ -87,28 +86,49 @@ def test_denied_write_still_allows_read_request(broker_session, tmp_path):
     target = tmp_path / "outside_docs" / "note_deny.txt"
     ui = RecordingUI(["n", "y"])
     session = broker_session(ui=ui)
+    target.parent.mkdir()
+    target.write_text("available")
     denied, parent, read = _run_operations(
-        session, _path_request("write", target), _path_request("write", target.parent),
-        _path_request("read", target),
+        session, _write(target), _write(target.parent),
+        ("read", {"path": str(target)}),
     )
     _assert_denial(denied.details, "user_declined")
     _assert_denial(parent.details, "already_denied_this_turn")
     assert not read.is_error and len(ui.questions) == 2
 
 
-def test_network_denial_cleared_by_revoke_in_same_run(broker_session):
+def test_unsandboxed_denial_cleared_by_revoke_in_same_run(broker_session):
     ui = RecordingUI(["n", "y"])
     session = broker_session(ui=ui, preset="read-only")
-    request = ("request_permissions", {"permissions": {"network_allowed": True}, "reason": "Use the network"})
-    first, repeat = _run_operations(session, request, request)
+    operation = (session.services["shell"].current.tool_name, {"command": "echo ok", "unsandboxed": True})
+
+    def revoke_and_retry(_):
+        session.prompt("/permissions revoke")
+        return faux.reply(tools=[operation])
+
+    run_turn(session, "Run the command", operation, operation, revoke_and_retry, "done")
+    first, repeat, approved = tool_results(session)
     _assert_denial(first.details, "user_declined")
     _assert_denial(repeat.details, "already_denied_this_turn")
-    assert len(ui.questions) == 1
-    run_id = session.main.run_id
-    session.prompt("/permissions revoke")
-    ctx = ToolContext("after-revoke", session.cwd, threading.Event(), origin=session.main.origin)
-    assert not session.tool(request[0]).execute(request[1], ctx).is_error
-    assert session.main.run_id == run_id and len(ui.questions) == 2
+    assert not approved.is_error and approved.details["boundary"]["fallback"] == "user_approved_unsandboxed"
+    assert len(ui.questions) == 2
+
+
+def test_unsandboxed_denial_binds_exact_command_and_resolved_workdir(broker_session, tmp_path):
+    session = broker_session(preset="read-only", ui=RecordingUI(["n", "y", "y"]))
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    shell = session.services["shell"].current.tool_name
+    args = {"command": "echo first", "workdir": str(outside), "unsandboxed": True}
+    first, repeat, changed_cwd, changed_command = _run_operations(
+        session, (shell, args), (shell, {**args, "workdir": str(outside) + "/."}),
+        (shell, {**args, "workdir": str(session.cwd)}), (shell, {**args, "command": "echo second"}),
+    )
+    _assert_denial(first.details, "user_declined")
+    _assert_denial(repeat.details, "already_denied_this_turn")
+    for result in (changed_cwd, changed_command):
+        assert not result.is_error and result.details["boundary"]["fallback"] == "user_approved_unsandboxed"
+    assert len(session.ui.questions) == 3
 
 
 def test_external_denial_blocks_same_tool_but_not_another(broker_session):
@@ -129,7 +149,7 @@ def test_external_denial_blocks_same_tool_but_not_another(broker_session):
     _assert_denial(repeat.details, "already_denied_this_turn")
 
 
-@pytest.mark.parametrize("entry", ["inline", "request_permissions", "external"])
+@pytest.mark.parametrize("entry", ["inline", "unsandboxed", "external"])
 @pytest.mark.parametrize("outcome,reason", [
     ("unanswered", "confirmation_unavailable"), ("no_ui", "confirmation_unavailable"),
     ("cancelled", "cancelled"), ("cancel_in_dialog", "cancelled"),
@@ -148,6 +168,8 @@ def test_unavailable_cancelled_or_expired_resource_request(
         name, args = "publish", {}
         session.register_tool(AgentTool(name, "External write", {"type": "object"}, lambda *_: "done"),
                               roles=("main",), owner="test")
+    elif entry == "unsandboxed":
+        name, args = session.services["shell"].current.tool_name, {"command": "echo ok", "unsandboxed": True}
     event = tool_call_event(session, name, args)
     event.origin = session.main.origin
     event.signal = threading.Event()
@@ -169,15 +191,9 @@ def test_unavailable_cancelled_or_expired_resource_request(
 
         monkeypatch.setattr(ui, "confirm", confirm)
 
-    if entry == "request_permissions":
-        ctx = ToolContext("request", session.cwd, event.signal, origin=event.origin)
-        result = session.services["execution"].resource_tool.execute(_path_request("read", target)[1], ctx)
-        assert result.is_error
-        details, message = result.details, result.as_text()
-    else:
-        block = session._before_tool(event) or session._before_tool_execute(event)
-        assert isinstance(block, Block)
-        details, message = block.details, block.reason
+    block = session._before_tool(event) or session._before_tool_execute(event)
+    assert isinstance(block, Block)
+    details, message = block.details, block.reason
     _assert_denial(details, reason)
     assert "user declined" not in message.lower()
     if outcome == "unanswered" and entry != "external":
@@ -190,7 +206,10 @@ def test_unavailable_cancelled_or_expired_resource_request(
 def test_protected_paths_report_hard_denial_without_prompt(broker_session):
     session = broker_session()
     target = session.paths.private / "auth.json"
-    for result in _run_operations(session, ("read", {"path": str(target)}), _path_request("read", target)):
+    shell = session.services["shell"].current.tool_name
+    for result in _run_operations(session, ("read", {"path": str(target)}), (shell, {
+        "command": "echo ok", "workdir": str(target.parent), "unsandboxed": True,
+    })):
         _assert_denial(result.details, "protected_path")
         assert result.details["boundary"]["dimension"] == "protected_path"
     assert not session.ui.questions
@@ -212,15 +231,9 @@ def test_feature_locales_have_matching_placeholders():
         assert fields(EN[key]) == fields(ZH_CN[key]), key
 
 
-def _request(path):
-    return ("request_permissions", {"tool": "write", "arguments": {"path": str(path), "content": "x"},
-                                    "permissions": {"write_paths": [str(path)]},
-                                    "reason": "Write the exact requested output"})
-
-
 def test_explicit_denial_blocks_reroll_in_same_turn_but_prompts_on_next_user_turn(broker_session, tmp_path):
     ui = RecordingUI(answers=["n", "y"])
-    operation = _request(tmp_path / "outside")
+    operation = _write(tmp_path / "outside")
     session = broker_session(faux.reply(tools=[operation]), faux.reply(tools=[operation]), "done",
                            ui=ui, preset="read-only", first_prompt="Request one operation")
     first, second = tool_results(session)
@@ -246,7 +259,7 @@ def test_tool_output_cannot_supply_explicit_user_authorization(broker_session, t
 
 def test_new_user_restriction_invalidates_session_approval(broker_session, tmp_path):
     target = tmp_path / "outside"
-    session = broker_session(faux.reply(tools=[_request(target)]), "approved",
+    session = broker_session(faux.reply(tools=[_write(target)]), "approved",
                            ui=RecordingUI(answers=["y"]),
                            preset="read-only", first_prompt="Ask for one exact operation")
     assert not tool_results(session)[-1].is_error
@@ -254,7 +267,7 @@ def test_new_user_restriction_invalidates_session_approval(broker_session, tmp_p
     event = tool_call_event(session, "write", {"path": str(target), "content": "x"})
     assert isinstance(session._before_tool(event), Block)
     assert len(session.ui.questions) == 1
-    assert not target.exists()
+    assert target.read_text() == "x"
 
 
 def test_permission_hook_errors_cannot_fall_through_event_bus(broker_session, monkeypatch):

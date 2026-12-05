@@ -363,7 +363,6 @@ def _execute(
 ) -> tuple[list, bool]:
     results: list[ToolResult | None] = [None] * len(calls)
     events: list[ToolCallEvent | None] = [None] * len(calls)
-    failed_prerequisites = set()
 
     def reject(i: int, reason: str, *, phase="tool.preflight", error=None, details=None, kind=None) -> None:
         results[i] = _tool_error(calls[i], cfg, reason, phase=phase, error=error, details=details, kind=kind)
@@ -478,8 +477,6 @@ def _execute(
         if not signal.is_set():
             res = _annotate_error(res, calls[i], cfg, phase="tool.execute")
         boundary = copy.deepcopy(res.details.get("boundary")) if isinstance(res.details, dict) else None
-        if ev.tool.prerequisite_for and res.is_error:
-            failed_prerequisites.add(i)
         result_hook = "not_run"
         if cfg.after_tool_call:
             previous = []
@@ -544,20 +541,13 @@ def _execute(
                     reject(i, english("core.agent.operation_aborted"), details={"cancelled": True})
 
     segment = []
-    blocked_scopes = {}
-    for i, call in enumerate(calls):
-        tool = tools.catalog.get(call.name)
-        if events[i] is None:
-            if tool and tool.prerequisite_for:
-                blocked_scopes[tool.prerequisite_for] = tool.name
-        elif prerequisite := blocked_scopes.get(tool.execution_scope):
-            reject(i, f"Skipped {call.name} because {prerequisite} failed in this batch.", kind="blocked")
-        elif tool.sequential or tool.prerequisite_for:
+    for i, event in enumerate(events):
+        if event is None:
+            continue
+        if event.tool.sequential:
             run_segment(segment)
             segment.clear()
             run(i)
-            if tool.prerequisite_for and (results[i].is_error or i in failed_prerequisites):
-                blocked_scopes[tool.prerequisite_for] = tool.name
             finish(i)
         else:
             segment.append(i)

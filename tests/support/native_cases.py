@@ -90,15 +90,13 @@ else: raise AssertionError('running process acquired the later grant')
     assert not launch.is_error and launch.details["boundary"]["provider"] == "sandbox", launch.text()
     native.ui.answers.append("y")
     try:
-        grant = run_tool(native, "Grant access for future work", "request_permissions", {
-            "reason": "Update the note in a later operation", "permissions": {"write_paths": [str(outside)]},
-        })
+        grant = run_tool(native, "Approve an inline write", "write", {"path": str(outside), "content": "approved"})
         assert not grant.is_error, grant.text()
     finally:
         (project / "proceed").touch()
     result = run_tool(native, "Inspect the job", "job_output", {"id": launch.details["job_id"], "wait": 10})
     assert result.details["status"] == "completed" and "launch permissions retained" in result.text()
-    assert result.details["output_path"] == launch.details["output_path"] and outside.read_text() == "original"
+    assert result.details["output_path"] == launch.details["output_path"] and outside.read_text() == "approved"
 
 
 def workspace_write_and_indirect_escape(native, project):
@@ -131,38 +129,23 @@ def readonly_including_child_shell(native, project):
 
 
 def readonly_shell_grant_writes_one_existing_file(native, project):
-    from virgo.ai.providers import faux
-
-    from tests.support.harness import tool_results
-    from tests.support.shell import selected
-
     target = project.parent / "approved.txt"
     target.write_text("before")
-    operation = {"command": python_command(native, f"""from pathlib import Path
-path = Path({str(target)!r})
-assert path.read_text() == 'before'
-path.write_text('after')
-assert path.read_text() == 'after'
-""")}
-    shell = selected(native).tool_name
     native.services["execution"].select_mode("read-only")
     native.ui.answers.append("y")
-    before = len(tool_results(native))
-    faux.script("test", faux.reply(tools=[("request_permissions", {
-        "tool": shell, "arguments": operation, "permissions": {"write_paths": [str(target)]},
-        "reason": "Update this existing data file.",
-    })]), faux.reply(tools=[(shell, operation)]), faux.reply("done"))
-    native.prompt("Use one Shell operation to update the approved data file")
-    approval, result = tool_results(native)[before:]
-    assert not approval.is_error, approval.text()
-    assert not result.is_error, result.text()
+    command = python_command(native, f"from pathlib import Path; Path({str(target)!r}).write_text('after')")
+    result = run(native, command, unsandboxed=True)
+    assert not result.is_error and target.read_text() == "after", result.text()
     boundary = result.details["boundary"]
-    assert boundary["state"] == "established" and boundary["payload_started"] is True
+    assert boundary["provider"] == "host" and boundary["fallback"] == "user_approved_unsandboxed"
+    assert boundary["payload_started"] is True
+    denied = run(native, python_command(native, f"from pathlib import Path; Path({str(target)!r}).write_text('again')"))
+    assert denied.is_error and denied.details["boundary"]["state"] == "established"
+    assert denied.details["boundary"]["provider"] == "sandbox" and target.read_text() == "after"
+    assert len(native.ui.questions) == 1 and native.main.permission_snapshot.mode.id == "read-only"
     cache_dir = str(native.paths.session_cache(native.store.id).resolve())
-    assert set(boundary["effective"]["native_process"]["write_paths"]) == {str(target), cache_dir}
-    assert target.read_text() == "after" and len(native.ui.questions) == 1
-    assert native.main.permission_snapshot.mode.id == "read-only"
     assert native.main.execution_context.resources.write_paths == (cache_dir,)
+    assert denied.details["boundary"]["effective"]["native_process"]["write_paths"] == [cache_dir]
 
 
 def live_workspace_reader_observes_edit(native, project):

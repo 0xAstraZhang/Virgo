@@ -32,6 +32,7 @@ BASH_PARAMS = {
     "type": "object",
     "properties": {
         "command": {"type": "string", "minLength": 1, "description": english("tools.shell.param_command")},
+        "unsandboxed": {"type": "boolean", "description": english("tools.shell.param_unsandboxed")},
         "workdir": {"type": "string", "minLength": 1, "description": english("tools.shell.param_workdir")},
         "timeout": {
             "type": "number",

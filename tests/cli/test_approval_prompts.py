@@ -6,7 +6,7 @@ import threading
 
 import pytest
 
-from virgo.agent.types import AgentTool, ToolContext
+from virgo.agent.types import AgentTool, ToolCallEvent, ToolContext
 from virgo.cli.console import ConsoleBroker, TerminalUI
 from virgo.i18n import Translator
 
@@ -14,29 +14,29 @@ from tests.support.harness import run_turn, tool_reply
 from tests.support.shell import invoke
 
 
-@pytest.mark.parametrize("language,read,write,network", [
-    ("en", "Read access: ", "Write access: ", "Shell network: allowed"),
-    ("zh-CN", "读取权限：", "写入权限：", "Shell 联网：允许"),
+@pytest.mark.parametrize("language,read,write", [
+    ("en", "Read access: ", "Write access: "),
+    ("zh-CN", "读取权限：", "写入权限："),
 ])
-def test_grants_precede_details_with_distinct_project(broker_session, project, language, read, write, network):
+def test_grants_precede_details_with_distinct_project(broker_session, project, language, read, write):
     session = broker_session(preset="read-only", settings={"language": language})
     cwd = project / "subdir"
     cwd.mkdir()
-    outside = project.parent / "outside"
-    args = {"path": "résultat.txt", "content": "结果"}
-    request = {"tool": "write", "arguments": args, "reason": "Export results",
-               "permissions": {"read_paths": [str(outside)], "write_paths": [args["path"]], "network_allowed": True}}
-    ctx = ToolContext("request", cwd, threading.Event(), origin=session.main.origin)
-    session.tool("request_permissions").execute(request, ctx)
-    operation = f"write {json.dumps(args, ensure_ascii=False)}"
-    if language == "zh-CN":
-        details = [f"操作：{operation}", "原因：Export results", f"工作目录：{cwd.resolve()}", f"项目：{project.resolve()}"]
-    else:
-        details = [f"Operation: {operation}", "Reason: Export results",
-                   f"Working directory: {cwd.resolve()}", f"Project: {project.resolve()}"]
-    assert session.ui.questions[0].splitlines() == [
-        f"{read}{outside.resolve()}", f"{write}{(cwd / args['path']).resolve()}", network, *details,
-    ]
+    outside = (project.parent / "outside").resolve()
+    target = (cwd / "résultat.txt").resolve()
+    for tool, args, grant, reason in (
+        ("read", {"path": str(outside)}, f"{read}{outside}", f"Sandbox read is outside the permitted filesystem scope: {outside}"),
+        ("write", {"path": "résultat.txt", "content": "结果"}, f"{write}{target}", f"No write grant for {target}"),
+    ):
+        event = ToolCallEvent("call", tool, args, session.tool(tool), "main", cwd, threading.Event(), session.main.origin)
+        assert session._before_tool(event) is None
+        assert session._before_tool_execute(event).details["boundary"]["reason"] == "user_declined"
+        operation = f"{tool} {json.dumps(args, ensure_ascii=False)}"
+        assert session.ui.questions[-1].splitlines() == [
+            grant, session.t("ui.approval.operation", operation=operation),
+            session.t("ui.approval.reason", reason=reason), session.t("ui.approval.cwd", cwd=cwd.resolve()),
+            session.t("ui.approval.project", project=project.resolve()),
+        ]
 
 
 def test_unknown_grant_displays_its_kind_and_target(broker_session):
@@ -91,3 +91,19 @@ def test_plain_single_operation_has_one_stdin_hint(broker_session, monkeypatch, 
         ending = "允许执行这一次命令吗？" if command.startswith("git") else "可用 /permissions no-limit 永久切换。）"
     assert prompt.endswith(ending + " [y/N] ")
     assert prompt.lower().count("[y/n]") == 1
+
+
+@pytest.mark.parametrize("language", ["en", "zh-CN"])
+@pytest.mark.parametrize("high_risk", [False, True])
+def test_plain_unsandboxed_command_asks_once(broker_session, monkeypatch, language, high_risk):
+    broker = ConsoleBroker()
+    session = broker_session(ui=TerminalUI(broker), preset="read-only", settings={"language": language})
+    prompts = []
+    monkeypatch.setattr(broker, "read_value", lambda question, write: prompts.append(question) or "n")
+    command = "git reset --hard" if high_risk else "echo ready"
+    result = invoke(session, command, unsandboxed=True)
+    assert result.is_error and result.details["boundary"]["reason"] == "user_declined"
+    prompt, = prompts
+    assert prompt.endswith(" [y/N] ") and prompt.lower().count("[y/n]") == 1
+    assert all(text in prompt for text in (command, str(session.cwd.resolve()), "No-Limit", "Read-Only", "/permissions no-limit"))
+    assert (("High-risk" if language == "en" else "高风险") in prompt) == high_risk

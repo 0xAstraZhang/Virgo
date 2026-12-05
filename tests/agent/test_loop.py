@@ -697,23 +697,22 @@ def test_tool_receives_validated_integer_and_nullable_arguments():
     assert type(calls[0]["count"]) is int
 
 
-@pytest.mark.parametrize("prerequisite", [None, "process"])
-def test_invalid_sequential_call_does_not_serialize_independent_reads(prerequisite):
+def test_invalid_sequential_call_does_not_serialize_independent_reads():
     barrier = threading.Barrier(2, timeout=1)
     probe = AgentTool("probe", "Meet both readers", {}, lambda *_: (barrier.wait(), "met")[1], side_effect="read")
     gate = AgentTool("gate", "Serial tool", {"required": ["target"]}, lambda *_: "unexpected",
-                     sequential=True, prerequisite_for=prerequisite)
+                     sequential=True)
     agent, _ = run_agent([probe, gate], faux.reply(tools=[("probe", {}), ("gate", {}), ("probe", {})]), faux.reply("done"))
     results = [m for m in agent.messages if isinstance(m, ToolResultMessage)]
     assert results[1].is_error
     assert results[0].text() == results[2].text() == "met"
 
 
-def test_result_hook_recovery_keeps_failed_prerequisite_across_segments():
+def test_result_hook_recovery_allows_independent_process_across_segments():
     started = []
     process = AgentTool("process", "", {}, lambda _, ctx: started.append(ctx.call_id) or "ran",
                         execution_scope="process")
-    request = AgentTool("request", "", {}, lambda *_: ToolResult.error("denied"), prerequisite_for="process")
+    request = AgentTool("request", "", {}, lambda *_: ToolResult.error("denied"), sequential=True)
 
     def recover(event, result):
         if event.tool_name == "request":
@@ -726,8 +725,8 @@ def test_result_hook_recovery_keeps_failed_prerequisite_across_segments():
     )
     results = [m for m in agent.messages if isinstance(m, ToolResultMessage)]
     assert results[1].text() == "handled" and not results[1].is_error
-    assert started == ["before"]
-    assert results[-1].is_error and "request failed" in results[-1].text()
+    assert started == ["before", "after"]
+    assert not results[-1].is_error and results[-1].text() == "ran"
 
 
 @pytest.mark.parametrize("stage", ["prepare", "preflight", "permission", "execute", "result_hook"])
