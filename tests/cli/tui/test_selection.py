@@ -250,8 +250,14 @@ def test_ssh_and_linux_clipboard_routing_and_fallbacks(monkeypatch, tmp_path, cl
             reset()
             patch.setattr(selection_module, "sys", SimpleNamespace(platform=platform))
             patch.setenv(ssh, "remote")
-            patch.setattr(selection_module, "_copy_windows", lambda _: pytest.fail("local clipboard over SSH"))
-            patch.setattr(selection_module, "_clipboard_command", lambda: pytest.fail("local clipboard over SSH"))
+            patch.setitem(sys.modules, "win32clipboard", SimpleNamespace(
+                error=OSError, CF_UNICODETEXT=13,
+                OpenClipboard=lambda: pytest.fail("local clipboard over SSH"),
+            ))
+            patch.setenv("WAYLAND_DISPLAY", "wayland-0")
+            patch.setenv("DISPLAY", ":0")
+            patch.setattr(selection_module.shutil, "which", lambda name: f"/bin/{name}")
+            patch.setattr(selection_module.subprocess, "run", lambda *a, **kw: pytest.fail("local clipboard over SSH"))
             clipboard_app.copy_to_clipboard("remote selection")
             assert_terminal_copy(clipboard_app, "remote selection", toast=True)
 
@@ -288,10 +294,16 @@ def test_ssh_and_linux_clipboard_routing_and_fallbacks(monkeypatch, tmp_path, cl
         with monkeypatch.context() as patch:
             reset()
             patch.setattr(selection_module, "sys", SimpleNamespace(platform="linux"))
-            patch.setattr(selection_module, "_is_wsl", lambda wsl=wsl: wsl)
+            if wsl:
+                patch.setenv("WSL_DISTRO_NAME", "Ubuntu")
+            else:
+                patch.delenv("WSL_DISTRO_NAME", raising=False)
             patch.setenv("DISPLAY", ":0")
             patch.setattr(selection_module.shutil, "which", lambda name, available=available: name if available else None)
-            patch.setattr(selection_module, "Path", lambda _: tmp_path / "absent")
+            patch.setattr(selection_module, "Path", {
+                "/proc/version": tmp_path / "absent",
+                "/mnt/c/Windows/System32/clip.exe": tmp_path / "absent",
+            }.__getitem__)
             run = Mock(side_effect=subprocess.TimeoutExpired("clipboard", 1))
             patch.setattr(selection_module.subprocess, "run", run)
             clipboard_app.copy_to_clipboard("fallback")
@@ -521,7 +533,7 @@ raise SystemExit(main(['--ui', 'fullscreen', '--no-extensions', '--no-session', 
             terminal.send(b"\r")
             terminal.wait_for(lambda data, idx=idx: f"Received input {idx}" in plain(data), start=start)
             expected.append(f"{a}\n{b}")
-        terminal.wait_for(lambda data: "Worked for" in plain(data))
+        terminal.wait_for(lambda data: "Worked for" in plain(data), start=start)
         terminal.send_and_expect(b"plain enter\r", f"Received input {len(sequences) + 1}")
         expected.append("plain enter")
         assert [json.loads(line) for line in captured.read_text().splitlines()] == expected

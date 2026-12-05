@@ -5,7 +5,6 @@ from __future__ import annotations
 import io
 import json
 import os
-import shutil
 import signal
 import subprocess
 import sys
@@ -421,7 +420,7 @@ def test_first_request_uses_server_capacity_and_cache(project, monkeypatch, caps
     fetch.assert_not_called()
 
 
-def test_fullscreen_terminal_detection_and_routing(monkeypatch):
+def test_fullscreen_terminal_detection_and_routing(monkeypatch, project):
     for stdin_tty, stdout_tty, term, platform, indicators, vt_supported, expected in (
         (True, True, "xterm-256color", "linux", {}, False, True),
         (False, True, "xterm-256color", "linux", {}, False, False),
@@ -455,6 +454,15 @@ def test_fullscreen_terminal_detection_and_routing(monkeypatch):
             patch.setattr(cli, "_windows_console_supports_vt", lambda v=vt_supported: v)
             assert cli._fullscreen_available() is expected
 
+    write_legacy_session(cli.Paths(project).sessions / "20250101-000000_saved" / "session.jsonl",
+                         project, "2025-01-01", "saved")
+    for name in ("stdin", "stdout"):
+        stream = io.StringIO()
+        stream.isatty = lambda: True
+        monkeypatch.setattr(sys, name, stream)
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.setattr("builtins.input", lambda *_a: pytest.fail("plain picker must not prompt"))
+
     calls = {}
     session = object()
     bridge = ModuleType("virgo.cli.tui.bridge")
@@ -467,15 +475,13 @@ def test_fullscreen_terminal_detection_and_routing(monkeypatch):
     monkeypatch.setitem(sys.modules, "virgo.cli.tui.bridge", bridge)
     monkeypatch.setattr("virgo.harness.session.AgentSession",
                         lambda cwd, **kwargs: (calls.update(kwargs=kwargs), session)[1])
-    monkeypatch.setattr(cli, "_fullscreen_available", lambda: True)
-    monkeypatch.setattr(cli, "_pick_session", lambda _: pytest.fail("plain picker must not run"))
 
     for ui in ("auto", "fullscreen"):
         for session_args, expected_session, pick_session in (
             ([], "new", False), (["-r"], "new", True), (["-r", "saved.jsonl"], Path("saved.jsonl"), False),
             (["-c", "-r"], "continue", False), (["--no-session", "-r"], None, False),
         ):
-            assert cli.main(["--ui", ui, "initial prompt", *session_args]) == 17
+            assert cli.main(["-C", str(project), "--ui", ui, "initial prompt", *session_args]) == 17
             assert calls["kwargs"]["session"] == expected_session
             assert calls["run"] == (session, calls["kwargs"]["ui"], "initial prompt", pick_session)
 
@@ -516,26 +522,27 @@ def test_windows_console_vt_probe_restores_modes(monkeypatch):
             assert sets == expected_sets
 
 
-def test_print_resume_reports_recovery_on_stderr(project, monkeypatch, capsys):
+def test_print_resume_reports_recovery_on_stderr(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(sys, "stdin", io.StringIO())
-    directory = cli.Paths(project).sessions
     for mode, damage in (("continue", "torn"), ("path", "torn"),
                          ("continue", "corrupt"), ("path", "corrupt"), ("continue", "empty-dir")):
-        shutil.rmtree(directory, ignore_errors=True)
+        case_project = tmp_path / f"{mode}-{damage}"
+        case_project.mkdir()
+        directory = cli.Paths(case_project).sessions
         directory.mkdir(parents=True)
         path = directory / "20250101-000000_latest" / "session.jsonl"
         older = directory / "20250101-000000_older" / "session.jsonl"
         if damage != "empty-dir":
-            write_legacy_session(older, project, "2025-01-01")
+            write_legacy_session(older, case_project, "2025-01-01")
             os.utime(older, (100, 100))
-            write_legacy_session(path, project, "2025-01-02", "prior question")
+            write_legacy_session(path, case_project, "2025-01-02", "prior question")
             original = path.read_bytes() + TORN_MESSAGE + (b"\n" if damage == "corrupt" else b"")
             path.write_bytes(original)
         faux.CALLS.pop("test", None)
         faux.script("test", faux.reply("answer"))
         arg = ["--continue"] if mode == "continue" else ["-r", str(path)]
         code = cli.main(["-p", "--format", "json", "--language", "en", "--permission", "no-limit",
-                         "-C", str(project), "-m", "faux/test", *arg, "next question"])
+                         "-C", str(case_project), "-m", "faux/test", *arg, "next question"])
         output = capsys.readouterr()
         if damage == "corrupt":
             assert code == 2 and output.out == "" and not faux.CALLS["test"]

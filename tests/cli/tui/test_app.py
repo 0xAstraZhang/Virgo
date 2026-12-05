@@ -14,7 +14,7 @@ from textual.widgets import OptionList, Static
 
 from virgo.ai.providers import faux
 from virgo.ai.types import AssistantMessage, TextContent, UserMessage
-from virgo.cli.tui.app import VirgoApp
+from virgo.cli.tui.app import VirgoApp, display_cwd, shortcut_hints
 from virgo.cli.tui.dialogs import ApprovalPicker, SessionPicker
 from virgo.cli.tui.transcript import AssistantView, ToolView
 from virgo.harness.resource_rules import ResourceRules
@@ -349,8 +349,8 @@ async def test_resource_approval_controls_file_writes(ui, broker_session, projec
             await wait_for(pilot, lambda reply=reply: has_reply(app, reply) and not app.controller.busy)
             assert targets[key].exists() is (key in {"y", "a"})
             assert not picker.display and app.focused is app.editor
-        assert bool(session.services["execution"].sandbox._session_grants)
-        assert ResourceRules(session.paths.private).list(str(session.cwd))
+            assert bool(session.services["execution"].sandbox._session_grants) is (key in {"y", "a"})
+            assert bool(ResourceRules(session.paths.private).list(str(session.cwd))) is (key == "a")
 
 
 async def test_permission_picker_navigation_shortcuts_and_once_only_scope(run_app, ui, ui_workers):
@@ -521,11 +521,14 @@ async def test_layout_topbar_and_status_truncation_across_resizes(ui, broker_ses
         await pilot.pause()
         app.post_message(events.Paste("\n".join("很长的多行输入" for _ in range(30))))
         await wait_for(pilot, lambda: app.editor.document.line_count == 30)
-        widths = {}
-        for width, height in ((80, 24), (36, 24), (64, 24), (120, 40)):
+        lengths = {}
+        brand_width = app.query_one("#brand", Static).content.cell_len
+        for width, height in ((80, 24), (36, 24), (64, 24), (120, 40), (64, 24)):
             await pilot.resize_terminal(width, height)
+            refreshed = asyncio.Event()
+            app.call_after_refresh(refreshed.set)
+            await asyncio.wait_for(refreshed.wait(), timeout=4)
             await pilot.pause()
-            app.update_status()
             metrics, status = app.query_one("#metrics", Static), app.query_one("#status", Static)
             model_line = str(status.content)
             assert 3 <= app.editor.region.height <= height // 3 and app.transcript.region.bottom <= app.editor.region.y
@@ -543,14 +546,16 @@ async def test_layout_topbar_and_status_truncation_across_resizes(ui, broker_ses
             if width - 2 - cell_len(authority) - 2 >= cell_len(f" · {session.effort}") + 1:
                 assert model_line.endswith(f" · {session.effort}")
             cwd = app.query_one("#cwd", Static)
-            widths[width] = cwd.region.width
-            assert cell_len(str(cwd.content)) <= cwd.region.width
+            expected_cwd = display_cwd(directory, Path.home(), max(1, width - 2 - brand_width - 1))
+            lengths[width] = cell_len(str(cwd.content))
+            assert str(cwd.content) == str(expected_cwd)
+            assert lengths[width] <= cwd.region.width
             assert str(cwd.content).startswith("…") and str(cwd.content).endswith(directory.name[-7:])
-            assert cwd.render_line(0).text.rstrip().endswith(str(cwd.content))
+            assert cwd.render_line(0).text.lstrip() == str(expected_cwd)
             assert cwd.region.y == app.query_one("#brand").region.y == 0
             assert app.query_one("#topbar").region.height == app.transcript.region.y == 1
             assert "faux/" not in model_line and str(directory) not in model_line
-        assert widths[120] > widths[80] > widths[36]
+        assert lengths[120] > lengths[80] > lengths[64] > lengths[36]
         assert app.editor.text.count("\n") == 29
 
         label = app.query_one("#cwd", Static)
@@ -564,6 +569,12 @@ async def test_layout_topbar_and_status_truncation_across_resizes(ui, broker_ses
                     patch.setattr(session, "cwd", cwd)
                     app.update_status()
                     assert label.content.no_wrap and label.render_line(0).text == expected.rjust(label.size.width)
+
+
+def test_shortcut_hints_style_the_entire_shortcut():
+    keys = "Ctrl+O/T Ctrl+O Ctrl+T Ctrl+R Shift+Tab Shift+Enter Ctrl+J Enter/Tab Enter Esc / /help /exit Backspace ↑↓ ←→ s".split()
+    hint = shortcut_hints(" · ".join(keys))
+    assert [hint.plain[span.start:span.end] for span in hint.spans if span.style == "bold"] == keys
 
 
 async def test_footer_metrics_usage_context_and_localization(ui, make_session, monkeypatch):

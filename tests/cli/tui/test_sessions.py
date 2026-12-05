@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
@@ -39,6 +40,7 @@ async def test_browser_highlights_active_pane_and_toggles_grouping_safely(ui, ma
     session = make_session(ui=ui, persist=True, settings={"tui": {"sessionGrouping": "workspace"}})
     session.store.append_message(UserMessage("active question"))
     active_path = session.store.path
+    os.utime(active_path, (100, 100))
     app = VirgoApp(session, ui)
     async with app.run_test(size=(80, 24)) as pilot:
         original_pane, original_store = app._pane, session.store
@@ -61,9 +63,9 @@ async def test_browser_highlights_active_pane_and_toggles_grouping_safely(ui, ma
         rows = [option for option in choices.options if option.id]
         assert picker.grouped and not picker.query("#session-heading, #session-summary")
         assert picker.query_one("#session-columns").region.y == 1
-        assert {(r.id, r.prompt.status) for r in rows} == {
+        assert [(r.id, r.prompt.status) for r in rows] == [
             (str(saved_other.path), "Saved"), (str(ready_other.path), "Ready"), (str(active_path), "Ready"),
-        }
+        ]
         assert picker.selected_path == active_path and choices.get_option_at_index(choices.highlighted).id == str(active_path)
         marked, = [line for line in (choices.render_line(y).text for y in range(choices.size.height)) if "›" in line]
         assert marked.startswith("› ○ active question ")
@@ -122,11 +124,13 @@ async def test_browser_grouping_survives_restart_and_preserves_other_settings(ui
         saved = json.loads((restarted.paths.private / "settings.json").read_text())
         assert saved["tui"] == {"sessionGrouping": "workspace", "other": "keep"}
         await pilot.press("escape")
-        assert reopened.controller.wait_closed() or not reopened.is_running
+        await wait_for(pilot, lambda: reopened.controller.closed)
+        assert reopened.return_value == 1
+    assert reopened.controller.wait_closed()
 
 
 @pytest.mark.parametrize(("work", "entry"), [
-    ("agent", "picker"), ("helper", "picker"), ("queued", "command"),
+    ("agent", "picker"), ("helper", "picker"), ("queued", "command"), ("new", "picker"),
 ])
 async def test_browser_opens_while_work_runs_and_isolates_conversations(make_session, trash, work, entry):
     entered, release = threading.Event(), threading.Event()
@@ -139,7 +143,7 @@ async def test_browser_opens_while_work_runs_and_isolates_conversations(make_ses
     ui = FullscreenUI()
     session = make_session(wait, ui=ui, persist=True)
     session.commands.register("waiting", wait, concurrent=work == "helper")
-    app = VirgoApp(session, ui, initial="old question" if work in {"agent", "queued"} else "/waiting")
+    app = VirgoApp(session, ui, initial="old question" if work in {"agent", "queued", "new"} else "/waiting")
     async with app.run_test(size=(80, 24)) as pilot:
         try:
             await wait_for(pilot, entered.is_set)
@@ -151,8 +155,8 @@ async def test_browser_opens_while_work_runs_and_isolates_conversations(make_ses
                 assert not app.controller.can_switch and app.controller.browsing and not release.is_set()
                 await pilot.press("g", "escape")
                 assert not app.has_modal and not app.controller.browsing and not session.main.agent.signal.is_set()
-            if work == "queued":
-                app.controller.submit("/effort high")
+            if work in {"queued", "new"}:
+                app.controller.submit("/new" if work == "new" else "/effort high")
             if entry == "picker":
                 app.editor.load_text("old draft")
                 await pilot.press("ctrl+r", "n")
@@ -186,6 +190,9 @@ async def test_browser_opens_while_work_runs_and_isolates_conversations(make_ses
             await wait_for(pilot, lambda: app.controller is new_controller)
             release.set()
             await wait_for(pilot, lambda: old_controller.can_switch)
+            if work == "new":
+                assert session.store.path != old_path
+                old_path = session.store.path
             assert not has_reply(app, "old finished") and has_reply(app, "new finished")
             if work == "queued":
                 assert session.effort == "high" and new_session.effort != "high"

@@ -21,9 +21,9 @@ from virgo.cli.tui import transcript as transcript_module
 from virgo.cli.tui.activity import RunActivity
 from virgo.cli.tui.app import VirgoApp
 from virgo.cli.tui.bridge import FullscreenUI, RunFinished
-from virgo.cli.tui.transcript import AssistantView, Transcript
+from virgo.cli.tui.transcript import AssistantView
 
-from tests.support.tui import TranscriptApp, deliver, stream_update, wait_for
+from tests.support.tui import deliver, stream_update, wait_for
 
 
 def summaries(app):
@@ -131,11 +131,13 @@ async def test_text_stall_lifecycle_first_token_and_block_boundaries(live_turn):
             assert not app.transcript.activity_card.thought_header.display
             await poll_events(app, end)
             clock.now += 0.5
-            await poll_events(app, stream_event("text_start", TextContent(""), index=2))
-            assert "Responding…" in app.transcript.activity_card.thought_header.content.plain
+            await poll_events(app, stream_event("text_start", TextContent("")))
+            header = app.transcript.activity_card.thought_header
+            assert header.display and "Responding…" in header.content.plain
+        card = app.transcript.activity_card
         await poll_events(app, stream_event("text_delta", text))
         app.transcript.finish_activity()
-        assert not app.transcript.activity_card or not app.transcript.activity_card.thought_header.display
+        assert app.transcript.activity_card is None and not card.thought_header.display
 
         # Narrow-screen text stall preserves manual scroll and editor draft.
         await pilot.resize_terminal(40, 16)
@@ -165,16 +167,21 @@ async def test_text_stall_lifecycle_first_token_and_block_boundaries(live_turn):
             assert app.editor.render_line(0).text.rstrip() == "› next message"
 
     # Replayed streams never arm text stall.
-    async with TranscriptApp().run_test():
-        replay = Transcript()
-        replay._staged = []
-        await replay._replay([{
-            "type": "custom", "kind": "transcript_stream",
-            "data": {"stream_type": "text_delta", "index": 0, "block": {"type": "text", "text": "saved"}},
-        }], has_run_boundaries=True)
-        card = replay.activity_card
-        assert card.events[0].text == "saved" and card._text_progress_at is None
+    async with live_turn() as (app, _pilot, clock):
+        await app.transcript.load_history([
+            {"type": "custom", "kind": "transcript_run_start"},
+            {
+                "type": "custom",
+                "kind": "transcript_stream",
+                "data": {"stream_type": "text_delta", "index": 0, "block": {"type": "text", "text": "saved"}},
+            },
+        ])
+        card = app.transcript.query_one(AssistantView)
+        assert card.events[0].text == "saved" and app.transcript.activity_card is None
         assert not card.active_events and not card.thought_header.display
+        clock.now += 5
+        await app.poll()
+        assert not card.thought_header.display
 
 
 async def test_visible_events_waiting_and_error_recovery_govern_activity_header(live_turn):
