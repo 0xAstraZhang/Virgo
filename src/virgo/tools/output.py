@@ -1,4 +1,4 @@
-"""Bounded tool output backed by per-session cache files under ~/.virgo/cache/<session-id>/outputs.
+"""Bounded tool output backed by files in the session's outputs directory.
 
 Children receive a pipe, never the Broker write descriptor.
 """

@@ -9,6 +9,7 @@ import json
 import os
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -20,6 +21,7 @@ from types import SimpleNamespace
 import pytest
 
 from virgo.ai.providers import faux
+from virgo.execution import FileAccessDenied
 from virgo.harness.extensions import ExtensionAPI
 
 from tests.support import native_cases
@@ -630,15 +632,71 @@ def test_sandbox_rejects_external_output_symlink_before_spooling(broker_session,
         refresh_models=False,
         persist=True,
     )
-    outputs_root = session.paths.session_cache(session.store.id) / "outputs"
-    outputs_root.parent.mkdir(parents=True, exist_ok=True)
+    outputs_root = session.store.path.parent / "outputs"
     outputs_root.symlink_to(outside, target_is_directory=True)
+    session.services["execution"].select_mode("read-only")
     result = run(session, "echo sandbox-output", background=background)
     assert result.is_error and result.details["status"] == "execution_unavailable"
     assert result.details["boundary"]["reason"] == "invalid_output_dir"
     assert list(outside.iterdir()) == [], "Symlinked output roots must be rejected before mkdir or open"
+    (outside / "note.txt").write_text("external file")
+    for directory in (outside, outputs_root):
+        with pytest.raises(FileAccessDenied):
+            session.main.execution_context.read_bytes(directory / "note.txt")
     if background:
         assert not session.services["jobs"].jobs
+
+
+@pytest.mark.parametrize(("persist", "collection"), [(True, "sessions"), (False, "temporary")])
+@pytest.mark.parametrize("nested_workspace", [False, True])
+def test_session_output_read_rule_tracks_user_root_coverage(broker_session, project, persist, collection, nested_workspace):
+    user_root = Path(os.environ["VIRGO_HOME"]).resolve() / collection
+    workspace = project
+    if nested_workspace:
+        workspace = user_root / "project"
+        workspace.mkdir(parents=True)
+    session = broker_session(cwd=workspace, persist=persist, approval="never", refresh_models=False)
+    context = session.main.execution_context
+    outputs = context.outputs.directory.parent.resolve() / context.outputs.directory.name
+    assert outputs.is_relative_to(user_root) and not outputs.exists()
+
+    system = session.main.request_context([]).system
+    boundary = json.loads(system.split("<execution_boundary>")[1].split("\n", 1)[0])
+    session.prompt("/permissions show")
+    status = json.loads(session.ui.lines[-1].split("\n", 1)[1])
+    assert (str(user_root) in status["requested"]["read_paths"]) is not nested_workspace
+    for rules in (status["requested"], boundary["mode_defaults"]):
+        assert (str(outputs) in rules["read_paths"]) is nested_workspace
+        assert str(outputs) not in rules["write_paths"]
+    record, pipe = context.open_output(workspace, "test")
+    with pipe:
+        pipe.write(b"output")
+    assert context.read_bytes(record.path) == b"output"
+    if not persist:
+        (outputs.parent / "scratch" / "note").touch()
+        session.shutdown()
+        assert not outputs.parent.exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file and directory modes")
+@pytest.mark.parametrize("persist", [True, False], ids=["saved", "ephemeral"])
+def test_sandbox_session_artifacts_are_private_under_standard_umask(broker_session, persist):
+    previous = os.umask(0o022)
+    try:
+        session = broker_session(persist=persist, refresh_models=False)
+        store = session.store
+        root = store.path.parent if persist else session.paths.state / "temporary" / store.id
+        assert stat.S_IMODE(root.stat().st_mode) == 0o700
+        assert stat.S_IMODE((root / "scratch").stat().st_mode) == 0o700
+        if persist:
+            store.append("custom", kind="note", data="saved")
+            assert stat.S_IMODE(store.path.stat().st_mode) == 0o600
+            assert stat.S_IMODE(root.stat().st_mode) == 0o700
+            child, _ = session.subagent_store_for(store).acquire(None, description="inspect", cwd=store.cwd)
+            child.store.append("custom", kind="note", data="child")
+            assert stat.S_IMODE(child.store.path.stat().st_mode) == 0o600
+    finally:
+        os.umask(previous)
 
 
 @pytest.mark.native
@@ -1092,9 +1150,10 @@ def test_sandbox_status_reports_effective_read_only(broker_session):
     session = broker_session(preset='read-only', first_prompt='/permissions show')
     state = json.JSONDecoder().raw_decode(session.ui.text[session.ui.text.index('{'):])[0]
     assert state['provider'] == 'sandbox'
-    cache_dir = str(session.paths.session_cache(session.store.id).resolve())
-    assert state['requested']['write_paths'] == [cache_dir]
-    assert state['effective']['file_tools']['write_paths'] == [cache_dir]
+    assert state['mode'] == 'read-only'
+    scratch_dir = str(session.session_scratch_dir(session.store))
+    assert state['requested']['write_paths'] == [scratch_dir]
+    assert state['effective']['file_tools']['write_paths'] == [scratch_dir]
     assert state['effective']['native_process'] is None
     assert state['native_support'] == 'checked_at_launch'
     assert state['state'] != 'established'
@@ -1630,8 +1689,40 @@ def test_declined_unsandboxed_shell_blocks_same_turn_retry_before_launch(native,
 
 
 @pytest.mark.native
-def test_native_user_dir_layout_private_skills_and_session_cache(native, project):
-    """~/.virgo/private is hard-denied; non-private entries (including sibling caches) are read-only; own session cache is read-write."""
+@pytest.mark.skipif(sys.platform not in {"darwin", "linux"}, reason="POSIX native sandbox")
+@pytest.mark.parametrize("persist", [True, False], ids=["saved", "no-session"])
+def test_native_eval_spill_is_read_only(make_session, tmp_path, persist):
+    session = make_session(persist=persist, eval_artifacts=tmp_path / "evaluation", approval="never",
+                           settings={"execution": {"mode": "read-only"}}, refresh_models=False)
+    spill = run(session, python_command(session, "print('a' * 70000)"))
+    assert not spill.is_error and spill.details["truncated"], spill.text()
+    assert spill.details["boundary"]["state"] == "established"
+    path = Path(spill.details["output_path"])
+    copy = session.session_scratch_dir() / "copy.log"
+    probe = f"""import errno
+from pathlib import Path
+source = Path({str(path)!r})
+Path({str(copy)!r}).write_bytes(source.read_bytes())
+try:
+    source.write_bytes(b'changed')
+except OSError as error:
+    assert error.errno in {{errno.EACCES, errno.EPERM, errno.EROFS}}
+else:
+    raise AssertionError('spilled output was writable')
+"""
+    result = run(session, python_command(session, probe))
+    assert not result.is_error, result.text()
+    assert copy.read_bytes() == path.read_bytes() == b"a" * 70000 + b"\n"
+
+
+@pytest.mark.native
+def test_native_user_dir_layout_private_skills_and_session_artifacts(make_session):
+    """Sandboxed tools can read skills and session artifacts and write to the current session's scratch."""
+    native = native_session(make_session, {"linux", "darwin"}, persist=True)
+    assert native.store.path is not None and native.store.path.exists()
+    scratch_dir = native.session_scratch_dir(native.store)
+    assert scratch_dir == (native.store.path.parent / "scratch").resolve()
+
     private_auth = native.paths.private / "auth.json"
     private_auth.parent.mkdir(parents=True, exist_ok=True)
     private_auth.write_text('{"api_key": "top-secret"}', encoding="utf-8")
@@ -1640,34 +1731,39 @@ def test_native_user_dir_layout_private_skills_and_session_cache(native, project
     skill_file.parent.mkdir(parents=True, exist_ok=True)
     skill_file.write_text("# Demo Skill\n", encoding="utf-8")
 
-    other_cache = native.paths.session_cache("other-session-id") / "outputs" / "out_other.log"
-    other_cache.parent.mkdir(parents=True, exist_ok=True)
-    other_cache.write_text("other session log\n", encoding="utf-8")
+    other_output = native.paths.sessions / "other-session" / "outputs" / "out_other.log"
+    other_output.parent.mkdir(parents=True)
+    other_output.write_text("other session log\n", encoding="utf-8")
 
     # 1. Spill a large shell output and verify read/grep/shell can inspect the saved path directly.
     big = run(native, python_command(native, "for i in range(2500): print(f'row-{i}')"))
     assert not big.is_error and big.details["truncated"] is True
     saved_path = Path(big.details["output_path"])
-    assert saved_path.is_relative_to(native.paths.session_cache(native.store.id))
+    assert saved_path.is_relative_to(native.store.path.parent / "outputs")
 
     read_res = run_tool(native, "Read saved output", "read", {"path": str(saved_path), "limit": 2})
     assert not read_res.is_error and "1|row-0" in read_res.text()
     grep_res = run_tool(native, "Search saved output", "grep", {"path": str(saved_path), "pattern": "row-1234", "context": 1})
     assert not grep_res.is_error and "row-1233" in grep_res.text() and "row-1234" in grep_res.text()
 
-    # 2. Verify native sandbox enforces private deny, skills & sibling cache read-only, and own session cache read-write.
-    scratch_file = native.paths.session_cache(native.store.id) / "scratch.txt"
+    # 2. Check native permissions on private storage, skills, and session artifacts.
+    scratch_file = scratch_dir / "scratch.txt"
+    output_tamper = saved_path.parent / "tampered.txt"
+    journal_tamper = native.store.path
     probe = f"""from pathlib import Path
 def ok(fn):
     try: fn(); return True
     except OSError: return False
 assert ok(lambda: Path({str(private_auth)!r}).read_text()) is False
 assert ok(lambda: Path({str(private_auth)!r}).write_text('x')) is False
-assert Path({str(other_cache)!r}).read_text() == 'other session log\\n'
-assert ok(lambda: Path({str(other_cache)!r}).write_text('tampered')) is False
+assert Path({str(other_output)!r}).read_text() == 'other session log\\n'
+assert ok(lambda: Path({str(other_output)!r}).write_text('tampered')) is False
 assert Path({str(skill_file)!r}).read_text() == '# Demo Skill\\n'
 assert ok(lambda: Path({str(skill_file)!r}).write_text('tampered')) is False
 assert 'row-0' in Path({str(saved_path)!r}).read_text()
+assert ok(lambda: Path({str(output_tamper)!r}).write_text('tampered')) is False
+assert 'session' in Path({str(journal_tamper)!r}).read_text()
+assert ok(lambda: Path({str(journal_tamper)!r}).write_text('tampered')) is False
 Path({str(scratch_file)!r}).write_text('session-scratch')
 assert Path({str(scratch_file)!r}).read_text() == 'session-scratch'
 print('layout-verified')
@@ -1675,10 +1771,10 @@ print('layout-verified')
     shell_probe = run(native, python_command(native, probe))
     assert not shell_probe.is_error and "layout-verified" in shell_probe.text(), shell_probe.text()
 
-    # 3. Broker allows read-only access to sibling cache, blocks writes to it, and hard-denies private/.
-    foreign_read = run_tool(native, "Read other session cache", "read", {"path": str(other_cache)})
+    # 3. Broker allows reads of sibling outputs, blocks writes to them, and hard-denies private/.
+    foreign_read = run_tool(native, "Read other session output", "read", {"path": str(other_output)})
     assert not foreign_read.is_error and "other session log" in foreign_read.text()
-    foreign_write = run_tool(native, "Write other session cache", "write", {"path": str(other_cache), "content": "x"})
+    foreign_write = run_tool(native, "Write other session output", "write", {"path": str(other_output), "content": "x"})
     assert foreign_write.is_error
     priv = run_tool(native, "Read private auth", "read", {"path": str(private_auth)})
     assert priv.is_error and priv.details["boundary"]["dimension"] == "protected_path"

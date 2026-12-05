@@ -95,7 +95,11 @@ def locked_file(path: Path, mode: str) -> Iterator[BinaryIO]:
     if mode not in {"rb", "a+b", "r+b"}:
         raise ValueError(f"Unsupported locked file mode: {mode}")
     exclusive = mode != "rb"
-    with file_lock(path), open(path, mode) as handle, _os_file_lock(handle, exclusive=exclusive):
+    with (
+        file_lock(path),
+        open(path, mode, opener=_open_private if exclusive else None) as handle,
+        _os_file_lock(handle, exclusive=exclusive),
+    ):
         yield handle
 
 
@@ -184,16 +188,11 @@ class Paths:
         self.user = Path(home or os.environ.get("VIRGO_HOME") or Path.home() / ".virgo")
         self.private = self.user / "private"
         self.state = Path(state).resolve() if state is not None else self.user
-        self.cache = self.state / "cache"
         self.project = self.cwd / ".virgo"
 
     def both(self, *parts: str) -> list[Path]:
         """User-level then project-level location of the same resource."""
         return [self.user.joinpath(*parts), self.project.joinpath(*parts)]
-
-    def session_cache(self, session_id: str) -> Path:
-        """Per-session cache directory (readable and writable within that session)."""
-        return self.cache / session_id
 
     @cached_property
     def sessions(self) -> Path:

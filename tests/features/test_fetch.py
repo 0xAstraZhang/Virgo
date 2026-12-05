@@ -423,14 +423,15 @@ def test_slow_fetch_keeps_bounded_json_and_duration_in_next_request(make_session
 
 
 def test_read_only_fetch_and_spill_need_no_grant_and_keep_shell_network_off(broker_session, monkeypatch, http):
-    # Ordinary reads and cache spills work in read-only mode with zero prompts and shell network still off.
+    # Ordinary reads and output spills work in read-only mode with zero prompts and shell network still off.
     http.update(body="Evidence " * 10000, headers={"content-type": "text/plain"})
     session = broker_session(preset="read-only")
     before = list(session.cwd.iterdir())
     result, _ = _fetch(session, monkeypatch)
     assert not result.is_error, result.text()
     output_path = Path(json.loads(result.text())["output_path"])
-    assert output_path.is_relative_to(session.paths.cache) and output_path.read_text() == http["body"]
+    assert output_path.is_relative_to(session.output_store_for(session.store).directory)
+    assert session.main.execution_context.read_bytes(output_path) == http["body"].encode()
     assert list(session.cwd.iterdir()) == before
     assert not session.store.custom("permission_request") and not session.ui.questions
     assert not session.main.permission_snapshot.mode.network and not session.main.execution_context.resources.network

@@ -332,8 +332,14 @@ class ModeExecutionProvider(HostExecutionProvider):
                     "available in this runtime; file writes, edits, shell commands, and mutating external "
                     "tools are disabled.</execution_boundary>"
                 )
-            return ("<execution_boundary>No-Limit: Host tools run with the current account's rights. "
-                    "Task instructions express user intent.</execution_boundary>")
+            session_dir = self.session.session_scratch_dir(getattr(runtime, "accounting_store", None))
+            return (
+                "<execution_boundary>No-Limit: Host tools run with the current account's rights. "
+                "Task instructions express user intent. "
+                f"Put non-project downloads, one-off scripts, temporary data, and intermediate outputs in {session_dir} "
+                "(persisted with this session); do not write to Desktop, Downloads, or unrelated workspace paths "
+                "unless the user asks.</execution_boundary>"
+            )
         return self.sandbox.instructions(runtime)
 
     def revoke(self):

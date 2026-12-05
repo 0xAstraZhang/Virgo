@@ -166,11 +166,33 @@ def test_cleanup_removes_header_only_and_model_only_records(tmp_path):
     ]:
         path = tmp_path / f"20250101-000000_{suffix}" / "session.jsonl"
         write_session_records(path, tmp_path, *entries)
+        (path.parent / "scratch").mkdir()
         store = SessionStore.load(path)
         assert store.discard_if_empty()
-        assert not path.exists()
+        assert not path.parent.exists()
         assert not store.discard_if_empty()
     assert not SessionStore.new(None, tmp_path).discard_if_empty()
+
+    # An unsaved session with only an empty scratch/ dir is removed; files or symlinks preserve it.
+    unwritten = SessionStore.new(tmp_path / "sessions", tmp_path)
+    (unwritten.path.parent / "scratch").mkdir(parents=True)
+    assert unwritten.discard_if_empty()
+    assert not unwritten.path.parent.exists()
+
+    with_file = SessionStore.new(tmp_path / "sessions", tmp_path)
+    saved_note = with_file.path.parent / "scratch" / "note.txt"
+    saved_note.parent.mkdir(parents=True)
+    saved_note.write_text("keep", encoding="utf-8")
+    assert not with_file.discard_if_empty()
+    assert saved_note.read_text(encoding="utf-8") == "keep"
+
+    with_symlink = SessionStore.new(tmp_path / "sessions", tmp_path)
+    external_dir = tmp_path / "external-empty"
+    external_dir.mkdir()
+    with_symlink.path.parent.mkdir(parents=True)
+    (with_symlink.path.parent / "scratch").symlink_to(external_dir, target_is_directory=True)
+    assert not with_symlink.discard_if_empty()
+    assert external_dir.exists()
 
 
 def test_cleanup_rechecks_file_for_another_instances_messages(tmp_path):

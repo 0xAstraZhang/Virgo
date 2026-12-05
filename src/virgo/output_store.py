@@ -1,6 +1,6 @@
-"""Broker-owned output records with per-session persistence under ~/.virgo/cache/<session-id>/outputs.
+"""Broker-owned output records stored in each session's outputs directory.
 
-Model-facing references are direct file paths inside the current session's cache directory.
+Model-facing references are direct file paths inside that directory.
 Children write through an OS pipe; only the Broker opens the backing spool file for writing.
 """
 from __future__ import annotations
@@ -358,4 +358,4 @@ class OutputStore(SessionArtifacts):
 
 def private_output_store() -> OutputStore:
     user = Path(os.environ.get("VIRGO_HOME") or Path.home() / ".virgo")
-    return OutputStore(user / "cache" / ("ephemeral-" + secrets.token_hex(12)) / "outputs", persist=False)
+    return OutputStore(user / "temporary" / ("ephemeral-" + secrets.token_hex(12)) / "outputs", persist=False)

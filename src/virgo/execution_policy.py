@@ -131,7 +131,7 @@ USER_READABLE_NAMES = (
     "migrations",
     "subagents",
     "model-metadata",
-    "cache",
+    "temporary",
 )
 
 

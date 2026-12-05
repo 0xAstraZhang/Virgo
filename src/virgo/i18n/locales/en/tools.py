@@ -123,7 +123,7 @@ MESSAGES = {
     "for here-documents and try /var/tmp, /tmp, or the working directory. Use a pipe, python3 -c, or a file in "
     "$TMPDIR, or switch shells with /shell zsh.]",
     "tools.output.sandbox_tmp_hint": "[Sandbox hint: Host /tmp is read-only in the sandbox. Write per-command "
-    "temporary files to $TMPDIR (or a writable workspace path if they must persist across calls).]",
+    "temporary files to $TMPDIR (or an allowed write_path such as the session directory if they must persist across calls).]",
     "tools.output.sandbox_windows_readonly_hint": "[Sandbox hint: The workspace is read-only. Only $env:TMPDIR "
     "($TMPDIR in Bash) for per-command files, $env:TEMP (%TEMP% in cmd) for session files, and declared session "
     "write_paths are writable. If you need to write elsewhere, retry with unsandboxed=true.]",

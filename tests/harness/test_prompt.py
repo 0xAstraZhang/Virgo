@@ -113,14 +113,16 @@ def test_session_read_grant_keeps_mode_defaults_in_request_prefix(broker_session
     descriptor, guidance = boundary.split("\n", 1)
     facts = json.loads(descriptor)
     assert "effective" not in facts and "requested" not in facts
-    session_cache = str(session.paths.session_cache(session.store.id).resolve())
+    assert facts["mode"] == "workspace-edit"
+    session_scratch = str(session.session_scratch_dir(session.store))
+    assert f"Session directory: {session_scratch}" in after_read.system
     assert set(session.main.execution_context.resources.read_paths) == {
-        str(project.resolve()), session_cache, *map(str, default_user_readable_paths(user_dir)),
+        str(project.resolve()), session_scratch, *map(str, default_user_readable_paths(user_dir)),
     }
     assert facts["mode_defaults"]["read_paths"] == [
-        str(project.resolve()), session_cache, f"{user_dir} (non-private)",
+        str(project.resolve()), session_scratch, f"{user_dir} (non-private)",
     ]
-    assert set(facts["mode_defaults"]["write_paths"]) == {str(project.resolve()), session_cache}
+    assert set(facts["mode_defaults"]["write_paths"]) == {str(project.resolve()), session_scratch}
     assert "mode defaults before user grants" in guidance
     assert "File tools check access for each call and return data after any required approval" in guidance
 
@@ -138,21 +140,25 @@ def test_sandbox_temp_guidance_in_request_prefix(broker_session, monkeypatch, pr
     second = runtime.request_context([])
     assert (first.system, first.tools) == (second.system, second.tools)
     boundary = first.system.split("<execution_boundary>")[1].split("</execution_boundary>")[0]
-    _, guidance = boundary.split("\n", 1)
-    session_cache = str(session.paths.session_cache(session.store.id).resolve())
-    assert session_cache in guidance and "retained with the session" in guidance
-    assert "deleted if the session is trashed" in guidance
-    assert "outputs/" in guidance and "reserved for broker-saved truncated tool outputs" in guidance
-    assert "user deliverables" in guidance
+    descriptor, guidance = boundary.split("\n", 1)
+    assert json.loads(descriptor)["mode"] == preset
+    session_scratch = str(session.session_scratch_dir(session.store))
+    assert f"Session directory: {session_scratch}" in first.system
+    assert session_scratch in guidance and "persisted with this session" in guidance
     assert "$TMPDIR" in guidance and "removed when the command finishes" in guidance
-    assert "writable workspace" in guidance and "persist across calls" in guidance
-    assert "clean them up" in guidance
+    if preset == "read-only":
+        assert "The workspace is read-only." in guidance
+        assert "even when using unsandboxed=true" in guidance
+        assert "writable workspace" not in guidance
+    else:
+        assert "Write project files in the workspace." in guidance
+        assert "non-project downloads" in guidance
     if windows:
         assert "$env:TMPDIR" in guidance
         assert "$env:TEMP" in guidance and "%TEMP%" in guidance and "session-scoped" in guidance
         assert "outside write_paths" in guidance
-        # The actual cache path can start with /tmp when simulating Windows on POSIX.
-        assert "/tmp" not in guidance.replace(session_cache, "")
+        # The actual scratch path can start with /tmp when simulating Windows on POSIX.
+        assert "/tmp" not in guidance.replace(session_scratch, "")
     else:
         assert "/tmp is read-only by default" in guidance
         assert "do not write to /tmp" in guidance
@@ -161,14 +167,18 @@ def test_sandbox_temp_guidance_in_request_prefix(broker_session, monkeypatch, pr
 
 
 def test_no_limit_boundary_omits_sandbox_temp_guidance(broker_session):
-    system = broker_session(preset="no-limit").main.request_context([]).system
+    session = broker_session(preset="no-limit")
+    system = session.main.request_context([]).system
+    session_scratch = str(session.session_scratch_dir(session.store))
+    assert f"Session directory: {session_scratch}" in system
     boundary = system.split("<execution_boundary>")[1].split("</execution_boundary>")[0]
-    assert "Host" in boundary
+    assert "Host" in boundary and session_scratch in boundary
+    boundary_without_scratch = boundary.replace(session_scratch, "")
     for claim in (
         "/tmp", "TMPDIR", "%TEMP%", "$env:TEMP", "when the command finishes",
         "Mach/XPC", "bubblewrap", "127.0.0.1", "AppContainer",
     ):
-        assert claim not in boundary
+        assert claim not in boundary_without_scratch
 
 
 @pytest.mark.parametrize("backend", ["seatbelt", "bubblewrap", "windows-appcontainer"])
@@ -180,22 +190,22 @@ def test_sandbox_backend_service_guidance_in_request_prefix(broker_session, monk
 
     boundary = runtime.request_context([]).system.split("<execution_boundary>")[1].split("</execution_boundary>")[0]
     _, guidance = boundary.split("\n", 1)
-    session_cache = str(session.paths.session_cache(session.store.id).resolve())
-    guidance_without_cache = guidance.replace(session_cache, "")
+    session_scratch = str(session.session_scratch_dir(session.store))
+    guidance_without_scratch = guidance.replace(session_scratch, "")
     if backend == "seatbelt":
         assert "Mach/XPC" in guidance and "mdls" in guidance and "Keychain" in guidance
         assert "local files directly" in guidance
-        assert "/run" not in guidance_without_cache and "127.0.0.1" not in guidance_without_cache
+        assert "/run" not in guidance_without_scratch and "127.0.0.1" not in guidance_without_scratch
     elif backend == "bubblewrap":
         assert "/run" in guidance and "D-Bus" in guidance and "systemd" in guidance and "docker.sock" in guidance
-        assert "Mach/XPC" not in guidance_without_cache and "127.0.0.1" not in guidance_without_cache
+        assert "Mach/XPC" not in guidance_without_scratch and "127.0.0.1" not in guidance_without_scratch
     else:
         assert "AppContainer" in guidance and "127.0.0.1" in guidance and "[::1]" in guidance
         assert "user-profile" in guidance
         assert (
-            "/tmp" not in guidance_without_cache
-            and "/run" not in guidance_without_cache
-            and "Mach/XPC" not in guidance_without_cache
+            "/tmp" not in guidance_without_scratch
+            and "/run" not in guidance_without_scratch
+            and "Mach/XPC" not in guidance_without_scratch
         )
 
 

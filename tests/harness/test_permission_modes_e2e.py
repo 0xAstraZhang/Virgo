@@ -52,7 +52,7 @@ def test_direct_file_approval_persists_in_session_and_preserves_the_mode(
         assert str(session.cwd) in question and "Reason:" in question
     assert session.main.permission_snapshot.mode.id == "read-only"
     assert session.services["execution"].mode_for(session.main).write_paths == (
-        str(session.paths.session_cache(session.store.id).resolve()),
+        str(session.session_scratch_dir(session.store)),
     )
     assert tool_results(session)[-1].details["boundary"]["dimension"] == "write_paths"
 
@@ -73,7 +73,7 @@ def test_mid_task_mode_selection_defers_to_next_task(broker_session, monkeypatch
     assert status["next_mode"] == "Workspace-Edit" and status["web_allowed"] is True
     assert not tool_results(session)[0].is_error
     assert manager.mode_for(session.main).write_paths == (
-        str(session.paths.session_cache(session.store.id).resolve()),
+        str(session.session_scratch_dir(session.store)),
     )
     assert manager.selected_mode.write_paths and session.main.permission_snapshot.mode.id == "read-only"
     run_turn(session, "Continue with the selected preset", "done")
@@ -92,7 +92,7 @@ def test_default_and_builtin_mode_profiles_and_switching(project, broker_session
         manager.select_mode("read-only")
         flags = manager.mode_for(session.main).flags()
         assert str(session.cwd) in flags["read_paths"]
-        assert flags["write_paths"] == [str(session.paths.session_cache(session.store.id).resolve())]
+        assert flags["write_paths"] == [str(session.session_scratch_dir(session.store))]
         assert flags["network_allowed"] is False and flags["web_allowed"] is True and flags["unrestricted"] is False
         assert str(session.paths.private.resolve()) in flags["read_deny_paths"]
 

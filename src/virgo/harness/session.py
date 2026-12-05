@@ -12,6 +12,7 @@ When the agent would stop: queued follow-ups, then `agent_stop` extension handle
 
 from __future__ import annotations
 
+import shutil
 import sys
 import threading
 import time
@@ -520,21 +521,29 @@ class AgentSession:
                     agent=agent, tool_call_id=tool_call_id, request_metadata=metadata)
         return message
 
+    def _session_artifact_dir(self, store, category: str) -> Path:
+        if store is not None and (path := store.artifact_path(category)) is not None:
+            return path
+        return self.paths.state / "temporary" / (store.id if store is not None else "ephemeral") / category
+
     def _artifact_store(self, cache, kind, store, *, retain_ephemeral=False):
         if store.id not in cache:
-            directory = store.artifact_path(kind.category) or self.paths.state / "temporary" / store.id / kind.category
+            directory = self._session_artifact_dir(store, kind.category)
             cache[store.id] = kind(directory, persist=store.path is not None or retain_ephemeral)
         return cache[store.id]
 
+    def session_scratch_dir(self, store=None) -> Path:
+        """Return the per-session writable scratch directory."""
+        target = store if store is not None else self.store
+        path = self._session_artifact_dir(target, "scratch")
+        return path.parent.resolve() / path.name
+
     def output_store_for(self, store) -> OutputStore:
-        """Return the per-session OutputStore under ~/.virgo/cache/<session-id>/outputs."""
+        """Return the output store under the session, evaluation run, or temporary session directory."""
         with self._lock:
-            if store.id not in self._output_stores:
-                directory = self.paths.session_cache(store.id) / "outputs"
-                self._output_stores[store.id] = OutputStore(
-                    directory, persist=store.path is not None or self.retain_eval_outputs
-                )
-            return self._output_stores[store.id]
+            return self._artifact_store(
+                self._output_stores, OutputStore, store, retain_ephemeral=self.retain_eval_outputs
+            )
 
     def subagent_store_for(self, store=None) -> SubagentStore:
         """Return the per-session SubagentStore for ``store`` (defaulting to the active store)."""
@@ -713,16 +722,12 @@ class AgentSession:
                     # The prepared replacement was never activated. Do not
                     # retain a notification destination for a failed deletion.
                     self._main_runtimes.pop(replacement.id, None)
+                    replacement.discard_if_empty()
                 raise
             self._retained_sessions.pop(path, None)
             for store in stores:
                 self._main_runtimes.pop(store.id, None)
                 self._discard_artifacts(store.id, recycled=True)
-                cache_dir = self.paths.session_cache(store.id)
-                if cache_dir.exists():
-                    from send2trash import send2trash
-
-                    send2trash(str(cache_dir))
             if current:
                 self._activate_store(replacement, runtime=runtime)
 
@@ -1321,8 +1326,17 @@ class AgentSession:
                 ephemeral = store.path is None
                 if not ephemeral:
                     store.discard_if_empty()
-                    if store.path.exists():
+                    if store.path.exists() or store.path.parent.exists():
                         continue
                 self._discard_artifacts(store.id, keep_outputs=ephemeral and self.retain_eval_outputs)
+                if ephemeral and not self.retain_eval_outputs:
+                    temp_dir = self.paths.state / "temporary" / store.id
+                    scratch_dir = temp_dir / "scratch"
+                    if scratch_dir.exists() and not scratch_dir.is_symlink():
+                        shutil.rmtree(scratch_dir, ignore_errors=True)
+                    try:
+                        temp_dir.rmdir()
+                    except OSError:
+                        pass
             except OSError as error:
                 self.report_error(error, phase="session.cleanup", store=store)

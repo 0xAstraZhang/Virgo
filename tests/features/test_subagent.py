@@ -483,6 +483,7 @@ def test_read_only_subagent_filters_tools_including_late_registrations(make_sess
     assert not ({"write", "edit", "bash", "powershell", "ext_write"} & seen["turns"][0])
     assert "late_write" not in seen["turns"][1]
     assert "Command shell: not available in this runtime." in seen["system"]
+    assert "Session directory:" not in seen["system"]
     assert "No-Limit: Host tools run with the current account's rights." not in seen["system"]
     assert "read-only" in seen["system"].lower()
     result, = tool_results(session)
@@ -527,6 +528,8 @@ def test_read_only_subagent_narrows_sandbox_and_inherits_only_read_grants(broker
     assert not ({"write", "edit", "bash", "powershell"} & seen["tools"])
     assert '"write_paths": []' in seen["system"] and '"network_allowed": false' in seen["system"]
     assert "unsandboxed=true" not in seen["system"]
+    assert "Session directory:" not in seen["system"]
+    assert "persisted with this session" not in seen["system"]
 
     child = session.subagent_store_for().get(tool_results(session)[-1].details["agent_id"])
     messages, _ = child.store.build_context()
