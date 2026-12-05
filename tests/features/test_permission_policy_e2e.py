@@ -9,58 +9,36 @@ from virgo.harness.session import AgentSession
 from tests.support.harness import RecordingUI, configure_settings, tool_results
 
 
-def test_project_cannot_turn_user_deny_into_accept_all(project):
-    configure_settings(project, user={"permissions": {"deny": ["write"]}},
-                       local={"permissions": {"mode": "accept-all"}})
-    with pytest.raises(ValueError, match=r"permissions\.mode|Project permissions"):
+@pytest.mark.parametrize(("user", "local", "match"), [
+    ({"permissions": {"deny": ["write"]}}, {"permissions": {"mode": "accept-all"}}, r"permissions\.mode|Project permissions"),
+    (None, {"permissions": {"readOnlyCommands": ["touch"]}}, "Project permissions"),
+    ({"permissions": {"deny": ["write(user.txt)"]}}, {"permissions": {"deny": []}}, "Project permissions"),
+    ({"permissions": {"deny": ["write(user.txt)"]}}, {"permissions": {"deny": ["write(repo.txt)"]}}, "Project permissions"),
+    (None, {"permissions": {"allow": ["write"]}}, "Project permissions"),
+    (None, {"permissions": {"approval": "never"}}, "Project permissions"),
+])
+def test_project_cannot_supply_or_override_permissions(project, user, local, match):
+    configure_settings(project, user=user, local=local)
+    with pytest.raises(ValueError, match=match):
         AgentSession(project, model="faux/test", ui=RecordingUI(), extensions=False, refresh_models=False)
 
 
-def test_project_cannot_mark_a_mutating_command_read_only(project):
-    configure_settings(project, local={"permissions": {"readOnlyCommands": ["touch"]}})
-    with pytest.raises(ValueError, match="Project permissions"):
-        AgentSession(project, model="faux/test", ui=RecordingUI(), extensions=False, refresh_models=False)
-
-
-@pytest.mark.parametrize("project_denies", [[], ["write(repo.txt)"]])
-def test_project_deny_rules_cannot_erase_user_restrictions(project, project_denies):
-    configure_settings(project, user={"permissions": {"deny": ["write(user.txt)"]}},
-                       local={"permissions": {"deny": project_denies}})
-    with pytest.raises(ValueError, match="Project permissions"):
-        AgentSession(project, model="faux/test", ui=RecordingUI(), extensions=False, refresh_models=False)
-
-
-def test_never_rejects_unknown_operations_without_blocking_workspace_writes(broker_session, project, tmp_path):
+@pytest.mark.parametrize(("preset", "workspace_allowed"), [("workspace-edit", True), ("read-only", False)])
+def test_never_policy_rejects_unpermitted_writes_without_prompting(
+    broker_session, project, tmp_path, preset, workspace_allowed,
+):
     ui = RecordingUI(answers=["y"])
     outside = tmp_path / "forbidden.txt"
-    session = broker_session(approval="never", ui=ui, preset="workspace-edit")
+    session = broker_session(approval="never", ui=ui, preset=preset)
     faux.script("test", faux.reply(tools=[
         ("write", {"path": "allowed.txt", "content": "allowed"}),
+        ("write", {"path": ".virgo/settings.json", "content": "{}"}),
         ("write", {"path": str(outside), "content": "blocked"}),
     ]), faux.reply("done"))
     session.prompt("Try the selected operations")
-    assert (project / "allowed.txt").read_text() == "allowed"
-    assert not outside.exists()
-    assert not ui.questions
-    assert [result.is_error for result in tool_results(session)] == [False, True]
-
-
-@pytest.mark.parametrize("permission", [{"allow": ["write"]}, {"approval": "never"}])
-def test_project_cannot_select_authorization_grants(project, permission):
-    configure_settings(project, local={"permissions": permission})
-    with pytest.raises(ValueError, match="Project permissions"):
-        AgentSession(project, model="faux/test", extensions=False, refresh_models=False)
-
-
-def test_hard_sandbox_denial_does_not_request_approval(broker_session, tmp_path):
-    outside = tmp_path / "outside.txt"
-    ui = RecordingUI(answers=["y"])
-    session = broker_session(
-        ("write", {"path": str(outside), "content": "blocked"}), "done",
-        ui=ui, preset="read-only", approval="never", first_prompt="Try this write",
-    )
-    assert not outside.exists()
-    assert tool_results(session)[-1].is_error
+    assert [result.is_error for result in tool_results(session)] == [not workspace_allowed, True, True]
+    assert (project / "allowed.txt").exists() is workspace_allowed
+    assert not (project / ".virgo/settings.json").exists() and not outside.exists()
     assert not ui.questions
 
 

@@ -29,18 +29,7 @@ def event(session, runtime=None):
                          runtime.cwd, origin=runtime.origin)
 
 
-def test_context_key_changes_for_new_constraints_not_automatic_review_logs(make_session):
-    session = make_session()
-    ev = event(session)
-    first = origin_key(session, ev)
-    session.store.append("custom", kind="permission_decision", data={"source": "workspace", "decision": "allow"})
-    add(session.main, UserMessage("Continue this task."))
-    assert origin_key(session, ev) == first
-    session.approval_policy = "never"
-    assert origin_key(session, ev) != first
-
-
-def test_direct_main_event_binds_once_across_chat_switch(make_session):
+def test_direct_main_and_unbound_origin_isolation(make_session):
     session = make_session()
     add(session.main, UserMessage("Original task."))
     ev = tool_call_event(session, "write", {"path": "README.md", "content": "Original task."})
@@ -49,6 +38,12 @@ def test_direct_main_event_binds_once_across_chat_switch(make_session):
     assert api.authorize_tool(ev) is None
     original = source_for(session, ev)
     key = origin_key(session, ev)
+
+    # Automatic review logs and user messages preserve the key; policy changes invalidate it.
+    session.store.append("custom", kind="permission_decision", data={"source": "workspace", "decision": "allow"})
+    add(session.main, UserMessage("Continue this task."))
+    assert origin_key(session, ev) == key
+
     session.new_session()
     add(session.main, UserMessage("Unrelated new chat."))
     assert api.authorize_tool(ev) is None
@@ -57,22 +52,33 @@ def test_direct_main_event_binds_once_across_chat_switch(make_session):
     assert origin_key(session, ev) == key
     assert source_for(session, tool_call_event(session, "read", {"path": "README.md"})) is not original
 
+    session.approval_policy = "never"
+    assert origin_key(session, ev) != key
 
-def test_unbound_nonmain_event_cannot_borrow_main_authorization(make_session):
-    session = make_session()
-    ev = tool_call_event(session, "read", {"path": "README.md"}, agent="orphan")
-    assert source_for(session, ev) is None
-    assert isinstance(session._before_tool(ev), Block)
+    orphan = tool_call_event(session, "read", {"path": "README.md"}, agent="orphan")
+    assert source_for(session, orphan) is None
+    assert isinstance(session._before_tool(orphan), Block)
     assert not session.ui.questions
 
 
-def test_subagent_keeps_parent_task_and_marks_delegation(make_session):
-    # The inherited task identity replaces serialized delegation/approval history.
-    session = make_session()
+def test_subagent_keeps_parent_task_and_marks_delegation(make_session, monkeypatch):
+    session = make_session("child done")
     old_main = session.main
     add(old_main, UserMessage("Original task."))
     source = old_main.origin
+    jobs = session.services["jobs"]
+    pending, parents = [], []
+    monkeypatch.setattr(jobs, "start_callable", lambda _label, fn, **kwargs: (pending.append(fn) or SimpleNamespace(id="job", status="running")))
+    session.bus.on("runtime_created", lambda rt: parents.append(rt.parent.origin) if rt.role == "subagent" else None)
+    # Direct tool integrations without a pre-attached source (ctx.origin is None)
+    # must capture the active runtime before new_session() or worker start.
+    ctx = ToolContext("spawn", session.cwd, threading.Event())
+    spawned = session.tool("agent").execute({"description": "Inspect", "prompt": "Read file", "background": True}, ctx)
+    assert not spawned.is_error
     session.new_session()
+    add(session.main, UserMessage("Unrelated task."))
+    child_result = pending[0](threading.Event())
+    assert not child_result.is_error and parents == [source]
     with child_runtime(session, "worker", parent=old_main) as child:
         ev = event(session, child)
         assert source_for(session, ev).root is source.root
@@ -82,91 +88,26 @@ def test_subagent_keeps_parent_task_and_marks_delegation(make_session):
         assert child.execution_context is old_main.execution_context
 
 
-def test_origin_does_not_follow_a_new_branch(make_session):
-    session = make_session()
-    base = add(session.main, UserMessage("Task base."))
-    old_leaf = add(session.main, UserMessage("Original branch restriction."))
-    source = session.main.origin
-    source.root.entries()
-    first = origin_key(session, event(session))
-    session.store.leaf = base
-    new_leaf = session.store.append_message(UserMessage("Unrelated fork grant."))
-    assert source.root.entries()[-1]["id"] == old_leaf
-    assert session.store.leaf == new_leaf
-    assert origin_key(session, event(session)) == first
-
-
-def test_late_review_accounting_stays_on_its_branch_after_reload(make_session):
-    session = make_session(persist=True)
-    base = add(session.main, UserMessage("Base task."))
-    old_leaf = add(session.main, UserMessage("Original branch."))
-    source = session.main.origin
-    source.root.entries()
-    session.store.leaf = base
-    new_leaf = session.store.append_message(UserMessage("New branch."))
-    entry = source.root.append("custom", kind="permission_decision", data={"source": "human", "decision": "allow"})
-    assert entry["parent_id"] == old_leaf
-    assert session.store.leaf == new_leaf
-    assert not session.store.custom("permission_decision")
-    reopened = SessionStore.load(session.store.path)
-    assert reopened.leaf == new_leaf and not reopened.custom("permission_decision")
-    latest = session.store.append_message(UserMessage("Continue new branch."))
-    assert SessionStore.load(session.store.path).leaf == latest
-
-
-def test_runtime_hook_binds_source_before_extensions(make_session, monkeypatch):
-    session = make_session()
-    child = Runtime(session, "worker", "subagent", origin_parent=session.main.origin)
-    seen = []
-    monkeypatch.setattr(session, "_before_tool", lambda ev: seen.append(ev.origin))
-    ev = ToolCallEvent("call", "bash", {"command": "date"}, session.tool("bash"), child.name, child.cwd,
-                       signal=threading.Event())
-    child.agent.cfg.before_tool_call(ev)
-    assert seen == [child.origin]
-
-
-def test_background_subagent_captures_origin_before_worker_starts(make_session, monkeypatch):
-    session = make_session()
-    add(session.main, UserMessage("Original task."))
-    source = session.main.origin
-    jobs = session.services["jobs"]
-    pending, parents = [], []
-    monkeypatch.setattr(jobs, "start_callable", lambda _label, fn, **kwargs: (pending.append(fn) or SimpleNamespace(id="job", status="running")))
-    session.bus.on("runtime_created", lambda rt: parents.append(rt.parent.origin) if rt.role == "subagent" else None)
-    # Direct tool integrations without a pre-attached source must capture now,
-    # not look up session.main after the background thread starts.
-    ctx = ToolContext("spawn", session.cwd, threading.Event())
-    session.tool("agent").execute({"description": "Inspect", "prompt": "Read file", "background": True}, ctx)
-    session.new_session()
-    add(session.main, UserMessage("Unrelated task."))
-    pending[0](threading.Event())
-    assert parents == [source]
-
-
-def test_loop_passes_bound_source_to_tool_execution(make_session):
-    session = make_session(("capture_source", {}), "done")
-    seen = []
-    session.main.tools.append(AgentTool("capture_source", "Inspect context", {"type": "object", "properties": {}},
-                                       lambda _args, ctx: (seen.append(ctx.origin) or ToolResult.text("ok")),
-                                       side_effect="read"))
-    source = session.main.origin
-    session.prompt("Inspect this task.")
-    assert seen == [source]
-
-
-def test_child_completions_and_retries_are_accounted_to_the_original_branch(make_session, monkeypatch):
+def test_branch_source_isolates_entries_and_child_accounting_across_forks(make_session, monkeypatch):
     session = make_session(faux.error("temporary", kind="retryable"), "child complete", persist=True)
     base = add(session.main, UserMessage("Base task."))
     old_leaf = add(session.main, UserMessage("Read the original task's file."))
     source = session.main.origin
-    # No permission review has captured this source yet. Child creation itself
-    # must pin the currently existing task before any later branch switch.
+    first_key = origin_key(session, event(session))
     assert source.root.anchor is None
+
     child = Runtime(session, "worker", "subagent", origin_parent=source, tools=[])
     assert child.accounting_store is source.root
     assert source.root.anchor == old_leaf
+
     session.store.leaf = base
     new_leaf = session.store.append_message(UserMessage("Unrelated branch."))
+    assert origin_key(session, event(session)) == first_key
+
+    entry = source.root.append("custom", kind="permission_decision", data={"source": "human", "decision": "allow"})
+    assert entry["parent_id"] == old_leaf
+    assert session.store.leaf == new_leaf and not session.store.custom("permission_decision")
+
     monkeypatch.setattr(child.agent.signal, "wait", lambda _seconds: False)
     child.agent.prompt("Read the original task's file.")
     assert session.store.leaf == new_leaf
@@ -174,4 +115,29 @@ def test_child_completions_and_retries_are_accounted_to_the_original_branch(make
     calls = [e["data"] for e in source.root.entries() if e.get("kind") == "model_call"]
     assert [call["purpose"] for call in calls] == ["retry", "agent"]
     assert all(call["agent"] == "worker" for call in calls)
-    assert SessionStore.load(session.store.path).leaf == new_leaf
+
+    reopened = SessionStore.load(session.store.path)
+    assert reopened.leaf == new_leaf
+    assert not reopened.custom("permission_decision") and not reopened.custom("model_call")
+
+
+def test_loop_binds_origin_before_tool_hooks_and_execution(make_session):
+    session = make_session(("capture_source", {}), "done")
+    hook_origins, exec_origins = [], []
+    session.register_tool(
+        AgentTool("capture_source", "Inspect context", {"type": "object", "properties": {}},
+                  lambda _args, ctx: (exec_origins.append(ctx.origin) or ToolResult.text("ok")),
+                  side_effect="read"),
+        roles=("main", "subagent"),
+    )
+    session.bus.on("tool_call", lambda ev, _session: hook_origins.append(ev.origin))
+
+    main_source = session.main.origin
+    session.prompt("Inspect this task.")
+
+    child = Runtime(session, "worker", "subagent", origin_parent=main_source, tools=[session.tool("capture_source")])
+    faux.script("test", faux.reply(tools=[("capture_source", {})]), faux.reply("child done"))
+    child.agent.prompt("Inspect as child.")
+
+    assert hook_origins == [main_source, child.origin]
+    assert exec_origins == [main_source, child.origin]

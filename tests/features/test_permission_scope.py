@@ -6,10 +6,10 @@ import threading
 
 import pytest
 
-from virgo.agent.types import Block, ToolCallEvent, ToolContext
+from virgo.agent.types import ToolCallEvent, ToolContext
 
 from tests.support.execution import admit_inline
-from tests.support.harness import RecordingUI, tool_call_event
+from tests.support.harness import RecordingUI, run_tool, tool_call_event
 
 
 @pytest.mark.parametrize("change", ["arguments", "environment", "run", "inode_replace", "cwd"])
@@ -48,11 +48,11 @@ def test_session_grant_survives_benign_context_and_inode_changes(
 def test_session_grant_does_not_leak_across_session_mode_revoke_or_sibling(
     broker_session, tmp_path, boundary,
 ):
-    session = broker_session(ui=RecordingUI(["y"]))
-    session.main.prepare_run()
+    session = broker_session(ui=RecordingUI(["y", "n"]))
     granted = tmp_path / "granted.txt"
     args = {"path": str(granted), "content": "ok"}
-    assert admit_inline(session, "write", args) is None
+    first = run_tool(session, "Grant write", "write", args)
+    assert not first.is_error and granted.read_text() == "ok" and len(session.ui.questions) == 1
 
     provider = session.services["execution"]
     check_path = str(granted)
@@ -60,16 +60,17 @@ def test_session_grant_does_not_leak_across_session_mode_revoke_or_sibling(
         session.new_session()
     elif boundary == "mode":
         provider.select_mode("read-only")
-        session.main.prepare_run()
     elif boundary == "revoke":
         provider.revoke()
     elif boundary == "sibling":
         check_path = str(tmp_path / "unapproved-sibling.txt")
 
-    event = tool_call_event(session, "write", {"path": check_path, "content": "blocked"})
-    event.signal = threading.Event()
-    assert isinstance(session._before_tool_execute(event), Block)
-    assert len(session.ui.questions) == 1
+    blocked = run_tool(session, "Blocked write", "write", {"path": check_path, "content": "blocked"})
+    assert blocked.is_error
+    assert blocked.details["status"] == "resource_denied"
+    assert len(session.ui.questions) == 2
+    assert granted.read_text() == "ok"
+    assert not (tmp_path / "unapproved-sibling.txt").exists()
 
 
 def test_overlapping_dispatches_share_session_grants_cleanly(broker_session, tmp_path):
