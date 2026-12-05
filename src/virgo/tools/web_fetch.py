@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import ipaddress
 import json
+import math
 import queue
 import re
 import socket
@@ -228,9 +229,11 @@ def make_web_fetch(settings, *, resolve_backend, resolve_api_key, before_fetch=N
         deepseek_error = None
         try:
             config = settings() if callable(settings) else settings
-            timeout, maximum = float(config.get("timeout", 20)), config.get("maxBytes", 2097152)
-            if not 0 < timeout <= 60:
+            configured_timeout = config.get("timeout", 20)
+            timeout = float(configured_timeout)
+            if isinstance(configured_timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
                 raise FetchError(english("tools.fetch.timeout_config"))
+            maximum = config.get("maxBytes", 2097152)
             if type(maximum) is not int or not 1 <= maximum <= 16 * 1024 * 1024:
                 raise FetchError(english("tools.fetch.size_config"))
             deadline = started + timeout

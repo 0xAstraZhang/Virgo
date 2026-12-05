@@ -385,9 +385,9 @@ def test_shell_schema_exposes_only_supported_parameters(kind):
         if jobs is not None:
             expected.add("background")
         assert set(schema["properties"]) == expected and schema["required"] == ["command"]
-        for timeout in (0, -1, 3600.1):
+        for timeout in (0, -1, float("nan"), float("inf"), True):
             assert validate({"command": "echo ok", "timeout": timeout}, schema)[1]
-        for timeout in (0.1, 3600):
+        for timeout in (0.1, 3600, 7200, 86400):
             assert not validate({"command": "echo ok", "timeout": timeout}, schema)[1]
 
 

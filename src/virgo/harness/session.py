@@ -12,6 +12,7 @@ When the agent would stop: queued follow-ups, then `agent_stop` extension handle
 
 from __future__ import annotations
 
+import sys
 import threading
 import time
 import uuid
@@ -66,6 +67,7 @@ if TYPE_CHECKING:
     from ..ai.providers._http import AsyncSDKBridge
 
 _DEFAULT_EFFORT = object()
+DEFAULT_IDLE_TIMEOUT = 600.0
 
 
 class AgentSession:
@@ -1255,17 +1257,25 @@ class AgentSession:
         return self.main.context_tokens()
 
     def wait_idle(self, timeout: float | None = None) -> bool:
-        """Drain pending work and notifications up to the idle deadline."""
-        deadline = time.monotonic() + (600.0 if timeout is None else timeout)
+        """Drain notifications with a fixed caller deadline or a fresh wait window per turn."""
+        phase_deadline = time.monotonic() + (DEFAULT_IDLE_TIMEOUT if timeout is None else timeout)
         while True:
             self._wakeup.clear()
             if not self.main.can_run():
                 return False
-            remaining = deadline - time.monotonic()
-            if remaining > 0 and self.run_pending():
+            deadline = phase_deadline
+            if timeout is None:
+                for reported in self.bus.emit("pending_deadline", self):
+                    if type(reported) in (int, float) and deadline < reported <= sys.float_info.max:
+                        deadline = reported
+            # A job can withdraw its deadline as soon as its notification is queued.
+            if (timeout is None or time.monotonic() < deadline) and self.run_pending():
+                if timeout is None:
+                    phase_deadline = time.monotonic() + DEFAULT_IDLE_TIMEOUT
                 continue
             if not self.has_pending_work() and not self.wakeups:
                 return True
+            remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return False
             # Extensions can finish pending work without delivering a notification.
