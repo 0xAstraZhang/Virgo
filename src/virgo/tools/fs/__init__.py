@@ -1,4 +1,4 @@
-"""Broker file and delivery tools (pure Python, enforced by PermissionPolicy)."""
+"""Broker file tools (pure Python, enforced by PermissionPolicy)."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from ...paths import file_lock
 from ..images import IMAGE_TYPES
 from ._common import BOM, MAX_EDIT_BYTES, MAX_GREP_FILE_BYTES, make_file_tool
 from .edit import EDIT
-from .read import PRESENT_FILE, READ, WRITE
+from .read import READ, WRITE
 from .search import GLOB, GREP, glob_match
 
 __all__ = [
@@ -20,7 +20,6 @@ __all__ = [
     "MAX_EDIT_BYTES",
     "MAX_GREP_FILE_BYTES",
     "MAX_WALK_FILES",
-    "PRESENT_FILE",
     "READ",
     "WRITE",
     "file_lock",

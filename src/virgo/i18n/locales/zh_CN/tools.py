@@ -65,8 +65,6 @@ MESSAGES = {
     "tools.job_output.description": "立即查看输出或工具活动。传入多个 ID 可等待任一完成，并列出已完成与待完成任务。",
     "tools.job_output.parameters.properties.id.description": "任务 ID 或 ID 列表。",
     "tools.job_output.parameters.properties.wait.description": "等待秒数（0–600，默认 0）。",
-    "tools.present_file.description": "向用户展示已验证的本地文件。",
-    "tools.present_file.parameters.properties.path.description": "已有文件路径。",
     "tools.read.parameters.properties.limit.description": "行数。",
     "tools.read.parameters.properties.offset.description": "起始行（从 1 起）。",
     "tools.read.parameters.properties.path.description": "文件路径。",

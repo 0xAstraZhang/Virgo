@@ -388,8 +388,6 @@ class ToolView(EventView):
         live: bool = True,
         background_status: str | None = None,
     ) -> None:
-        if self.tool_name == "present_file" and self.status in ("pending", "running"):
-            self.expanded = True
         self.result = text
         if isinstance(details, dict):
             self.details.update(details)

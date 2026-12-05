@@ -10,7 +10,7 @@ from ..agent import Block, ToolContext
 from ..execution import HostContext, SandboxExecutor
 from ..execution_policy import DEFAULT_MODES, HOST_MODE, READ_ONLY_MODE
 from ..i18n import english
-from ..tools.fs import EDIT, GLOB, GREP, PRESENT_FILE, READ, WRITE, make_file_tool
+from ..tools.fs import EDIT, GLOB, GREP, READ, WRITE, make_file_tool
 from ..tools.shell import ShellTool
 from .high_risk import detect_high_risk_command
 from .resource_approvals import HostExecutionProvider
@@ -361,7 +361,6 @@ def install_execution(session):
     for tool in (READ, GLOB, GREP, WRITE, EDIT):
         session.replace_tools(f"tool:{tool.name}", [(make_file_tool(tool, provider.for_context), ("main", "subagent"))],
                               owner="core")
-    session.register_tool(make_file_tool(PRESENT_FILE, provider.for_context), owner="core")
     session.commands.register("permissions", provider.command, "show execution boundary and resource permissions",
                               source="core", concurrent=True,
                               description_key="features.commands.permissions",
