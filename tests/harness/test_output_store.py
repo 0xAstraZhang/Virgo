@@ -165,8 +165,8 @@ def test_failed_spill_drains_child_and_removes_incomplete_record(make_session, p
     assert not list(store.directory.glob("*.log")) and not store._records
 
 
-def test_untruncated_command_leaves_no_log_files(make_session, project):
-    """Normal un-truncated foreground commands must not leave leftover .log files."""
+def test_untruncated_command_leaves_no_log_files(make_session):
+    """Short foreground commands leave the broker output directory uncreated."""
     session = make_session(
         session="new", settings={"execution": {"mode": "no-limit"}},
         extensions=False, refresh_models=False,
@@ -175,8 +175,30 @@ def test_untruncated_command_leaves_no_log_files(make_session, project):
     result = run(session, python_command(session, "print('hello-short-output')"))
     assert not result.is_error and "hello-short-output" in result.text()
     assert result.details["output_path"] is None
-    logs = list(store.directory.glob("*.log")) if store.directory.exists() else []
-    assert logs == [], f"Unexpected leftover log files: {logs}"
+    assert not store.directory.exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX output directory symlink")
+def test_dangling_output_symlink_does_not_start_command(make_session, project):
+    session = make_session()
+    directory = session.main.execution_context.outputs.directory
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    directory.symlink_to(project / "missing", target_is_directory=True)
+    result = run(session, python_command(session, "from pathlib import Path; Path('started').touch()"))
+    assert result.is_error and result.details["boundary"]["reason"] == "invalid_output_dir"
+    assert not (project / "started").exists()
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_deferred_capture_requires_writable_destination(tmp_path, monkeypatch, existing):
+    store = OutputStore(tmp_path / "outputs")
+    destination = store.directory if existing else store.directory.parent
+    destination.mkdir(exist_ok=True)
+    access = os.access
+    monkeypatch.setattr(os, "access", lambda path, mode: False if path == destination else access(path, mode))
+    with pytest.raises(PermissionError), store.create_deferred():
+        pass
+    assert store.directory.exists() is existing
 
 
 def test_truncated_command_persists_record_and_trash_cleans_up(make_session, project, trash):
@@ -188,6 +210,7 @@ def test_truncated_command_persists_record_and_trash_cleans_up(make_session, pro
     session_path = session.store.path
     assert session_path is not None
     out_dir = session.main.execution_context.outputs.directory
+    assert not out_dir.exists()
     result = run(session, python_command(session, f"print('x' * {MAX_BYTES + 4096})"))
     assert not result.is_error and result.details["truncated"] is True
     output_path = result.details["output_path"]

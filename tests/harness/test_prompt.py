@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from virgo.ai.providers import faux
+from virgo.execution_policy import default_user_readable_paths
 from virgo.harness import prompt
 from virgo.harness.session import Runtime
 
@@ -90,6 +91,8 @@ def test_session_read_grant_keeps_mode_defaults_in_request_prefix(broker_session
 
     faux.handler("test", respond)
     session.prompt("Read the external file")
+    user_dir = session.paths.user.resolve()
+    (user_dir / "skills").mkdir()
     session.prompt("Read it again, then read its sibling")
 
     first, after_read, _, after_reread, after_decline = requests
@@ -110,11 +113,14 @@ def test_session_read_grant_keeps_mode_defaults_in_request_prefix(broker_session
     descriptor, guidance = boundary.split("\n", 1)
     facts = json.loads(descriptor)
     assert "effective" not in facts and "requested" not in facts
-    assert str(project.resolve()) in facts["mode_defaults"]["read_paths"]
-    assert str(approved.resolve()) not in facts["mode_defaults"]["read_paths"]
-    assert set(facts["mode_defaults"]["write_paths"]) == {
-        str(project.resolve()), str(session.paths.session_cache(session.store.id).resolve()),
+    session_cache = str(session.paths.session_cache(session.store.id).resolve())
+    assert set(session.main.execution_context.resources.read_paths) == {
+        str(project.resolve()), session_cache, *map(str, default_user_readable_paths(user_dir)),
     }
+    assert facts["mode_defaults"]["read_paths"] == [
+        str(project.resolve()), session_cache, f"{user_dir} (non-private)",
+    ]
+    assert set(facts["mode_defaults"]["write_paths"]) == {str(project.resolve()), session_cache}
     assert "mode defaults before user grants" in guidance
     assert "File tools check access for each call and return data after any required approval" in guidance
 
@@ -122,7 +128,8 @@ def test_session_read_grant_keeps_mode_defaults_in_request_prefix(broker_session
 @pytest.mark.parametrize("preset", ["workspace-edit", "read-only"])
 @pytest.mark.parametrize("backend", ["seatbelt", "bubblewrap", "windows-appcontainer"])
 def test_sandbox_temp_guidance_in_request_prefix(broker_session, monkeypatch, preset, backend):
-    runtime = broker_session(preset=preset).main
+    session = broker_session(preset=preset)
+    runtime = session.main
     windows = backend == "windows-appcontainer"
     monkeypatch.setattr("virgo.execution_policy.is_native_windows", lambda: windows)
     monkeypatch.setattr(type(runtime.execution_context.executor), "backend", property(lambda _self: backend))
@@ -131,8 +138,12 @@ def test_sandbox_temp_guidance_in_request_prefix(broker_session, monkeypatch, pr
     second = runtime.request_context([])
     assert (first.system, first.tools) == (second.system, second.tools)
     boundary = first.system.split("<execution_boundary>")[1].split("</execution_boundary>")[0]
-    # The JSON descriptor can contain host paths such as /tmp on the machine running the test.
     _, guidance = boundary.split("\n", 1)
+    session_cache = str(session.paths.session_cache(session.store.id).resolve())
+    assert session_cache in guidance and "retained with the session" in guidance
+    assert "deleted if the session is trashed" in guidance
+    assert "outputs/" in guidance and "reserved for broker-saved truncated tool outputs" in guidance
+    assert "user deliverables" in guidance
     assert "$TMPDIR" in guidance and "removed when the command finishes" in guidance
     assert "writable workspace" in guidance and "persist across calls" in guidance
     assert "clean them up" in guidance
@@ -140,7 +151,8 @@ def test_sandbox_temp_guidance_in_request_prefix(broker_session, monkeypatch, pr
         assert "$env:TMPDIR" in guidance
         assert "$env:TEMP" in guidance and "%TEMP%" in guidance and "session-scoped" in guidance
         assert "outside write_paths" in guidance
-        assert "/tmp" not in guidance
+        # The actual cache path can start with /tmp when simulating Windows on POSIX.
+        assert "/tmp" not in guidance.replace(session_cache, "")
     else:
         assert "/tmp is read-only by default" in guidance
         assert "do not write to /tmp" in guidance

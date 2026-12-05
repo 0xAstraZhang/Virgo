@@ -395,7 +395,7 @@ class SandboxExecutionProvider(ResourceApprovals, HostExecutionProvider):
         extra_allow: list[PathRule] = [
             PathRule(path, "read", "allow")
             for path in default_user_readable_paths(user_dir)
-            if not workspace.is_relative_to(path)
+            if not workspace.is_relative_to(path) and not path.is_relative_to(workspace)
         ]
         if not workspace.is_relative_to(session_cache):
             session_cache.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -434,6 +434,23 @@ class SandboxExecutionProvider(ResourceApprovals, HostExecutionProvider):
             ("mode_defaults" if key == "requested" else key): value
             for key, value in runtime.execution_context.describe().items() if key != "effective"
         }
+        mode_defaults = boundary["mode_defaults"]
+        user_defaults = {str(path) for path in default_user_readable_paths(self.session.paths.user)}
+        read_paths = [path for path in mode_defaults["read_paths"] if path not in user_defaults]
+        if len(read_paths) < len(mode_defaults["read_paths"]):
+            read_paths.append(f"{self.session.paths.user.resolve()} (non-private)")
+            boundary["mode_defaults"] = {**mode_defaults, "read_paths": read_paths}
+
+        cache_guidance = ""
+        if (store := getattr(runtime, "accounting_store", None)) is not None:
+            session_cache = str(self.session.paths.session_cache(store.id).resolve())
+            if session_cache in mode_defaults["write_paths"]:
+                cache_guidance = (
+                    f" Use {session_cache} as this session's writable working directory across calls. "
+                    "It is retained with the session and deleted if the session is trashed. "
+                    "Its outputs/ subdirectory is created on demand and reserved for broker-saved truncated "
+                    "tool outputs. Save user deliverables to the requested destination."
+                )
         backend = "windows-appcontainer" if execution_policy.is_native_windows() else boundary.get("backend")
         if backend == "windows-appcontainer":
             temp_guidance = (
@@ -489,6 +506,7 @@ class SandboxExecutionProvider(ResourceApprovals, HostExecutionProvider):
             + temp_guidance
             + " Put temporary files in a writable workspace path only if they must persist across calls, "
             + "and clean them up afterward."
+            + cache_guidance
             + backend_guidance
             + " "
             + guidance
