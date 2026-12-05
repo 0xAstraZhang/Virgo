@@ -1,10 +1,13 @@
 """Acceptance tests for safety guardrails: untrusted project isolation, high-risk confirmation, and fail-closed fallback."""
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from virgo.ai.providers import faux
 from virgo.execution import ExecutionFailed, ExecutionUnavailable
+from virgo.harness import high_risk
 from virgo.harness.high_risk import detect_high_risk_command
 from virgo.harness.settings import Paths, Settings
 
@@ -144,13 +147,32 @@ def test_malformed_hooks_warn_instead_of_crashing(make_session):
     "sudo -nu root git reset --hard",
     "env -u FOO git reset --hard",
     "env -S 'git push --force origin feat'",
+    "env -S'git push' --force origin feat",
     "env --split-string='git push' --force origin feat",
+    'env --split-string="git push" --force origin feat',
+    "FOO='a b' git push --force",
+    "git -c user.name='Alice Smith' push --force",
 ])
-def test_high_risk_detector_flags_dangerous_commands(tmp_path, command):
+@pytest.mark.parametrize("os_name", ["posix", "nt"])
+def test_high_risk_detector_flags_dangerous_commands(tmp_path, monkeypatch, command, os_name):
+    monkeypatch.setattr(high_risk, "os", SimpleNamespace(name=os_name))
     workspace = tmp_path / "repo"
     workspace.mkdir()
     match = detect_high_risk_command(command, workspace, workspace)
-    assert match is not None, f"Expected high-risk match for: {command}"
+    assert match is not None, f"Expected high-risk match for ({os_name}): {command}"
+
+
+@pytest.mark.parametrize("command", [
+    r'echo "C:\foo\" && git push --force',
+    r'cd C:\foo\&& git reset --hard',
+    r'echo C:\foo\; git push --force',
+])
+def test_high_risk_detector_splits_windows_trailing_backslash_segments(tmp_path, monkeypatch, command):
+    monkeypatch.setattr(high_risk, "os", SimpleNamespace(name="nt"))
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    match = detect_high_risk_command(command, workspace, workspace)
+    assert match is not None, f"Expected high-risk match for (nt): {command}"
 
 
 @pytest.mark.parametrize("command", [
