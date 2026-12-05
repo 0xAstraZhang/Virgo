@@ -47,7 +47,7 @@ def test_client_search_advertises_and_enforces_query_and_result_limits(make_sess
         result = run_tool(session, "Search", "web_search", {"query": query, "limit": limit})
         assert not result.is_error, result.text()
         timeout, arguments = searched[-1]
-        assert timeout == 30
+        assert timeout == 90
         if backend == "deepseek":
             assert arguments == {"query": query, "count": limit, "need_content": False}
         else:

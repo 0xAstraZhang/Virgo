@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import json
 import threading
+import time
+from types import SimpleNamespace
 
 import pytest
 
 from virgo.agent.types import ToolContext
 from virgo.ai.providers import faux
+from virgo.ai.validate import validate
 from virgo.harness import jobs as supervision
+from virgo.harness import session as session_mod
 
 from tests.support.harness import (
     RecordingUI,
@@ -53,6 +57,81 @@ def test_wait_idle_handles_notification_arriving_during_pending_check(make_sessi
     unsubscribe = session.bus.on("pending_work", deliver)
     session.wait_idle(timeout=0.08)
     assert session.main.agent.last_text == "received"
+
+
+def test_wait_idle_waits_for_a_timed_shell_job(make_session, python_command, monkeypatch):
+    monkeypatch.setattr(session_mod, "DEFAULT_IDLE_TIMEOUT", 0.05)
+    monkeypatch.setattr(supervision, "_PENDING_DEADLINE_GRACE", 0.1)
+    session = make_session("received")
+    command = python_command("import time; time.sleep(0.3); print('built')", shell=selected(session))
+    job = session.services["jobs"].start_command(command, session.cwd, timeout=1e12)
+    assert session.wait_idle()
+    assert job.status == "completed" and job.id in last_message_text(calls()[-1])
+
+
+@pytest.mark.parametrize(("job_timeout", "idle_timeout"), [(None, None), (10, 0.05)])
+def test_wait_idle_stops_with_shell_job_still_running(make_session, python_command, monkeypatch, job_timeout, idle_timeout):
+    monkeypatch.setattr(session_mod, "DEFAULT_IDLE_TIMEOUT", 0.1)
+    monkeypatch.setattr(supervision, "_PENDING_DEADLINE_GRACE", 0.1)
+    session = make_session()
+    for invalid in (float("inf"), float("nan"), "later"):
+        session.bus.on("pending_deadline", lambda _session, value=invalid: value)
+    command = python_command("import time; time.sleep(2)", shell=selected(session))
+    job = session.services["jobs"].start_command(command, session.cwd, timeout=job_timeout)
+    started = time.monotonic()
+    assert not session.wait_idle(timeout=idle_timeout)
+    assert (idle_timeout or session_mod.DEFAULT_IDLE_TIMEOUT) <= time.monotonic() - started < 1
+    assert not job.done.is_set()
+
+
+@pytest.mark.parametrize("timeout", [None, 0.5])
+def test_wait_idle_refreshes_only_the_default_window_after_a_notification(make_session, monkeypatch, timeout):
+    session = make_session("first received", "second received")
+    now = 0.0
+    arrivals = [(0.35, "first job done"), (0.7, "second job done")]
+
+    def wait(seconds):
+        nonlocal now
+        now += seconds
+        if arrivals and now >= arrivals[0][0]:
+            session.notify(arrivals.pop(0)[1], source="jobs")
+
+    monkeypatch.setattr(session_mod, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(session_mod, "DEFAULT_IDLE_TIMEOUT", 0.5)
+    monkeypatch.setattr(session._wakeup, "wait", wait)
+    session.bus.on("pending_work", lambda _session: bool(arrivals))
+    if timeout is None:
+        assert session.wait_idle()
+        first, second = calls()
+        assert "first job done" in last_message_text(first)
+        assert "second job done" in last_message_text(second)
+    else:
+        assert not session.wait_idle(timeout)
+        assert now == timeout and len(calls()) == 1
+
+
+def test_wait_idle_honors_explicit_expiry_after_notification_turn(make_session, monkeypatch):
+    now = 0.0
+
+    def reply(_ctx):
+        nonlocal now
+        now += 1
+        return faux.reply("received")
+
+    # Draining the last queued notification completes even if the turn itself outlives timeout.
+    session = make_session(reply)
+    monkeypatch.setattr(session_mod, "time", SimpleNamespace(monotonic=lambda: now))
+    session.notify("job done", source="jobs")
+    assert session.wait_idle(timeout=0.5)
+    assert session.main.agent.last_text == "received"
+
+    # If more work remains after the explicit deadline passes, wait_idle stops without another turn.
+    now = 0.0
+    busy = make_session(reply, "should not run")
+    busy.bus.on("pending_work", lambda _session: True)
+    busy.notify("first done", source="jobs")
+    assert not busy.wait_idle(timeout=0.5)
+    assert len(calls()) == 1
 
 
 def pending_work(session) -> bool:
@@ -123,11 +202,19 @@ def test_job_tool_specs_describe_live_output_and_optional_wait(make_session, lan
     assert all(name in shell.description for name in ("background=true", "output_path", "timeout"))
     assert all(name in agent.description for name in ("job_id", "agent_id", "tool activity"))
     assert "tool activity" in query.description and "immediately" in query.description
-    assert "600" in query.parameters["properties"]["wait"]["description"]
+    assert "default 0" in query.parameters["properties"]["wait"]["description"]
     assert query.parameters["required"] == ["id"]
     assert "job_output" in agent.description and "pending" in query.description
     child_shell = next(tool for tool in session.tools_for("subagent") if tool.name == shell.name).spec()
     assert "background=true" not in child_shell.description
+
+
+def test_job_output_wait_accepts_finite_nonnegative_seconds(make_session):
+    schema = make_session().tool("job_output").parameters
+    for seconds in (0, 3600):
+        assert not validate({"id": "job", "wait": seconds}, schema)[1]
+    for seconds in (-1, float("nan"), float("inf"), True):
+        assert validate({"id": "job", "wait": seconds}, schema)[1]
 
 
 def test_long_child_notification_allows_query_and_followup(make_session):
@@ -354,12 +441,17 @@ def test_finished_job_is_pending_until_its_notification_is_queued(make_session, 
         notify(*args, **kwargs)
 
     monkeypatch.setattr(session, "notify", slow_notify)
+    monkeypatch.setattr(supervision, "_PENDING_DEADLINE_GRACE", 0.25)
     command = python_command("pass", shell=selected(session))
-    job = jobs.start_command(command, project)
+    started = time.monotonic()
+    job = jobs.start_command(command, project, timeout=5)
     assert entered.wait(5)
     assert job.status == "completed" and pending_work(session)  # print mode must keep waiting
+    deadline, = session.bus.emit("pending_deadline", session)
+    assert started + 5.25 <= deadline <= time.monotonic() + 5.25
     release.set()
     wait_until(lambda: not pending_work(session))
+    assert not session.bus.emit("pending_deadline", session)
     assert session.wakeups
 
 

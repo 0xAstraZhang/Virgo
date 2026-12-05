@@ -28,7 +28,7 @@ def test_default_main_tool_schema_budget(make_session):
         "compact_context", "request_permissions", shell,
         "ask_user", "job_output", "job_kill", "job_list", "agent", "todo_write", "web_search", "web_fetch",
     }
-    assert len(json.dumps([asdict(t.spec()) for t in tools], ensure_ascii=False)) <= 12_500
+    assert len(json.dumps([asdict(t.spec()) for t in tools], ensure_ascii=False).encode()) <= 12_500
 
 
 def test_all_builtin_tools_reject_unknown_arguments(make_session):
@@ -350,4 +350,7 @@ def test_new_bounds_and_job_receipt_schema(make_session):
                        ("glob", {"pattern": "*", "path": ""}),
                        ("todo_write", {"todos": [{"content": "x" * 8000, "status": "pending"}]})):
         assert validate(args, tools[name].parameters)[1]
+    for name in {"bash", "powershell"} & tools.keys():
+        assert "maximum" not in tools[name].parameters["properties"]["timeout"]
+    assert "maximum" not in tools["job_output"].parameters["properties"]["wait"]
     assert not validate({"id": ["job"], "wait": 0.01}, tools["job_output"].parameters)[1]

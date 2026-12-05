@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -26,6 +27,7 @@ from .contracts import JobHost
 from .origin_context import BranchSource
 
 _NOTIFICATION_PREVIEW_CHARS = 1200
+_PENDING_DEADLINE_GRACE = 15.0  # Allow process cleanup and delivery of the completion notification.
 
 
 @dataclass
@@ -36,6 +38,8 @@ class Job:
     status: str = "running"  # running | completed | failed | killed
     started: float = field(default_factory=time.time)
     ended: float | None = None
+    timeout: float | None = None
+    deadline: float | None = None
     exit_code: int | None = None
     log: OutputRecord | None = None
     result: str = ""
@@ -92,6 +96,7 @@ class JobManager:
         session.bus.on("runtime_created", self._track_child, owner="core.jobs")
         session.bus.on("runtime_abort", self._abort_runtime, owner="core.jobs")
         session.bus.on("pending_work", lambda _session: bool(self.unreported()), owner="core.jobs")
+        session.bus.on("pending_deadline", lambda _session: self.pending_deadline(), owner="core.jobs")
 
     def _track_child(self, runtime) -> None:
         job = self.jobs.get(runtime.job_id) if runtime.role == "subagent" else None
@@ -109,12 +114,13 @@ class JobManager:
     def get(self, job_id: str) -> Job | None:
         return self.jobs.get(job_id)
 
-    def _new(self, kind, label, store, agent, tool_call_id, cwd):
+    def _new(self, kind, label, store, agent, tool_call_id, cwd, *, timeout=None):
         runtime = self.session.runtime_for_store(store)
         if runtime is not None and not isinstance(store, BranchSource):
             store = runtime.origin.root
         job = Job(f"job_{uuid.uuid4().hex}", kind, label, accounting_store=store, agent=agent,
-                  tool_call_id=tool_call_id, cwd=cwd or store.cwd,
+                  tool_call_id=tool_call_id, cwd=cwd or store.cwd, timeout=timeout,
+                  deadline=time.monotonic() + timeout if timeout is not None else None,
                   execution_context=runtime.execution_context if runtime else None)
         with self._completed:
             self.jobs[job.id] = job
@@ -129,6 +135,10 @@ class JobManager:
 
     def unreported(self) -> list[Job]:
         return [job for job in self.snapshot() if not job.done.is_set()]
+
+    def pending_deadline(self) -> float | None:
+        latest = max((job.deadline for job in self.unreported() if job.deadline is not None), default=None)
+        return min(latest + _PENDING_DEADLINE_GRACE, sys.float_info.max) if latest is not None else None
 
     def _report(self, job: Job, error, *, phase: str, kind=None, code=None, context=None) -> dict:
         kind = kind or ("aborted" if job.signal.is_set() else "fatal")
@@ -200,7 +210,7 @@ class JobManager:
             raise ValueError(english("features.jobs.no_shell"))
         with self.session.state_lock:
             owner = store if store is not None else self.session.store
-            job = self._new(shell.tool_name, command, owner, agent, tool_call_id, cwd)
+            job = self._new(shell.tool_name, command, owner, agent, tool_call_id, cwd, timeout=timeout)
             execution_context = execution_context or job.execution_context
             job.execution_context = execution_context
 
