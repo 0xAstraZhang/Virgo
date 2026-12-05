@@ -14,7 +14,7 @@ import pytest
 from virgo.ai.types import UserMessage
 from virgo.harness import store as store_module
 from virgo.harness.settings import Paths
-from virgo.harness.store import SessionSaveError, SessionStore, _session_info
+from virgo.harness.store import SessionSaveError, SessionStore
 
 from tests.support.harness import TORN_MESSAGE, write_legacy_session, write_session_records
 
@@ -320,7 +320,8 @@ def test_catalog_reads_torn_tail_without_mutation(tmp_path, fragment):
     path.write_bytes(original)
     mtime = path.stat().st_mtime_ns
     for _ in range(2):
-        for row in (SessionStore.list(path.parent.parent)[0], SessionStore.list_all(path.parent.parent.parent)[0], _session_info(path)):
+        for row in (SessionStore.list(path.parent.parent)[0], SessionStore.list_all(path.parent.parent.parent)[0],
+                    SessionStore.catalog_item(path)):
             assert (row["id"], row["title"], row["messages"]) == ("saved", "earlier task", 1)
         saved = SessionStore.load(path)
         assert saved.leaf == "user" and saved.build_context()[0][0].text() == "earlier task"

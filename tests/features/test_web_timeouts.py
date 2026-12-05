@@ -87,3 +87,53 @@ def test_auto_fetch_shares_deadline(make_session, monkeypatch, reader_seconds, p
         paths = [r["path"] for r in server["requests"]]
         assert paths == (["/reader"] if page_seconds is None else ["/reader", "/page"])
         assert page_timeouts == ([] if page_seconds is None else [20 - reader_seconds])
+
+
+@pytest.mark.parametrize("mode", ["statuses", "transport-errors"])
+def test_auto_fetch_failure_evidence_loopback(make_session, monkeypatch, mode):
+    elapsed = 0
+    bypass_proxies(monkeypatch)
+    monkeypatch.setattr(web_fetch, "time", SimpleNamespace(monotonic=lambda: elapsed))
+    monkeypatch.setenv("FETCH_TEST_KEY", "fixture-key")
+    session = make_session(refresh_models=False, settings={
+        "compaction": {"enabled": False},
+        "fetch": {"backend": "deepseek", "apiKeyEnv": "FETCH_TEST_KEY"},
+    })
+
+    def respond(request):
+        nonlocal elapsed
+        if request["path"] == "/reader":
+            elapsed += 19
+            if mode == "transport-errors":
+                return {"drop": True, "body": b'{"partial":'}
+            return {"status": 503, "response_headers": {"Retry-After": "8"}}
+        return {"status": 429, "response_headers": {"Retry-After": "4"}}
+
+    with fake_api(replies=respond) as server:
+        monkeypatch.setattr(web_fetch, "DEEPSEEK_URL", server["url"] + "/reader")
+        port = int(server["url"].rsplit(":", 1)[1])
+        public_ip = "93.184.216.34"
+        connect = socket.create_connection
+
+        def local_connect(address, timeout, **kwargs):
+            if address == (public_ip, port) and mode == "transport-errors":
+                raise OSError("ConnectError: connection refused for private host")
+            if address == (public_ip, port):
+                return connect(("127.0.0.1", port), timeout, **kwargs)
+            return connect(address, timeout, **kwargs)
+
+        monkeypatch.setattr(socket, "create_connection", local_connect)
+        result = run_tool(
+            session, "Read the guide", "web_fetch",
+            {"url": f"http://{public_ip}:{port}/guide?ticket=private"},
+        )
+        assert result.is_error
+        evidence = json.loads(result.text())
+        assert "private" not in result.text() and "fixture-key" not in result.text()
+        if mode == "transport-errors":
+            assert "RemoteProtocolError" in evidence["deepseek_error"]
+            assert "ConnectError" in evidence["error"] and "check network" in evidence["error"]
+        else:
+            assert [r["path"] for r in server["requests"]] == ["/reader", "/guide?ticket=private"]
+            assert "503" in evidence["deepseek_error"] and '"Retry-After": "8"' in evidence["deepseek_error"]
+            assert "429" in evidence["error"] and '"Retry-After": "4"' in evidence["error"]

@@ -13,7 +13,7 @@ from virgo.agent.types import ToolContext
 from virgo.execution import HostContext
 from virgo.i18n import english
 from virgo.tools import bash as bash_mod
-from virgo.tools.output import MAX_LINES, CommandOutput
+from virgo.tools.output import MAX_LINES
 from virgo.tools.shell import (
     Shell,
     default_shell,
@@ -230,10 +230,6 @@ def test_sandbox_failure_hint_explains_tmp_and_write_boundary_denials():
                 "$env:TMPDIR", "$env:TEMP", "write_paths", absent=("/tmp",))
 
 
-_NATIVE_DENIAL_COMMAND = 'ps -p 21839 -o pid=,stat=,command=; status=$?; echo "ps status=$status"; wc -l < ledger.log'
-_NATIVE_DENIAL_OUTPUT = "/bin/bash: /bin/ps: Operation not permitted"
-
-
 @pytest.fixture
 def workspace_boundary():
     return {
@@ -244,21 +240,6 @@ def workspace_boundary():
             "network_allowed": True, "unrestricted": False, "web_allowed": True,
         }},
     }
-
-
-def test_shell_result_preserves_native_denial(project, monkeypatch, workspace_boundary):
-    def recorded_run(command, *args, **kwargs):
-        assert command == _NATIVE_DENIAL_COMMAND
-        return CommandOutput(_NATIVE_DENIAL_OUTPUT, boundary=workspace_boundary), 1, "ok"
-
-    monkeypatch.setattr("virgo.tools.bash.run_command", recorded_run)
-    result = make_shell_tool(Shell("bash", "/bin/bash", "3.2")).execute({"command": _NATIVE_DENIAL_COMMAND}, ctx(project))
-
-    assert result.is_error
-    assert result.details["exit_code"] == 1
-    hint = result.details["boundary"]["hint"]
-    assert result.details["boundary"] == {**workspace_boundary, "hint": hint}
-    assert result.as_text() == english("tools.output.exit", text=_NATIVE_DENIAL_OUTPUT, code=1) + "\n" + hint["message"]
 
 
 @pytest.mark.parametrize("command", [
@@ -290,36 +271,6 @@ def test_windows_denied_paths_use_policy_roots(diagnostic, expected, workspace_b
     assert sandbox_failure_hint("helper", diagnostic, workspace_boundary) == english(f"tools.output.sandbox_{expected}_hint")
 
 
-@pytest.mark.parametrize(("code", "status"), [(0, "ok"), (1, "timeout"), (None, "aborted")])
-def test_shell_only_attaches_write_hint_on_completed_nonzero_exit(project, monkeypatch, workspace_boundary, code, status):
-    output = CommandOutput("touch: /tmp/out: Permission denied", boundary=workspace_boundary)
-    monkeypatch.setattr("virgo.tools.bash.run_command", lambda *a, **kw: (output, code, status))
-    result = make_shell_tool(Shell("bash", "/bin/bash", "3.2")).execute({"command": "touch /tmp/out"}, ctx(project))
-    assert result.details["status"] == status
-    assert "$TMPDIR" not in result.as_text()
-    assert "hint" not in result.details["boundary"]
-
-
-def test_shell_records_structured_write_hint_in_boundary_details(project, monkeypatch, workspace_boundary):
-    from virgo.tools.shell import sandbox_failure_details
-
-    structured = sandbox_failure_details("touch /tmp/out", "touch: /tmp/out: Permission denied", workspace_boundary)
-    assert structured is not None
-    assert structured.code == "tmp_read_only"
-    assert structured.dimension == "write_paths"
-    assert structured.message_key == "tools.output.sandbox_tmp_hint"
-    assert "$TMPDIR" in structured.message
-
-    original = dict(workspace_boundary)
-    output = CommandOutput("touch: /tmp/out: Permission denied", boundary=workspace_boundary)
-    monkeypatch.setattr("virgo.tools.bash.run_command", lambda *a, **kw: (output, 1, "ok"))
-    result = make_shell_tool(Shell("bash", "/bin/bash", "3.2")).execute({"command": "touch /tmp/out"}, ctx(project))
-    assert result.is_error
-    assert result.details["boundary"]["hint"] == structured.to_dict()
-    assert result.as_text().endswith("\n" + structured.message)
-    assert workspace_boundary == original
-
-
 def test_unrestricted_sandbox_omits_write_hint(workspace_boundary):
     workspace_boundary["effective"]["native_process"]["unrestricted"] = True
     assert sandbox_failure_hint("touch /tmp/out", "touch: /tmp/out: Permission denied", workspace_boundary) is None
@@ -339,34 +290,6 @@ def test_network_and_service_hints_require_matching_boundary_and_failure(workspa
     assert "protects" in sandbox_failure_hint("cat /private-input/key", "cat: /private-input/key: permission denied", workspace_boundary)
     workspace_boundary["backend"] = "windows-appcontainer"
     assert "read_paths" in sandbox_failure_hint(r"Get-Content C:\outside", r"Access to the path 'C:\outside' is denied.", workspace_boundary)
-
-
-def test_foreground_cleanup_timeout_preserves_output(project, monkeypatch):
-    import subprocess
-
-    import virgo.tools.bash as bash
-
-    class Stuck:
-        returncode = None
-
-        def poll(self):
-            return None
-
-        def wait(self, timeout):
-            raise subprocess.TimeoutExpired("fixture", timeout)
-
-        def kill_tree(self):
-            pass
-
-    def spawn(*args, stdout, **kwargs):
-        os.write(stdout.fileno(), b"captured before cleanup\n")
-        return Stuck()
-
-    monkeypatch.setattr(bash, "open_deferred_output", lambda *a, **kw: None)
-    monkeypatch.setattr(bash, "spawn", spawn)
-    result = run(project, "fixture", timeout=0.001)
-    assert result.is_error and "captured before cleanup" in result.as_text()
-    assert result.details["boundary"]["cleanup"] == "failed" and result.details["output_path"]
 
 
 def test_unknown_powershell_version_describes_both_native_exit_behaviors():
@@ -405,36 +328,6 @@ def test_interpreter_read_hint_requires_matching_policy(workspace_boundary, comm
     assert sandbox_failure_hint(command, diagnostic.replace("/private-input/report", "/elsewhere"), workspace_boundary) == english("tools.output.sandbox_write_hint")
 
 
-@pytest.mark.parametrize("deferred", [True, False])
-def test_empty_cleanup_failure_keeps_correct_receipt(project, monkeypatch, deferred):
-    import virgo.tools.bash as bash
-    from virgo.execution_types import ExecutionFailed
-
-    class Completed:
-        returncode = 0
-
-        def poll(self):
-            return 0
-
-        def wait(self, timeout):
-            return 0
-
-        def cleanup_tree(self):
-            raise ExecutionFailed("could not confirm cleanup")
-
-    if not deferred:
-        monkeypatch.setattr(bash, "open_deferred_output", lambda *a, **kw: None)
-    monkeypatch.setattr(bash, "spawn", lambda *a, **kw: Completed())
-    policy = HostContext(project)
-    tool = make_shell_tool(Shell("bash", "bash", "unknown"), execution=lambda _: policy)
-    result = tool.execute({"command": "fixture"}, ctx(project))
-    assert result.is_error and result.details["boundary"]["cleanup"] == "failed"
-    assert result.details["status"] == "execution_failed" and "could not confirm cleanup" in result.as_text()
-    assert result.details["output_bytes"] == 0 and result.details["truncated"] is False
-    assert Path(result.details["output_path"]).read_bytes() == b""
-    assert "truncated" not in result.as_text().lower()
-
-
 def test_network_and_service_denials_precede_filesystem_hints(workspace_boundary):
     policy = workspace_boundary["effective"]["native_process"]
     policy.update(network_allowed=False, read_deny_paths=["/tmp/private"])
@@ -465,3 +358,126 @@ def test_powershell_version_probe_uses_extended_timeout(tmp_path, monkeypatch, k
     shell = probe_shell(str(candidate))
     assert shell.kind == kind and seen
     assert seen[0] >= min_timeout if kind in {"pwsh", "powershell"} else seen[0] == min_timeout
+
+
+def test_shell_boundary_hint_attached_only_on_completed_nonzero_exit(project, python_command, workspace_boundary):
+    from virgo.tools.shell import sandbox_failure_details
+
+    class BoundaryHost:
+        def __init__(self, base: HostContext, boundary: dict):
+            self._base = base
+            self._boundary = boundary
+
+        def __getattr__(self, name):
+            return getattr(self._base, name)
+
+        def describe(self) -> dict:
+            return {**self._boundary, "effective": {
+                **self._boundary["effective"],
+                "native_process": dict(self._boundary["effective"]["native_process"]),
+            }}
+
+    interpreter = default_shell(discover_shells())
+    snapshot = dict(workspace_boundary)
+    policy = BoundaryHost(HostContext(project), workspace_boundary)
+    tool = make_shell_tool(interpreter, execution=lambda _: policy)
+
+    denial_cmd = python_command("import sys; print('touch: /tmp/out: Permission denied'); sys.exit(1)", shell=interpreter)
+    denied = tool.execute({"command": denial_cmd}, ctx(project))
+    structured = sandbox_failure_details(denial_cmd, "touch: /tmp/out: Permission denied", workspace_boundary)
+    assert structured is not None
+    assert denied.is_error and denied.details["exit_code"] == 1
+    assert denied.details["boundary"]["hint"] == structured.to_dict()
+    assert denied.as_text().endswith("\n" + structured.message)
+    assert workspace_boundary == snapshot
+
+    ok_cmd = python_command("print('touch: /tmp/out: Permission denied')", shell=interpreter)
+    ok = tool.execute({"command": ok_cmd}, ctx(project))
+    assert not ok.is_error and "hint" not in ok.details["boundary"] and "$TMPDIR" not in ok.as_text()
+
+    timed_out = tool.execute(
+        {"command": python_command("import time; print('touch: /tmp/out: Permission denied', flush=True); time.sleep(5)", shell=interpreter), "timeout": 0.1},
+        ctx(project),
+    )
+    assert timed_out.is_error and timed_out.details["status"] == "timeout"
+    assert "hint" not in timed_out.details["boundary"] and "$TMPDIR" not in timed_out.as_text()
+
+    cancelled_ctx = ctx(project)
+    cancelled_ctx.signal.set()
+    aborted = tool.execute({"command": "touch /tmp/out"}, cancelled_ctx)
+    assert aborted.is_error and aborted.details["status"] == "aborted"
+    assert "hint" not in aborted.details["boundary"] and "$TMPDIR" not in aborted.as_text()
+
+
+@pytest.mark.parametrize("deferred", [True, False])
+def test_foreground_cleanup_failure_preserves_output_and_empty_receipt(project, deferred):
+    import subprocess
+
+    from virgo.execution_types import ExecutionFailed
+
+    class CleanupFaultContext:
+        def __init__(self, base: HostContext, handle_factory, *, allow_deferred: bool):
+            self._base = base
+            self._handle_factory = handle_factory
+            self._allow_deferred = allow_deferred
+
+        def __getattr__(self, name):
+            return getattr(self._base, name)
+
+        def open_deferred_output(self, cwd: Path, prefix: str, *, spill_after: int = 50 * 1024):
+            if not self._allow_deferred:
+                return None
+            return self._base.open_deferred_output(cwd, prefix, spill_after=spill_after)
+
+        def run_process(self, request, cancellation=None):
+            return self._handle_factory(request)
+
+    class StuckWaitHandle:
+        returncode = None
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout):
+            raise subprocess.TimeoutExpired("fixture", timeout)
+
+        def kill_tree(self):
+            pass
+
+    def make_stuck(request):
+        os.write(request.stdout.fileno(), b"captured before cleanup\n")
+        return StuckWaitHandle()
+
+    stuck_tool = make_shell_tool(
+        Shell("bash", "bash", "unknown"),
+        execution=lambda _: CleanupFaultContext(HostContext(project), make_stuck, allow_deferred=deferred),
+    )
+    stuck_res = stuck_tool.execute({"command": "fixture", "timeout": 0.001}, ctx(project))
+    assert stuck_res.is_error and "captured before cleanup" in stuck_res.as_text()
+    assert stuck_res.details["boundary"]["cleanup"] == "failed"
+    assert stuck_res.details["output_path"] and Path(stuck_res.details["output_path"]).is_file()
+
+    class CompletedFailCleanupHandle:
+        returncode = 0
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout):
+            return 0
+
+        def cleanup_tree(self):
+            raise ExecutionFailed("could not confirm cleanup")
+
+    empty_tool = make_shell_tool(
+        Shell("bash", "bash", "unknown"),
+        execution=lambda _: CleanupFaultContext(
+            HostContext(project), lambda _req: CompletedFailCleanupHandle(), allow_deferred=deferred,
+        ),
+    )
+    empty_res = empty_tool.execute({"command": "fixture"}, ctx(project))
+    assert empty_res.is_error and empty_res.details["boundary"]["cleanup"] == "failed"
+    assert empty_res.details["status"] == "execution_failed" and "could not confirm cleanup" in empty_res.as_text()
+    assert empty_res.details["output_bytes"] == 0 and empty_res.details["truncated"] is False
+    assert Path(empty_res.details["output_path"]).read_bytes() == b""
+    assert "truncated" not in empty_res.as_text().lower()

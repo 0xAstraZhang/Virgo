@@ -4,15 +4,13 @@ from __future__ import annotations
 
 import threading
 from dataclasses import replace
-from unittest.mock import Mock
 
 import pytest
 
 from virgo import ai
 from virgo.agent import Agent, AgentConfig, AgentTool, Block, Continue, ToolResult
-from virgo.agent.loop import _execute
 from virgo.ai.providers import faux
-from virgo.ai.types import AssistantMessage, ToolCall, ToolResultMessage, UserMessage
+from virgo.ai.types import AssistantMessage, TextContent, ToolCall, ToolResultMessage, UserMessage
 from virgo.ai.validate import INVALID_ARGUMENTS
 from virgo.i18n import english
 
@@ -251,12 +249,13 @@ def test_malformed_tool_arguments_report_location_without_the_payload():
     marker = "private-fixture-" * 150
     raw = '{\n  "x": "' + marker + '", "value":\n  }'
     tool = echo_tool()
-    tool.execute = Mock(return_value="unexpected")
+    called = []
+    tool.execute = lambda *args: called.append(args) or "unexpected"
     agent, _ = run_agent([tool], faux.reply(tools=[("echo", parse_tool_arguments(raw))]), faux.reply("done"))
     result, = (m for m in agent.messages if isinstance(m, ToolResultMessage))
     assert result.is_error and "line 3, column 3" in result.text()
     assert marker not in str(faux.CALLS["loop"][-1]["messages"])
-    tool.execute.assert_not_called()
+    assert not called
 
 
 def test_length_stop_rejects_possibly_truncated_tool_calls():
@@ -336,14 +335,14 @@ def test_compacted_length_continuation_discards_fragments_on_interruption(reason
 
 
 def test_length_stop_exhausts_two_continuations_without_running_stop_hooks():
-    should_stop = Mock(return_value=Continue("keep going"))
+    stops = []
     agent, _ = run_agent([], *(faux.reply(part, stop_reason="length") for part in ("a", "b", "c")),
                           faux.error("unexpected fourth call"),
-                          should_stop=should_stop)
+                          should_stop=lambda m: stops.append(m) or Continue("keep going"))
     assert len(faux.CALLS["loop"]) == 3
     assert [m.kind for m in agent.messages if isinstance(m, UserMessage)] == [None, "continue", "continue"]
     assert agent.messages[-1].stop_reason == "length"
-    should_stop.assert_not_called()
+    assert not stops
 
 
 def test_length_stop_recovers_into_tool_use():
@@ -367,8 +366,9 @@ def test_stalled_length_recovery_can_take_one_smaller_tool_step(recover):
             return faux.reply(tools=[("echo", {"x": "checkpoint"})])
         return blank
 
-    should_stop = Mock(return_value=None)
-    agent, _ = make_agent([echo_tool()], blank, respond, respond, faux.reply("done"), should_stop=should_stop)
+    stops = []
+    agent, _ = make_agent([echo_tool()], blank, respond, respond, faux.reply("done"),
+                          should_stop=lambda m: stops.append(m) and None)
     agent.prompt("go")
     prompts = [m.text() for m in agent.messages if isinstance(m, UserMessage) and m.kind == "continue"]
     assert len(prompts) == len(set(prompts)) == 2
@@ -378,14 +378,15 @@ def test_stalled_length_recovery_can_take_one_smaller_tool_step(recover):
     else:
         assert results == [] and agent.messages[-1].stop_reason == "length"
         assert len(faux.CALLS["loop"]) == 3
-        should_stop.assert_not_called()
+        assert not stops
 
 
 @pytest.mark.parametrize("follow_up", [False, True])
 def test_stalled_length_recovery_without_tools_yields_to_queued_user_input(follow_up):
     blank = faux.reply(thinking="private work", stop_reason="length")
-    should_stop = Mock(return_value=None)
-    agent, _ = make_agent([], blank, blank, faux.reply("new answer"), should_stop=should_stop)
+    stops = []
+    agent, _ = make_agent([], blank, blank, faux.reply("new answer"),
+                          should_stop=lambda m: stops.append(m) and None)
     if follow_up:
         agent.follow_up("new request")
     agent.prompt("go")
@@ -394,7 +395,7 @@ def test_stalled_length_recovery_without_tools_yields_to_queued_user_input(follo
         assert user_kinds == [None, "continue", None] and agent.last_text == "new answer"
     else:
         assert user_kinds == [None, "continue"] and agent.messages[-1].stop_reason == "length"
-        should_stop.assert_not_called()
+        assert not stops
 
 
 def test_length_stop_delivers_queued_follow_up_after_exhaustion():
@@ -499,9 +500,10 @@ def test_empty_thinking_stop_recovers_into_visible_text():
 @pytest.mark.parametrize("with_tools", [True, False])
 def test_empty_thinking_stop_exhausts_bounded_recovery_without_stop_hooks(with_tools):
     blank = faux.reply("", thinking="private work", stop_reason="stop")
-    should_stop = Mock(return_value=Continue("keep going"))
+    stops = []
     tools = [echo_tool()] if with_tools else []
-    agent, _ = make_agent(tools, blank, blank, blank, faux.error("unexpected"), should_stop=should_stop)
+    agent, _ = make_agent(tools, blank, blank, blank, faux.error("unexpected"),
+                          should_stop=lambda m: stops.append(m) or Continue("keep going"))
     agent.prompt("go")
     prompts = [m.text() for m in agent.messages if isinstance(m, UserMessage) and m.kind == "continue"]
     if with_tools:
@@ -511,7 +513,7 @@ def test_empty_thinking_stop_exhausts_bounded_recovery_without_stop_hooks(with_t
         assert prompts == [english("core.agent.empty_stop_continue")]
         assert len(faux.CALLS["loop"]) == 2
     assert agent.messages[-1].stop_reason == "stop"
-    should_stop.assert_not_called()
+    assert not stops
 
 
 def test_empty_thinking_stop_delivers_steering_and_follow_up():
@@ -551,14 +553,14 @@ def test_abort_at_length_continuation_boundary_leaves_no_prompt(abort_event):
 
 @pytest.mark.parametrize("limit", [1, 2])
 def test_length_stop_respects_turn_limit_without_an_orphaned_prompt(limit):
-    should_stop = Mock(return_value=Continue("keep going"))
+    stops = []
     agent, _ = run_agent([], *[faux.reply("part", stop_reason="length")] * limit, max_turns=limit,
-                          should_stop=should_stop)
+                          should_stop=lambda m: stops.append(m) or Continue("keep going"))
     assert len(faux.CALLS["loop"]) == limit
     assert [m.kind for m in agent.messages if isinstance(m, UserMessage)] == [None] + ["continue"] * (limit - 1)
     assert agent.messages[-1].stop_reason == "length"
     assert agent.last_text == "part" * limit
-    should_stop.assert_not_called()
+    assert not stops
 
 
 @pytest.mark.parametrize("reason", ["turn_limit", "error", "aborted", "refusal", "search_paused"])
@@ -828,13 +830,26 @@ def test_tool_refresh_applies_to_next_batch_without_replacing_inflight_tools():
 
 
 def test_uncopyable_metadata_preserves_result_and_termination():
+    from virgo.ai.stream import EventStream, StreamEvent
+
     result = ToolResult.text("done", details={"opaque": threading.Lock()}, terminate=True)
     tool = AgentTool("opaque", "", {"type": "object"}, lambda *_: result)
     reports = []
-    cfg = AgentConfig([tool], lambda *_: None, on_error=reports.append)
-    call = ToolCall("id", "opaque", {})
-    messages, terminate = _execute([call], AssistantMessage([call]), cfg.tool_snapshot(), cfg,
-                                   lambda _: None, threading.Event())
-    assert terminate and messages[0].text() == "done" and not messages[0].is_error
-    assert messages[0].content is result.content and messages[0].details is result.details
+    calls = 0
+
+    def call_model(messages, signal):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            msg = AssistantMessage([ToolCall("id", "opaque", {})], stop_reason="tool_use")
+        else:
+            msg = AssistantMessage([TextContent("unexpected second turn")], stop_reason="stop")
+        return EventStream(iter([StreamEvent("done", msg)]), msg)
+
+    agent = Agent(AgentConfig([tool], call_model, max_turns=2, on_error=reports.append))
+    agent.prompt("go")
+    assert calls == 1
+    tool_result = next(m for m in agent.messages if isinstance(m, ToolResultMessage))
+    assert tool_result.text() == "done" and not tool_result.is_error
+    assert tool_result.content is result.content and tool_result.details is result.details
     assert not reports

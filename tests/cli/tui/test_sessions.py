@@ -9,6 +9,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import pytest
 from textual.widgets import Input, OptionList, Static
+from textual.widgets._toast import Toast
 
 from virgo.ai.providers import faux
 from virgo.ai.types import UserMessage
@@ -41,7 +42,7 @@ async def test_browser_opens_on_active_pane_when_another_session_sorts_first(ui,
     active_path = session.store.path
     app = VirgoApp(session, ui)
     async with app.run_test() as pilot:
-        original = app._pane
+        original = app.controller
         if other_status == "Saved":
             other = tmp_path / "other-workspace"
             other.mkdir()
@@ -70,7 +71,7 @@ async def test_browser_opens_on_active_pane_when_another_session_sorts_first(ui,
         marked, = [line for line in lines if "›" in line]
         assert marked.startswith("› ○ active question ")
         await pilot.press("enter")
-        assert not app.has_modal and app._pane is original and app.session is session
+        assert not app.has_modal and app.controller is original and app.session is session
         assert session.store.path == active_path
         assert app.focused is app.editor
 
@@ -151,18 +152,19 @@ async def test_browser_view_survives_restart_and_preserves_other_settings(ui, ma
 async def test_browser_remains_usable_when_view_preference_cannot_be_saved(ui, make_session, monkeypatch):
     session = make_session(ui=ui, persist=True)
     app = VirgoApp(session, ui)
-    notices = []
 
     def fail(_patch):
         raise OSError("read-only settings")
 
     monkeypatch.setattr(session.settings, "save_user", fail)
-    monkeypatch.setattr(app, "notify", lambda message, **kwargs: notices.append(message))
-    async with app.run_test(size=(80, 24)) as pilot:
+    async with app.run_test(size=(80, 24), notifications=True) as pilot:
         await pilot.press("ctrl+r", "g")
         assert not app.screen.grouped
+        await pilot.press("escape")
+        await wait_for(pilot, lambda: bool(list(app.query(Toast))))
+        notices = [str(toast.render()) for toast in app.query(Toast)]
         assert notices and "Cannot save session view" in notices[0]
-        await pilot.press("escape", "ctrl+r")
+        await pilot.press("ctrl+r")
         assert isinstance(app.screen, SessionPicker) and not app.screen.grouped
         await pilot.press("escape")
 
@@ -234,6 +236,8 @@ def exercise_independent_conversations(make_session, work, entry, trash):
 
         ui = FullscreenUI()
         session = make_session(wait, ui=ui, persist=True)
+        shutdowns = []
+        session.bus.on("session_shutdown", shutdowns.append)
         session.commands.register("waiting", wait, concurrent=work == "helper")
         app = VirgoApp(session, ui, initial="old question" if work == "agent" else "/waiting")
         async with app.run_test(size=(80, 24)) as pilot:
@@ -251,10 +255,11 @@ def exercise_independent_conversations(make_session, work, entry, trash):
                     await pilot.press("enter")
                 await wait_for(pilot, lambda: app.session is not session and not app.has_modal)
                 new_session = app.session
+                new_session.bus.on("session_shutdown", shutdowns.append)
                 new_controller = app.controller
                 new_path = new_session.store.path
                 assert new_path != old_path
-                assert not session._shutdown_started and not session.main.agent.signal.is_set()
+                assert not shutdowns and not session.main.agent.signal.is_set()
                 assert not release.is_set()
                 faux.script("test", faux.reply("new finished"))
                 app.editor.load_text("new question")
@@ -296,7 +301,7 @@ def exercise_independent_conversations(make_session, work, entry, trash):
             finally:
                 release.set()
         assert old_controller.wait_closed() and new_controller.wait_closed()
-        assert session._shutdown_started and new_session._shutdown_started
+        assert shutdowns == [session, new_session] or set(shutdowns) == {session, new_session}
 
     asyncio.run(scenario())
 
@@ -388,21 +393,21 @@ async def test_ctrl_x_failure_preserves_current_session_and_selection(ui, make_s
     original = session.store
     contents = original.path.read_bytes()
     app = VirgoApp(session, ui)
-    notices = []
 
     def fail(path):
         raise PermissionError("Trash unavailable")
 
     monkeypatch.setattr("send2trash.send2trash", fail)
-    monkeypatch.setattr(app, "notify", lambda message, **kwargs: notices.append(message))
-    async with app.run_test(size=(80, 24)) as pilot:
+    async with app.run_test(size=(80, 24), notifications=True) as pilot:
         await pilot.press("ctrl+r", "ctrl+x")
         assert session.store is original
         assert app.screen.selected_path == original.path
         assert len(app.screen.sessions) == 1
         assert original.path.read_bytes() == contents
-        assert notices and "Cannot move session to Trash" in notices[0]
         await pilot.press("escape")
+        await wait_for(pilot, lambda: bool(list(app.query(Toast))))
+        notices = [str(toast.render()) for toast in app.query(Toast)]
+        assert notices and "Cannot move session to Trash" in notices[0]
         assert has_reply(app, "saved answer")
 
 
@@ -468,9 +473,9 @@ async def test_browser_missing_workspace_preserves_conversation_and_draft(ui, ma
     session = make_session("original answer", faux.reply("later", delay=30),
                            ui=ui, persist=True, settings={"language": "zh-CN"})
     app = VirgoApp(session, ui, initial="original question")
-    async with app.run_test() as pilot:
+    async with app.run_test(notifications=True) as pilot:
         await wait_for(pilot, lambda: has_reply(app, "original answer") and app.controller.can_switch)
-        pane, store, editor = app._pane, session.store, app.editor
+        controller, store, editor = app.controller, session.store, app.editor
         if busy:
             app.controller.submit("continue running")
             await wait_for(pilot, lambda: session.busy)
@@ -482,14 +487,14 @@ async def test_browser_missing_workspace_preserves_conversation_and_draft(ui, ma
         transcript_rows = list(app.transcript.children)
         target.rmdir()
         await pilot.press("enter")
-        await wait_for(pilot, lambda: bool(app._notifications) and app.controller.busy == busy)
+        await wait_for(pilot, lambda: bool(list(app.query(Toast))) and app.controller.busy == busy)
 
-        assert not app.has_modal and app._pane is pane and app.session is session and session.store is store
+        assert not app.has_modal and app.controller is controller and app.session is session and session.store is store
         assert list(app.transcript.children) == transcript_rows and has_reply(app, "original answer")
         assert editor.text == "earlier question" and app.history.index == len(app.history.entries) - 1
         assert app.focused is editor
-        notices = [(notice.message, notice.severity) for notice in app._notifications]
-        assert notices == [(f"工作目录已不存在：{target}", "warning")]
+        notices = [(str(toast.render()), toast.has_class("-warning")) for toast in app.query(Toast)]
+        assert notices == [(f"工作目录已不存在：{target}", True)]
         assert not any(row["phase"] == "cli.tui_worker" for row in diagnostic_records(session.diagnostics.path))
         assert session.busy == busy and not session.main.agent.signal.is_set()
         await pilot.press("down")
@@ -576,19 +581,20 @@ async def test_background_approval_remains_pending_and_shutdown_releases_every_s
 
 
 @pytest.mark.parametrize("invalid", [False, True])
-async def test_open_saved_workspace_while_running_keeps_old_session_alive(run_app, tmp_path, invalid):
+async def test_open_saved_workspace_while_running_keeps_old_session_alive(ui, make_session, tmp_path, invalid):
     target = tmp_path / "other"
     target.mkdir()
     (target / "AGENTS.md").write_text("Other workspace instructions.")
     path = SessionStore.new(tmp_path / "home" / "sessions" / "other", target)
     path.append_message(UserMessage("saved question"))
 
-    async with run_app(faux.reply("old response", delay=10), persist=True, initial="old question") as (app, pilot):
-        session = app.session
+    session = make_session(faux.reply("old response", delay=10), ui=ui, persist=True)
+    shutdowns = []
+    session.bus.on("session_shutdown", shutdowns.append)
+    app = VirgoApp(session, ui, initial="old question")
+    async with app.run_test(notifications=True) as pilot:
         await wait_for(pilot, lambda: session.busy)
         old_controller = app.controller
-        notices = []
-        app.notify = lambda message, **_: notices.append(message)
         await pilot.press("ctrl+r")
         if invalid:
             # A listed session can become unreadable before the user selects it.
@@ -596,13 +602,13 @@ async def test_open_saved_workspace_while_running_keeps_old_session_alive(run_ap
         app.screen.query_one(OptionList).highlighted = app.screen.query_one(OptionList).get_option_index(str(path.path))
         await pilot.press("enter")
         if invalid:
-            await wait_for(pilot, lambda: bool(notices))
+            await wait_for(pilot, lambda: bool(list(app.query(Toast))))
             assert app.session is session and app.controller.busy
         else:
             await wait_for(pilot, lambda: app.session.cwd == target)
             assert "Other workspace instructions." in app.session.main.system
             assert app.session.main.messages[0].text() == "saved question"
-        assert not session._shutdown_started and not session.main.agent.signal.is_set()
+        assert not shutdowns and not session.main.agent.signal.is_set()
     assert old_controller.wait_closed()
 
 
@@ -610,6 +616,7 @@ async def test_multiple_live_conversations_isolate_approvals_and_interrupts(ui, 
     session = make_session(ui=ui, persist=True)
     answers = []
     session.commands.register("approve", lambda *_: answers.append(("old", ui.confirm("Old approval"))))
+    shutdowns = []
     app = VirgoApp(session, ui, initial="/approve")
     async with app.run_test(size=(80, 24)) as pilot:
         await wait_for(pilot, lambda: app.active_confirmation is not None)
@@ -618,6 +625,7 @@ async def test_multiple_live_conversations_isolate_approvals_and_interrupts(ui, 
         await pilot.press("ctrl+r", "n")
         await wait_for(pilot, lambda: app.session is not session)
         second = app.session
+        second.bus.on("session_shutdown", shutdowns.append)
         second_ui = app.ui
         second.commands.register("approve", lambda *_: answers.append(("second", second_ui.confirm("Second approval"))))
         app.editor.load_text("/approve")
@@ -635,6 +643,7 @@ async def test_multiple_live_conversations_isolate_approvals_and_interrupts(ui, 
         await pilot.press("ctrl+r", "n")
         await wait_for(pilot, lambda: app.session is not second)
         third = app.session
+        third.bus.on("session_shutdown", shutdowns.append)
         assert third is not session
         faux.push("test", faux.reply("third delayed", delay=10))
         app.editor.load_text("run third")
@@ -647,7 +656,7 @@ async def test_multiple_live_conversations_isolate_approvals_and_interrupts(ui, 
         await pilot.press("ctrl+d")
     assert app.wait_closed() and old_controller.wait_closed()
     assert answers == [("second", "y"), ("old", None)]
-    assert second._shutdown_started and third._shutdown_started
+    assert set(shutdowns) == {second, third}
 
 
 async def test_new_conversation_preserves_no_session_mode(run_app, tmp_path):
@@ -685,7 +694,7 @@ async def test_memory_conversations_remain_selectable(ui, make_session, tmp_path
         picker = app.screen
         assert len(picker.sessions) == 2
         choices = picker.query_one(OptionList)
-        old_key = next(key for key, item in picker._rows.items() if item["id"] == session.store.id)
+        old_key = f"memory:{session.store.id}"
         choices.highlighted = choices.get_option_index(old_key)
         assert choices.get_option(old_key).prompt.status == ("Waiting" if work == "approval" else "Running")
         await pilot.press("g", "enter")
@@ -705,7 +714,7 @@ async def test_memory_conversations_remain_selectable(ui, make_session, tmp_path
         choices.highlighted = choices.get_option_index(old_key)
         await pilot.press("ctrl+x")
         assert not trash and len(picker.sessions) == 2
-        new_key = next(key for key, item in picker._rows.items() if item["id"] == second.store.id)
+        new_key = f"memory:{second.store.id}"
         choices.highlighted = choices.get_option_index(new_key)
         await pilot.press("enter")
         await wait_for(pilot, lambda: app.session is second and has_reply(app, "new answer"))

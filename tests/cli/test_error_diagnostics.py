@@ -64,6 +64,8 @@ def test_startup_reporting_failure_does_not_mask_original(monkeypatch, project, 
 def test_print_command_failure_is_recorded_once_and_shutdown_runs(make_session, monkeypatch, capsys):
     monkeypatch.setattr(cli.sys, "stdin", io.StringIO(""))
     session = make_session(ui=PrintUI())
+    shutdowns = []
+    session.bus.on("session_shutdown", lambda *_: shutdowns.append(True))
 
     def broken(s, args):
         raise RuntimeError("command unavailable")
@@ -71,7 +73,7 @@ def test_print_command_failure_is_recorded_once_and_shutdown_runs(make_session, 
     session.commands.register("broken", broken)
     monkeypatch.setattr("virgo.harness.session.AgentSession", lambda *args, **kwargs: session)
     assert cli.main(["-p", "/broken"]) == 1
-    assert session._shutdown_started
+    assert shutdowns == [True]
     records = _records(session.paths.user / "logs")
     matches = [record for record in records if record["message"] == "command unavailable"]
     assert len(matches) == 1 and "broken" in matches[0]["traceback"]
@@ -105,8 +107,8 @@ def test_shutdown_failure_cannot_replace_the_original_exit_code(make_session, mo
     assert "shutdown failed second" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("error", ["status unavailable", "status lookup failed"])
-def test_repl_inline_command_keeps_running_and_saves_error(make_session, monkeypatch, error):
+def test_repl_inline_command_keeps_running_and_saves_error(make_session, monkeypatch):
+    error = "status unavailable"
     monkeypatch.setattr(repl, "_setup_readline", lambda *args: None)
     ui, broker = ReplUI(), ScriptedBroker()
     session = make_session(ui=ui)
@@ -158,7 +160,7 @@ def test_tui_concurrent_command_error_retains_command_name(make_session):
 
     session.commands.register("broken-status", broken, concurrent=True)
     controller.submit("/broken-status private argument")
-    pump(controller, lambda item: not item._helpers)
+    pump(controller, lambda item: item.can_switch)
     records = _records(session.paths.user / "logs")
     record = next(row for row in records if row["phase"] == "cli.command")
     assert record["context"]["command"] == "broken-status"

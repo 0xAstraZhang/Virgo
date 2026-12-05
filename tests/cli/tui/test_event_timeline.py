@@ -88,7 +88,7 @@ async def test_parallel_results_notifications_and_agents_share_arrival_order():
         assert all(event.parent is run.thought_body for event in run.events)
         assert run.thought_body.display
         assert all(not event.expanded and not event.output.display for event in run.events if event.kind != "text")
-        assert run.body.display and run.body._markdown == "Both checks passed"
+        assert run.body.display and run.body.source == "Both checks passed"
         assert not run.events[-1].display
         assert all(event.display for event in run.events[:-1])
         assert len(view.query(".user-message")) == 1
@@ -107,7 +107,7 @@ async def test_streamed_blocks_update_in_place_without_losing_interleaved_events
         assert [(event.kind, event.text) for event in run.events] == [
             ("thinking", "First and second"), ("notification", "News"), ("text", "Answer")
         ]
-        assert run.body._markdown == "Answer"
+        assert run.body.source == "Answer"
 
 
 async def test_anthropic_native_search_and_sources_are_folded_events():
@@ -131,7 +131,7 @@ async def test_anthropic_native_search_and_sources_are_folded_events():
         assert "https://example.com" in run.events[0].text
         assert run.thought_body.display
         assert all(not event.output.display for event in run.events if event.kind != "text")
-        assert run.body._markdown == "A new release is available."
+        assert run.body.source == "A new release is available."
         run.set_thinking(True)
         await pilot.pause()
         assert all(event.size.height == 1 for event in run.events if event.display)
@@ -154,7 +154,7 @@ async def test_responses_native_completion_updates_call_before_final_text():
         assert [event.kind for event in run.events] == ["tool_call", "text", "sources"]
         assert len(run.query(ToolView)) == 1
         assert run.events[0].status == "done"
-        assert run.body._markdown == "Search answer"
+        assert run.body.source == "Search answer"
 
 
 async def test_collapsed_events_fit_one_line_and_keep_bold_names_after_resizing():
@@ -258,7 +258,7 @@ async def test_history_custom_results_preserve_call_order_without_duplicates():
         assert [(row.kind, row.call_id) for row in run.events if isinstance(row, ToolView)] == [
             ("tool_call", "a"), ("tool_call", "b")
         ]
-        assert run.body._markdown == "Complete"
+        assert run.body.source == "Complete"
         assert all(not event.expanded for event in run.events)
         assert view.activity_card is None
         await view.load_history(entries)
@@ -282,7 +282,7 @@ async def test_live_messages_are_visible_and_folds_are_independent():
         assert not thought.display
         assert progress.display and progress.output.display
         assert not progress.header.display
-        assert progress.output._markdown == message.content[1].text
+        assert progress.output.source == message.content[1].text
         assert tool.display and not tool.output.display
         message.content[0].thinking = "Compare official sources"
         await deliver(view, "message_update", stream_event=StreamEvent("thinking_delta", message, 0))
@@ -301,3 +301,49 @@ async def test_live_messages_are_visible_and_folds_are_independent():
         await commit_message(view, message)
         await deliver(view, "message_start", message=AssistantMessage([TextContent("Done")]))
         assert progress.display and progress.output.display
+
+
+def _run_boundary(kind: str) -> dict:
+    return {"type": "custom", "kind": f"transcript_run_{kind}", "data": {"agent": "main"}}
+
+
+@pytest.mark.parametrize("marked", [True, False], ids=["run-markers", "legacy"])
+async def test_notification_wake_preserves_previous_answer(marked):
+    entries = []
+    for message, answer in [(UserMessage("First request"), "First answer"),
+                            (UserMessage("Job completed", kind="notification"), "Notification answer")]:
+        turn = [saved_entry(message), saved_entry(AssistantMessage([TextContent(answer)]))]
+        entries.extend([_run_boundary("start"), *turn, _run_boundary("end")] if marked else turn)
+
+    async with mounted_transcript() as (view, pilot):
+        await view.load_history(entries)
+        await pilot.pause()
+        runs = list(view.query(AssistantView))
+        assert [run.text for run in runs] == ["First answer", "Notification answer"]
+        assert all(run.body.display for run in runs)
+        assert not any(event.kind == "notification" for event in runs[0].events)
+        assert any(event.kind == "notification" for event in runs[1].events)
+
+
+@pytest.mark.parametrize("runs", [[(1, 2)], [(1,), (2,)]], ids=["within-run", "across-runs"])
+async def test_repeated_call_ids_preserve_each_result(runs):
+    async with mounted_transcript() as (view, pilot):
+        for numbers in runs:
+            await deliver(view, "agent_start")
+            for number in numbers:
+                call = ToolCall("reused-id", "bash", {"command": f"echo {number}"})
+                await commit_message(view, AssistantMessage([call], stop_reason="tool_use"))
+                await commit_message(view, ToolResultMessage(call.id, call.name, [TextContent(f"result {number}")]))
+            if len(runs) > 1:
+                await commit_message(view, AssistantMessage([TextContent(f"Answer {number}")]))
+                await deliver(view, "agent_end")
+        await pilot.pause()
+        cards = list(view.query(AssistantView))
+        if len(runs) > 1:
+            assert [card.text for card in cards] == ["Answer 1", "Answer 2"]
+        for numbers, card in zip(runs, cards, strict=True):
+            rows = [event for event in card.events if isinstance(event, ToolView)]
+            for number, row in zip(numbers, rows, strict=True):
+                assert row.kind == "tool_call"
+                assert row.args == {"command": f"echo {number}"}
+                assert row.result == f"result {number}"

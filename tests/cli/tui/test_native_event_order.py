@@ -22,9 +22,16 @@ from virgo.ai.types import (
     UserMessage,
     message_to_dict,
 )
-from virgo.cli.tui.transcript import AssistantView, Transcript
+from virgo.cli.tui.transcript import AssistantView, ToolView, Transcript
 
-from tests.support.tui import TranscriptApp, commit_message, deliver, mounted_transcript, stream_update
+from tests.support.tui import (
+    TranscriptApp,
+    commit_message,
+    deliver,
+    mounted_transcript,
+    saved_entry,
+    stream_update,
+)
 
 
 @pytest.mark.parametrize("region", ["ordinary", "trailing", "fallback"])
@@ -52,7 +59,7 @@ async def test_answer_preserves_whitespace_blocks_live_and_in_history(region):
             await pilot.pause()
             card = view.query_one(AssistantView)
             assert card.body.display
-            assert card.body._markdown == expected
+            assert card.body.source == expected
             assert len(card.body.query("MarkdownParagraph")) == 2
             if replay:
                 # Only the trailing case has a visible paragraph before the search.
@@ -255,7 +262,7 @@ async def test_reused_text_block_before_native_search_remains_visible_live_and_i
             await pilot.pause()
             card = view.query_one(AssistantView)
             assert card.body.display
-            assert card.body._markdown == "Checking. The complete answer."
+            assert card.body.source == "Checking. The complete answer."
             assert card.thought_body.display
             assert len(card.answer_events) == 1
             assert not card.answer_events[0].display
@@ -279,3 +286,24 @@ async def test_streamed_markdown_fence_crosses_text_block_boundary():
         assert len(rows[0].query("MarkdownFence")) == 1
         await commit_message(view, message)
         assert card.body.source == message.text()
+
+
+async def test_native_open_page_and_find_are_reading_events_live_and_replayed():
+    message = AssistantMessage(content=[
+        RawContent("openai-responses", {"type": "web_search_call", "id": "open", "status": "completed",
+            "action": {"type": "open_page", "url": "https://example.com"}}),
+        RawContent("openai-responses", {"type": "web_search_call", "id": "find", "status": "completed",
+            "action": {"type": "find_in_page", "url": "https://example.com", "pattern": "evidence"}}),
+        TextContent("Read the page."),
+    ])
+
+    async with mounted_transcript(size=(90, 30)) as (view, pilot):
+        await deliver(view, "message_start", message=message)
+        await commit_message(view, message)
+        for replay in (False, True):
+            if replay:
+                await view.load_history([saved_entry(message)])
+            await pilot.pause()
+            rows = list(view.query(ToolView))
+            assert [row.tool_name for row in rows] == ["web_fetch", "web_find"]
+            assert all("https://example.com" in row.text for row in rows)

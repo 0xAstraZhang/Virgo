@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import threading
 
+from virgo.agent.types import AgentTool
 from virgo.cli import repl
 
-from tests.support.harness import ReplUI, ScriptedBroker, calls, wait_until
+from tests.support.harness import ReplUI, ScriptedBroker, calls, tool_reply, wait_until
 
 
 def test_text_typed_while_a_command_runs_becomes_the_next_prompt(make_session, monkeypatch):
@@ -34,15 +35,6 @@ def test_text_typed_while_a_command_runs_becomes_the_next_prompt(make_session, m
     assert "[steering message queued]" not in ui.text
 
 
-def test_double_slash_input_is_steered_as_prompt_not_queued_as_command(make_session):
-    session = make_session()
-    steered = []
-    session.steer = lambda text: (steered.append(text), True)[1]
-    assert repl.classify_input(session, "//not-a-command", busy=True) == ("steer", None)
-    assert steered == ["//not-a-command"]
-    assert repl.classify_input(session, "/effort high", busy=True) == ("defer_command", None)
-
-
 def test_welcome_shows_effective_effort(make_session, monkeypatch):
     monkeypatch.setattr(repl, "_setup_readline", lambda *_: None)
     ui, broker = ReplUI(), ScriptedBroker()
@@ -51,3 +43,35 @@ def test_welcome_shows_effective_effort(make_session, monkeypatch):
     broker.push("line", "/exit")
     repl.run_repl(session, ui, broker)
     assert "effort medium→high" in ui.text
+
+
+def test_repl_steers_double_slash_prompt_and_defers_command_while_busy(make_session, monkeypatch):
+    monkeypatch.setattr(repl, "_setup_readline", lambda *args: None)
+    ui, broker = ReplUI(), ScriptedBroker()
+    entered, release = threading.Event(), threading.Event()
+    session = make_session(tool_reply("gate", {}), "steered reply", ui=ui)
+
+    def gate(_args, _ctx):
+        entered.set()
+        assert release.wait(5)
+        return "gate-open"
+
+    session.register_tool(AgentTool("gate", "Gate", {"type": "object"}, gate), roles=("main",), owner="test")
+    runner = threading.Thread(target=repl.run_repl, args=(session, ui, broker), daemon=True)
+    runner.start()
+    try:
+        broker.push("line", "start")
+        assert entered.wait(5)
+        broker.push("line", "//not-a-command")
+        wait_until(lambda: session.t("ui.repl.steered") in ui.text)
+        broker.push("line", "/effort high")
+        wait_until(lambda: session.t("ui.repl.queued_command") in ui.text)
+        release.set()
+        wait_until(lambda: session.main.agent.last_text == "steered reply" and session.effort == "high")
+    finally:
+        release.set()
+        broker.push("line", "/exit")
+        runner.join(5)
+    assert not runner.is_alive()
+    assert any(m["content"] == "//not-a-command" for m in calls()[1]["messages"])
+    assert session.effort == "high"

@@ -857,3 +857,36 @@ async def test_status_shows_active_preset_while_only_a_child_is_queued(ui, broke
             ))
         finally:
             release()
+
+
+@pytest.mark.parametrize("previous,next_", [("up", "down"), ("ctrl+p", "ctrl+n")])
+async def test_history_boundaries_and_editing_recalled_command(make_app, previous, next_):
+    app = make_app()
+    app.history.add("/login")
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.press(previous, previous)
+        assert app.editor.text == "/login"
+        assert not app.query_one("#completions").display
+        await pilot.press(next_, next_)
+        assert app.editor.text == ""
+        await pilot.press(previous, "backspace")
+        assert app.editor.text == "/logi"
+        assert app.query_one("#completions").display
+        await pilot.press("tab")
+        assert app.editor.text == "/login "
+
+
+@pytest.mark.parametrize("command, backend", [("fetch", "http"), ("search", "duckduckgo")])
+async def test_web_backend_picker_applies_selection(run_app, command, backend):
+    async with run_app(size=(90, 26)) as (app, pilot):
+        app.controller.submit(f"/{command}")
+        await wait_for(pilot, lambda: app.input_request is not None)
+        choices = app.query_one("#completions", OptionList)
+        assert choices.option_count == 4 and choices.highlighted == 0
+        assert len(app.screen_stack) == 1
+        await pilot.press("down", "enter")
+        await wait_for(pilot, lambda: not app.controller.busy and app.input_request is None)
+        session = app.session
+        assert session.services[command].selection == backend
+        assert session.model.spec == "faux/test" and not session.main.messages
+        assert json.loads((session.paths.private / "settings.json").read_text())[command]["backend"] == backend

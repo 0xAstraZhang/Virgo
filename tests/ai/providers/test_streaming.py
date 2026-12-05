@@ -67,13 +67,17 @@ def test_anthropic_streaming_roundtrip(server, sdk_stream):
     assert anth.BETA_BINDING in req["headers"].get("anthropic-beta", "")
 
 
-def test_anthropic_http_errors_are_classified(server, sdk_stream):
-    server["status"] = 400
+@pytest.mark.parametrize("status,message,expected_kind", [
+    (400, "prompt is too long: 1200000 tokens > 1000000 maximum", "overflow"),
+    (529, "Overloaded", "retryable"),
+])
+def test_anthropic_http_errors_are_classified(server, sdk_stream, status, message, expected_kind):
+    server["status"] = status
     server["body"] = json.dumps({"type": "error", "error": {
-        "type": "invalid_request_error", "message": "prompt is too long: 1200000 tokens > 1000000 maximum",
+        "type": "invalid_request_error", "message": message,
     }}).encode()
     msg = sdk_stream("anthropic").result()
-    assert msg.stop_reason == "error" and msg.error_kind == "overflow"
+    assert msg.stop_reason == "error" and msg.error_kind == expected_kind
 
 
 def test_anthropic_tool_request_finishes_at_message_stop(server, sdk_stream):

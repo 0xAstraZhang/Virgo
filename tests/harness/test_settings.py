@@ -206,16 +206,6 @@ def test_project_layer_still_rejects_grants_when_the_paths_differ(project, tmp_p
 _OFFLINE_PERMISSIONS = {"readOnly": True, "workspaceOnly": True, "networkAllowed": False}
 
 
-@pytest.mark.parametrize("permissions", [
-    {"modes": "nope", "presets": {}},
-    {"preset": "ask", "presets": {"ask": {"name": "Ask", **_OFFLINE_PERMISSIONS}}},
-    {"modes": {"offline": {"name": "Offline", **_OFFLINE_PERMISSIONS}}, "presets": "nope"},
-], ids=["invalid-modes", "reserved-preset", "invalid-presets"])
-def test_retired_permission_presets_fail_at_load(project, permissions):
-    with pytest.raises(ValueError, match=r"Retired permissions setting.*execution\.mode"):
-        Settings.load(Paths(project), {"permissions": permissions})
-
-
 def test_retired_task_configuration_is_ignored_with_a_notice(project, tmp_path, monkeypatch):
     user = tmp_path / "retired-user"
     user.mkdir()
@@ -247,12 +237,6 @@ def test_invalid_network_values_rejected(invalid):
 
     with pytest.raises(ValueError, match="boolean"):
         parse_network(invalid)
-
-
-def test_unselected_legacy_presets_cannot_widen_to_no_limit(project):
-    config = {"permissions": {"presets": {"workspace-edit": {"networkAllowed": False}}}}
-    with pytest.raises(ValueError, match="execution\\.mode"):
-        Settings.load(Paths(project), config)
 
 
 @pytest.mark.parametrize(("saved", "override"), [("no-limit", "workspace-edit"), ("read-only", "read-only")])
@@ -389,6 +373,10 @@ def test_legacy_features_settings_are_retired_with_error(project, legacy_feature
     {"execution": {"provider": "host"}},
     {"permissions": {"preset": "workspace-edit"}},
     {"permissions": {"presets": {"custom": {}}}},
+    {"permissions": {"presets": {"workspace-edit": {"networkAllowed": False}}}},
+    {"permissions": {"modes": "nope", "presets": {}}},
+    {"permissions": {"preset": "ask", "presets": {"ask": {"name": "Ask", **_OFFLINE_PERMISSIONS}}}},
+    {"permissions": {"modes": {"offline": {"name": "Offline", **_OFFLINE_PERMISSIONS}}, "presets": "nope"}},
     {"permissions": {"mode": "workspace-edit"}},
     {"permissions": {"modes": {"custom": {}}}},
     {"permissions": {"allow": ["bash"]}},

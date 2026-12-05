@@ -12,54 +12,12 @@ from virgo.cli.console import event_json
 from virgo.harness import preferences
 
 
-def test_startup_and_end_hooks_belong_to_the_new_run(make_session):
-    session = make_session("first", "second", refresh_models=False, first_prompt="first turn")
-    previous_run, previous_call = session.main.run_id, session.main._model_call_id
-
-    def before(runtime, prompts):
-        assert runtime._model_call_id is None
-        assert runtime._attempt_number == 0
-        raise RuntimeError("startup hook failed")
-
-    def after(runtime):
-        raise RuntimeError("end hook failed")
-
-    session.bus.on("before_agent_start", before)
-    session.bus.on("agent_end", after)
-    session.prompt("second turn")
-    failures = {record["message"]: record for record in session.diagnostics.recent()}
-    startup = failures["startup hook failed"]["context"]
-    ended = failures["end hook failed"]["context"]
-    assert startup["run_id"] == ended["run_id"] == session.main.run_id != previous_run
-    assert startup["model_call_id"] is None
-    assert ended["model_call_id"] == session.main._model_call_id != previous_call
-    assert session.main.agent.last_text == "second"
-
-
-def test_direct_child_prompt_initializes_a_fresh_run_and_clears_previous_call(make_session):
-    session = make_session("first", "second", refresh_models=False)
-    child = session.create_runtime("worker", "subagent", tools=[])
-    starts = []
-
-    def observe(event):
-        if event.type == "agent_start":
-            starts.append((child.run_id, child._model_call_id, child._attempt_number))
-
-    child.agent.subscribe(observe)
-    child.agent.prompt("one")
-    first_call = child._model_call_id
-    child.agent.prompt("two")
-    assert starts[0][0] and starts[1][0] and starts[0][0] != starts[1][0]
-    assert starts[0][1:] == starts[1][1:] == (None, 0)
-    assert child._model_call_id != first_call
-
-
 def test_recovered_retry_exposes_its_log_reference_in_text_and_json(make_session, monkeypatch):
     session = make_session(faux.error("temporary", kind="retryable"), "recovered",
                            refresh_models=False)
     monkeypatch.setattr(session.main.agent.signal, "wait", lambda _: False)
     session.prompt("work")
-    record = session.diagnostics.recent()[0]
+    record = session.diagnostics.history_page()["records"][0]
     assert record["error_id"] in session.ui.text
     assert record["log_path"] in session.ui.text
     retries = [event_json(event) for event in session.ui.events
@@ -71,81 +29,162 @@ def test_recovered_retry_exposes_its_log_reference_in_text_and_json(make_session
     assert session.main.agent.last_text == "recovered"
 
 
-def test_retry_reports_stderr_fallback_when_its_log_cannot_be_written(make_session, monkeypatch, capsys):
-    session = make_session(faux.error("temporary", kind="retryable"), "recovered",
-                           refresh_models=False)
+def test_startup_and_end_hooks_bind_to_new_run_via_public_records(make_session, monkeypatch):
+    session = make_session(
+        faux.error("temporary", kind="retryable"), "first",
+        faux.error("turn2 failure"), "second",
+        persist=True, refresh_models=False,
+    )
     monkeypatch.setattr(session.main.agent.signal, "wait", lambda _: False)
+    session.prompt("first turn")
+    previous_run = session.main.run_id
+    previous_call = session.store.custom("model_attempt_start")[-1]["model_call_id"]
 
-    def unavailable(*args):
-        raise OSError("diagnostic directory unavailable")
+    def before(runtime, prompts):
+        assert runtime.diagnostic_context()["model_call_id"] is None
+        raise RuntimeError("startup hook failed")
 
-    monkeypatch.setattr(session.diagnostics, "_db", unavailable)
+    def after(runtime):
+        raise RuntimeError("end hook failed")
+
+    session.bus.on("before_agent_start", before)
+    session.bus.on("agent_end", after)
+    session.prompt("second turn")
+    failures = {record["message"]: record for record in session.diagnostics.recent()}
+    startup = failures["startup hook failed"]["context"]
+    ended = failures["end hook failed"]["context"]
+    model_fail = failures["turn2 failure"]["context"]
+    latest_call = session.store.custom("model_attempt_start")[-1]["model_call_id"]
+    assert startup["run_id"] == ended["run_id"] == model_fail["run_id"] == session.main.run_id != previous_run
+    assert startup["model_call_id"] is None
+    assert model_fail["attempt"] == 1
+    assert ended["model_call_id"] == model_fail["model_call_id"] == latest_call != previous_call
+
+
+def test_child_prompt_starts_fresh_run_and_resets_attempt_counter(make_session, monkeypatch):
+    session = make_session(
+        faux.error("temporary", kind="retryable"), "first", "second",
+        persist=True, refresh_models=False,
+    )
+    monkeypatch.setattr(session.main.agent.signal, "wait", lambda _: False)
+    child = session.create_runtime("worker", "subagent", tools=[])
+    starts = []
+
+    def observe(event):
+        if event.type == "agent_start":
+            ctx = child.diagnostic_context()
+            starts.append((ctx["run_id"], ctx["model_call_id"]))
+
+    child.agent.subscribe(observe)
+    child.agent.prompt("one")
+    first_call = child.diagnostic_context()["model_call_id"]
+    child.agent.prompt("two")
+    second_call = child.diagnostic_context()["model_call_id"]
+    assert starts[0][0] and starts[1][0] and starts[0][0] != starts[1][0]
+    assert starts[0][1] is None and starts[1][1] is None
+    assert first_call and second_call and second_call != first_call
+    attempts = [row for row in session.store.custom("model_attempt_start") if row["agent"] == "worker"]
+    assert [row["attempt"] for row in attempts] == [1, 2, 1]
+    assert attempts[-1]["model_call_id"] == second_call
+
+
+def test_retry_reports_stderr_fallback_when_diagnostic_path_is_unwritable(make_session, monkeypatch, capsys):
+    session = make_session(faux.error("temporary", kind="retryable"), "recovered", refresh_models=False)
+    monkeypatch.setattr(session.main.agent.signal, "wait", lambda _: False)
+    session.diagnostics.close()
+    session.diagnostics.path.mkdir(parents=True)
     session.prompt("work")
-    record = session.diagnostics.recent()[0]
+    record = session.diagnostics.history_page()["records"][0]
     assert record["error_id"] in session.ui.text
     assert "details were sent to stderr" in session.ui.text
     assert record["error_id"] in capsys.readouterr().err
     assert session.main.agent.last_text == "recovered"
 
 
-@pytest.mark.parametrize("running", [False, True])
-def test_in_context_compaction_uses_its_own_call_id_and_actual_api(make_session, monkeypatch, running):
-    from virgo import ai
+@pytest.mark.parametrize("during_run", [False, True])
+def test_in_context_compaction_records_distinct_call_id_and_actual_api_at_boundaries(
+    make_session, monkeypatch, during_run,
+):
+    from tests.support.harness import install_responses
 
-    from tests.support.harness import response_stream
-
-    session = make_session("earlier answer", refresh_models=False, first_prompt="earlier request")
+    session = make_session(
+        faux.error("temporary", kind="retryable"), "earlier answer",
+        persist=True, refresh_models=False,
+        settings={"compaction": {"keepRecentTokens": 1, "pruneRatio": 0.0}},
+    )
+    monkeypatch.setattr(session.main.agent.signal, "wait", lambda _: False)
+    session.prompt("earlier request")
     runtime = session.main
-    generation_call, generation_run = runtime._model_call_id, runtime.run_id
-    runtime._attempt_number = 3
-    model = Model("openai", "test", "openai")
+    previous_run = runtime.run_id
+    previous_call = runtime.diagnostic_context()["model_call_id"]
 
-    def failed(*args, **kwargs):
-        return response_stream(AssistantMessage(
-            provider="openai", model="test", api="openai-responses",
-            stop_reason="error", error_message="compaction failed",
-        ))
+    model = Model("openai", "test", "openai", context_window=200_000)
+    runtime.model = session.model = model
+    compaction_failure = AssistantMessage(
+        provider="openai", model="test", api="openai-responses",
+        stop_reason="error", error_message="compaction failed",
+    )
+    if during_run:
+        session.settings.set("compaction.triggerTokens", 1)
+        main_failure = AssistantMessage(
+            provider="openai", model="test", api="openai",
+            stop_reason="error", error_message="main failed",
+        )
+        install_responses(monkeypatch, compaction_failure, main_failure)
+        session.prompt("next request")
+    else:
+        install_responses(monkeypatch, compaction_failure)
+        assert runtime.compact(model=model, reason="manual") is None
 
-    monkeypatch.setattr(ai, "stream", failed)
-    monkeypatch.setattr(runtime.agent, "running", running)
-    assert runtime.compact(model=model, reason="auto" if running else "manual") is None
-    record = session.diagnostics.recent()[0]
-    context = record["context"]
-    assert context["purpose"] == "compaction"
-    assert context["model_call_id"] != generation_call and context["model_call_id"]
-    assert context["attempt"] == 1
-    assert context["api"] == "openai-responses"
-    assert context["run_id"] == (generation_run if running else None)
-    assert runtime._model_call_id == generation_call and runtime._attempt_number == 3
-    assert session.store.custom("model_call")[-1]["model_call_id"] == context["model_call_id"]
+    comp_record = next(
+        r for r in session.diagnostics.recent() if r["context"].get("purpose") == "compaction"
+    )
+    ctx = comp_record["context"]
+    assert ctx["attempt"] == 1
+    assert ctx["api"] == "openai-responses"
+    assert ctx["model_call_id"] and ctx["model_call_id"] != previous_call
+    if during_run:
+        main_record = next(
+            r for r in session.diagnostics.recent()
+            if r["context"].get("purpose") == "agent" and r["message"] == "main failed"
+        )
+        assert ctx["run_id"] == main_record["context"]["run_id"] == runtime.run_id != previous_run
+        assert ctx["model_call_id"] != main_record["context"]["model_call_id"]
+        assert main_record["context"]["attempt"] == 1
+    else:
+        assert ctx["run_id"] is None
+    comp_calls = [row for row in session.store.custom("model_call") if row["purpose"] == "compaction"]
+    assert comp_calls[-1]["model_call_id"] == ctx["model_call_id"]
 
 
-def test_catalog_cache_write_failure_keeps_the_refresh_owner_after_switch(make_session, monkeypatch):
-    session = make_session(refresh_models=False, settings={"providers": {
-        "local": {"api": "openai", "baseUrl": "http://localhost:9999/v1", "apiKey": "test-key"},
-    }})
-    owner = session.store
+def test_catalog_cache_write_failure_keeps_refresh_owner_with_live_directory(make_session, monkeypatch):
+    import json
+
+    from tests.support.http import bypass_proxies, fake_api
+
+    bypass_proxies(monkeypatch)
     entered, release = threading.Event(), threading.Event()
 
-    def fetch(model, signal):
+    def reply(_request):
         entered.set()
         assert release.wait(3)
-        return []
+        return {"body": json.dumps({"data": []}).encode(), "content_type": "application/json"}
 
-    def fail_save(*args):
-        raise OSError("catalog cache write failed")
-
-    monkeypatch.setattr(preferences, "BUILTIN_PROVIDERS", {})
-    monkeypatch.setattr(preferences, "fetch_model_catalog", fetch)
-    monkeypatch.setattr("virgo.harness.model_registry.write_metadata", fail_save)
-    session.models.refresh_done.clear()
-    preferences.start_model_refresh(session)
-    try:
-        assert entered.wait(3)
-        session.new_session()
-    finally:
-        release.set()
-    assert session.models.refresh_done.wait(3)
+    with fake_api(replies=reply) as server:
+        session = make_session(refresh_models=False, settings={"providers": {
+            "local": {"api": "openai", "baseUrl": server["url"], "apiKey": "test-key"},
+        }})
+        (session.paths.user / "model-metadata").write_text("not a directory")
+        owner = session.store
+        monkeypatch.setattr(preferences, "BUILTIN_PROVIDERS", {})
+        session.models.refresh_done.clear()
+        preferences.start_model_refresh(session)
+        try:
+            assert entered.wait(3)
+            session.new_session()
+        finally:
+            release.set()
+        assert session.models.refresh_done.wait(3)
     records = [record for record in session.diagnostics.recent() if record["phase"] == "catalog.save"]
     assert len(records) == 1
     assert records[0]["context"]["session_id"] == owner.id != session.store.id

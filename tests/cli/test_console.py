@@ -422,3 +422,28 @@ def test_plain_search_pause_shows_how_to_resume(make_session, capsys):
     session.prompt("Research this")
     assert len(faux.CALLS["test"]) == 4
     assert capsys.readouterr().out.count("Send another message to resume") == 1
+
+
+def test_native_fetch_event_renders_on_plain_console_and_json(capsys):
+    from virgo.agent.types import AgentEvent
+    from virgo.ai.stream import StreamEvent
+    from virgo.ai.types import AssistantMessage, RawContent
+    from virgo.cli.console import PrintUI, TerminalUI
+
+    from tests.support.harness import ScriptedBroker
+
+    block = RawContent(
+        "openai-responses",
+        {"type": "web_search_call", "id": "read", "status": "completed",
+         "action": {"type": "open_page", "url": "https://example.com/page"}},
+    )
+    event = AgentEvent("message_update", stream_event=StreamEvent("native_tool_end", AssistantMessage([block]), 0))
+    TerminalUI(ScriptedBroker()).on_event(event)
+    plain_out = capsys.readouterr().out
+    assert "web_fetch" in plain_out and "https://example.com/page" in plain_out
+
+    PrintUI(json_mode=True).on_event(event)
+    data = json.loads(capsys.readouterr().out)
+    assert data["native"]["name"] == "web_fetch"
+    assert data["native"]["status"] == "completed"
+    assert data["native"]["args"]["url"] == "https://example.com/page"

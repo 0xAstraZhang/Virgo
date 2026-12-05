@@ -16,17 +16,13 @@ from copy import deepcopy
 
 import pytest
 
-from virgo.agent import AgentEvent, AgentTool, ToolResult
+from virgo.agent import AgentTool, ToolResult
 from virgo.ai.providers import faux
-from virgo.ai.stream import StreamEvent
 from virgo.ai.types import (
     AssistantMessage,
     ImageContent,
     Model,
-    RawContent,
     TextContent,
-    ThinkingContent,
-    ToolCall,
     ToolResultMessage,
     UserMessage,
     message_from_dict,
@@ -35,7 +31,8 @@ from virgo.ai.types import (
 from virgo.cli import main as cli
 from virgo.harness.session import AgentSession, Runtime
 from virgo.harness.settings import Paths
-from virgo.harness.store import SessionSaveError, SessionStore, _locked_file
+from virgo.harness.store import SessionSaveError, SessionStore
+from virgo.paths import locked_file
 
 from tests.support import REPO_ROOT
 from tests.support.harness import (
@@ -253,81 +250,6 @@ def test_run_boundaries_preserve_notification_runs_without_entering_context(make
     assert messages == session.main.messages
     assert ids == session.main.ids
     assert len(messages) == 4 and messages[2].kind == "notification"
-
-
-def test_stream_history_records_block_arrival_and_native_completion_without_token_snapshots(make_session):
-    session = make_session(persist=True)
-    message = AssistantMessage()
-
-    def emit(kind, index):
-        session.main._on_event(AgentEvent(
-            "message_update", stream_event=StreamEvent(kind, message, index),
-        ))
-
-    message.content.append(ThinkingContent("Plan"))
-    emit("thinking_start", 0)
-    emit("thinking_delta", 0)
-    message.content.append(TextContent("Checking"))
-    emit("text_start", 1)
-    message.content.append(ToolCall("local", "read", {"path": "file.txt"}))
-    emit("toolcall_start", 2)
-    native = RawContent("openai-responses", {
-        "type": "web_search_call", "id": "search", "status": "in_progress", "action": {"query": "news"},
-    })
-    message.content.append(native)
-    emit("native_tool_start", 3)
-    message.content.append(TextContent("While the search runs"))
-    emit("text_start", 4)
-    native.data["status"] = "searching"
-    emit("native_tool_delta", 3)
-    native.data["status"] = "completed"
-    emit("native_tool_end", 3)
-    for kind, index in (("text_delta", 4), ("text_end", 4), ("toolcall_delta", 2), ("thinking_end", 0)):
-        emit(kind, index)
-    emit("retry", -1)
-    session.main._on_event(AgentEvent("message_end", message=message))
-
-    restored = SessionStore.load(session.store.path)
-    records = restored.custom("transcript_stream")
-    assert [(record["stream_type"], record["index"]) for record in records] == [
-        ("thinking_start", 0), ("text_start", 1), ("toolcall_start", 2),
-        ("native_tool_start", 3), ("text_start", 4), ("native_tool_delta", 3),
-        ("native_tool_end", 3), ("retry", -1),
-    ]
-    assert all(set(record) == {"agent", "stream_type", "index", "block"} for record in records)
-    assert [records[index]["block"]["data"]["status"] for index in (3, 5, 6)] == [
-        "in_progress", "searching", "completed",
-    ]
-    assert records[-1]["block"] is None
-    assert restored.build_context()[0] == [message]
-
-
-def test_child_stream_events_do_not_enter_main_transcript_history(make_session, project):
-    session = make_session()
-    child_store = SessionStore.new(None, project)
-    child = Runtime(session, "worker", "subagent", store=child_store, tools=[])
-    child._on_event(AgentEvent("message_update", agent="worker", stream_event=StreamEvent(
-        "text_start", AssistantMessage([TextContent("Child reply")]), 0,
-    )))
-    assert len(child_store.custom("transcript_stream")) == 1
-    assert not session.store.custom("transcript_stream")
-
-
-def test_session_numbers_outside_the_list_are_rejected(make_session, project, monkeypatch, capsys):
-    s = make_session("one", persist=True, first_prompt="first conversation")
-    saved = s.store.path
-    s.new_session()
-    for choice in ("0", "-1", "2", "x"):  # 0 and -1 used to open the last listed session
-        s.prompt(f"/sessions {choice}")
-        assert s.store.path != saved
-    assert s.ui.text.count("Invalid session number.") == 4
-    s.prompt("/sessions 1")
-    assert s.store.path == saved
-
-    for choice, expected in (("0", None), ("-1", None), ("2", None), ("1", saved)):
-        monkeypatch.setattr("builtins.input", lambda _prompt, choice=choice: choice)
-        assert cli._pick_session(saved.parent.parent) == expected
-    capsys.readouterr()
 
 
 def test_moved_version_one_session_resumes(make_session, project, tmp_path):
@@ -684,17 +606,6 @@ def test_tail_repair_revalidates_before_truncation(make_session, project, monkey
     assert entered == [path] and not ui.lines
 
 
-def test_session_readers_can_overlap_across_processes(project):
-    path = Paths(project).sessions / "20250101-000000_readers" / "session.jsonl"
-    write_legacy_session(path, project, "2025-01-01")
-    with _locked_file(path, "rb"):
-        subprocess.run(
-            [sys.executable, "-c", "import sys; from virgo.harness.store import SessionStore; "
-             "SessionStore.load(sys.argv[1])", str(path)],
-            check=True, timeout=15,
-        )
-
-
 def _append_from_threads(path, writer, barrier):
     def append(thread):
         store = SessionStore.load(path)
@@ -747,3 +658,128 @@ def test_legacy_grants_db_purged_on_startup(make_session, project):
         assert any("resource-grants.sqlite3" in line for line in ui.lines)
     finally:
         session.shutdown()
+
+
+def test_real_stream_history_records_block_arrival_and_native_completion(make_session, project, monkeypatch):
+    from tests.support.http import sse
+
+    bypass_proxies(monkeypatch)
+    (project / "file.txt").write_text("file contents", encoding="utf-8")
+    sse_stream = b"".join([
+        sse([
+            {"type": "response.output_item.added", "output_index": 0, "item": {"type": "reasoning", "id": "r1"}},
+            {"type": "response.reasoning_summary_text.delta", "output_index": 0, "delta": "Plan"},
+            {"type": "response.output_item.done", "output_index": 0,
+             "item": {"type": "reasoning", "id": "r1", "summary": [{"text": "Plan"}]}},
+            {"type": "response.output_item.added", "output_index": 1,
+             "item": {"type": "message", "id": "m1", "role": "assistant", "content": []}},
+            {"type": "response.output_text.delta", "output_index": 1, "content_index": 0, "delta": "Checking"},
+            {"type": "response.output_item.done", "output_index": 1,
+             "item": {"type": "message", "id": "m1", "role": "assistant",
+                      "content": [{"type": "output_text", "text": "Checking", "annotations": []}]}},
+            {"type": "response.output_item.added", "output_index": 2,
+             "item": {"type": "web_search_call", "id": "search", "status": "in_progress", "action": {"query": "news"}}},
+            {"type": "response.web_search_call.searching", "output_index": 2, "item_id": "search"},
+            {"type": "response.output_item.added", "output_index": 3,
+             "item": {"type": "message", "id": "m2", "role": "assistant", "content": []}},
+            {"type": "response.output_text.delta", "output_index": 3, "content_index": 0, "delta": "While the search runs"},
+            {"type": "response.output_item.done", "output_index": 3,
+             "item": {"type": "message", "id": "m2", "role": "assistant",
+                      "content": [{"type": "output_text", "text": "While the search runs", "annotations": []}]}},
+            {"type": "response.output_item.done", "output_index": 2,
+             "item": {"type": "web_search_call", "id": "search", "status": "completed", "action": {"query": "news"}}},
+            {"type": "response.output_item.added", "output_index": 4,
+             "item": {"type": "function_call", "id": "fc1", "call_id": "local", "name": "read", "arguments": ""}},
+            {"type": "response.function_call_arguments.delta", "output_index": 4, "delta": '{"path":"file.txt"}'},
+            {"type": "response.output_item.done", "output_index": 4,
+             "item": {"type": "function_call", "id": "fc1", "call_id": "local", "name": "read", "arguments": '{"path":"file.txt"}'}},
+            {"type": "response.completed", "response": {
+                "id": "resp_1", "status": "completed",
+                "output": [
+                    {"type": "reasoning", "id": "r1", "summary": [{"text": "Plan"}]},
+                    {"type": "message", "id": "m1", "role": "assistant",
+                     "content": [{"type": "output_text", "text": "Checking", "annotations": []}]},
+                    {"type": "web_search_call", "id": "search", "status": "completed", "action": {"query": "news"}},
+                    {"type": "message", "id": "m2", "role": "assistant",
+                     "content": [{"type": "output_text", "text": "While the search runs", "annotations": []}]},
+                    {"type": "function_call", "id": "fc1", "call_id": "local", "name": "read", "arguments": '{"path":"file.txt"}'},
+                ],
+                "usage": {"input_tokens": 10, "output_tokens": 5},
+            }},
+        ], named=True),
+    ])
+    done_stream = b"".join(text_reply("responses", "Finished"))
+    replies = [
+        {"status": 503, "body": b'{"error":{"message":"overloaded"}}'},
+        {"body": sse_stream},
+        {"body": done_stream},
+    ]
+    with fake_api(replies=replies) as server:
+        session = make_session(persist=True, refresh_models=False, settings={
+            "providers": {"local": {
+                "api": "openai-responses", "baseUrl": server["url"], "apiKey": "k",
+                "models": {"test": {"reasoning": True}},
+            }},
+        })
+        monkeypatch.setattr(session.main.agent.signal, "wait", lambda _: False)
+        session.set_model("local/test")
+        session.prompt("Inspect file.txt")
+
+    restored = SessionStore.load(session.store.path)
+    records = restored.custom("transcript_stream")
+    assert [(record["stream_type"], record["index"]) for record in records[:-1]] == [
+        ("retry", -1), ("thinking_start", 0), ("text_start", 1),
+        ("native_tool_start", 2), ("native_tool_delta", 2),
+        ("text_start", 3), ("native_tool_end", 2), ("toolcall_start", 4),
+    ]
+    assert records[-1]["stream_type"] == "text_start"
+    assert all(set(record) == {"agent", "stream_type", "index", "block"} for record in records)
+    assert [records[index]["block"]["data"]["status"] for index in (3, 4, 6)] == [
+        "in_progress", "searching", "completed",
+    ]
+    assert records[0]["block"] is None
+    assert restored.build_context()[0][-1].text() == "Finished"
+
+
+def test_child_agent_prompt_stream_events_stay_out_of_main_transcript(make_session, project):
+    session = make_session()
+    child_store = SessionStore.new(None, project)
+    child = Runtime(session, "worker", "subagent", store=child_store, tools=[])
+    faux.script("test", faux.reply("Child reply"))
+    child.agent.prompt("go")
+    assert len(child_store.custom("transcript_stream")) == 1
+    assert not session.store.custom("transcript_stream")
+
+
+def test_session_picker_rejects_out_of_range_numbers_across_commands_and_cli(make_session, project, monkeypatch, capsys):
+    import io
+
+    s = make_session("one", persist=True, first_prompt="first conversation")
+    saved = s.store.path
+    s.new_session()
+    for choice in ("0", "-1", "2", "x"):
+        s.prompt(f"/sessions {choice}")
+        assert s.store.path != saved
+    assert s.ui.text.count("Invalid session number.") == 4
+    s.prompt("/sessions 1")
+    assert s.store.path == saved
+
+    for choice, expected in (("0", 1), ("-1", 1), ("2", 1), ("1", 0)):
+        monkeypatch.setattr("sys.stdin", io.StringIO(""))
+        monkeypatch.setattr("builtins.input", lambda _prompt, choice=choice: choice)
+        code = cli.main(["-C", str(project), "--model", "faux/test", "-r", "-p", "/session"])
+        assert code == expected
+        out = capsys.readouterr().out
+        if expected == 0:
+            assert s.store.id in out
+
+
+def test_session_readers_overlap_under_public_locked_file(project):
+    path = Paths(project).sessions / "20250101-000000_readers" / "session.jsonl"
+    write_legacy_session(path, project, "2025-01-01")
+    with locked_file(path, "rb"):
+        subprocess.run(
+            [sys.executable, "-c", "import sys; from virgo.harness.store import SessionStore; "
+             "SessionStore.load(sys.argv[1])", str(path)],
+            check=True, timeout=15,
+        )

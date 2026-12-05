@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import json
-import subprocess
-from types import SimpleNamespace
 
 import pytest
 
-from virgo.harness.extensions import EventBus, _run_hook
+from virgo.harness.extensions import EventBus
 
 from tests.support.diagnostics import chained_error
 from tests.support.persistence import diagnostic_records
@@ -84,54 +82,82 @@ def test_extension_import_failure_is_saved_and_startup_continues(make_session, p
     assert str(session.paths.user / "logs") in session.ui.text
 
 
-@pytest.mark.parametrize("exit_code", [0, 2, 3, -9])
-def test_command_hook_exit_status_has_context_but_not_private_payload(monkeypatch, project, exit_code):
-    records = []
-    monkeypatch.setattr("virgo.harness.extensions.subprocess.run", lambda *args, **kwargs: SimpleNamespace(
-        returncode=exit_code, stdout="private-output", stderr="missing executable",
-    ))
-    payload = {"hook_event_name": "PreToolUse", "session_id": "session-1", "agent": "worker",
-               "tool_call_id": "call-1", "tool_name": "write", "tool_input": {"content": "private-input"}}
-    result = _run_hook({"command": "command-secret"}, payload, project, on_error=records.append, hook_index=2)
-    assert result == (exit_code, "private-output", "missing executable")
-    if exit_code in (0, 2):
+@pytest.mark.parametrize("exit_code", [0, 2, 3])
+def test_real_command_hook_exit_status_records_context_without_private_payload(
+    make_session, python_command, project, exit_code,
+):
+    from tests.support.harness import run_tool
+
+    cmd = python_command(
+        f"import sys; sys.stdout.write('private-output'); "
+        f"sys.stderr.write('missing executable'); sys.exit({exit_code})"
+    )
+    session = make_session(
+        persist=True, refresh_models=False,
+        settings={"hooks": {"PreToolUse": [{"matcher": "write", "command": f"{cmd} # command-secret"}]}},
+    )
+    result = run_tool(session, "write note", "write", {"path": "note.txt", "content": "private-input"})
+    records = [row for row in diagnostic_records(session.diagnostics.path) if row["phase"] == "extension.command_hook"]
+    if exit_code == 2:
+        assert result.is_error and "missing executable" in result.text()
+        assert not (project / "note.txt").exists()
+        assert not records
+        return
+    assert not result.is_error and (project / "note.txt").read_text() == "private-input"
+    if exit_code == 0:
         assert not records
         return
     details = records[0]
     assert details["code"] == "HOOK_EXIT_FAILED"
-    assert details["context"]["hook_index"] == 2
-    assert details["context"]["tool_call_id"] == "call-1"
+    assert details["context"]["hook_index"] == 1
+    assert details["context"]["tool_call_id"] == result.tool_call_id
     assert details["context"]["exit_code"] == exit_code
     raw = json.dumps(details)
     assert all(value not in raw for value in ("command-secret", "private-input", "private-output"))
 
 
-def test_hook_timeout_keeps_stack_without_embedding_command(monkeypatch, project):
-    records = []
+def test_real_hook_timeout_keeps_stack_without_embedding_command(make_session, python_command):
+    from tests.support.harness import run_tool
 
-    def timeout(*args, **kwargs):
-        raise subprocess.TimeoutExpired("command-with-private-credentials", kwargs["timeout"],
-                                        output="private stdout", stderr="private stderr")
-
-    monkeypatch.setattr("virgo.harness.extensions.subprocess.run", timeout)
-    assert _run_hook({"command": "command-with-private-credentials", "timeout": 0.5},
-                     {"hook_event_name": "Stop"}, project, on_error=records.append) == (1, "", "hook timed out")
-    details = records[0]
-    assert details["code"] == "HOOK_TIMEOUT" and details["context"]["timeout_seconds"] == 0.5
+    cmd = python_command("import sys, time; print('private stdout'); print('private stderr', file=sys.stderr); time.sleep(5)")
+    session = make_session(
+        persist=True, refresh_models=False,
+        settings={"hooks": {"PreToolUse": [{
+            "matcher": "write",
+            "command": f"{cmd} # command-with-private-credentials",
+            "timeout": 0.05,
+        }]}},
+    )
+    result = run_tool(session, "write note", "write", {"path": "note.txt", "content": "ok"})
+    assert not result.is_error
+    details = next(
+        row for row in diagnostic_records(session.diagnostics.path) if row["phase"] == "extension.command_hook"
+    )
+    assert details["code"] == "HOOK_TIMEOUT" and details["context"]["timeout_seconds"] == 0.05
     assert "_run_hook" in details["traceback"] and "timeout" in details["traceback"]
     assert all(value not in json.dumps(details) for value in (
         "command-with-private-credentials", "private stdout", "private stderr",
     ))
 
 
-def test_broken_hook_reporter_preserves_original_failure(monkeypatch, project, capsys):
-    def broken(*args, **kwargs):
-        raise OSError("hook execution unavailable")
+def test_real_hook_with_broken_diagnostic_storage_preserves_failure_on_stderr(
+    make_session, python_command, capsys,
+):
+    from tests.support.harness import RecordingUI, run_tool
 
-    def broken_reporter(details):
-        raise RuntimeError("reporter unavailable")
+    class BrokenUI(RecordingUI):
+        def print(self, text, style=None):
+            raise RuntimeError("reporter unavailable")
 
-    monkeypatch.setattr("virgo.harness.extensions.subprocess.run", broken)
-    assert _run_hook({"command": "private command"}, {}, project, on_error=broken_reporter)[0] == 1
+    cmd = python_command("import sys; sys.exit(3)")
+    session = make_session(
+        ui=BrokenUI(), persist=True, refresh_models=False,
+        settings={"hooks": {"PreToolUse": [{"matcher": "write", "command": f"{cmd} # private-command"}]}},
+    )
+    session.diagnostics.close()
+    session.diagnostics.path.mkdir(parents=True)
+    result = run_tool(session, "write note", "write", {"path": "note.txt", "content": "ok"})
+    assert not result.is_error
     stderr = capsys.readouterr().err
-    assert "hook execution unavailable" in stderr and "reporter unavailable" in stderr
+    assert "Command hook exited with status 3" in stderr
+    assert "private-command" not in stderr

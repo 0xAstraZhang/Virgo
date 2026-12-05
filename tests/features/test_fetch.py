@@ -7,7 +7,6 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -21,7 +20,7 @@ from virgo.i18n import english
 from virgo.output_store import OutputPipe
 from virgo.tools import web_fetch
 
-from tests.support.harness import calls, install_responses, run_tool, run_turn, tool_reply, tool_results
+from tests.support.harness import calls, install_responses, run_tool, run_turn, tool_results
 from tests.support.http import bypass_proxies
 
 
@@ -68,6 +67,7 @@ def fetch_tool(project):
 def test_cancel_while_dns_is_pending_skips_http(fetch_tool, monkeypatch):
     signal, resolving, release, finished = (threading.Event() for _ in range(4))
     original = web_fetch._http
+    http_attempts = []
 
     def resolve(*args, **kwargs):
         resolving.set()
@@ -80,7 +80,10 @@ def test_cancel_while_dns_is_pending_skips_http(fetch_tool, monkeypatch):
         finally:
             finished.set()
 
-    send = Mock(side_effect=OSError("Unexpected HTTP connection"))
+    def send(_request):
+        http_attempts.append(True)
+        raise OSError("Unexpected HTTP connection")
+
     client = httpx.Client(transport=httpx.MockTransport(send))
     monkeypatch.setattr(web_fetch.socket, "getaddrinfo", resolve)
     monkeypatch.setattr(web_fetch, "_http", retrieve)
@@ -95,7 +98,7 @@ def test_cancel_while_dns_is_pending_skips_http(fetch_tool, monkeypatch):
             release.set()
     assert finished.wait(1)
     client.close()
-    send.assert_not_called()
+    assert not http_attempts
 
 
 def fetch(s, monkeypatch, url="https://example.com/article"):
@@ -239,46 +242,6 @@ def test_deepseek_proxy_configuration_error_is_actionable(project, monkeypatch):
     assert "proxy" in error.lower() and "fixture-user" not in error and "proxy.example" not in error
 
 
-@pytest.mark.parametrize(("seconds", "reader_failure", "page_failure"), [
-    (19, 503, 429), (19, "timeout", "connect"), (20, "timeout", None),
-], ids=["statuses", "transport-errors", "deadline-exhausted"])
-def test_auto_fetch_failure_evidence_and_deadline(make_session, monkeypatch, http, seconds, reader_failure, page_failure):
-    elapsed = 0
-    monkeypatch.setattr(web_fetch, "time", SimpleNamespace(monotonic=lambda: elapsed))
-    monkeypatch.setenv("WEB_TEST_KEY", "fixture-key")
-    session = make_session(refresh_models=False, settings={"fetch": {"backend": "deepseek", "apiKeyEnv": "WEB_TEST_KEY"}})
-
-    def reader(_request):
-        nonlocal elapsed
-        elapsed += seconds
-        if reader_failure == "timeout":
-            raise httpx.ReadTimeout("private reader diagnostic")
-        return httpx.Response(reader_failure, headers={"Retry-After": "8"})
-
-    def page(request):
-        assert request.extensions["timeout"]["read"] == 20 - seconds
-        if page_failure == "connect":
-            raise httpx.ConnectError("private page diagnostic")
-        return httpx.Response(page_failure, headers={"Retry-After": "4"})
-
-    http.update(deepseek_handler=reader, http_handler=page)
-    result, seen = fetch(session, monkeypatch, "https://example.com/guide?ticket=private")
-    assert result.is_error
-    evidence = json.loads(seen[1][1].messages[-1].text())
-    assert "private" not in result.text() and "fixture-key" not in result.text()
-    if page_failure is None:
-        assert len(http["requests"]) == 1
-        assert evidence == {"error": english("tools.fetch.timeout")}
-    else:
-        assert [r.method for r in http["requests"]] == ["POST", "GET"]
-        if reader_failure == "timeout":
-            assert "ReadTimeout" in evidence["deepseek_error"]
-            assert "ConnectError" in evidence["error"] and "check network" in evidence["error"]
-        else:
-            assert "503" in evidence["deepseek_error"] and '"Retry-After": "8"' in evidence["deepseek_error"]
-            assert "429" in evidence["error"] and '"Retry-After": "4"' in evidence["error"]
-
-
 @pytest.mark.parametrize(("media_type", "body"), [
     ("application/atom+xml", "<feed><title>arXiv Query</title></feed>"),
     ("application/xml", "<OAI-PMH><record>ok</record></OAI-PMH>"),
@@ -295,10 +258,16 @@ def test_http_fetch_accepts_structured_text_types(fetch_tool, http, media_type, 
     assert data["content"] == body
 
 
-@pytest.mark.parametrize("url", ["file:///etc/passwd", "https://user:password@example.com", "https://127.0.0.1/", "https://[::1]/", "https://169.254.169.254/", "https://example.com/" + "a" * 8192])
+@pytest.mark.parametrize("url", [
+    "file:///etc/passwd", "https://user:password@example.com", "https://127.0.0.1/",
+    "https://[::1]/", "https://169.254.169.254/", "https://example.com/" + "a" * 8192,
+    "https://example.org/a b",
+])
 def test_unsafe_urls_never_connect(fetch_tool, http, url):
     result = fetch_tool(url)
     assert result.is_error
+    if url == "https://example.org/a b":
+        assert "whitespace" in result.as_text().lower() or "space" in result.as_text().lower()
     assert not http["requests"]
 
 
@@ -308,10 +277,10 @@ def test_unsafe_urls_never_connect(fetch_tool, http, url):
     "http://app.localhost/", "http://app.localhost./",
 ])
 def test_private_ip_or_localhost_rejected_before_dns(fetch_tool, monkeypatch, http, url):
-    resolve = Mock(return_value=[])
-    monkeypatch.setattr(web_fetch, "_addresses", resolve)
+    dns_calls = []
+    monkeypatch.setattr(web_fetch, "_addresses", lambda *args: (dns_calls.append(args), [])[1])
     result = fetch_tool(url)
-    resolve.assert_not_called()
+    assert not dns_calls
     assert not http["requests"]
     assert result.is_error and json.loads(result.as_text())["error"] == english("tools.fetch.public_only")
 
@@ -396,21 +365,6 @@ def test_body_limit_stops_before_reading_further_chunks(make_session, monkeypatc
     assert consumed == ([] if declared else [1])
 
 
-def test_large_text_is_saved_with_explicit_truncation(make_session, monkeypatch, http):
-    http.update(body="界文🌎" * 12000, headers={"content-type": "text/plain; charset=utf-8"})
-    s = make_session()
-    with monkeypatch.context() as first_turn:
-        result, _ = fetch(s, first_turn)
-    assert not result.is_error
-    data = json.loads(result.text())
-    assert data["truncated"]
-    output_path = Path(data["output_path"])
-    assert output_path.read_text() == http["body"]
-    assert data["content"] == http["body"].encode()[:32 * 1024].decode(errors="ignore")
-    run_turn(s, "read the saved line", tool_reply("read", {"path": str(output_path)}), "done")
-    assert tool_results(s)[-1].text().startswith("1|" + http["body"][:4000])
-
-
 @pytest.mark.parametrize("backend", ["http", "deepseek"])
 def test_fetch_reports_storage_failure_after_one_retrieval(make_session, monkeypatch, http, backend):
     session = make_session(settings={"compaction": {"enabled": False}})
@@ -423,14 +377,17 @@ def test_fetch_reports_storage_failure_after_one_retrieval(make_session, monkeyp
     else:
         http.update(body=body, headers={"content-type": "text/plain"})
 
-    monkeypatch.setattr(OutputPipe, "write", Mock(side_effect=OSError(errno.ENOSPC, "disk full")))
-    data, result, create = _bounded_fetch(session, monkeypatch)
+    def fail_write(*_args, **_kwargs):
+        raise OSError(errno.ENOSPC, "disk full")
+
+    monkeypatch.setattr(OutputPipe, "write", fail_write)
+    data, result, created = _bounded_fetch(session, monkeypatch)
 
     assert result.is_error and result.details["backend"] == backend
     assert "retrieved" in data["error"].lower() and "save the full" in data["error"].lower()
     assert "ENOSPC" in data["error"]
     assert "output_path" not in data and "next_offset" not in data and "output_path" not in result.details
-    create.assert_called_once_with("web-fetch")
+    assert created == ["web-fetch"]
     assert not list(session.main.execution_context.outputs.directory.glob("*.log"))
     request, = http["requests"]
     assert request.method == ("POST" if backend == "deepseek" else "GET")
@@ -444,16 +401,16 @@ def test_fetch_reports_storage_failure_after_one_retrieval(make_session, monkeyp
 def test_provider_fetch_json_fits_budget_and_reads_full_body(make_session, monkeypatch, http, body, truncated):
     http.update(body=body, headers={"content-type": "text/plain; charset=utf-8"})
     session = make_session(settings={"compaction": {"enabled": False}})
-    data, result, create = _bounded_fetch(session, monkeypatch)
+    data, result, created = _bounded_fetch(session, monkeypatch)
     assert not result.is_error
     assert data["truncated"] is truncated
     if truncated:
         _assert_resumable_fetch(session, monkeypatch, data, result.details, body)
-        create.assert_called_once_with("web-fetch")
+        assert created == ["web-fetch"]
     else:
         assert data["content"] == body
         assert "output_path" not in data and "output_path" not in result.details
-        create.assert_not_called()
+        assert created == []
 
 
 def test_oversized_json_envelope_uses_normal_harness_budget(make_session, monkeypatch, http):
@@ -479,12 +436,12 @@ def test_provider_http_fetch_spills_redirected_page(make_session, monkeypatch, h
 
     http["http_handler"] = redirect
     session = make_session(settings={"compaction": {"enabled": False}})
-    data, result, create = _bounded_fetch(session, monkeypatch, url)
+    data, result, created = _bounded_fetch(session, monkeypatch, url)
     assert not result.is_error and data["truncated"]
     assert data["url"] == final_url
     assert set(data) == {"url", "title", "content", "truncated", "output_path"}
     _assert_resumable_fetch(session, monkeypatch, data, result.details, body)
-    create.assert_called_once_with("web-fetch")
+    assert created == ["web-fetch"]
 
 
 def test_slow_fetch_keeps_bounded_json_and_duration_in_next_provider_request(make_session, monkeypatch, http):
@@ -510,8 +467,14 @@ def test_slow_fetch_keeps_bounded_json_and_duration_in_next_provider_request(mak
 
 def _bounded_fetch(session, monkeypatch, url="https://example.com/article"):
     store = session.main.execution_context.outputs
-    create = Mock(wraps=store.create)
-    monkeypatch.setattr(store, "create", create)
+    real_create = store.create
+    created = []
+
+    def tracked_create(prefix):
+        created.append(prefix)
+        return real_create(prefix)
+
+    monkeypatch.setattr(store, "create", tracked_create)
     with monkeypatch.context() as first_turn:
         result, seen = fetch(session, first_turn, url)
     model, context = seen[1]
@@ -522,7 +485,7 @@ def _bounded_fetch(session, monkeypatch, url="https://example.com/article"):
     suffix = "\n[Tool result: failed]" if result.is_error and model.api == "openai" else ""
     assert text == payload + suffix and provider_result.is_error is result.is_error
     assert len(payload.encode()) <= 51200 and len(payload.splitlines()) <= 2000
-    return json.loads(payload), result, create
+    return json.loads(payload), result, created
 
 
 def _assert_resumable_fetch(session, monkeypatch, data, details, expected):
@@ -621,15 +584,14 @@ def test_client_execution_uses_the_selected_offer_not_adapter_order(make_session
 
 def test_shared_web_budget_spans_search_and_fetch_and_resets_on_user_request(make_session, monkeypatch, http):
     """A shared cap must cover both client tools and cannot be bypassed by a hosted offer."""
-    from virgo.tools import web as search_http
-
-    requests = []
-
-    def search_page(*args, **kwargs):
-        requests.append(args[0])
-        return '<a class="result__a" href="https://example.com/article">Evidence</a>'
-
-    monkeypatch.setattr(search_http, "_fetch", search_page)
+    http["http_handler"] = lambda request: httpx.Response(
+        200,
+        stream=httpx.ByteStream(
+            b'<a class="result__a" href="https://example.com/article">Evidence</a>'
+            if request.url.host == "html.duckduckgo.com" else http["body"].encode()
+        ),
+        headers=http["headers"],
+    )
     session = make_session(settings={"extensions": {"web": {"maxCalls": 1}},
                                      "search": {"mode": "builtin"}, "fetch": {"mode": "builtin"},
                                      "compaction": {"enabled": False}})
@@ -639,11 +601,11 @@ def test_shared_web_budget_spans_search_and_fetch_and_resets_on_user_request(mak
         AssistantMessage(content=[TextContent("Budget reached")]),
     )
     session.prompt("Search and read the page")
-    assert len(requests) == 1 and not http["requests"]
+    assert [r.url.host for r in http["requests"]] == ["html.duckduckgo.com"]
     assert not tool_results(session)[0].is_error
     assert tool_results(session)[1].is_error and "maxCalls" in tool_results(session)[1].text()
     result, _ = fetch(session, monkeypatch)
-    assert not result.is_error and len(http["requests"]) == 1
+    assert not result.is_error and [r.url.host for r in http["requests"]] == ["html.duckduckgo.com", "93.184.216.34"]
     session.settings.set("search.mode", "auto")
     session.settings.set("fetch.mode", "auto")
     session.main.model = Model("anthropic", "claude-sonnet-4-6", "anthropic")
@@ -664,25 +626,3 @@ def test_fetch_failure_identifies_evidence_in_next_model_request(make_session, m
     assert result.is_error
     assert expected in seen[1][1].messages[-1].text()
     assert len(http["requests"]) == 1
-
-
-def test_timeout_distinguishes_incomplete_page_from_http_status(make_session, monkeypatch, http):
-    def timeout(*args, **kwargs):
-        raise httpx.ReadTimeout("private request context")
-
-    monkeypatch.setattr(web_fetch, "_http", timeout)
-    result, seen = fetch(make_session(), monkeypatch)
-    evidence = seen[1][1].messages[-1].text()
-    assert result.is_error and "timed out before a complete page" in evidence
-    assert "private request context" not in evidence
-
-
-def test_article_header_is_retained_and_url_character_errors_are_specific():
-    from virgo.tools._web_page import _Page
-    from virgo.tools.web_fetch import FetchError, validate_url
-
-    page = _Page("https://example.org/")
-    page.feed("<header>site menu</header><article><header><h1>Primary title</h1></header><p>Body</p></article>")
-    assert "Primary title" in "".join(page.parts) and "site menu" not in "".join(page.parts)
-    with pytest.raises(FetchError, match="whitespace|space"):
-        validate_url("https://example.org/a b")

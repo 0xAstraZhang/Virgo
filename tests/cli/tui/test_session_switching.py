@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import threading
 from contextlib import contextmanager
-from unittest.mock import Mock
 
 import pytest
 from textual.widgets import OptionList
@@ -49,13 +48,15 @@ def test_switch_workspace_reloads_configuration_tools_and_services(ui, make_sess
 
     monkeypatch.setattr(previous, "clone_options", append_between_selection_and_resume)
     original_context = previous.main.execution_context
+    previous_shutdowns = []
+    previous.bus.on("session_shutdown", previous_shutdowns.append)
     controller = RunController(previous, ui)
     controller.start()
     assert controller.open_session(path, initial="continue here")
     updates = pump(controller)
     current = controller.session
     try:
-        assert current is not previous and previous._shutdown_started
+        assert current is not previous and previous_shutdowns == [previous]
         assert current.cwd == target and current.main.cwd == target
         assert current.paths.project == target / ".virgo"
         assert current.effort == "high"
@@ -72,7 +73,14 @@ def test_switch_workspace_reloads_configuration_tools_and_services(ui, make_sess
         prompt = next(i for i, event in enumerate(updates)
                       if event.kind == "event" and event.payload.type == "agent_start")
         assert changed < prompt
-        assert ui._signals["main"] is current.main.agent.signal
+        # Verify behaviorally that the new session's cancel signal cancels approvals on ui.
+        answers = []
+        worker = threading.Thread(target=lambda: answers.append(ui.confirm("Proceed?")), daemon=True)
+        worker.start()
+        wait_until(lambda: ui.has_pending_requests)
+        current.abort()
+        worker.join(timeout=2)
+        assert answers == [None]
     finally:
         controller.request_close()
         assert controller.wait_closed()
@@ -81,18 +89,34 @@ def test_switch_workspace_reloads_configuration_tools_and_services(ui, make_sess
 def test_same_workspace_open_preserves_session_and_resets_history(start_controller, project):
     path = saved_session(project)
     session, controller = start_controller()
+    shutdowns = []
+    session.bus.on("session_shutdown", shutdowns.append)
     assert controller.open_session(path)
     updates = pump(controller)
     assert controller.session is session
-    assert not session._shutdown_started
+    assert not shutdowns
     assert session.main.messages[0].text() == "saved question"
     assert any(event.kind == "session_changed" and event.payload is session for event in updates)
     assert any(event.kind == "reset" for event in updates)
+    # _session_reset must rebind main's cancel signal to the new runtime before any prompt runs.
+    answers = []
+    worker = threading.Thread(target=lambda: answers.append(controller.ui.confirm("Proceed?")), daemon=True)
+    worker.start()
+    try:
+        wait_until(lambda: controller.ui.has_pending_requests)
+        session.abort()
+        worker.join(timeout=0.5)
+        assert answers == [None]
+    finally:
+        controller.ui.close()
+        worker.join(timeout=1)
 
 
 @pytest.mark.parametrize("same_workspace", [False, True])
 def test_missing_workspace_warns_without_activating_or_sending_initial(ui, make_session, project, tmp_path, same_workspace):
     previous = make_session(ui=ui)
+    shutdowns = []
+    previous.bus.on("session_shutdown", shutdowns.append)
     target = project if same_workspace else tmp_path / "target"
     path = saved_session(target)
     target.rmdir()
@@ -109,7 +133,7 @@ def test_missing_workspace_warns_without_activating_or_sending_initial(ui, make_
     assert not any(event.kind in {"session_changed", "reset"} for event in updates)
     assert not any(event.kind == "print" and event.payload[1] == "error" for event in updates)
     assert not any(row["phase"] == "cli.tui_worker" for row in diagnostic_records(previous.diagnostics.path))
-    assert controller.session is previous and previous.store is original and not previous._shutdown_started
+    assert controller.session is previous and previous.store is original and not shutdowns
     assert not faux.CALLS["test"] and not previous.main.messages
     assert controller.can_switch and not controller.busy
 
@@ -118,8 +142,14 @@ def test_missing_workspace_warns_without_activating_or_sending_initial(ui, make_
 def test_invalid_target_retains_previous_session_and_does_not_send_initial(start_controller, tmp_path, monkeypatch, failure):
     target = tmp_path / "target"
     path = saved_session(target)
-    candidate = Mock(wraps=controller_module.AgentSession)
-    monkeypatch.setattr(controller_module, "AgentSession", candidate)
+    constructed = []
+    real_session = controller_module.AgentSession
+
+    def track_session(*args, **kwargs):
+        constructed.append((args, kwargs))
+        return real_session(*args, **kwargs)
+
+    monkeypatch.setattr(controller_module, "AgentSession", track_session)
     if failure == "missing-file":
         path.unlink()
     elif failure == "corrupt-history":
@@ -131,13 +161,15 @@ def test_invalid_target_retains_previous_session_and_does_not_send_initial(start
         (target / ".virgo").mkdir()
         (target / ".virgo" / "settings.json").write_text("{")
     previous, controller = start_controller()
+    shutdowns = []
+    previous.bus.on("session_shutdown", shutdowns.append)
     assert controller.open_session(path, initial="must not run")
     updates = pump(controller)
-    assert controller.session is previous and not previous._shutdown_started
+    assert controller.session is previous and not shutdowns
     assert not faux.CALLS["test"]
     assert any(event.kind == "print" and event.payload[1] == "error" for event in updates)
     if failure in ("missing-file", "corrupt-history"):
-        candidate.assert_not_called()
+        assert not constructed
 
 
 @pytest.mark.parametrize("pause_stage", ["construction", "old-shutdown"])
@@ -146,10 +178,12 @@ def test_close_during_workspace_switch_stops_the_candidate(start_controller, tmp
     previous, controller = start_controller()
     entered, release = threading.Event(), threading.Event()
     created = []
+    candidate_shutdowns = []
     real_session = controller_module.AgentSession
 
     def construct(*args, **kwargs):
         candidate = real_session(*args, **kwargs)
+        candidate.bus.on("session_shutdown", candidate_shutdowns.append)
         created.append(candidate)
         if pause_stage == "construction":
             entered.set()
@@ -169,7 +203,7 @@ def test_close_during_workspace_switch_stops_the_candidate(start_controller, tmp
         controller.request_close()
         release.set()
         assert controller.wait_closed()
-        assert created and created[0]._shutdown_started
+        assert created and candidate_shutdowns == [created[0]]
         assert controller.session is previous
         assert not faux.CALLS["test"]
         assert not any(event.kind == "session_changed" for event in controller.poll())
@@ -279,6 +313,17 @@ def test_cross_workspace_tail_warning_survives_history_reset(start_controller, t
         assert notice.kind == "warning" or updates.index(notice) > max(
             i for i, u in enumerate(updates) if u.kind == "reset"
         )
+        answers = []
+        worker = threading.Thread(target=lambda: answers.append(controller.ui.confirm("Proceed?")), daemon=True)
+        worker.start()
+        try:
+            wait_until(lambda: controller.ui.has_pending_requests)
+            controller.session.abort()
+            worker.join(timeout=0.5)
+            assert answers == [None]
+        finally:
+            controller.ui.close()
+            worker.join(timeout=1)
     finally:
         controller.request_close()
         assert controller.wait_closed()
@@ -319,5 +364,5 @@ async def test_tui_busy_cross_workspace(ui, make_session, tmp_path):
         assert not marker.exists()
         assert not app.session.trust_project_extensions
         assert session.main.agent.running
-        for pane in app._panes:
-            pane.controller.request_close()
+        await pilot.press("ctrl+d")
+    assert app.wait_closed()

@@ -723,53 +723,6 @@ def test_subagent_without_originating_user_messages_omits_constraint_block(make_
     assert "<originating_user_instructions>" not in seen["system"]
 
 
-def test_originating_user_instructions_multi_turn_budget_keeps_initial_and_latest():
-    from virgo.extensions.subagent import _originating_user_instructions
-
-    entries = [
-        {"type": "message", "message": {"role": "user", "kind": None, "content": "INITIAL_SESSION_RULE: no web."}},
-        *[
-            {"type": "message", "message": {"role": "user", "kind": None, "content": f"MIDDLE_TURN_{i} " + ("x" * 1200)}}
-            for i in range(1, 12)
-        ],
-        {"type": "message", "message": {
-            "role": "user", "kind": None,
-            "content": "LATEST_HEAD " + ("y " * 4000) + " LATEST_TAIL_RULE: read only.",
-        }},
-    ]
-    block = _originating_user_instructions(entries)
-    assert block is not None
-    assert "INITIAL_SESSION_RULE: no web." in block
-    assert "LATEST_HEAD" in block
-    assert "LATEST_TAIL_RULE: read only." in block
-    assert "earlier user message(s) omitted for length." in block
-    assert "MIDDLE_TURN_5 " not in block and "MIDDLE_TURN_6 " in block
-    assert len(block) <= 8000
-    assert block.index("INITIAL_SESSION_RULE") < block.index("LATEST_HEAD")
-
-    multimodal = _originating_user_instructions([{
-        "type": "message",
-        "message": {
-            "role": "user",
-            "kind": None,
-            "content": [{"type": "image", "data": "abc"}, {"type": "text", "text": "Only inspect locally."}],
-        },
-    }])
-    assert multimodal is not None and "Only inspect locally." in multimodal
-
-
-def test_originating_user_instructions_bounds_escaped_middle_message():
-    from virgo.extensions.subagent import _originating_user_instructions
-
-    messages = ["只读。", "Keep the report local.", '<"\\>\n' * 600, "Report the result."]
-    entries = [{"type": "message", "message": {"role": "user", "content": message}} for message in messages]
-    block = _originating_user_instructions(entries)
-
-    assert block is not None
-    assert len(block) <= 8000 and "[... middle omitted ...]" in block
-    assert all(message in block for message in (messages[0], messages[1], messages[-1]))
-
-
 def test_read_only_subagent_exposes_only_read_only_non_shell_tools_even_in_no_limit(make_session, project):
     from virgo.agent.types import AgentTool, ToolResult
 
@@ -1045,3 +998,65 @@ def test_parent_delegation_tool_refuses_a_child_origin(make_session):
         assert not session.subagent_store_for().list() and not session.services["jobs"].snapshot()
     finally:
         session.release_runtime(child)
+
+
+def test_originating_user_instructions_multi_turn_budget_e2e(make_session):
+    from virgo.ai.types import ImageContent, TextContent, UserMessage
+
+    seen = []
+
+    def respond(ctx):
+        if "You are a Virgo sub-agent" in ctx.system:
+            seen.append(ctx.system)
+            return faux.reply("done")
+        return None
+
+    session = make_session(persist=True)
+    faux.handler("test", respond)
+    session.store.append_message(UserMessage("INITIAL_SESSION_RULE: no web."))
+    for i in range(1, 12):
+        session.store.append_message(UserMessage(f"MIDDLE_TURN_{i} " + ("x" * 1200)))
+    session.store.append_message(UserMessage("LATEST_HEAD " + ("y " * 4000) + " LATEST_TAIL_RULE: read only."))
+    res = session.services["subagents"].run("inspect", "inspect", None)
+    assert not res.is_error
+    system = seen[0]
+    block = system[system.index("<originating_user_instructions>"):
+                   system.index("</originating_user_instructions>") + len("</originating_user_instructions>")]
+    assert "INITIAL_SESSION_RULE: no web." in block
+    assert "LATEST_HEAD" in block and "LATEST_TAIL_RULE: read only." in block
+    assert "earlier user message(s) omitted for length." in block
+    assert "MIDDLE_TURN_5 " not in block and "MIDDLE_TURN_6 " in block
+    assert len(block) <= 8000
+    assert block.index("INITIAL_SESSION_RULE") < block.index("LATEST_HEAD")
+
+    mm_session = make_session(persist=True)
+    faux.handler("test", respond)
+    mm_session.store.append_message(UserMessage([ImageContent("abc", "image/png"), TextContent("Only inspect locally.")]))
+    assert not mm_session.services["subagents"].run("inspect", "inspect", None).is_error
+    assert "Only inspect locally." in seen[1]
+
+
+def test_originating_user_instructions_escaped_middle_e2e(make_session):
+    from virgo.ai.types import UserMessage
+
+    seen = []
+    session = make_session(persist=True)
+    faux.handler("test", lambda ctx: (seen.append(ctx.system), faux.reply("done"))[1])
+    messages = ["只读。", "Keep the report local.", '<"\\>\n' * 600, "Report the result."]
+    for msg in messages:
+        session.store.append_message(UserMessage(msg))
+    assert not session.services["subagents"].run("inspect", "inspect", None).is_error
+    system = seen[0]
+    block = system[system.index("<originating_user_instructions>"):
+                   system.index("</originating_user_instructions>") + len("</originating_user_instructions>")]
+    assert len(block) <= 8000 and "[... middle omitted ...]" in block
+    assert all(m in block for m in (messages[0], messages[1], messages[-1]))
+
+    dense = make_session(persist=True)
+    faux.handler("test", lambda ctx: (seen.append(ctx.system), faux.reply("done"))[1])
+    dense.store.append_message(UserMessage("HEAD " + ("<" * 3000) + " TAIL"))
+    assert not dense.services["subagents"].run("inspect", "inspect", None).is_error
+    dense_block = seen[1][seen[1].index("<originating_user_instructions>"):
+                          seen[1].index("</originating_user_instructions>") + len("</originating_user_instructions>")]
+    assert len(dense_block) <= 8000 and "[... middle omitted ...]" in dense_block
+    assert "HEAD" in dense_block and "TAIL" in dense_block

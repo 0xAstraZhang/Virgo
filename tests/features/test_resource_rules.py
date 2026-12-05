@@ -109,7 +109,7 @@ def test_read_only_broker_output_leaves_the_project_untouched(broker_session, pr
     with stream:
         stream.write(b"result")
     assert list(project.iterdir()) == original
-    assert record._path.is_relative_to(session.paths.user)
+    assert record.path.is_relative_to(session.paths.user)
     data, total, _ = context.outputs.read(record, limit=3, tail=True)
     assert (data, total) == (b"ult", 6)
 

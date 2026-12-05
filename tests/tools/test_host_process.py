@@ -5,7 +5,6 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
-from unittest.mock import Mock, call, sentinel
 
 import pytest
 
@@ -46,26 +45,6 @@ def test_host_cleanup_after_group_leader_exit_preserves_other_job(tmp_path):
     finally:
         cleanup_process(other)
         other.stdout.close()
-
-
-def test_host_cleanup_waits_for_group_exit_after_darwin_permission_error(monkeypatch):
-    process = Mock(pid=42, returncode=None)
-
-    def reap():
-        process.returncode = 17
-        return process.returncode
-
-    process.wait.side_effect = reap
-    handle = HostProcess(process)
-    monkeypatch.setattr(handle, "_leader_exited", lambda: True)
-    monkeypatch.setattr(signal, "SIGKILL", sentinel.kill_signal, raising=False)
-    kill_group = Mock(side_effect=[PermissionError(), None, ProcessLookupError()])
-    monkeypatch.setattr(os, "killpg", kill_group, raising=False)
-
-    assert handle.poll() == 17
-    assert handle.poll() == 17
-    process.wait.assert_called_once_with()
-    assert kill_group.call_args_list == [call(42, sentinel.kill_signal), call(42, 0), call(42, 0)]
 
 
 def test_host_command_observes_committed_file_without_native_backend(tmp_path, monkeypatch):
@@ -133,82 +112,169 @@ def test_native_policy_rejects_empty_argv_and_host_overrides_case_colliding_env(
         process.stdout.close()
 
 
-def test_native_process_cleanup_releases_scratch_after_drain_error():
-    scratch = SimpleNamespace(cleanup=Mock())
-    process = SimpleNamespace(
-        pid=123, tree_drained=True, _virgo_sandbox_tmp=scratch,
-        cleanup_tree=Mock(side_effect=RuntimeError("diagnostic error after drain")),
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process-group cleanup")
+def test_host_process_drains_after_transient_killpg_permission_error(tmp_path, monkeypatch):
+    host = HostContext(tmp_path)
+    handle = host.run_process(ProcessRequest((sys.executable, "-c", "import sys; sys.exit(17)"), tmp_path, dict(os.environ)))
+    try:
+        orig_killpg = os.killpg
+        sigkill_denied = False
+        probe_denied = False
+
+        def flaky_killpg(pid, sig):
+            nonlocal sigkill_denied, probe_denied
+            if pid == handle.pid:
+                if sig == signal.SIGKILL and not sigkill_denied:
+                    sigkill_denied = True
+                    raise PermissionError("transient Darwin exit EPERM")
+                if sig == 0 and not probe_denied:
+                    probe_denied = True
+                    raise PermissionError("transient Darwin probe EPERM")
+            return orig_killpg(pid, sig)
+
+        monkeypatch.setattr(os, "killpg", flaky_killpg, raising=False)
+        assert handle.wait(timeout=5) == 17
+        assert handle.poll() == 17
+        assert handle.tree_drained is True
+        assert sigkill_denied and probe_denied
+    finally:
+        monkeypatch.undo()
+        cleanup_process(handle)
+        if handle.stdout is not None:
+            handle.stdout.close()
+
+
+def test_native_process_releases_real_scratch_when_cleanup_fails_after_drain(tmp_path):
+    from pathlib import Path
+
+    from virgo.sandbox.platform import _CommandScratch
+
+    from tests.support.execution import file_policy
+
+    scratch = _CommandScratch(base_dir=tmp_path)
+    scratch_dir = Path(scratch.name)
+    assert scratch_dir.is_dir()
+
+    popen = subprocess.Popen(
+        [sys.executable, "-c", "pass"],
+        cwd=tmp_path,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
     )
-    fake_context = SimpleNamespace(
-        describe=lambda: {"provider": "sandbox"},
-        resources=SimpleNamespace(flags=lambda: {}),
-    )
-    handle = NativeProcess(process, fake_context)
-    with pytest.raises(ExecutionFailed, match="diagnostic error after drain"):
+    host_proc = HostProcess(popen)
+    assert host_proc.wait(timeout=5) == 0
+    assert host_proc.tree_drained is True
+
+    class DrainedErrorHandle:
+        pid = host_proc.pid
+        stdin = stdout = stderr = None
+        _virgo_sandbox_tmp = scratch
+        _virgo_sandbox = {}
+
+        @property
+        def tree_drained(self):
+            return host_proc.tree_drained
+
+        @property
+        def returncode(self):
+            return host_proc.returncode
+
+        def cleanup_tree(self):
+            raise RuntimeError("diagnostic error after drain")
+
+    handle = NativeProcess(DrainedErrorHandle(), file_policy(tmp_path))
+    try:
+        with pytest.raises(ExecutionFailed, match="diagnostic error after drain"):
+            handle.cleanup_tree()
+        assert not scratch_dir.exists()
         handle.cleanup_tree()
-    scratch.cleanup.assert_called_once_with()
-    assert handle._scratch is None
+    finally:
+        scratch.cleanup()
 
 
-def test_native_process_wraps_popen_with_host_process_and_keeps_scratch_until_drained(monkeypatch):
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process-group cleanup")
+def test_native_process_wraps_real_popen_and_preserves_scratch_until_group_drained(tmp_path, monkeypatch):
+    from pathlib import Path
+
     from virgo import process as process_mod
+    from virgo.sandbox.platform import _CommandScratch
 
-    monkeypatch.setattr(signal, "SIGKILL", sentinel.kill_signal, raising=False)
+    from tests.support.execution import file_policy
 
-    fake_context = SimpleNamespace(
-        describe=lambda: {"provider": "sandbox"},
-        resources=SimpleNamespace(flags=lambda: {}),
-    )
+    context = file_policy(tmp_path)
 
-    scratch_wrapped = SimpleNamespace(cleanup=Mock())
-    fake_popen = SimpleNamespace(
-        pid=201, returncode=None, stdin=None, stdout=None, stderr=None,
-        _virgo_sandbox_tmp=scratch_wrapped, _virgo_sandbox={},
+    # 1. Wrapping a raw Popen with HostProcess tracks drain state and cleans real scratch on exit.
+    scratch_ok = _CommandScratch(base_dir=tmp_path)
+    scratch_ok_dir = Path(scratch_ok.name)
+    popen_ok = subprocess.Popen(
+        [sys.executable, "-c", "import sys; print('ready', flush=True); sys.stdin.read()"],
+        cwd=tmp_path,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
     )
-    wrapped = NativeProcess(fake_popen, fake_context)
-    assert isinstance(wrapped._process, HostProcess)
-    assert wrapped._process.tree_drained is False
+    popen_ok._virgo_sandbox_tmp = scratch_ok
+    popen_ok._virgo_sandbox = {}
+    native_ok = NativeProcess(popen_ok, context)
+    try:
+        assert native_ok.stdout.readline().strip() == b"ready"
+        assert native_ok.poll() is None
+        assert scratch_ok_dir.is_dir()
+        native_ok.stdin.close()
+        assert native_ok.wait(timeout=5) == 0
+        native_ok.cleanup_tree()
+        assert not scratch_ok_dir.exists()
+    finally:
+        if popen_ok.poll() is None:
+            popen_ok.kill()
+            popen_ok.wait(timeout=5)
+        for stream in (native_ok.stdin, native_ok.stdout):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        scratch_ok.cleanup()
 
-    p_normal = Mock(pid=202, returncode=None)
-    p_normal.wait.side_effect = lambda: setattr(p_normal, "returncode", 0) or 0
-    h_normal = HostProcess(p_normal)
-    monkeypatch.setattr(h_normal, "_leader_exited", lambda: True)
-    monkeypatch.setattr(os, "killpg", Mock(return_value=None), raising=False)
-    assert h_normal.poll() == 0
-    assert h_normal.tree_drained is True
+    # 2. If group drain cannot be confirmed (persistent killpg EPERM), scratch is preserved on disk.
+    scratch_stuck = _CommandScratch(base_dir=tmp_path)
+    scratch_stuck_dir = Path(scratch_stuck.name)
+    popen_stuck = subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.exit(1)"],
+        cwd=tmp_path,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    popen_stuck._virgo_sandbox_tmp = scratch_stuck
+    popen_stuck._virgo_sandbox = {}
+    native_stuck = NativeProcess(popen_stuck, context)
+    try:
+        assert popen_stuck.stdout.read() == b""
+        orig_killpg = os.killpg
+        clock = [0.0]
 
-    ticks = iter([0.0, 2.0])
-    monkeypatch.setattr(
-        process_mod, "time", SimpleNamespace(monotonic=lambda: next(ticks, 2.0), sleep=lambda _s: None)
-    )
-    p_poll_timeout = Mock(pid=204, returncode=None)
-    p_poll_timeout.wait.side_effect = lambda: setattr(p_poll_timeout, "returncode", 1) or 1
-    h_timeout = HostProcess(p_poll_timeout)
-    monkeypatch.setattr(h_timeout, "_leader_exited", lambda: True)
-    monkeypatch.setattr(
-        os, "killpg", Mock(side_effect=[PermissionError("busy"), PermissionError("busy")]), raising=False
-    )
-    with pytest.raises(PermissionError, match="busy"):
-        h_timeout.poll()
-    assert h_timeout.tree_drained is False
+        def stuck_killpg(pid, sig):
+            if pid == popen_stuck.pid:
+                raise PermissionError("busy")
+            return orig_killpg(pid, sig)
 
-    scratch_undrained = SimpleNamespace(cleanup=Mock())
-    p_timeout = SimpleNamespace(
-        pid=205, returncode=None, stdin=None, stdout=None, stderr=None,
-        _virgo_sandbox_tmp=scratch_undrained, _virgo_sandbox={},
-        wait=lambda: setattr(p_timeout, "returncode", 1) or 1,
-    )
-    native_undrained = NativeProcess(p_timeout, fake_context)
-    monkeypatch.setattr(native_undrained._process, "_leader_exited", lambda: True)
-    monkeypatch.setattr(
-        os, "killpg", Mock(side_effect=[PermissionError("busy"), PermissionError("busy")]), raising=False
-    )
-    ticks_native = iter([0.0, 2.0])
-    monkeypatch.setattr(
-        process_mod, "time", SimpleNamespace(monotonic=lambda: next(ticks_native, 2.0), sleep=lambda _s: None)
-    )
-    with pytest.raises(ExecutionFailed, match="busy"):
-        native_undrained.cleanup_tree()
-    assert native_undrained._process.tree_drained is False
-    scratch_undrained.cleanup.assert_not_called()
-    assert native_undrained._scratch is scratch_undrained
+        def advance(_seconds):
+            clock[0] += 0.25
+
+        monkeypatch.setattr(os, "killpg", stuck_killpg, raising=False)
+        monkeypatch.setattr(process_mod, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=advance))
+        with pytest.raises(ExecutionFailed, match="busy"):
+            native_stuck.cleanup_tree()
+        assert scratch_stuck_dir.is_dir()
+    finally:
+        monkeypatch.undo()
+        if popen_stuck.poll() is None:
+            popen_stuck.kill()
+        popen_stuck.wait(timeout=5)
+        popen_stuck.stdout.close()
+        scratch_stuck.cleanup()

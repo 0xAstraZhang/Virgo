@@ -103,36 +103,6 @@ def test_policy_dispatch_uses_one_handler_snapshot(make_session):
     assert seen == ["high"]
 
 
-def test_candidate_context_and_failed_activation_keep_active_pair(make_session, project):
-    s = make_session("old", first_prompt="original")
-    old_store, old_main = s.store, s.main
-    target = SessionStore(None, project)
-    target.append("custom", kind="target", data="new")
-    seen = []
-    api = ExtensionAPI(s, "candidate")
-
-    def section(context):
-        assert (s.store, s.main) == (old_store, old_main)
-        seen.append(context.store.custom("target"))
-        assert context.accounting_store is target
-        return "Target: new"
-
-    api.add_runtime_system_section("target", section)
-    candidate = s._new_main(target)
-    assert candidate.accounting_store is target
-    assert "Target: new" in candidate.system and seen == [["new"]]
-    assert (s.store, s.main) == (old_store, old_main)
-
-    def fail(context):
-        raise ValueError("candidate rejected")
-
-    api.add_runtime_system_section("reject", fail)
-    with pytest.raises(ValueError, match="candidate rejected"):
-        s._activate_store(target)
-    assert (s.store, s.main) == (old_store, old_main)
-    assert target not in s._visited_stores
-
-
 def test_generic_request_fallback_matcher_triggers_compaction_fallback_without_mutation(make_session, monkeypatch):
     from tests.support.harness import install_responses
 
@@ -173,3 +143,42 @@ def test_background_capability_toggle_updates_shell_tool_and_session_facade(make
     unsub()
     session.new_session()
     assert len(seen) == 1
+
+
+def test_session_switch_candidate_context_and_failed_activation_keep_active_pair(make_session, project):
+    s = make_session("old", persist=True, first_prompt="original")
+    old_store, old_main = s.store, s.main
+    target = SessionStore.new(s.paths.sessions, project)
+    target.append("custom", kind="target", data="new")
+    seen = []
+    api = ExtensionAPI(s, "candidate")
+
+    def section(context):
+        if context.store is not None and context.store.id == target.id:
+            assert (s.store, s.main) == (old_store, old_main)
+            seen.append(context.store.custom("target"))
+            assert context.accounting_store.id == target.id
+            return "Target: new"
+        return ""
+
+    api.add_runtime_system_section("target", section)
+    s.open_session(target.path)
+    assert seen == [["new"]]
+    assert "Target: new" in s.main.system
+    assert s.store.id == target.id and s.main.accounting_store.id == target.id
+    active_store, active_main = s.store, s.main
+
+    rejected = SessionStore.new(s.paths.sessions, project)
+    rejected.append("model_change", model="faux/other")
+
+    def fail(context):
+        if context.store is not None and context.store.id == rejected.id:
+            raise ValueError("candidate rejected")
+        return ""
+
+    api.add_runtime_system_section("reject", fail)
+    with pytest.raises(ValueError, match="candidate rejected"):
+        s.open_session(rejected.path)
+    assert (s.store, s.main) == (active_store, active_main)
+    s.shutdown()
+    assert rejected.path.exists()

@@ -33,23 +33,6 @@ def test_trash_removes_late_notification_destination(make_session, trash, curren
     assert session.runtime_for_store(session.store) is session.main
 
 
-def test_failed_trash_keeps_owner_without_registering_unactivated_replacement(make_session, monkeypatch):
-    session, original, owner = saved_conversation(make_session, "keep this conversation")
-    owners_before = dict(session._main_runtimes)
-
-    def fail(_path):
-        raise PermissionError("trash unavailable")
-
-    monkeypatch.setattr("send2trash.send2trash", fail)
-    with pytest.raises(PermissionError, match="trash unavailable"):
-        session.trash_session(owner.path)
-
-    assert session._main_runtimes == owners_before
-    assert session.runtime_for_store(owner) is original
-    session.notify("still belongs here", store=owner)
-    assert session.wakeups[-1].text().endswith("still belongs here\n</notification>")
-
-
 def test_restored_session_rebinds_same_id_to_new_runtime(make_session, trash):
     session, original, owner = saved_conversation(make_session, "restorable conversation")
     path = owner.path
@@ -96,3 +79,25 @@ def test_deleted_runtime_cannot_receive_stale_lookup_delivery(make_session, monk
     assert deleted and not path.exists()
     assert owner.entries == after_delete
     assert not original.wakeups and not session.wakeups
+
+
+def test_failed_trash_keeps_owner_without_retaining_replacement_runtime(make_session, monkeypatch):
+    session, original, owner = saved_conversation(make_session, "keep this conversation")
+    created = []
+    session.observe_events(on_runtime_created=created.append)
+
+    def fail(_path):
+        raise PermissionError("trash unavailable")
+
+    monkeypatch.setattr("send2trash.send2trash", fail)
+    with pytest.raises(PermissionError, match="trash unavailable"):
+        session.trash_session(owner.path)
+
+    [replacement] = created
+    assert replacement is not original
+    assert session.runtime_for_store(replacement.store) is None
+    session.notify("must not reach unactivated replacement", store=replacement.store)
+    assert not replacement.wakeups
+    assert session.runtime_for_store(owner) is original
+    session.notify("still belongs here", store=owner)
+    assert session.wakeups[-1].text().endswith("still belongs here\n</notification>")

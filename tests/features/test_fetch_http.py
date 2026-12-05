@@ -166,6 +166,9 @@ def test_real_http_stream_boundaries(make_session, monkeypatch, case):
                 assert "42" in result.text()
             if case.startswith("deadline"):
                 assert english("tools.fetch.timeout") in result.text()
+                if case == "deadline-mid-body":
+                    assert "timed out before a complete page" in result.text()
+                    assert "public.example" not in result.text()
             assert seen == [("/page", f"public.example:{port}", None)]
         finally:
             release.set()
@@ -229,3 +232,29 @@ def test_web_fetch_deflate_multi_address_fallback_and_html_tables(make_session, 
         assert "[](https://example.org/empty)" not in content
         assert "[Docs](https://example.org/ok)" in content
         assert attempts == ["2606:2800:220:1:248:1893:25c8:1946", "93.184.216.34"]
+
+
+def test_http_read_timeout_redacts_transport_context_loopback(make_session, monkeypatch):
+    from types import SimpleNamespace
+
+    from tests.support.http import bypass_proxies, fake_api
+
+    bypass_proxies(monkeypatch)
+    monkeypatch.setattr(web_fetch, "time", SimpleNamespace(monotonic=lambda: 0.0))
+    monkeypatch.setattr(web_fetch, "_addresses", lambda *args: ["93.184.216.34"])
+    original_connect = socket.create_connection
+
+    with fake_api(content_type="text/plain", stall=True, stall_at="body", stall_timeout=2.0) as server:
+        port = int(server["url"].rsplit(":", 1)[1])
+
+        def connect(address, *args, **kwargs):
+            assert address == ("93.184.216.34", port)
+            return original_connect(("127.0.0.1", port), *args, **kwargs)
+
+        monkeypatch.setattr(socket, "create_connection", connect)
+        session = make_session(settings={"compaction": {"enabled": False}, "fetch": {"timeout": 0.1}})
+        result = run_tool(session, "Read slow page", "web_fetch", {"url": f"http://public.example:{port}/secret-path"})
+        assert result.is_error
+        receipt = json.loads(result.text())
+        assert "timed out before a complete page" in receipt["error"] and "(ReadTimeout)" in receipt["error"]
+        assert "secret-path" not in result.text() and "93.184.216.34" not in result.text()

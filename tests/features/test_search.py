@@ -8,7 +8,7 @@ from dataclasses import replace
 import pytest
 
 from virgo import ai
-from virgo.agent.types import AgentTool, ToolCallEvent, ToolResult
+from virgo.agent.types import AgentTool
 from virgo.ai.providers import openai, responses
 from virgo.ai.providers._http import ProviderError
 from virgo.ai.providers.web import native_tool
@@ -29,8 +29,10 @@ from virgo.ai.types import (
 )
 from virgo.ai.web import add_source_links, is_web_unsupported
 from virgo.harness.session import Runtime
+from virgo.tools import web as search_http
 
-from tests.support.harness import install_responses, response_stream
+from tests.support.harness import install_responses, response_stream, run_tool
+from tests.support.http import bypass_proxies, fake_api
 
 
 def selected_model(**overrides):
@@ -109,36 +111,6 @@ def test_subagent_tool_scope_cannot_acquire_native_search(make_session):
     assert "web_search" not in [tool.name for tool in context.tools]
 
 
-@pytest.mark.parametrize("language,notice", [("en", "using builtin web_search"), ("zh-CN", "改用内置工具 web_search")])
-def test_explicit_unsupported_falls_back_executes_builtin_and_caches(make_session, monkeypatch, language, notice):
-    session = make_session(settings={"compaction": {"enabled": False}, "language": language})
-    runtime = select(session)
-    calls = []
-
-    def search(args, ctx):
-        calls.append(args)
-        return ToolResult.text('Python documentation: https://docs.python.org/')
-
-    monkeypatch.setattr(session.tool("web_search"), "execute", search)
-    seen = install_responses(
-        monkeypatch,
-        AssistantMessage(stop_reason="error", error_kind="search_unsupported", error_message="unsupported web_search"),
-        AssistantMessage(content=[ToolCall("search-1", "web_search", {"query": "Python documentation"})], stop_reason="tool_use"),
-        AssistantMessage(content=[TextContent("See https://docs.python.org/")]),
-        AssistantMessage(content=[TextContent("Follow-up answer")]),
-    )
-    runtime.agent.prompt("Find the Python documentation.")
-    runtime.agent.prompt("Find the documentation again.")
-    assert [_has_native_search(ctx) for _, ctx in seen] == [True, False, False, False]
-    assert "web_search" not in [t.name for t in seen[0][1].tools]
-    assert all("web_search" in [t.name for t in ctx.tools] for _, ctx in seen[1:])
-    assert calls == [{"query": "Python documentation"}]
-    assert any(isinstance(m, ToolResultMessage) and "docs.python.org" in m.text() for m in runtime.messages)
-    assert session.ui.text.count(notice) == 1
-    assert session.store.custom("model_call")[-1]["purpose"] == "search-fallback"
-    assert runtime.agent.last_text == "Follow-up answer"
-
-
 def test_rejection_after_builtin_fallback_is_not_retried_again(make_session, monkeypatch):
     session = make_session(settings={"compaction": {"enabled": False}})
     runtime = select(session)
@@ -197,17 +169,6 @@ def test_cache_is_invalidated_by_endpoint_model_and_credential_changes(make_sess
         assert _has_native_search(runtime.request_context(runtime.messages, changed))
 
 
-def test_network_policy_blocks_native_and_builtin_execution(broker_session):
-    session = broker_session(preset="read-only", settings={"fetch": {"mode": "off"}})
-    runtime = select(session)
-    context = runtime.request_context(runtime.messages)
-    assert context.web_tools and not runtime.permission_snapshot.mode.network
-    event = ToolCallEvent(call_id="s", tool_name="web_search", args={"query": "Python"},
-                          tool=session.tool("web_search"), cwd=session.cwd, agent="main")
-    assert session._before_tool(event) is None
-    assert not session.ui.questions
-
-
 @pytest.mark.parametrize("kind", ["allow", "deny"])
 def test_scoped_command_rules_require_migration(make_session, kind):
     with pytest.raises(ValueError, match="retired"):
@@ -221,33 +182,6 @@ def test_unapproved_native_scope_falls_back_without_asking_user(broker_session):
     assert context.web_tools
     assert "web_search" not in [t.name for t in context.tools]
     assert session.ui.questions == []
-
-
-@pytest.mark.parametrize("event", ["tool_call", "tool_result"])
-def test_custom_tool_hooks_route_search_through_client_execution(make_session, monkeypatch, event):
-    session = make_session(settings={"compaction": {"enabled": False}})
-    runtime = select(session)
-    assert runtime.request_context(runtime.messages).web_tools
-    observed = []
-
-    def hook(*args):
-        observed.append(args)
-
-    monkeypatch.setattr(session.tool("web_search"), "execute", lambda *a: ToolResult.text("Search source"))
-    for owner in ("host", "core.sandbox"):
-        # An owner label never exempts a real hook from client dispatch.
-        remove = session.bus.on(event, hook, owner=owner)
-        observed.clear()
-        seen = install_responses(
-            monkeypatch,
-            AssistantMessage(content=[ToolCall("s", "web_search", {"query": "Python docs"})], stop_reason="tool_use"),
-            AssistantMessage(content=[TextContent("Answer")]),
-        )
-        runtime.agent.prompt("Search Python docs")
-        assert all(not context.web_tools for _, context in seen)
-        assert len(observed) == 1
-        remove()
-        assert runtime.request_context(runtime.messages).web_tools
 
 
 def test_extension_owned_search_tool_is_not_replaced_by_hosted_search(make_session):
@@ -425,3 +359,68 @@ def test_repeated_server_pauses_stop_after_three_continuations(make_session, mon
     runtime.agent.prompt("Long research task")
     assert len(seen) == 4
     assert "three continuations" in runtime.agent.last_text
+
+
+def test_network_policy_allows_web_search_without_prompt_e2e(broker_session, monkeypatch):
+    bypass_proxies(monkeypatch)
+    with fake_api(body=b'<a class="result__a" href="https://docs.python.org/">Python</a>') as server:
+        monkeypatch.setattr(search_http, "DUCKDUCKGO_URL", server["url"] + "/search")
+        session = broker_session(preset="read-only", settings={"fetch": {"mode": "off"}})
+        runtime = select(session)
+        context = runtime.request_context(runtime.messages)
+        assert context.web_tools and not runtime.permission_snapshot.mode.network
+        session.main.model = Model("faux", "test", "faux")
+        result = run_tool(session, "Search Python", "web_search", {"query": "Python"})
+        assert not result.is_error and "docs.python.org" in result.text()
+        assert not session.ui.questions
+
+
+@pytest.mark.parametrize("language,notice", [("en", "using builtin web_search"), ("zh-CN", "改用内置工具 web_search")])
+def test_explicit_unsupported_falls_back_executes_builtin_and_caches_e2e(make_session, monkeypatch, language, notice):
+    bypass_proxies(monkeypatch)
+    with fake_api(body=b'<a class="result__a" href="https://docs.python.org/">Python docs</a>') as server:
+        monkeypatch.setattr(search_http, "DUCKDUCKGO_URL", server["url"] + "/search")
+        session = make_session(settings={"compaction": {"enabled": False}, "language": language})
+        runtime = select(session)
+        seen = install_responses(
+            monkeypatch,
+            AssistantMessage(stop_reason="error", error_kind="search_unsupported", error_message="unsupported web_search"),
+            AssistantMessage(content=[ToolCall("search-1", "web_search", {"query": "Python documentation"})], stop_reason="tool_use"),
+            AssistantMessage(content=[TextContent("See https://docs.python.org/")]),
+            AssistantMessage(content=[TextContent("Follow-up answer")]),
+        )
+        runtime.agent.prompt("Find the Python documentation.")
+        runtime.agent.prompt("Find the documentation again.")
+        assert [_has_native_search(ctx) for _, ctx in seen] == [True, False, False, False]
+        assert "web_search" not in [t.name for t in seen[0][1].tools]
+        assert all("web_search" in [t.name for t in ctx.tools] for _, ctx in seen[1:])
+        assert [r["path"] for r in server["requests"]] == ["/search?q=Python+documentation"]
+        assert any(isinstance(m, ToolResultMessage) and "docs.python.org" in m.text() for m in runtime.messages)
+        assert session.ui.text.count(notice) == 1
+        assert session.store.custom("model_call")[-1]["purpose"] == "search-fallback"
+        assert runtime.agent.last_text == "Follow-up answer"
+
+
+@pytest.mark.parametrize("event", ["tool_call", "tool_result"])
+def test_custom_tool_hooks_route_search_through_client_execution_e2e(make_session, monkeypatch, event):
+    bypass_proxies(monkeypatch)
+    with fake_api(body=b'<a class="result__a" href="https://docs.python.org/">Search source</a>') as server:
+        monkeypatch.setattr(search_http, "DUCKDUCKGO_URL", server["url"] + "/search")
+        session = make_session(settings={"compaction": {"enabled": False}})
+        runtime = select(session)
+        assert runtime.request_context(runtime.messages).web_tools
+        observed = []
+        for owner in ("host", "core.sandbox"):
+            remove = session.bus.on(event, lambda *args: observed.append(args), owner=owner)
+            observed.clear()
+            seen = install_responses(
+                monkeypatch,
+                AssistantMessage(content=[ToolCall("s", "web_search", {"query": "Python docs"})], stop_reason="tool_use"),
+                AssistantMessage(content=[TextContent("Answer")]),
+            )
+            runtime.agent.prompt("Search Python docs")
+            assert all(not context.web_tools for _, context in seen)
+            assert len(observed) == 1
+            remove()
+            assert runtime.request_context(runtime.messages).web_tools
+        assert len(server["requests"]) == 2

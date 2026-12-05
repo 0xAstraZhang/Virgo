@@ -55,7 +55,7 @@ async def test_stream_and_final_share_one_card_with_folded_thinking():
         assert len(cards) == 1
         card = cards[0]
         assert card.text == message.text()
-        assert card.body._markdown == message.text()
+        assert card.body.source == message.text()
         thought = next(e for e in card.events if e.kind == "thinking")
         assert thought.has_class("thinking") and thought.text == "Check carefully"
         assert thought.header.styles.text_style.dim
@@ -169,7 +169,7 @@ async def test_retry_discards_partial_and_final_error_remains_visible():
         await pilot.pause()
         assert len(view.query(AssistantView)) == 1
         assert card.text == "Fresh answer"
-        assert card.body._markdown == "Fresh answer"
+        assert card.body.source == "Fresh answer"
         assert card.error.display
         assert "offline" in str(card.error.content)
 

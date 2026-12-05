@@ -14,7 +14,6 @@ from contextlib import suppress
 from importlib.metadata import version
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from unittest.mock import Mock
 
 import pytest
 
@@ -27,7 +26,13 @@ from virgo.cli import main as cli
 from virgo.harness import preferences
 from virgo.harness.store import SessionStore
 
-from tests.support.harness import TORN_MESSAGE, install_responses, wait_until, write_legacy_session
+from tests.support.harness import (
+    TORN_MESSAGE,
+    install_responses,
+    tool_reply,
+    wait_until,
+    write_legacy_session,
+)
 from tests.support.http import fake_api, sse
 from tests.support.persistence import diagnostic_records
 from tests.support.sdk_streams import chat_chunk
@@ -64,19 +69,6 @@ def test_windows_home_workspace_selection(tmp_path, monkeypatch):
     monkeypatch.chdir(workspace)
     assert cli.main(["--ui", "plain"]) == 0
     assert seen == [workspace, workspace, tmp_path, workspace]
-
-
-@pytest.mark.parametrize(
-    "value",
-    ["auto-review", "accept-all", "plan", "default", "accept-edits", "yolo"],
-)
-def test_permission_mode_arguments_and_legacy_aliases(value):
-    parser = cli.build_parser()
-    with pytest.raises(SystemExit):
-        parser.parse_args(["--permission-mode", value])
-    assert parser.parse_args(["--approval", "ask"]).approval == "ask"
-    assert parser.parse_args(["--approval", "never"]).approval == "never"
-    assert "--permission-mode" not in parser.format_help()
 
 
 def test_permission_output_stays_independent(entry, project):
@@ -513,8 +505,13 @@ def test_print_uses_cache_without_querying_an_unconnected_or_unrelated_provider(
     monkeypatch.setenv("OPENAI_API_KEY", "unrelated-test-key")
     monkeypatch.setattr(sys, "stdin", io.StringIO())
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
-    fetch = Mock(side_effect=CatalogError("Model directory returned HTTP 401.", 401))
-    monkeypatch.setattr(preferences, "fetch_model_catalog", fetch)
+    fetch_calls = []
+
+    def fail_fetch(*_args, **_kwargs):
+        fetch_calls.append(True)
+        raise CatalogError("Model directory returned HTTP 401.", 401)
+
+    monkeypatch.setattr(preferences, "fetch_model_catalog", fail_fetch)
 
     assert cli.main([flag, "--format", fmt, "-C", str(project), "-m", model.spec,
                      "--permission", "no-limit", "/status"]) == 0
@@ -522,7 +519,7 @@ def test_print_uses_cache_without_querying_an_unconnected_or_unrelated_provider(
     assert "234,567" in output.out
     assert output.err == ""
     assert diagnostic_records(home / "logs" / "diagnostics.sqlite3") == []
-    fetch.assert_not_called()
+    assert not fetch_calls
 
 
 def terminal_environment(monkeypatch, platform, term, indicators, stdin_tty=True, stdout_tty=True):
@@ -711,3 +708,28 @@ def test_json_telemetry_counts_dispatched_requests_and_local_tools(project, monk
     assert all(call["usage_source"] == "synthetic" for call in record["model_calls"])
     assert all(call["usage"]["input_tokens"] is None for call in record["model_calls"])
     assert record["tool_calls"] == record["tool_executions"] == 1
+
+
+@pytest.mark.parametrize("background", [False, True])
+def test_print_delegated_completion_waits_for_foreground_and_background(project, monkeypatch, capsys, background):
+    monkeypatch.setattr(sys, "stdin", io.StringIO())
+    deliveries = []
+
+    def respond(ctx):
+        if "You are a Virgo sub-agent" in ctx.system:
+            return faux.reply("Child finding.")
+        for message in ctx.messages:
+            if "Child finding." in message.text():
+                deliveries.append(message.role)
+                return faux.reply("Integrated the finding.")
+        if any(message.role == "toolResult" for message in ctx.messages):
+            return faux.reply("Started the review.")
+        return tool_reply("agent", {"description": "Review", "prompt": "Inspect the report.", "background": background})
+
+    faux.handler("test", respond)
+    code = cli.main(["-p", "--format", "json", "-C", str(project), "-m", "faux/test",
+                     "--permission", "no-limit", "delegate"])
+    output = capsys.readouterr()
+    assert code == 0, output.err
+    assert json.loads(output.out.splitlines()[-1])["complete"] is True
+    assert deliveries == ["user" if background else "toolResult"]

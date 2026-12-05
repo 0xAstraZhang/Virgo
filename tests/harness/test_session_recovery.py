@@ -124,7 +124,23 @@ def test_trash_removes_retained_session_from_recovery(make_session, monkeypatch,
         s.open_session(path)
 
 
-def test_approval_and_background_save_failure_finish_and_report_once(broker_session, monkeypatch):
+@pytest.mark.parametrize("anchored", [False, True])
+def test_direct_store_append_reports_original_failure(project, tmp_path, anchored):
+    # A directory in place of a journal makes the real file open fail on every platform.
+    store = SessionStore(tmp_path, project)
+    failures = []
+    store.register_failure_handler(listener=failures.append)
+    with pytest.raises(SessionSaveError) as raised:
+        if anchored:
+            store.append_on_branch(None, "custom", kind="test")
+        else:
+            store.append("custom", kind="test")
+    assert failures == [raised.value]
+
+
+def test_approval_and_background_open_failure_finish_and_report_once(broker_session, monkeypatch):
+    import builtins
+
     session = broker_session("background answer", persist=True)
     origin = session.main.origin
     writing = threading.Event()
@@ -140,14 +156,32 @@ def test_approval_and_background_save_failure_finish_and_report_once(broker_sess
         def __exit__(self, *_):
             root_lock.release()
 
-    write = session.store._write
+    original_open = builtins.open
 
-    def fail_write(entry):
-        if entry.get("kind") != "model_call":
-            return write(entry)
-        writing.set()
-        assert auditing.wait(5)
-        raise cause
+    class FailOnModelCall:
+        def __init__(self, target, mode, *args, **kwargs):
+            self.file = original_open(target, mode, *args, **kwargs)
+
+        def __enter__(self):
+            return self
+
+        def __getattr__(self, name):
+            return getattr(self.file, name)
+
+        def write(self, data):
+            if b'"model_call"' in data:
+                writing.set()
+                assert auditing.wait(5)
+                raise cause
+            return self.file.write(data)
+
+        def __exit__(self, *args):
+            self.file.close()
+
+    def open_file(target, mode="r", *args, **kwargs):
+        if target == session.store.path and mode == "a+b":
+            return FailOnModelCall(target, mode, *args, **kwargs)
+        return original_open(target, mode, *args, **kwargs)
 
     append = origin.root.append
 
@@ -159,7 +193,7 @@ def test_approval_and_background_save_failure_finish_and_report_once(broker_sess
     notices = []
     monkeypatch.setattr(origin.root, "lock", BoundedBranchLock())
     monkeypatch.setattr(origin.root, "append", observe_audit)
-    monkeypatch.setattr(session.store, "_write", fail_write)
+    monkeypatch.setattr(builtins, "open", open_file)
     monkeypatch.setattr(session.ui, "save_failed", lambda *args: notices.append(args))
     session.ui.answers.append("y")
     context = ToolContext("permission", session.cwd, threading.Event(), origin=origin)
@@ -182,17 +216,3 @@ def test_approval_and_background_save_failure_finish_and_report_once(broker_sess
     assert not execution.for_context(context).policy.allows(target, "write")
     assert origin.root.anchor == approval.exception().entry["id"]
     assert approval.exception().entry["parent_id"] == accounting.exception().entry["id"]
-
-
-@pytest.mark.parametrize("anchored", [False, True])
-def test_direct_store_append_reports_original_failure(project, tmp_path, anchored):
-    # A directory in place of a journal makes the real file open fail on every platform.
-    store = SessionStore(tmp_path, project)
-    failures = []
-    store.register_failure_handler(listener=failures.append)
-    with pytest.raises(SessionSaveError) as raised:
-        if anchored:
-            store.append_on_branch(None, "custom", kind="test")
-        else:
-            store.append("custom", kind="test")
-    assert failures == [raised.value]

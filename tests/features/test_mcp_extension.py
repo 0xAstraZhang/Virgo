@@ -470,34 +470,6 @@ def test_mcp_connect_cancellation_interrupts_hanging_server_without_deadlock(tmp
     assert conn.closed
 
 
-def test_mcp_crashed_server_rejected_and_stderr_redacted_with_boundary(tmp_path):
-    """Crashed server is rejected by connect() with redacted stderr and boundary metadata."""
-    mcp_mod = mcp_ext
-    from virgo.execution import HostContext
-
-    secret = "ghp_super_secret_token_98765"
-    crasher = tmp_path / "crash_server.py"
-    crasher.write_text(
-        "import os, sys\n"
-        "sys.stderr.write(f'startup boom token={os.environ.get(\"API_TOKEN\")}\\n')\n"
-        "sys.stderr.flush()\n"
-        "sys.exit(2)\n",
-        encoding="utf-8",
-    )
-    conn = mcp_mod._Connection(
-        "crash",
-        {"command": sys.executable, "args": [str(crasher)], "env": {"API_TOKEN": secret}, "timeout": 5},
-        HostContext.unrestricted(tmp_path),
-    )
-    with pytest.raises(mcp_mod.MCPConnectionError) as exc_info:
-        conn.connect()
-    err = exc_info.value
-    assert "startup boom" in str(err)
-    assert secret not in str(err)
-    assert secret not in err.stderr
-    assert err.boundary is not None and err.boundary["provider"] == "host"
-
-
 def test_mcp_always_allow_bound_to_server_config_fingerprint(broker_session):
     """'Always allow' persists for identical server config fingerprint and invalidates when config changes."""
     cfg_path = Path(os.environ["VIRGO_HOME"]) / "private" / "mcp.json"
@@ -1695,3 +1667,29 @@ def test_mcp_budgets_once_and_rechecks_changed_hook_text(report_session, monkeyp
     session.bus.on("tool_result", change)
     run_turn(session, "report", tool_reply(REPORT, {}), "done", reset=True)
     assert replacement in inspected and output_id(tool_results(session)[-1].text())
+
+
+def test_mcp_crashed_server_connect_redacts_stderr_and_records_boundary_e2e(make_session, tmp_path):
+    secret = "ghp_super_secret_token_98765"
+    crasher = tmp_path / "crash_server.py"
+    crasher.write_text(
+        "import os, sys\n"
+        "sys.stderr.write(f'startup boom token={os.environ.get(\"API_TOKEN\")}\\n')\n"
+        "sys.stderr.flush()\n"
+        "sys.exit(2)\n",
+        encoding="utf-8",
+    )
+    session = make_session(settings={
+        "execution": {"mode": "no-limit"},
+        "mcpServers": {"crash": stdio(str(crasher), env={"API_TOKEN": secret}, timeout=5)},
+    })
+    status = session.tool("mcp_status").execute({"server": "crash"}, context(session.main))
+    [row] = status.details["mcp_status"]
+    assert row["state"] == "unavailable"
+    assert "startup boom" in row["error"] and secret not in row["error"]
+    records = [rec for rec in session.diagnostics.recent() if rec["phase"] == "mcp.connect"]
+    assert records
+    record = records[-1]
+    assert "startup boom" in record["context"]["stderr"]
+    assert secret not in json.dumps(record)
+    assert record["context"]["boundary"]["provider"] == "host"

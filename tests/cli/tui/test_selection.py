@@ -8,7 +8,6 @@ import subprocess
 import sys
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
-from unittest.mock import Mock, call
 
 import pytest
 from textual.app import App, ComposeResult
@@ -187,87 +186,101 @@ async def test_triple_click_copies_the_expanded_selection(copied, tmp_path):
         assert app.clipboard == app.screen.get_selected_text() == copied[-1]
 
 
-def test_macos_clipboard_failure_and_ssh_use_textual_fallback(monkeypatch, copied, tmp_path):
-    app = CopyApp(tmp_path)
-
-    def failed(*_args, **_kwargs):
-        raise OSError("clipboard unavailable")
-
-    monkeypatch.setattr(selection_module.subprocess, "run", failed)
-    app.copy_to_clipboard("fallback words")
-    assert app.clipboard == "fallback words"
-    monkeypatch.setenv("SSH_CONNECTION", "remote connection")
-    app.copy_to_clipboard("remote words")
-    assert app.clipboard == "remote words"
-    assert not copied
+class _FakeWin32ClipboardError(Exception):
+    pass
 
 
-@pytest.fixture
-def clipboard_app(tmp_path, monkeypatch):
-    app = CopyApp(tmp_path)
-    app._driver = Mock()
-    monkeypatch.setattr(app, "notify", Mock())
+class _FakeWin32Clipboard:
+    error = _FakeWin32ClipboardError
+    CF_UNICODETEXT = 13
+
+    def __init__(self, *, open_failures=0, write_error=False):
+        self.open_failures = open_failures
+        self.write_error = write_error
+        self.opened = False
+        self.data = {}
+
+    def OpenClipboard(self):
+        if self.open_failures > 0:
+            self.open_failures -= 1
+            raise _FakeWin32ClipboardError("clipboard busy")
+        if self.opened:
+            raise AssertionError("OpenClipboard called while already open")
+        self.opened = True
+
+    def EmptyClipboard(self):
+        assert self.opened
+        self.data.clear()
+
+    def SetClipboardData(self, fmt, text):
+        assert self.opened
+        if self.write_error:
+            raise OSError("write failed")
+        self.data[fmt] = text
+
+    def CloseClipboard(self):
+        assert self.opened
+        self.opened = False
+
+
+@asynccontextmanager
+async def mounted_osc52_app(tmp_path, monkeypatch):
     for name in ("SSH_CONNECTION", "SSH_TTY", "WSL_DISTRO_NAME", "WAYLAND_DISPLAY", "DISPLAY"):
         monkeypatch.delenv(name, raising=False)
-    return app
-
-
-def assert_terminal_copy(app, text, *, toast):
-    encoded = base64.b64encode(text.encode("utf-8")).decode("ascii")
-    app._driver.write.assert_called_once_with(f"\x1b]52;c;{encoded}\a")
-    assert app.clipboard == text
-    if toast:
-        app.notify.assert_called_once_with("Copied", timeout=1.2, markup=False)
-    else:
-        app.notify.assert_not_called()
+    app = CopyApp(tmp_path)
+    writes = []
+    async with app.run_test(size=(80, 24), notifications=True) as pilot:
+        monkeypatch.setattr(app._driver, "write", writes.append)
+        yield app, pilot, writes
 
 
 @pytest.mark.parametrize("outcome", ["success", "locked", "write_error", "import_error"])
-def test_windows_unicode_clipboard_retry_cleanup_and_fallback(monkeypatch, clipboard_app, outcome):
-    class ClipboardError(Exception):
-        pass
-
-    clipboard = Mock(error=ClipboardError, CF_UNICODETEXT=13)
-    monkeypatch.setitem(sys.modules, "win32clipboard", None if outcome == "import_error" else clipboard)
+async def test_windows_clipboard_retry_cleanup_and_fallback_behavior(monkeypatch, tmp_path, outcome):
+    fake = _FakeWin32Clipboard(
+        open_failures={"success": 1, "locked": 5, "write_error": 0, "import_error": 0}[outcome],
+        write_error=outcome == "write_error",
+    )
+    monkeypatch.setitem(sys.modules, "win32clipboard", None if outcome == "import_error" else fake)
     monkeypatch.setattr(selection_module, "sys", SimpleNamespace(platform="win32"))
-    sleep = Mock()
-    monkeypatch.setattr(selection_module, "time", SimpleNamespace(sleep=sleep))
-    clipboard.OpenClipboard.side_effect = {
-        "success": [ClipboardError(), None], "locked": ClipboardError(), "write_error": None,
-        "import_error": None,
-    }[outcome]
-    if outcome == "write_error":
-        clipboard.SetClipboardData.side_effect = OSError("write failed")
+    sleeps = []
+    monkeypatch.setattr(selection_module, "time", SimpleNamespace(sleep=sleeps.append))
 
     text = "复制到剪贴板"
-    clipboard_app.copy_to_clipboard(text)
-    if outcome == "success":
-        assert clipboard.mock_calls == [
-            call.OpenClipboard(), call.OpenClipboard(), call.EmptyClipboard(),
-            call.SetClipboardData(13, text), call.CloseClipboard(),
-        ]
-        sleep.assert_called_once_with(0.015)
-        assert clipboard_app.clipboard == text
-        clipboard_app.notify.assert_called_once_with("Copied", timeout=1.2, markup=False)
-        clipboard_app._driver.write.assert_not_called()
-    else:
-        assert_terminal_copy(clipboard_app, text, toast=False)
-        if outcome == "locked":
-            assert clipboard.mock_calls == [call.OpenClipboard()] * 3
-            assert sleep.call_args_list == [call(0.015)] * 2
-        elif outcome == "write_error":
-            clipboard.CloseClipboard.assert_called_once_with()
-            sleep.assert_not_called()
+    async with mounted_osc52_app(tmp_path, monkeypatch) as (app, pilot, writes):
+        app.copy_to_clipboard(text)
+        await pilot.pause()
+        toasts = [str(toast.render()) for toast in app.query(Toast)]
+        assert app.clipboard == text
+        assert not fake.opened
+        if outcome == "success":
+            assert fake.data == {_FakeWin32Clipboard.CF_UNICODETEXT: text}
+            assert sleeps == [0.015]
+            assert writes == []
+            assert toasts == ["Copied"]
+        else:
+            encoded = base64.b64encode(text.encode("utf-8")).decode("ascii")
+            assert writes == [f"\x1b]52;c;{encoded}\a"]
+            assert toasts == []
+            if outcome == "locked":
+                assert sleeps == [0.015, 0.015]
+            elif outcome == "write_error":
+                assert sleeps == []
 
 
-@pytest.mark.parametrize("platform,ssh", [("win32", "SSH_CONNECTION"), ("linux", "SSH_TTY")])
-def test_ssh_uses_terminal_clipboard_without_touching_local_clipboard(monkeypatch, clipboard_app, platform, ssh):
+@pytest.mark.parametrize("platform,ssh", [("win32", "SSH_CONNECTION"), ("linux", "SSH_TTY"), ("darwin", "SSH_CONNECTION")])
+async def test_ssh_copies_via_osc52_with_toast_without_local_clipboard(monkeypatch, tmp_path, platform, ssh):
     monkeypatch.setattr(selection_module, "sys", SimpleNamespace(platform=platform))
-    monkeypatch.setenv(ssh, "remote")
     monkeypatch.setattr(selection_module, "_copy_windows", lambda _: pytest.fail("local clipboard over SSH"))
     monkeypatch.setattr(selection_module, "_clipboard_command", lambda: pytest.fail("local clipboard over SSH"))
-    clipboard_app.copy_to_clipboard("remote selection")
-    assert_terminal_copy(clipboard_app, "remote selection", toast=True)
+
+    async with mounted_osc52_app(tmp_path, monkeypatch) as (app, pilot, writes):
+        monkeypatch.setenv(ssh, "remote")
+        app.copy_to_clipboard("remote selection")
+        await pilot.pause()
+        encoded = base64.b64encode(b"remote selection").decode("ascii")
+        assert writes == [f"\x1b]52;c;{encoded}\a"]
+        assert app.clipboard == "remote selection"
+        assert [str(toast.render()) for toast in app.query(Toast)] == ["Copied"]
 
 
 @pytest.mark.parametrize("wsl,tools,fallback,command,encoding", [
@@ -277,12 +290,10 @@ def test_ssh_uses_terminal_clipboard_without_touching_local_clipboard(monkeypatc
     ("", ["xclip", "xsel"], False, ["/bin/xclip", "-selection", "clipboard"], "utf-8"),
     ("", ["xsel"], False, ["/bin/xsel", "--clipboard", "--input"], "utf-8"),
 ])
-def test_linux_clipboard_command_and_encoding(monkeypatch, tmp_path, clipboard_app, wsl, tools, fallback, command, encoding):
+async def test_linux_clipboard_command_encoding_and_toast_behavior(
+    monkeypatch, tmp_path, wsl, tools, fallback, command, encoding
+):
     monkeypatch.setattr(selection_module, "sys", SimpleNamespace(platform="linux"))
-    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
-    monkeypatch.setenv("DISPLAY", ":0")
-    if wsl == "env":
-        monkeypatch.setenv("WSL_DISTRO_NAME", "Ubuntu")
     version = tmp_path / "version"
     version.write_text("Linux MiCroSoft WSL2" if wsl == "proc" else "Linux generic")
     clip = tmp_path / "clip.exe"
@@ -291,29 +302,50 @@ def test_linux_clipboard_command_and_encoding(monkeypatch, tmp_path, clipboard_a
     paths = {"/proc/version": version, "/mnt/c/Windows/System32/clip.exe": clip}
     monkeypatch.setattr(selection_module, "Path", paths.__getitem__)
     monkeypatch.setattr(selection_module.shutil, "which", lambda name: "/bin/" + name if name in tools else None)
-    run = Mock()
+    recorded = []
+
+    def run(cmd, **kwargs):
+        recorded.append((cmd, kwargs["input"], kwargs["timeout"], kwargs["check"], kwargs["stdout"], kwargs["stderr"]))
+
     monkeypatch.setattr(selection_module.subprocess, "run", run)
     text = "第一行\n第二行"
-    clipboard_app.copy_to_clipboard(text)
-    run.assert_called_once_with(command, input=text.encode(encoding), stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL, timeout=1, check=True)
-    assert clipboard_app.clipboard == text
-    clipboard_app.notify.assert_called_once_with("Copied", timeout=1.2, markup=False)
-    clipboard_app._driver.write.assert_not_called()
+    async with mounted_osc52_app(tmp_path, monkeypatch) as (app, pilot, writes):
+        monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+        monkeypatch.setenv("DISPLAY", ":0")
+        if wsl == "env":
+            monkeypatch.setenv("WSL_DISTRO_NAME", "Ubuntu")
+        app.copy_to_clipboard(text)
+        await pilot.pause()
+        assert recorded == [(command, text.encode(encoding), 1, True, subprocess.DEVNULL, subprocess.DEVNULL)]
+        assert app.clipboard == text
+        assert writes == []
+        assert [str(toast.render()) for toast in app.query(Toast)] == ["Copied"]
 
 
 @pytest.mark.parametrize("wsl,available", [(False, True), (False, False), (True, True), (True, False)])
-def test_linux_clipboard_terminal_fallback_toast_only_when_no_native_tool(monkeypatch, tmp_path, clipboard_app, wsl, available):
+async def test_linux_clipboard_fallback_and_toast_behavior(monkeypatch, tmp_path, wsl, available):
     monkeypatch.setattr(selection_module, "sys", SimpleNamespace(platform="linux"))
     monkeypatch.setattr(selection_module, "_is_wsl", lambda: wsl)
-    monkeypatch.setenv("DISPLAY", ":0")
     monkeypatch.setattr(selection_module.shutil, "which", lambda name: name if available else None)
     monkeypatch.setattr(selection_module, "Path", lambda _: tmp_path / "absent")
-    run = Mock(side_effect=subprocess.TimeoutExpired("clipboard", 1))
+    attempts = []
+
+    def run(cmd, **_kwargs):
+        attempts.append(cmd)
+        raise subprocess.TimeoutExpired("clipboard", 1)
+
     monkeypatch.setattr(selection_module.subprocess, "run", run)
-    clipboard_app.copy_to_clipboard("fallback")
-    assert run.call_count == int(available)
-    assert_terminal_copy(clipboard_app, "fallback", toast=not wsl and not available)
+    async with mounted_osc52_app(tmp_path, monkeypatch) as (app, pilot, writes):
+        monkeypatch.setenv("DISPLAY", ":0")
+        app.copy_to_clipboard("fallback")
+        await pilot.pause()
+        assert len(attempts) == int(available)
+        encoded = base64.b64encode(b"fallback").decode("ascii")
+        assert writes == [f"\x1b]52;c;{encoded}\a"]
+        assert app.clipboard == "fallback"
+        assert [str(toast.render()) for toast in app.query(Toast)] == (
+            ["Copied"] if (not wsl and not available) else []
+        )
 
 
 async def test_successful_copy_shows_brief_copied_notice_but_failure_does_not(monkeypatch, copied, make_app):
@@ -393,7 +425,7 @@ async def test_mouse_down_on_detached_markdown_heading_does_not_crash(monkeypatc
             )
             old_h1.refresh()
             await click_at(pilot, hit_x, hit_y)
-        assert app.screen._select_state is None
+        assert not app.screen.selections and not app.screen.get_selected_text()
         assert not copied
 
         # Also verify an explicit stale compositor hit outside batch_update().
@@ -410,7 +442,7 @@ async def test_mouse_down_on_detached_markdown_heading_does_not_crash(monkeypatc
                 lambda _x, _y: (old_h1, Offset(0, 0)),
             )
             await click_at(pilot, stale_x, fresh_reg.y)
-        assert app.screen._select_state is None
+        assert not app.screen.selections and not app.screen.get_selected_text()
         assert not copied
 
         # Subsequent normal drag selection on the replacement heading still copies.
@@ -444,7 +476,6 @@ async def test_drag_selection_cancels_when_widgets_detach_mid_gesture(copied, tm
         elif case == "start_block_replaced":
             post_mouse(app, MouseDown, h1_start, h1_reg.y)
             await pilot.pause()
-            assert app.screen._select_state is not None
             assert body.is_attached
             await body.update("# Updated Heading\n\nBody")
             await pilot.pause()
@@ -472,7 +503,7 @@ async def test_drag_selection_cancels_when_widgets_detach_mid_gesture(copied, tm
 
         assert app.screen._auto_select_scroll_timer is None
         assert not app.screen.selections
-        assert not app.screen._selecting
+        assert not app.screen.get_selected_text()
         assert not copied
 
 
@@ -534,7 +565,6 @@ async def test_drag_across_session_picker_open_and_close_cancels_gesture(run_app
         await pilot.pause()
         assert default_screen.get_selected_text()
         default_screen._start_auto_scroll(app.transcript, 1)
-        assert default_screen._selecting
         assert default_screen._auto_select_scroll_timer is not None
 
         app.action_sessions()
@@ -542,10 +572,8 @@ async def test_drag_across_session_picker_open_and_close_cancels_gesture(run_app
         picker = app.screen
         assert isinstance(picker, SelectionScreenMixin)
         await pilot.pause()
-        assert not default_screen._selecting
-        assert default_screen._select_state is None
         assert default_screen._auto_select_scroll_timer is None
-        assert not default_screen.selections
+        assert not default_screen.selections and not default_screen.get_selected_text()
 
         # SessionPicker itself also guards stale detached hits.
         header = picker.query_one("#session-columns")
@@ -553,7 +581,7 @@ async def test_drag_across_session_picker_open_and_close_cancels_gesture(run_app
         with app.batch_update():
             await header.remove()
             await click_at(pilot, header_reg.x + 1, header_reg.y)
-        assert picker._select_state is None
+        assert not picker.selections and not picker.get_selected_text()
 
         await pilot.press("escape")
         await wait_for(pilot, lambda: app.screen is default_screen)

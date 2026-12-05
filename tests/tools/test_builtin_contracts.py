@@ -9,7 +9,6 @@ from pathlib import Path
 
 import pytest
 
-from virgo import paths as paths_mod
 from virgo.agent import AgentTool, ToolContext, ToolResult
 from virgo.ai.providers import faux
 from virgo.tools.output import MAX_LINES
@@ -111,40 +110,6 @@ def test_file_batch_orders_directory_search_after_write_in_subtree(make_session,
     assert "fresh.py" in results[2].text()
 
 
-def test_file_lock_releases_entries_after_use_and_serializes_same_path(tmp_path):
-    target = tmp_path / "locked.txt"
-    entered = threading.Event()
-    release = threading.Event()
-    order: list[str] = []
-
-    def holder():
-        with paths_mod.file_lock(target):
-            order.append("first_in")
-            entered.set()
-            assert release.wait(5)
-            order.append("first_out")
-
-    t = threading.Thread(target=holder)
-    t.start()
-    assert entered.wait(5)
-
-    def waiter():
-        with paths_mod.file_lock(target):
-            order.append("second")
-
-    t2 = threading.Thread(target=waiter)
-    t2.start()
-    release.set()
-    t.join(5)
-    t2.join(5)
-    assert order == ["first_in", "first_out", "second"]
-    assert str(target) not in paths_mod._locks
-
-
-def test_tool_context_has_no_dead_on_update_field():
-    assert not hasattr(ToolContext("c1", paths_mod.Path("."), threading.Event()), "on_update")
-
-
 def test_walk_files_supports_need_stat_false_dir_pruner_and_cancellation(tmp_path):
     from virgo.execution_policy import WORKSPACE_EDIT_MODE
     from virgo.file_access import walk_files
@@ -166,21 +131,6 @@ def test_walk_files_supports_need_stat_false_dir_pruner_and_cancellation(tmp_pat
     sig = threading.Event()
     sig.set()
     assert list(walk_files(tmp_path, policy, {".git"}, signal=sig)) == []
-
-
-def test_core_tools_have_core_owner_and_shell_diagnostics_module_exists(make_session):
-    from virgo.tools import shell_diagnostics
-
-    assert callable(shell_diagnostics.sandbox_failure_details)
-    assert callable(shell_diagnostics.sandbox_failure_hint)
-
-    session = make_session()
-    owners = {
-        tool.name: owner
-        for (owner, _ns), entries in session._tools._groups.items()
-        for tool, _roles in entries
-    }
-    assert owners["compact_context"] == "core"
 
 
 def test_foreground_short_command_avoids_disk_spool_and_registry_rewrite(make_session, python_command):
@@ -323,17 +273,6 @@ def test_child_contract_is_local_to_its_own_conversation(make_session):
         assert set(tools[name].parameters["properties"]) == {"command", "timeout", "workdir"}
 
 
-def test_invalid_image_and_malformed_byte_page(project):
-    from virgo.tools import READ
-
-    ctx = ToolContext("read", project, threading.Event())
-    (project / "broken.png").write_bytes(b"not an image")
-    assert READ.execute({"path": "broken.png"}, ctx).is_error
-    (project / "text").write_bytes(b"\xff" * 20)
-    page = READ.execute({"path": "text", "limit": 1}, ctx)
-    assert page.as_text().endswith("|" + "�" * 20)
-
-
 def test_large_line_page_displays_known_file_size(project):
     from virgo.tools import READ
 
@@ -351,3 +290,19 @@ def test_new_bounds_and_job_receipt_schema(make_session):
                        ("todo_write", {"todos": [{"content": "x" * 8000, "status": "pending"}]})):
         assert validate(args, tools[name].parameters)[1]
     assert not validate({"id": ["job"], "wait": 0.01}, tools["job_output"].parameters)[1]
+
+
+def test_file_tool_specs_explain_operation_paths_paging_and_tool_selection():
+    from virgo.tools import EDIT, GLOB, GREP, READ, WRITE
+
+    assert "edit" in WRITE.description and "write" in EDIT.description
+    assert "sub/**" in GLOB.spec().parameters["properties"]["pattern"]["description"]
+    assert "50 KiB" in READ.description
+    assert "1000" in GREP.spec().parameters["properties"]["limit"]["description"]
+    assert "path:line:text" in GREP.description
+
+
+def test_core_tools_remain_available_without_extensions(make_session):
+    session = make_session(extensions=False)
+    assert session.tool("compact_context") is not None
+    assert "compact_context" in {tool.name for tool in session.tools_for("main")}

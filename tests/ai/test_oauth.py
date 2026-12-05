@@ -234,10 +234,12 @@ def test_token_error_body_never_leaks(issuer):
     assert "secret" not in str(error.value)
 
 
-@pytest.mark.parametrize("expiry", [float("nan"), float("inf"), -1, 0, True, "3600"])
-def test_token_expiry_requires_positive_finite_seconds(expiry):
+@pytest.mark.parametrize("raw_expiry", ["NaN", "Infinity", "-1", "0", "true", '"3600"'])
+def test_refresh_rejects_non_positive_or_non_finite_expiry(monkeypatch, raw_expiry):
+    payload = f'{{"access_token":"access","refresh_token":"refresh","expires_in":{raw_expiry}}}'.encode()
+    monkeypatch.setattr(oauth.httpx, "post", lambda *a, **kw: httpx.Response(200, content=payload))
     with pytest.raises(oauth.AuthError):
-        oauth._credential(token(expires_in=expiry))
+        oauth.refresh("xai", {"refresh": "original"})
 
 
 def test_callback_cancellation_and_timeout(monkeypatch):

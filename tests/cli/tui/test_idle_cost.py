@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import gc
-import time
 import tracemalloc
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -43,25 +42,29 @@ async def test_idle_frames_neither_relayout_nor_walk_the_transcript(ui, broker_s
         assert "Read-Only" in str(app.screen_stack[0].query_one("#status", Static).content)
 
 
-async def test_activity_label_refresh_does_not_relayout(run_app, monkeypatch):
+async def test_activity_label_refresh_via_poll_does_not_relayout(run_app, monkeypatch):
     async with run_app() as (app, pilot):
         await pilot.pause(0.1)
-        card = await app.transcript._assistant()
+        app.ui.push("run_start", 1)
+        app.ui.on_event(AgentEvent("agent_start"))
+        app.ui.on_event(AgentEvent("turn_start"))
+        await app.poll()
+        card = app.transcript.activity_card
+        assert card is not None
+        app.update_status()
         updates = []
         original = Static.update
         monkeypatch.setattr(Static, "update", lambda self, content="", *, layout=True: (
             updates.append((self, layout)), original(self, content, layout=layout))[1])
-        app.activity.begin(time.monotonic(), "medium")
         for _ in range(5):
             app.activity.started_at -= 0.12
             await app.poll()
             before = len(updates)
-            app._update_status_line()
-            app.transcript.show_activity(app.activity.content)
+            app.update_status()
             assert len(updates) == before
         assert {widget for widget, _ in updates} == {card.thought_header}
         assert not any(layout for _, layout in updates)
-        assert "Working" in card.thought_header.content.plain
+        assert "Thinking" in card.thought_header.content.plain
 
 
 async def test_text_stall_frames_skip_hidden_repaints_and_visible_relayouts(monkeypatch):

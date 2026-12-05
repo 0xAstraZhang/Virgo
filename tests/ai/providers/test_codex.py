@@ -12,7 +12,7 @@ import httpx
 import pytest
 
 from virgo.ai.providers import codex, faux
-from virgo.ai.providers._http import AsyncSDKBridge, ProviderError, _parse_events
+from virgo.ai.providers._http import AsyncSDKBridge
 from virgo.ai.transform import normalize
 from virgo.ai.types import Context, Model, StreamOptions, ToolSpec, UserMessage
 
@@ -199,16 +199,6 @@ def test_codex_missing_login_never_sends_request(account_server):
     assert account_server["requests"] == []
 
 
-def test_sse_parser_preserves_multiline_event_and_flushes_at_eof():
-    assert list(_parse_events([": keepalive", 'data: {"a":', 'data: 1}'])) == [{"a": 1}]
-
-
-def test_sse_parser_does_not_echo_bad_response_data():
-    with pytest.raises(ProviderError, match="invalid streaming event") as caught:
-        list(_parse_events(["data: secret-body", ""]))
-    assert "secret-body" not in str(caught.value)
-
-
 def test_codex_reuses_connection_and_closes_client_on_bridge_shutdown(monkeypatch, keepalive_server):
     clients = []
     init = httpx.AsyncClient.__init__
@@ -344,3 +334,20 @@ def test_codex_affinity_is_filtered_scoped_and_expires(monkeypatch):
         clock += 11
         expired = send()
         assert "cookie" not in expired and expired["x-codex-turn-state"] == "second"
+
+
+def test_codex_multiline_sse_flushes_at_eof_and_hides_malformed_body(account_server):
+    account_server["body"] = (
+        b': keepalive\n'
+        b'data: {"type": "response.completed",\n'
+        b'data: "response": {"status": "completed", "output": []}}'
+    )
+    ok = codex.stream(_model(account_server), Context("", []), StreamOptions()).result()
+    assert ok.stop_reason == "stop"
+
+    account_server["body"] = b"data: secret-body\n\n"
+    bad = codex.stream(_model(account_server), Context("", []), StreamOptions()).result()
+    assert bad.stop_reason == "error"
+    assert "invalid streaming event" in bad.error_message
+    assert "secret-body" not in bad.error_message
+    assert "secret-body" not in json.dumps(bad.error_details)

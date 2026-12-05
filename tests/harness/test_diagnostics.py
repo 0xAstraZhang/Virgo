@@ -20,7 +20,7 @@ from virgo.harness.diagnostics import DiagnosticLog
 from virgo.harness.store import SessionStore
 
 from tests.support.diagnostics import chained_error, session_records
-from tests.support.harness import tool_results
+from tests.support.harness import RecordingUI, tool_results
 from tests.support.persistence import diagnostic_records, fail_session_write
 from tests.support.sandbox import python_command
 from tests.support.shell import selected
@@ -68,38 +68,6 @@ def test_error_summary_shows_message_before_reference_and_redacts_all_fields(mon
         "Lost connection [redacted]", "CODE_[redacted]", "/logs/[redacted]",
     ))
     assert secret not in summary
-
-
-def test_routine_shell_and_file_errors_only_surface_as_tool_results(make_session, monkeypatch, project):
-    session = make_session(persist=True, refresh_models=False)
-    notices = []
-    monkeypatch.setattr(session.ui, "print", lambda text, style=None: notices.append((text, style)))
-    shell = selected(session).tool_name
-    (project / "example.txt").write_text("original")
-    faux.script("test", faux.reply(tools=[
-        (shell, {"command": "exit 52"}),
-        (shell, {"command": python_command(session, "import time; time.sleep(5)"), "timeout": 0.1}),
-        ("read", {"path": "missing.txt"}),
-        ("edit", {"path": "example.txt", "old_string": "missing", "new_string": "change"}),
-    ]), faux.reply("done"))
-    session.prompt("Run the checks")
-
-    command, timeout, missing, mismatch = tool_results(session)
-    assert command.details["exit_code"] == 52
-    assert command.details["boundary"]["payload_started"] is True
-    assert timeout.details["status"] == "timeout"
-    assert "missing.txt" in missing.text()
-    assert "not found" in mismatch.text() and "example.txt" in mismatch.text() and (project / "example.txt").read_text() == "original"
-    ends = [ev for ev in session.ui.events if ev.type == "tool_execution_end"]
-    assert len(ends) == 4
-    for message in (command, timeout, missing, mismatch):
-        event = next(ev for ev in ends if ev.tool_call_id == message.tool_call_id)
-        assert event.is_error and message.is_error
-        assert message.content == event.result.content
-        assert message.details["execution"]["outcome"] == "returned_error"
-        assert "error" not in message.details
-    assert not session_records(session)
-    assert not [text for text, style in notices if style == "error"]
 
 
 @pytest.mark.parametrize(("name", "args", "stop_reason"), [
@@ -230,22 +198,6 @@ def test_diagnostic_log_history_is_complete_and_only_touches_its_own_files(tmp_p
     assert saved[-1]["message"].startswith("error 119")
 
 
-def test_log_write_failure_keeps_original_diagnostic_on_stderr(tmp_path, monkeypatch, capsys):
-    log = DiagnosticLog(tmp_path / "logs")
-    error = capture_error(tool_error(), phase="tool.execute")
-
-    def fail(*args, **kwargs):
-        raise PermissionError("diagnostic directory is read-only")
-
-    monkeypatch.setattr("virgo.harness.diagnostic_store.os.open", fail)
-    saved = log.record(error)
-    assert "log_path" not in saved
-    assert "read-only" in saved["logging_error"]
-    fallback = capsys.readouterr().err
-    assert error["error_id"] in fallback and "inner failure" in fallback and "outer failure" in fallback
-    assert log.record(error) is saved
-
-
 def test_retry_failure_survives_success_and_reload_without_prompt_contents(make_session, monkeypatch):
     session = make_session(faux.error("temporary overload", kind="retryable"), "private answer", persist=True)
     monkeypatch.setattr(session.main.agent.signal, "wait", lambda _: False)
@@ -338,22 +290,6 @@ def test_session_save_failure_uses_independent_log_and_keeps_unsaved_history(mak
     assert len(session_records(session)) == count
 
 
-def test_failing_ui_does_not_destroy_original_error_or_recurse(make_session, monkeypatch, capsys):
-    session = make_session()
-
-    def fail(*args, **kwargs):
-        raise RuntimeError("UI failed")
-
-    monkeypatch.setattr(session.ui, "print", fail)
-    error = tool_error()
-    original = session.report_error(error, phase="session.run")
-    duplicate = session.report_error(error, phase="cli.run")
-    assert duplicate["error_id"] == original["error_id"]
-    assert len(session_records(session)) == 1
-    assert "inner failure" in session_records(session)[0]["traceback"]
-    assert "UI failed" in capsys.readouterr().err
-
-
 def test_catalog_worker_retains_cause_behind_safe_public_message(make_session, monkeypatch):
     session = make_session()
 
@@ -396,3 +332,72 @@ def test_diagnostics_command_inspects_records_without_changing_model_history(mak
 def test_success_and_explicit_cancel_do_not_create_error_log(make_session, kind):
     session = make_session(faux.reply("finished", stop_reason=kind), first_prompt="work")
     assert not session.diagnostics.path.exists()
+
+
+def test_routine_shell_and_file_errors_surface_without_ui_error_notices(make_session, project):
+    class StyleUI(RecordingUI):
+        def __init__(self):
+            super().__init__()
+            self.styled = []
+
+        def print(self, text, style=None):
+            super().print(text, style)
+            self.styled.append((text, style))
+
+    ui = StyleUI()
+    session = make_session(ui=ui, persist=True, refresh_models=False)
+    shell = selected(session).tool_name
+    (project / "example.txt").write_text("original")
+    faux.script("test", faux.reply(tools=[
+        (shell, {"command": "exit 52"}),
+        (shell, {"command": python_command(session, "import time; time.sleep(5)"), "timeout": 0.1}),
+        ("read", {"path": "missing.txt"}),
+        ("edit", {"path": "example.txt", "old_string": "missing", "new_string": "change"}),
+    ]), faux.reply("done"))
+    session.prompt("Run the checks")
+
+    command, timeout, missing, mismatch = tool_results(session)
+    assert command.details["exit_code"] == 52
+    assert command.details["boundary"]["payload_started"] is True
+    assert timeout.details["status"] == "timeout"
+    assert "missing.txt" in missing.text()
+    assert "not found" in mismatch.text() and "example.txt" in mismatch.text()
+    assert (project / "example.txt").read_text() == "original"
+    ends = [ev for ev in ui.events if ev.type == "tool_execution_end"]
+    assert len(ends) == 4
+    for message in (command, timeout, missing, mismatch):
+        event = next(ev for ev in ends if ev.tool_call_id == message.tool_call_id)
+        assert event.is_error and message.is_error
+        assert message.content == event.result.content
+        assert message.details["execution"]["outcome"] == "returned_error"
+        assert "error" not in message.details
+    assert not session_records(session)
+    assert not [text for text, style in ui.styled if style == "error"]
+
+
+def test_unwritable_log_directory_keeps_original_diagnostic_on_stderr(tmp_path, capsys):
+    blocker = tmp_path / "logs"
+    blocker.write_text("not a directory")
+    log = DiagnosticLog(blocker)
+    error = capture_error(tool_error(), phase="tool.execute")
+    saved = log.record(error)
+    assert "log_path" not in saved
+    assert saved["logging_error"]
+    fallback = capsys.readouterr().err
+    assert error["error_id"] in fallback and "inner failure" in fallback and "outer failure" in fallback
+    assert log.record(error) is saved
+
+
+def test_failing_ui_subclass_preserves_original_error_without_recursing(make_session, capsys):
+    class BrokenPrintUI(RecordingUI):
+        def print(self, text, style=None):
+            raise RuntimeError("UI failed")
+
+    session = make_session(ui=BrokenPrintUI())
+    error = tool_error()
+    original = session.report_error(error, phase="session.run")
+    duplicate = session.report_error(error, phase="cli.run")
+    assert duplicate["error_id"] == original["error_id"]
+    assert len(session_records(session)) == 1
+    assert "inner failure" in session_records(session)[0]["traceback"]
+    assert "UI failed" in capsys.readouterr().err

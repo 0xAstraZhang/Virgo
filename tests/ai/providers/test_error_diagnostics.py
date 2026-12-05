@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import importlib
 import json
+import socket
 
-import httpx
 import pytest
 
 from virgo.ai.providers import anthropic, codex, openai, responses
@@ -13,7 +13,7 @@ from virgo.ai.providers._errors import attach_error
 from virgo.ai.types import AssistantMessage, Context, Model, StreamOptions, UserMessage, message_to_dict
 
 from tests.support.anthropic import ANTHROPIC_EVENTS
-from tests.support.http import sse
+from tests.support.http import bypass_proxies, sse
 from tests.support.sdk_streams import chat_chunk
 
 ADAPTERS = [
@@ -73,31 +73,6 @@ def test_http_failure_has_correlation_without_response_payload(server, adapter, 
         "private-input-must-not-be-logged",
     ))
     assert "[redacted]" in result.error_message
-
-
-@pytest.mark.parametrize("adapter,api", ADAPTERS)
-def test_network_failure_retains_original_cause(monkeypatch, adapter, api):
-    model = model_for(api)
-    request = httpx.Request("POST", f"https://provider.example/v1/messages?credential={TOKEN}")
-
-    def fail(*args, **kwargs):
-        try:
-            raise OSError("DNS lookup failed at transport")
-        except OSError as cause:
-            if adapter is not codex:
-                sdk = importlib.import_module("anthropic" if adapter is anthropic else "openai")
-                raise sdk.APIConnectionError(request=request) from cause
-            raise httpx.ConnectError("Provider connection failed", request=request) from cause
-
-    monkeypatch.setattr(adapter, "json_events" if adapter is codex else "_client", fail)
-    result = adapter.stream(model, Context("", [UserMessage("hello")]), StreamOptions()).result()
-
-    assert result.stop_reason == "error" and result.error_kind == "retryable"
-    encoded = json.dumps(result.error_details)
-    assert "DNS lookup failed at transport" in encoded and "fail" in result.error_details["traceback"]
-    assert "ConnectionError" in result.error_details["exception_type"] or "ConnectError" in result.error_details["exception_type"]
-    assert result.error_details["context"]["http"]["endpoint"] == "https://provider.example/v1/messages"
-    assert TOKEN not in encoded
 
 
 @pytest.mark.parametrize("adapter,api", [(openai, "openai"), (anthropic, "anthropic")])
@@ -183,3 +158,22 @@ def test_optional_sdk_metadata_cannot_replace_original_exception():
     assert result.error_details["exception_type"].endswith("BrokenMetadata")
     assert result.error_details["message"] == "original provider failure"
     assert "metadata unavailable" not in json.dumps(result.error_details)
+
+
+@pytest.mark.parametrize("adapter,api", ADAPTERS)
+def test_connection_refused_retains_cause_and_strips_query_secrets(monkeypatch, adapter, api):
+    bypass_proxies(monkeypatch)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    url = f"http://127.0.0.1:{port}/v1/messages?credential={TOKEN}"
+    result = adapter.stream(model_for(api, url), Context("", [UserMessage("hello")]), StreamOptions()).result()
+
+    assert result.stop_reason == "error" and result.error_kind == "retryable"
+    encoded = json.dumps(result.error_details)
+    assert result.error_details["phase"] == "provider.stream"
+    assert result.error_details["cause_chain"]
+    endpoint = result.error_details["context"]["http"]["endpoint"]
+    assert endpoint.startswith(f"http://127.0.0.1:{port}/v1/messages")
+    assert "?" not in endpoint
+    assert TOKEN not in encoded

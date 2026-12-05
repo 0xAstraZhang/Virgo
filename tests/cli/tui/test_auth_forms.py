@@ -47,10 +47,10 @@ def test_headless_forms_do_not_wait():
 def test_form_cancellation_and_shutdown_release_workers(ui, ui_workers, cancel):
     start, answers = ui_workers
     worker = start("input", lambda: ui.input("API key", password=True))
-    wait_until(lambda: bool(ui._inputs))
+    wait_until(lambda: ui.has_pending_requests)
     cancel(ui)
     worker.join(1)
-    assert answers == {"input": None} and not ui._inputs
+    assert answers == {"input": None} and not ui.has_pending_requests
     assert any(update.kind == "input_cancelled" for update in ui.drain())
     if cancel is FullscreenUI.close:
         assert ui.input("Again") is None and ui.select("Provider", ["one"]) is None
@@ -109,7 +109,7 @@ async def test_inline_escape_interrupt_and_next_login_preserve_draft(ui, make_se
             app.query_one("#auth-value", Input).value = "discard-me"
             await pilot.press(key)
             await wait_for(pilot, lambda: not app.controller.busy and app.active_input is None)
-            assert answers[-1] is None and not ui._inputs
+            assert answers[-1] is None and not ui.has_pending_requests
             assert app.editor.text == "unfinished draft" and app.focused is app.editor
             assert not app.query_one("#auth-value", Input).value
         app.controller.submit("/testlogin")

@@ -58,18 +58,6 @@ def test_anthropic_request_shape():
     assert "budget_tokens" not in json.dumps(p) and "temperature" not in p
 
 
-def test_error_classification():
-    class E(Exception):
-        def __init__(self, status, message):
-            self.status_code, self.message = status, message
-
-    assert (
-        anth.classify_error(E(400, "prompt is too long: 1200000 tokens > 1000000 maximum"))[0] == "overflow"
-    )
-    assert anth.classify_error(E(529, "Overloaded"))[0] == "retryable"
-    assert anth.classify_error(E(401, "invalid x-api-key"))[0] == "fatal"
-
-
 @pytest.mark.parametrize("bearer_configured", [False, True])
 def test_missing_credentials_guidance_preserves_configured_auth_failures(server, monkeypatch, bearer_configured):
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)

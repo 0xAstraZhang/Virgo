@@ -51,7 +51,7 @@ async def test_subagent_events_isolated_from_main_transcript_and_viewable_in_mod
         assert "subagent-1" in agent_row.trace_link.content.plain
 
         agent_row.trace_link.action_open_trace()
-        await wait_for(pilot, lambda: isinstance(app.screen, SubagentTraceScreen) and app.screen._loaded)
+        await wait_for(pilot, lambda: isinstance(app.screen, SubagentTraceScreen) and bool(app.screen.query_one_optional("#trace-transcript")) and app.screen.trace_transcript.has_focus)
 
         trace_screen = app.screen
         assert isinstance(trace_screen, SubagentTraceScreen)
@@ -86,7 +86,7 @@ async def test_subagents_command_opens_picker_and_navigates_to_trace(run_app):
         assert isinstance(picker, SubagentPicker)
         assert [option.id for option in picker.query_one(OptionList).options] == ["subagent-1"]
         await pilot.press("enter")
-        await wait_for(pilot, lambda: isinstance(app.screen, SubagentTraceScreen) and app.screen._loaded)
+        await wait_for(pilot, lambda: isinstance(app.screen, SubagentTraceScreen) and bool(app.screen.query_one_optional("#trace-transcript")) and app.screen.trace_transcript.has_focus)
         assert app.screen.agent_id == "subagent-1"
 
         await pilot.press("escape")
@@ -124,7 +124,7 @@ async def test_background_subagent_row_stays_running_until_completion_and_stream
 
             # Open trace modal while sub-agent is still running.
             app.open_subagent_trace("subagent-1")
-            await wait_for(pilot, lambda: isinstance(app.screen, SubagentTraceScreen) and app.screen._loaded)
+            await wait_for(pilot, lambda: isinstance(app.screen, SubagentTraceScreen) and bool(app.screen.query_one_optional("#trace-transcript")) and app.screen.trace_transcript.has_focus)
             assert app.screen.status == "running"
 
             release.set()

@@ -23,7 +23,7 @@ from virgo.cli.tui.app import VirgoApp
 from virgo.cli.tui.bridge import FullscreenUI, RunFinished
 from virgo.cli.tui.transcript import AssistantView, Transcript
 
-from tests.support.tui import TranscriptApp, deliver, stream_update, wait_for
+from tests.support.tui import TranscriptApp, deliver, mounted_transcript, stream_update, wait_for
 
 
 def summaries(app):
@@ -192,7 +192,6 @@ async def test_stalled_text_finishes_and_next_turn_starts_cleanly(live_turn, rea
         await app.poll()
         assert card.thought_header.display
         await poll_events(app, AgentEvent("message_end", message=AssistantMessage([text], stop_reason=reason)))
-        assert card._text_progress_at is None
         app.ui.push("done", RunFinished(1))
         await app.poll()
         assert not card.thought_header.display and not card.active_events
@@ -207,26 +206,6 @@ async def test_stalled_text_finishes_and_next_turn_starts_cleanly(live_turn, rea
         assert not fresh.thought_header.display
 
 
-async def test_text_progress_clears_at_block_message_and_run_boundaries(live_turn):
-    async with live_turn() as (app, _, clock):
-        card = app.transcript.activity_card
-        text = TextContent("visible")
-        for end in (
-            stream_event("text_end", text),
-            stream_event("done", text, index=-1),
-            stream_event("error", text, index=-1),
-            stream_event("thinking_start", text, ThinkingContent("checking"), index=1),
-            AgentEvent("message_start", message=AssistantMessage()),
-        ):
-            await poll_events(app, stream_event("text_delta", text, delta="visible"))
-            assert card._text_progress_at == clock.now
-            await poll_events(app, end)
-            assert card._text_progress_at is None
-        await poll_events(app, stream_event("text_delta", text))
-        app.transcript.finish_activity()
-        assert card._text_progress_at is None and not card.thought_header.display
-
-
 async def test_replayed_stream_never_arms_text_stall():
     async with TranscriptApp().run_test():
         replay = Transcript()
@@ -239,6 +218,52 @@ async def test_replayed_stream_never_arms_text_stall():
         assert card.events[0].text == "saved"
         # Inspect the staged partial before finish_activity can clear its state.
         assert card._text_progress_at is None
+        assert not card.active_events and not card.thought_header.display
+
+
+async def test_text_stall_resets_after_block_message_and_run_boundaries(live_turn):
+    async with live_turn() as (app, _, clock):
+        header = app.transcript.activity_card.thought_header
+        text = TextContent("visible")
+        for index, boundary in enumerate((
+            stream_event("text_end", text, index=0),
+            stream_event("done", text, index=-1),
+            stream_event("error", text, index=-1),
+            stream_event("thinking_start", text, ThinkingContent("checking"), index=1),
+            AgentEvent("message_start", message=AssistantMessage()),
+        )):
+            await poll_events(app, stream_event("text_delta", text, index=0, delta="visible"))
+            assert not header.display
+            await poll_events(app, boundary)
+            if boundary.stream_event is not None and boundary.stream_event.type == "thinking_start":
+                await poll_events(app, stream_event("thinking_end", text, ThinkingContent("checking"), index=1))
+            # A new empty text block immediately shows "Responding… (0s)" only if the prior progress timestamp cleared.
+            next_index = 0 if boundary.type == "message_start" else index + 2
+            blocks = [TextContent("")] if boundary.type == "message_start" else [text] * next_index + [TextContent("")]
+            await poll_events(app, stream_event("text_start", *blocks, index=next_index))
+            assert header.display and "Responding… (0s)" in header.content.plain
+            clock.now += 0.2
+
+        await poll_events(app, stream_event("text_delta", text, index=0, delta="done"))
+        assert not header.display
+        app.ui.push("done", RunFinished(1))
+        await app.poll()
+        app.activity.begin(clock.now, None)
+        await poll_events(app, AgentEvent("agent_start"), AgentEvent("turn_start"),
+                          stream_event("text_start", TextContent("")))
+        next_header = app.transcript.activity_card.thought_header
+        assert next_header.display and "Responding… (0s)" in next_header.content.plain
+
+
+async def test_loaded_stream_history_has_no_active_stall_indicator():
+    async with mounted_transcript() as (view, pilot):
+        await view.load_history([{
+            "type": "custom", "kind": "transcript_stream",
+            "data": {"stream_type": "text_delta", "index": 0, "block": {"type": "text", "text": "saved"}},
+        }])
+        await pilot.pause()
+        card = view.query_one(AssistantView)
+        assert card.events[0].text == "saved"
         assert not card.active_events and not card.thought_header.display
 
 
@@ -420,7 +445,7 @@ async def test_queued_runs_and_automatic_wake_get_separate_summaries_but_local_c
         await pilot.press("escape")
         # poll marks the worker idle before async transcript updates finish.
         await wait_for(
-            pilot, lambda: not app.controller.busy and not app._polling and not app.activity.display
+            pilot, lambda: not app.controller.busy and not app.activity.display
         )
         assert len(summaries(app)) == 3
         assert not app.activity.display

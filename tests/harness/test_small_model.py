@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
-from virgo.ai.types import Model
+from virgo import ai
+from virgo.ai.providers import anthropic, codex, faux, openai, responses
+from virgo.ai.types import AssistantMessage, Context, Model, StreamOptions, TextContent, UserMessage
 from virgo.harness.model_registry import small_model_effort_fallback_reason_for, small_model_effort_for
 from virgo.harness.preferences import PreferenceChoice
 from virgo.harness.session import AgentSession
 
 from tests.support.harness import PickerUI
+from tests.support.http import bypass_proxies, fake_api
+from tests.support.sdk_streams import text_reply
 
 
 @pytest.mark.parametrize(("main", "small"), [
@@ -121,20 +127,163 @@ def test_configured_luna_reasoning_metadata_overrides_live_defaults(make_session
     assert session.small_model_effort == "low"
 
 
-def test_selecting_current_model_refreshes_small_model_metadata(make_session, monkeypatch):
-    from virgo.harness import preferences
+def test_auxiliary_call_keeps_original_accounting_store_after_switch(make_session):
+    session = make_session()
+    original = session.store
+    session.new_session()
+    faux.script("test", faux.reply("ok"))
+    session.complete("compaction", "", "", max_tokens=1024, accounting_store=original)
+    assert session.store.custom("model_call") == []
+    record = original.custom("model_call")[0]
+    assert record["purpose"] == "compaction"
+    assert record["max_tokens"] >= 1024
+    assert original.total_usage()["input"] > 0
 
-    ui = PickerUI(PreferenceChoice("faux/test", "max", False))
-    session = make_session(ui=ui)
 
-    def refresh(_session):
-        session.discovered_models["faux/test"] = {
-            "reasoning": True, "supported_reasoning_levels": ("high",), "default_reasoning_level": "high",
-        }
-        return (preferences.ModelChoice("faux/test", "test", "offline"),)
+def test_auxiliary_effort_defaults_to_low_and_preserves_explicit_none_on_wire(make_session, monkeypatch):
+    bypass_proxies(monkeypatch)
+    reply = b"".join(text_reply("openai", "ok"))
+    with fake_api(replies=[{"body": reply}, {"body": reply}]) as server:
+        session = make_session(refresh_models=False, settings={
+            "providers": {"local": {
+                "api": "openai",
+                "baseUrl": server["url"],
+                "apiKey": "local-key",
+                "models": {"small": {
+                    "reasoning": True,
+                    "supportedReasoningLevels": ["low", "high"],
+                    "defaultReasoningLevel": "high",
+                }},
+            }},
+        })
+        session.small_model = session.resolve("local/small")
+        session.complete("compaction", "", "first")
+        session.complete("compaction", "", "second", effort=None)
 
-    monkeypatch.setattr(preferences, "model_choices", refresh)
-    session.prompt("/model")
+    assert [req["json"].get("reasoning_effort") for req in server["requests"]] == ["low", None]
+    records = session.store.custom("model_call")
+    assert [row["effort"] for row in records] == ["low", None]
+    assert [row["requested_effort"] for row in records] == ["low", None]
+
+
+@pytest.mark.parametrize("levels,default,expected", [
+    pytest.param(("low", "medium", "high"), "high", "low", id="supports-low"),
+    pytest.param(("low", "high", "max"), None, "low", id="compatible-low-without-default"),
+    pytest.param(("high", "max"), "high", "high", id="model-default"),
+    pytest.param(None, None, None, id="server-default"),
+])
+def test_small_model_compaction_uses_model_effort_without_tools(make_session, monkeypatch, levels, default, expected):
+    bypass_proxies(monkeypatch)
+    summary = "## Goal & Constraints\nFinish the current request."
+    with fake_api(body=b"".join(text_reply("openai", summary))) as server:
+        model_cfg = {"reasoning": True}
+        if levels is not None:
+            model_cfg["supportedReasoningLevels"] = list(levels)
+        if default is not None:
+            model_cfg["defaultReasoningLevel"] = default
+        session = make_session(refresh_models=False, settings={
+            "compaction": {"keepRecentTokens": 1},
+            "providers": {"local": {
+                "api": "openai", "baseUrl": server["url"], "apiKey": "local-key",
+                "models": {"small": model_cfg},
+            }},
+        })
+        session.effort = "max"
+        session.small_model = session.resolve("local/small")
+        session.main.messages.extend([
+            UserMessage("Earlier request"),
+            AssistantMessage([TextContent("Earlier work. " * 1000)]),
+            UserMessage("Current request"),
+            AssistantMessage([TextContent("Current work. " * 100)]),
+        ])
+        assert session.main.compact(reason="overflow") is not None
+        assert session.main.messages[0].kind == "summary"
+
+    [wire] = server["requests"]
+    assert "tools" not in wire["json"]
+    assert wire["json"].get("reasoning_effort") == expected
+    assert session.effort == "max"
+    records = session.store.custom("model_call")
+    assert len(records) == 1
+    assert records[0]["purpose"] == "compaction"
+    assert records[0]["model"] == "local/small"
+    assert records[0]["effort"] == expected
+    assert records[0]["usage"]["input"] > 0
+
+
+@pytest.mark.parametrize("limit,model_max,expected", [
+    pytest.param(512, 32_768, 512 + ai.REASONING_HEADROOM, id="headroom-for-hidden-reasoning"),
+    pytest.param(8000, 10_000, 10_000, id="capped-by-model-maximum"),
+    pytest.param(8000, 4096, 8000, id="never-below-the-request"),
+    pytest.param(None, 32_768, 32_768, id="no-limit-requested"),
+])
+def test_one_shot_completion_reserves_reasoning_headroom_on_wire(monkeypatch, limit, model_max, expected):
+    bypass_proxies(monkeypatch)
+    with fake_api(body=b"".join(text_reply("openai", "ok"))) as server:
+        model = Model("local", "small", "openai", base_url=server["url"], options={"apiKey": "k"}, max_tokens=model_max)
+        result = ai.complete(model, "", "hi", max_tokens=limit)
+    assert result.text() == "ok"
+    assert server["requests"][0]["json"]["max_tokens"] == expected
+    assert result.request_metadata["requested_max_tokens"] == (None if limit is None else expected)
+    assert result.request_metadata["max_tokens"] == expected
+
+
+def test_account_adapter_audit_omits_unsent_token_limit():
+    model = ai.resolve_model("openai-codex/gpt-6-luna")
+    sent = codex.build_params(model, Context("", []), StreamOptions(effort="low", max_tokens=4096))
+    assert "max_tokens" not in sent and "max_output_tokens" not in sent
+    metadata = ai.completion_request_metadata(model, "low", 4096)
+    assert metadata["requested_max_tokens"] == 4096
+    assert metadata["max_tokens"] is None
+    assert metadata["token_limit_supported"] is False
+    assert metadata["token_limit_omission_reason"]
+
+
+@pytest.mark.parametrize("requested,options,expected", [
+    ("low", {}, "low"),
+    ("max", {}, "high"),
+    ("medium", {"reasoningEffortMap": {"medium": None}}, None),
+    ("low", {"reasoningEffortMap": {"low": "low"}}, "low"),
+])
+def test_compatible_effort_metadata_matches_adapter(requested, options, expected):
+    model = Model("custom", "small", "openai", reasoning=True, options=options)
+    params = openai.build_params(model, Context("", []), StreamOptions(effort=requested, max_tokens=4096))
+    metadata = ai.completion_request_metadata(model, requested, 4096)
+    assert params.get("reasoning_effort") == metadata["effective_effort"] == expected
+
+
+@pytest.mark.parametrize("spec,requested,builder,field,wire,effective", [
+    ("deepseek/deepseek-flash", "medium", openai.build_params, "reasoning_effort", None, "high"),
+    ("kimi/kimi-k3.1-pro", "medium", openai.build_params, "reasoning_effort", None, None),
+    ("deepseek/deepseek-flash", None, openai.build_params, "reasoning_effort", None, None),
+    ("deepseek/deepseek-chat", "high", openai.build_params, "reasoning_effort", None, None),
+    ("openai-codex/gpt-6.1-terra", "max", codex.build_params, "reasoning", "xhigh", "xhigh"),
+    ("xai/grok-4.3", "max", responses.build_params, "reasoning", "xhigh", "xhigh"),
+    ("anthropic/claude-opus-5-5", "max", anthropic.build_params, "output_config", "max", "max"),
+])
+def test_resolved_effort_matches_wire_and_request_metadata(spec, requested, builder, field, wire, effective):
+    model = ai.resolve_model(spec)
+    params = builder(model, Context("", []), StreamOptions(effort=requested))
+    sent = params.get(field)
+    assert (sent.get("effort") if isinstance(sent, dict) else sent) == wire
+    assert ai.completion_request_metadata(model, requested, None)["effective_effort"] == wire
+    result = ai.resolved_effort(model, requested)
+    assert result.wire == wire and result.effective == effective
+
+
+def test_selecting_current_model_refreshes_small_model_metadata_via_catalog(make_session, monkeypatch):
+    bypass_proxies(monkeypatch)
+    catalog = {"data": [{"id": "test", "reasoning": ["high", "max"], "default_reasoning_level": "high"}]}
+    with fake_api(body=json.dumps(catalog).encode(), content_type="application/json") as server:
+        ui = PickerUI(PreferenceChoice("local/test", "max", False))
+        session = make_session(ui=ui, refresh_models=False, settings={
+            "providers": {"local": {"api": "openai", "baseUrl": server["url"], "apiKey": "k", "models": {"test": {}}}},
+        })
+        session.set_model("local/test")
+        from virgo.harness.preferences import refresh_provider_catalog
+
+        refresh_provider_catalog(session, "local")
+        session.prompt("/model")
     assert session.small_model is session.model
     assert session.small_model_effort == "high"
     assert session.effort == "max"

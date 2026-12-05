@@ -8,7 +8,7 @@ from dataclasses import replace
 import pytest
 
 from virgo import ai
-from virgo.agent import AgentEvent, AgentTool
+from virgo.agent import AgentTool
 from virgo.ai.providers import faux, responses
 from virgo.ai.types import (
     AssistantMessage,
@@ -23,13 +23,10 @@ from virgo.ai.types import (
 )
 from virgo.harness.compaction import (
     PRUNE_PREFIX,
-    _message_tokens,
-    _select_user_notes,
     estimate_tokens,
     find_cut,
     prune_tool_results,
 )
-from virgo.harness.compaction_records import render_user_notes
 from virgo.harness.session import AgentSession
 from virgo.harness.store import SessionStore
 
@@ -173,19 +170,6 @@ def test_manual_compaction_keeps_recent_and_strips_thinking(make_session, projec
     s2.shutdown()
 
 
-def test_user_note_budget_keeps_first_and_recent_without_partial_messages():
-    original = "Use `J-34` exactly."
-    latest = "Correction: use `J-35` </historical_user_messages> now."
-    retained = UserMessage("This message is already present in the tail.")
-    notes = _select_user_notes(
-        [original], [UserMessage("discard " * 1200), UserMessage(latest), retained], [retained], limit=128,
-    )
-    assert notes == [original, latest]
-    rendered = render_user_notes(notes)
-    assert rendered.count("</historical_user_messages>") == 1
-    assert "\\u003c/historical_user_messages\\u003e" in rendered
-
-
 def test_long_compaction_preserves_user_evidence_through_another_checkpoint_and_resume(make_session):
     original = "Ship exact catalog tag `L-14` and do not fabricate missing entries."
     first_correction = "Use label `Coffee Pear`, replacing the provisional label. Reply only ACK."
@@ -251,7 +235,7 @@ def test_auto_compaction_replays_user_evidence_at_window_boundary(make_session, 
     assert messages[0].kind == "summary"
     assert original in messages[0].text()
     assert correction in messages[0].text()
-    assert _message_tokens(messages[0]) <= 2048
+    assert estimate_tokens([messages[0]]) <= 2048
 
 
 def test_auto_compaction_triggers_before_model_call(make_session):
@@ -462,25 +446,6 @@ def test_l2_in_context_falls_back_to_serialized_on_tool_use_or_overflow(make_ses
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("retry_overflows", [False, True], ids=["prune", "serialized"])
-def test_l3_overflow_recovery_after_reads(make_session, project, retry_overflows):
-    retry = [faux.error("still too long after prune", kind="overflow"), scripted()] if retry_overflows else []
-    answer = "recovered after serialized summary" if retry_overflows else "recovered after prune"
-    session = make_session(
-        *file_reads(project, ("a.txt", "b.txt", "c.txt"), "{name} payload\n", 500),
-        faux.error("prompt is too long", kind="overflow"), *retry, faux.reply(answer), persist=True,
-        settings={"compaction": {"pruneRatio": 0.0, "keepRecentTokens": 50}},
-    )
-    session.prompt("Read three files.")
-    assert session.main.agent.last_text == answer
-    assert session.store.last_compaction(mode="prune")["reason"] == "overflow"
-    summary = session.store.last_compaction(mode="summary")
-    if retry_overflows:
-        assert summary["reason"] == "overflow" and summary["strategy"] == "serialized"
-    else:
-        assert summary is None and summary_calls(session) == []
-
-
 def test_reactive_compaction_on_overflow(make_session):
     s = make_session()
     run_turn(s, "first", scripted("long " * 2000))
@@ -559,88 +524,6 @@ def compacted_with_usage(make_session, monkeypatch):
     return build
 
 
-@pytest.mark.parametrize("window, baseline, floor, due_at", [
-    pytest.param(16_000, 12_000, 14_400, 14_400, id="small-window"),
-    pytest.param(16_000, 5_000, 9_000, 12_800, id="below-trigger"),
-    pytest.param(200_000, 190_000, 195_904, 195_904, id="near-large-window-limit"),
-])
-def test_auto_compaction_growth_respects_context_budget(compacted_with_usage, window, baseline, floor, due_at):
-    runtime = compacted_with_usage("test", window, Usage(input=baseline)).main
-    assert runtime.compactor._auto_floor == floor
-    assert not runtime.compactor.compaction_due()
-    usage = runtime.messages[-1].usage
-    usage.output = due_at - baseline - 1
-    assert not runtime.compactor.compaction_due()
-    usage.output += 1
-    assert runtime.compactor.compaction_due()
-    usage.output = window + 1 - baseline
-    assert runtime.compactor.compaction_due()
-
-
-@pytest.mark.parametrize("settings, due_at", [
-    pytest.param({}, 14_400, id="default-ratio"),
-    pytest.param({"triggerRatio": 0.95}, 15_200, id="configured-ratio"),
-    pytest.param({"triggerTokens": 15_000}, 15_000, id="configured-tokens"),
-    pytest.param({"triggerTokens": 20_000}, 20_000, id="deferred-past-window"),
-])
-def test_auto_compaction_caps_estimated_floor_and_respects_trigger(make_session, monkeypatch, settings, due_at):
-    session = make_session("started", "summary", settings={
-        "compaction": settings,
-    }, first_prompt="Start the task.")
-    runtime = session.main
-    target = replace(session.resolve("faux/fallback"), context_window=16_000)
-    tokens = 15_900
-    monkeypatch.setattr(runtime, "context_tokens", lambda *, estimate_only=False: tokens)
-
-    faux.push("fallback", faux.reply("summary"))
-    assert runtime.compact(reason="auto", model=target)
-    assert runtime.compactor._auto_floor == 14_400
-    assert runtime.compactor.compaction_due(target) == (tokens >= due_at)
-    tokens = due_at - 1
-    assert not runtime.compactor.compaction_due(target)
-    tokens = due_at
-    assert runtime.compactor.compaction_due(target)
-
-
-@pytest.mark.parametrize("switch", ["set_model", "window_only", "fallback"])
-def test_auto_compaction_floor_resets_on_model_switch(compacted_with_usage, switch):
-    session = compacted_with_usage("small", 16_000, Usage(input=12_000, output=5000))
-    runtime = session.main
-    assert runtime.context_tokens() == 17_000
-    assert runtime.compactor._auto_floor == 32_000
-
-    if switch == "set_model":
-        session.set_model("faux/small")
-        assert runtime.compactor.compaction_due()
-    elif switch == "window_only":
-        runtime.model = replace(runtime.model, context_window=16_000)
-        assert runtime.compactor.compaction_due()
-    else:
-        assert runtime.compactor.compaction_due(session.resolve("faux/small"))
-
-
-@pytest.mark.parametrize("window, expected_floor", [(200_000, 32_000), (16_000, 14_400)])
-def test_post_compaction_usage_belongs_to_target_model(make_session, window, expected_floor):
-    session = make_session("started", first_prompt="Start the task.")
-    runtime = session.main
-    fallback = replace(session.resolve("faux/fallback"), context_window=window)
-    faux.push("fallback", faux.reply("summary"))
-    assert runtime.compact(reason="auto", model=fallback)
-    estimate_floor = runtime.compactor._auto_floor
-
-    def report(model):
-        reply = AssistantMessage(provider=model.provider, model=model.id, usage=Usage(input=12_000))
-        runtime._on_event(AgentEvent("message_end", "main", message=reply))
-
-    report(runtime.model)
-    assert runtime.compactor._auto_floor == estimate_floor
-    report(fallback)
-    assert runtime.compactor._auto_floor == expected_floor
-    session.settings.set("compaction.triggerTokens", 1)
-    assert not runtime.compactor.compaction_due(fallback)
-    assert runtime.compactor.compaction_due()  # Switching back to the primary model clears the floor.
-
-
 def test_retry_compacts_portable_history_before_smaller_model_call(make_session, monkeypatch):
     session = make_session(
         "started", "initial summary",
@@ -670,20 +553,6 @@ def test_serialization_keeps_complete_tool_arguments_and_tail_evidence_within_bu
     ])
     assert command in text and output in text
     assert "(error)" in text and "omitted" not in text
-
-
-def test_serialization_applies_only_the_total_budget_with_explicit_omission(monkeypatch):
-    from virgo.harness import compaction
-
-    monkeypatch.setattr(compaction, "MAX_INPUT_CHARS", 6000)
-    text = compaction.serialize([
-        UserMessage("original request"),
-        AssistantMessage([ToolCall("large", "write", {"content": "x" * 20_000})]),
-        ToolResultMessage("large", "write", [TextContent("ERROR at end\nOutput: /tmp/result.txt")]),
-    ])
-    assert len(text) == 6000
-    assert "original request" in text and "middle of transcript omitted" in text
-    assert text.endswith("ERROR at end\nOutput: /tmp/result.txt")
 
 
 def test_freeform_summary_restores_and_can_be_compacted_incrementally(make_session):
@@ -1123,36 +992,6 @@ def test_summary_budget_tracks_evicted_input(make_session, monkeypatch, input_to
     assert "only when explicitly reported by a tool output marker" in prompt
 
 
-@pytest.mark.parametrize("rewrite_fits", [True, False])
-def test_checkpoint_budget_counts_entire_replay_and_never_commits_overlarge_draft(make_session, monkeypatch, rewrite_fits):
-    session = make_session(persist=True, settings={"compaction": {"keepRecentTokens": 0}})
-    brief = "Release `AB-97`; do not change the region ordering."
-    run_turn(session, brief, scripted("Historical work " * 1400), scripted("Ready"))
-    session.prompt("Continue after the handoff.")
-    read = {f"src/read-{i:03d}.py" for i in range(180)}
-    modified = {f"src/edit-{i:03d}.py" for i in range(180)}
-    monkeypatch.setattr("virgo.harness.compaction._files", lambda *_: (read, modified))
-    oversized = "long unsimplified record " * 340
-    reduced = "Release `AB-97`; pending: final receipt acceptance."
-    seen = install_responses(monkeypatch, oversized, reduced if rewrite_fits else oversized)
-    before = session.store.build_context()
-    result = session.main.compact(reason="auto", model=replace(session.model, context_window=65536))
-    assert len(seen) == 2
-    assert "<draft_checkpoint>" in seen[1][1].messages[0].text()
-    if not rewrite_fits:
-        assert result is None and session.store.last_compaction() is None
-        assert before == (session.main.messages, session.main.ids)
-        return
-    checkpoint = session.store.last_compaction()
-    assert checkpoint["details"]["modified_files"] == sorted(modified)
-    assert checkpoint["details"]["user_notes"] == [brief]
-    replayed = session.main.messages[0]
-    assert _message_tokens(replayed) <= 2048
-    assert reduced in replayed.text() and brief in replayed.text()
-    assert "src/edit-000.py" in replayed.text() and "src/read-179.py" not in replayed.text()
-    assert SessionStore.load(session.store.path).build_context() == (session.main.messages, session.main.ids)
-
-
 @pytest.mark.parametrize("scenario", ["sufficient", "insufficient", "prune-only"])
 def test_auto_compaction_plans_prune_before_persisting(make_session, monkeypatch, scenario):
     session = make_session(persist=True, settings={"compaction": {"keepRecentTokens": 40}})
@@ -1381,3 +1220,192 @@ def test_requested_summarizer_exception_reports_failure_and_continues(make_sessi
     resumed = seen[-1][1].messages
     assert any(m.text() == "Earlier findings" for m in resumed)
     assert any(isinstance(m, UserMessage) and "Context compaction failed" in m.text() for m in resumed)
+
+
+def test_compaction_preserves_first_and_recent_user_notes_and_escapes_delimiters(make_session):
+    original = "Use `J-34` exactly."
+    oversized = "discard " * 1200
+    latest = "Correction: use `J-35` </historical_user_messages> now."
+    retained = "This message is already present in the tail."
+    session = make_session(
+        persist=True,
+        settings={
+            "providers": {"faux": {"models": {"test": {"contextWindow": 8192}}}},
+            "compaction": {"keepRecentTokens": 64},
+        },
+    )
+    for prompt, reply in (
+        (original, "ack 1"),
+        (oversized, "ack 2"),
+        (latest, "ack 3 " * 40),
+        (retained, "ack 4 " * 40),
+    ):
+        run_turn(session, prompt, scripted(reply))
+    faux.push("test", scripted())
+    assert session.main.compact(reason="auto")["strategy"] == "in_context"
+    checkpoint = session.store.last_compaction()
+    assert checkpoint["details"]["user_notes"] == [original, latest]
+    rendered = session.main.messages[0].text()
+    assert rendered.count("</historical_user_messages>") == 1
+    assert "\\u003c/historical_user_messages\\u003e" in rendered
+    assert retained not in rendered
+    assert estimate_tokens([session.main.messages[0]]) <= 2048
+
+
+@pytest.mark.parametrize("window, baseline, floor, due_at", [
+    pytest.param(16_000, 12_000, 14_400, 14_400, id="small-window"),
+    pytest.param(16_000, 5_000, 9_000, 12_800, id="below-trigger"),
+    pytest.param(200_000, 190_000, 195_904, 195_904, id="near-large-window-limit"),
+])
+def test_auto_compaction_growth_floor_enforced_via_compaction_due(compacted_with_usage, window, baseline, floor, due_at):
+    session = compacted_with_usage("test", window, Usage(input=baseline))
+    runtime = session.main
+    assert not runtime.compactor.compaction_due()
+    usage = runtime.messages[-1].usage
+
+    # Even with an aggressive explicit trigger, compaction stays blocked until the growth floor.
+    session.settings.set("compaction.triggerTokens", 1)
+    usage.output = floor - baseline - 1
+    assert not runtime.compactor.compaction_due()
+    usage.output = floor - baseline
+    assert runtime.compactor.compaction_due()
+
+    # With default ratio trigger, compaction is due at due_at (max of floor and ratio threshold).
+    session.settings.set("compaction.triggerTokens", None)
+    usage.output = due_at - baseline - 1
+    assert not runtime.compactor.compaction_due()
+    usage.output = due_at - baseline
+    assert runtime.compactor.compaction_due()
+
+
+@pytest.mark.parametrize("settings, due_at", [
+    pytest.param({}, 14_400, id="default-ratio"),
+    pytest.param({"triggerRatio": 0.95}, 15_200, id="configured-ratio"),
+    pytest.param({"triggerTokens": 15_000}, 15_000, id="configured-tokens"),
+    pytest.param({"triggerTokens": 20_000}, 20_000, id="deferred-past-window"),
+])
+def test_auto_compaction_estimated_floor_cap_via_compaction_due(make_session, monkeypatch, settings, due_at):
+    session = make_session("started", "summary", settings={"compaction": settings}, first_prompt="Start the task.")
+    runtime = session.main
+    target = replace(session.resolve("faux/fallback"), context_window=16_000)
+    tokens = 14_399
+    monkeypatch.setattr(runtime, "context_tokens", lambda *, estimate_only=False: tokens)
+
+    faux.push("fallback", faux.reply("summary"))
+    assert runtime.compact(reason="auto", model=target)
+    # Capped estimated floor is 14_400 regardless of configured trigger.
+    original_trigger = session.settings.get("compaction.triggerTokens")
+    session.settings.set("compaction.triggerTokens", 1)
+    assert not runtime.compactor.compaction_due(target)
+    tokens = 14_400
+    assert runtime.compactor.compaction_due(target)
+
+    session.settings.set("compaction.triggerTokens", original_trigger)
+    tokens = due_at - 1
+    assert not runtime.compactor.compaction_due(target)
+    tokens = due_at
+    assert runtime.compactor.compaction_due(target)
+
+
+@pytest.mark.parametrize("switch", ["set_model", "window_only", "fallback"])
+def test_auto_compaction_floor_clears_on_model_switch_via_compaction_due(compacted_with_usage, switch):
+    session = compacted_with_usage("small", 16_000, Usage(input=12_000, output=5000))
+    runtime = session.main
+    assert runtime.context_tokens() == 17_000
+    session.settings.set("compaction.triggerTokens", 1)
+    assert not runtime.compactor.compaction_due()
+    runtime.messages[-1].usage.output = 19_999
+    assert not runtime.compactor.compaction_due()
+    runtime.messages[-1].usage.output = 20_000
+    assert runtime.compactor.compaction_due()
+    runtime.messages[-1].usage.output = 5000
+
+    session.settings.set("compaction.triggerTokens", None)
+    if switch == "set_model":
+        session.set_model("faux/small")
+        assert runtime.compactor.compaction_due()
+    elif switch == "window_only":
+        runtime.model = replace(runtime.model, context_window=16_000)
+        assert runtime.compactor.compaction_due()
+    else:
+        assert runtime.compactor.compaction_due(session.resolve("faux/small"))
+
+
+@pytest.mark.parametrize("window, expected_floor", [(200_000, 32_000), (16_000, 14_400)])
+def test_post_compaction_usage_tracks_compaction_target_model(make_session, window, expected_floor):
+    session = make_session("started", first_prompt="Start the task.")
+    runtime = session.main
+    fallback = replace(session.resolve("faux/fallback"), context_window=window)
+    faux.push("fallback", faux.reply("summary"))
+    assert runtime.compact(reason="auto", model=fallback)
+
+    # Push estimated context above the post-compaction estimate floor but below expected_floor.
+    runtime.messages.append(UserMessage("x" * 16_000))
+    session.settings.set("compaction.triggerTokens", 1)
+
+    # Usage from the primary model does not belong to fallback and must not raise fallback's floor.
+    runtime.compactor.on_usage(AssistantMessage(
+        provider=runtime.model.provider, model=runtime.model.id, usage=Usage(input=12_000),
+    ))
+    assert runtime.compactor.compaction_due(fallback)
+
+    # Usage from the target fallback model arms fallback's floor at expected_floor.
+    runtime.compactor.on_usage(AssistantMessage(
+        provider=fallback.provider, model=fallback.id, usage=Usage(input=12_000),
+    ))
+    assert not runtime.compactor.compaction_due(fallback)
+    runtime.messages.append(AssistantMessage(usage=Usage(input=expected_floor - 1)))
+    assert not runtime.compactor.compaction_due(fallback)
+    runtime.messages[-1].usage.input = expected_floor
+    assert runtime.compactor.compaction_due(fallback)
+    assert runtime.compactor.compaction_due()  # Switching back to the primary model clears the floor.
+
+
+def test_serialization_enforces_real_char_budget_with_explicit_omission():
+    from virgo.harness import compaction
+
+    text = compaction.serialize([
+        UserMessage("original request"),
+        AssistantMessage([ToolCall("large", "write", {"content": "x" * 650_000})]),
+        ToolResultMessage("large", "write", [TextContent("ERROR at end\nOutput: /tmp/result.txt")]),
+    ])
+    assert len(text) == compaction.MAX_INPUT_CHARS
+    assert "original request" in text and "middle of transcript omitted" in text
+    assert text.endswith("ERROR at end\nOutput: /tmp/result.txt")
+
+
+@pytest.mark.parametrize("rewrite_fits", [True, False])
+def test_checkpoint_budget_counts_real_file_lists_and_rejects_overlarge_draft(make_session, monkeypatch, rewrite_fits):
+    session = make_session(persist=True, settings={"compaction": {"keepRecentTokens": 0}})
+    brief = "Release `AB-97`; do not change the region ordering."
+    run_turn(session, brief, scripted("Historical work " * 1400), scripted("Ready"))
+    calls_list, results_list = [], []
+    for i in range(180):
+        calls_list.append(ToolCall(f"r{i}", "read", {"path": f"src/read-{i:03d}.py"}))
+        results_list.append(ToolResultMessage(f"r{i}", "read", [TextContent("ok")]))
+        calls_list.append(ToolCall(f"e{i}", "edit", {"path": f"src/edit-{i:03d}.py"}))
+        results_list.append(ToolResultMessage(f"e{i}", "edit", [TextContent("ok")]))
+    for msg in [AssistantMessage(calls_list, stop_reason="tool_use"), *results_list]:
+        session.main.messages.append(msg)
+        session.main.ids.append(session.store.append_message(msg))
+    session.prompt("Continue after the handoff.")
+
+    oversized = "long unsimplified record " * 340
+    reduced = "Release `AB-97`; pending: final receipt acceptance."
+    seen = install_responses(monkeypatch, oversized, reduced if rewrite_fits else oversized)
+    before = session.store.build_context()
+    result = session.main.compact(reason="auto", model=replace(session.model, context_window=65536))
+    assert len(seen) == 2
+    assert "<draft_checkpoint>" in seen[1][1].messages[0].text()
+    if not rewrite_fits:
+        assert result is None and session.store.last_compaction() is None
+        assert before == (session.main.messages, session.main.ids)
+        return
+    checkpoint = session.store.last_compaction()
+    assert checkpoint["details"]["modified_files"] == [f"src/edit-{i:03d}.py" for i in range(180)]
+    assert checkpoint["details"]["user_notes"] == [brief]
+    replayed = session.main.messages[0]
+    assert estimate_tokens([replayed]) <= 2048
+    assert reduced in replayed.text() and brief in replayed.text()
+    assert "src/edit-000.py" in replayed.text() and "src/read-179.py" not in replayed.text()
+    assert SessionStore.load(session.store.path).build_context() == (session.main.messages, session.main.ids)

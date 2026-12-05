@@ -80,7 +80,7 @@ def test_shared_cancel_signal_releases_subagent_approval(ui, ui_workers):
     ui.bind_signal("explore#1", signal)
     start, answers = ui_workers
     worker = start("explore#1", ui.confirm, "Allow?", "explore#1")
-    wait_until(lambda: bool(ui._waiting))
+    wait_until(lambda: ui.has_pending_requests)
     signal.set()
     worker.join(1)
     assert answers == {"explore#1": None}
@@ -91,7 +91,7 @@ def test_shared_cancel_signal_releases_subagent_approval(ui, ui_workers):
 def test_close_releases_waiters_and_refuses_new_requests(ui, ui_workers):
     start, answers = ui_workers
     worker = start("main", ui.confirm, "Allow?")
-    wait_until(lambda: bool(ui._waiting))
+    wait_until(lambda: ui.has_pending_requests)
     ui.close()
     worker.join(1)
     assert answers == {"main": None}
@@ -117,7 +117,7 @@ def test_busy_input_steers_commands_defer_and_readonly_commands_continue(start_c
     controller.submit("/model faux/next")
     controller.submit("/session")
     assert controller.pending == ["steering: also read this", "after this run: /model faux/next"]
-    updates = pump(controller, lambda c: not c.busy and not c.pending and not c._helpers)
+    updates = pump(controller, lambda c: c.can_switch)
     assert session.model.spec == "faux/next"
     assert [m.text() for m in session.main.messages if isinstance(m, UserMessage)] == [
         "start",
@@ -201,25 +201,30 @@ def test_input_before_run_starts_is_processed_as_a_later_prompt(ui, make_session
     assert not controller.pending and not session.main.agent.drain_queues()
 
 
-def test_input_during_new_session_command_preserves_fifo_after_reset(start_controller, monkeypatch):
-    session, controller = start_controller("old answer", "new answer", initial="old question")
-    pump(controller)
+def test_input_during_new_session_hook_preserves_fifo_after_reset(ui, make_session):
+    session = make_session("old answer", "new answer", ui=ui)
     entered, release = threading.Event(), threading.Event()
-    new_command = session.commands.get("new").fn
+    gate_armed = False
 
-    def blocked_new(s, args):
-        entered.set()
-        release.wait(2)
-        new_command(s, args)
+    def block_reset(_session):
+        if gate_armed:
+            entered.set()
+            release.wait(2)
 
-    monkeypatch.setattr(session.commands._cmds["new"], "fn", blocked_new)
-    controller.submit("/new")
-    assert entered.wait(1)
-    assert controller.busy and not session.busy
-    controller.submit("new question")
-    controller.submit("/model faux/after")
-    controller.submit("last question")
-    release.set()
+    session.bus.on("session_start", block_reset)
+    controller = RunController(session, ui)
+    controller.start("old question")
+    pump(controller)
+    gate_armed = True
+    try:
+        controller.submit("/new")
+        assert entered.wait(1)
+        assert controller.busy and not session.busy
+        controller.submit("new question")
+        controller.submit("/model faux/after")
+        controller.submit("last question")
+    finally:
+        release.set()
     updates = pump(controller)
     assert any(u.kind == "reset" and not u.payload for u in updates)
     assert [m.text() for m in session.main.messages if isinstance(m, UserMessage)] == [
@@ -254,7 +259,7 @@ def test_abort_during_permission_does_not_ask_for_remaining_tools(ui, broker_ses
     )
     controller = RunController(session, ui)
     controller.start("write two files")
-    before = pump(controller, lambda c: bool(ui._waiting))
+    before = pump(controller, lambda c: ui.has_pending_requests)
     controller.abort()
     after = pump(controller)
     confirmations = [u for u in [*before, *after] if u.kind == "confirmation"]

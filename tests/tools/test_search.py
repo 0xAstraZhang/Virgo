@@ -79,7 +79,7 @@ def test_descendant_deny_bypasses_rg(tree, monkeypatch, tool, pattern):
     secret.mkdir()
     (secret / "secret.txt").write_text("private contents")
     access = file_policy(tree.cwd, private_paths=(secret,))
-    assert search._can_use_rg(tree.cwd, access) is None
+    monkeypatch.setattr(search.shutil, "which", lambda _: "rg")
     monkeypatch.setattr(search.subprocess, "Popen", lambda *a, **k: pytest.fail("protected tree sent to rg"))
     result = tool.execute({"pattern": pattern}, tree, access=access)
     assert not result.is_error and "secret" not in result.as_text() and "private" not in result.as_text()
@@ -243,7 +243,7 @@ def test_rg_stops_when_page_is_full(tree, monkeypatch):
         thread.join(2)
 
 
-def test_rg_json_stream_formats_matches_and_context_without_hash_prefix(tree):
+def test_grep_rg_json_stream_formats_context_without_dot_slash_prefix(tree, monkeypatch):
     import json
 
     events = [
@@ -255,8 +255,14 @@ def test_rg_json_stream_formats_matches_and_context_without_hash_prefix(tree):
                                      "lines": {"text": "last\n"}, "submatches": []}},
         {"type": "end", "data": {"path": {"text": "./b.txt"}}},
     ]
-    stream = [(json.dumps(event) + "\n").encode() for event in events]
-    args = {"pattern": "hit", "context": 1}
-    result = search._page(search._rg_rows(stream, tree.cwd, args, tree), args, tree)
+    payload = "\n".join(json.dumps(event) for event in events) + "\n"
+    original = subprocess.Popen
+
+    def spawn_json(argv, **kwargs):
+        return original([sys.executable, "-c", f"import sys; sys.stdout.write({payload!r})"], **kwargs)
+
+    monkeypatch.setattr(search.shutil, "which", lambda _: "rg")
+    monkeypatch.setattr(search.subprocess, "Popen", spawn_json)
+    result = GREP.execute({"pattern": "hit", "context": 1}, tree)
     assert not result.is_error
     assert result.as_text().splitlines() == ["b.txt-1-first", "b.txt:2:hit[x]", "b.txt-3-last"]

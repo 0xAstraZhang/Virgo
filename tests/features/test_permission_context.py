@@ -58,14 +58,6 @@ def test_direct_main_event_binds_once_across_chat_switch(make_session):
     assert source_for(session, tool_call_event(session, "read", {"path": "README.md"})) is not original
 
 
-def test_unbound_nonmain_event_cannot_borrow_main_authorization(make_session):
-    session = make_session()
-    ev = tool_call_event(session, "read", {"path": "README.md"}, agent="orphan")
-    assert source_for(session, ev) is None
-    assert isinstance(session._before_tool(ev), Block)
-    assert not session.ui.questions
-
-
 def test_subagent_keeps_parent_task_and_marks_delegation(make_session):
     # The inherited task identity replaces serialized delegation/approval history.
     session = make_session()
@@ -112,17 +104,6 @@ def test_late_review_accounting_stays_on_its_branch_after_reload(make_session):
     assert reopened.leaf == new_leaf and not reopened.custom("permission_decision")
     latest = session.store.append_message(UserMessage("Continue new branch."))
     assert SessionStore.load(session.store.path).leaf == latest
-
-
-def test_runtime_hook_binds_source_before_extensions(make_session, monkeypatch):
-    session = make_session()
-    child = Runtime(session, "worker", "subagent", origin_parent=session.main.origin)
-    seen = []
-    monkeypatch.setattr(session, "_before_tool", lambda ev: seen.append(ev.origin))
-    ev = ToolCallEvent("call", "bash", {"command": "date"}, session.tool("bash"), child.name, child.cwd,
-                       signal=threading.Event())
-    child.agent.cfg.before_tool_call(ev)
-    assert seen == [child.origin]
 
 
 def test_background_subagent_captures_origin_before_worker_starts(make_session, monkeypatch):
@@ -175,3 +156,22 @@ def test_child_completions_and_retries_are_accounted_to_the_original_branch(make
     assert [call["purpose"] for call in calls] == ["retry", "agent"]
     assert all(call["agent"] == "worker" for call in calls)
     assert SessionStore.load(session.store.path).leaf == new_leaf
+
+
+def test_unbound_nonmain_event_blocked_via_extension_api(make_session):
+    session = make_session()
+    ev = tool_call_event(session, "read", {"path": "README.md"}, agent="orphan")
+    assert source_for(session, ev) is None
+    assert isinstance(ExtensionAPI(session, "direct").authorize_tool(ev), Block)
+    assert not session.ui.questions
+
+
+def test_runtime_hook_binds_source_before_extensions_e2e(make_session):
+    session = make_session()
+    (session.cwd / "README.md").write_text("ok")
+    child = Runtime(session, "worker", "subagent", origin_parent=session.main.origin)
+    seen = []
+    session.bus.on("tool_call", lambda ev, _s: seen.append(ev.origin))
+    faux.script("test", faux.reply(tools=[("read", {"path": "README.md"})]), faux.reply("done"))
+    child.agent.prompt("Read README.md")
+    assert seen == [child.origin]

@@ -76,24 +76,6 @@ def test_trash_failure_keeps_active_session_and_all_cached_stores(make_session, 
     assert SessionStore.load(path).build_context()[0][-1].text() == "still writable"
 
 
-def test_replacement_runtime_failure_keeps_current_session_out_of_trash(make_session, monkeypatch, trash):
-    session, store, path = saved_conversation(make_session, "keep this conversation")
-    runtime = session.main
-    original = path.read_bytes()
-
-    def fail_prepare(_replacement):
-        raise RuntimeError("replacement runtime initialization failed")
-
-    monkeypatch.setattr(session, "_new_main", fail_prepare)
-
-    with pytest.raises(RuntimeError, match="replacement runtime initialization failed"):
-        session.trash_session(path)
-
-    assert not trash
-    assert session.store is store and session.main is runtime
-    assert store.path == path and path.read_bytes() == original
-
-
 def test_absolute_delete_matches_session_reopened_with_relative_path(make_session, monkeypatch, trash):
     session, first, path = saved_conversation(make_session, "relative-path conversation")
     monkeypatch.chdir(path.parent.parent)
@@ -204,3 +186,24 @@ def test_session_directory_recycles_all_artifacts(make_session, trash):
     assert cache_source == session.paths.session_cache(store.id) and not cache_source.exists()
     assert (cache_dest / "outputs" / (record.id + ".log")).exists()
     assert session.store.path.exists()
+
+
+def test_replacement_runtime_section_failure_keeps_current_session_out_of_trash(make_session, trash):
+    from virgo.harness.extensions import ExtensionAPI
+
+    session, store, path = saved_conversation(make_session, "keep this conversation")
+    runtime = session.main
+    original = path.read_bytes()
+
+    def fail_replacement(context):
+        if context.store is not None and context.store is not store:
+            raise RuntimeError("replacement runtime initialization failed")
+        return ""
+
+    ExtensionAPI(session, "reject").add_runtime_system_section("reject", fail_replacement)
+    with pytest.raises(RuntimeError, match="replacement runtime initialization failed"):
+        session.trash_session(path)
+
+    assert not trash
+    assert session.store is store and session.main is runtime
+    assert store.path == path and path.read_bytes() == original

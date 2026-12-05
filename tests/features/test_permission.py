@@ -3,12 +3,11 @@ from __future__ import annotations
 
 import pytest
 
-from virgo.agent.types import Block
 from virgo.ai.providers import faux
 from virgo.execution_policy import APPROVAL_POLICIES, normalize_approval_policy
 
 from tests.support.execution import child_runtime, request_permission
-from tests.support.harness import RecordingUI, tool_call_event, tool_results
+from tests.support.harness import RecordingUI, run_tool, run_turn, tool_results
 
 
 def test_public_modes_and_legacy_config_aliases():
@@ -65,68 +64,6 @@ def test_session_approval_persists_across_edits_until_revoked_and_isolates_sibli
     }
 
 
-def test_children_inherit_permission_ceilings_without_task_instructions(broker_session):
-    session = broker_session()
-    session.services["execution"].select_mode("read-only")
-    with (
-        child_runtime(session, "child", parent=session.main) as child,
-        child_runtime(session, "grandchild", parent=child) as grandchild,
-    ):
-        for runtime in (child, grandchild):
-            assert runtime.execution_context is session.main.execution_context
-            event = tool_call_event(session, "write", {"path": "a.txt", "content": "x"}, agent=runtime.name)
-            event.origin = runtime.origin
-            assert isinstance(session._before_tool(event), Block)
-
-
-def test_unattended_review_fallback_is_denied(broker_session, tmp_path):
-    class Headless(RecordingUI):
-        def confirm(self, question, agent="main"):
-            return None
-
-    session = broker_session(ui=Headless())
-    args = {"path": str(tmp_path / "x"), "content": ""}
-    result = request_permission(session, "write", args)
-    assert result.is_error and "not granted" in result.content[0].text
-    assert isinstance(session._before_tool(tool_call_event(session, "write", args)), Block)
-    assert not (tmp_path / "x").exists()
-
-
-def test_review_and_human_approval_recheck_changed_mode(broker_session, tmp_path, monkeypatch):
-    session = broker_session()
-    args = {"path": str(tmp_path / "outside"), "content": "x"}
-
-    def confirm(*_):
-        session.services["execution"].select_mode("read-only")
-        return "y"
-
-    monkeypatch.setattr(session.ui, "confirm", confirm)
-    result = request_permission(session, "write", args)
-    assert result.is_error and "expired" in result.content[0].text
-    assert session.main.execution_context.resources.write_paths == (
-        str(session.paths.session_cache(session.store.id).resolve()),
-    )
-    assert isinstance(session._before_tool(tool_call_event(session, "write", args)), Block)
-
-
-def test_execution_rechecks_mode_arguments_and_symlink_boundary(broker_session, tmp_path):
-    session = broker_session()
-    manager = session.services["execution"]
-    event = tool_call_event(session, "write", {"path": "new/file", "content": "x"})
-    assert session._before_tool(event) is None
-    assert session._before_tool_execute(event) is None
-    manager.select_mode("read-only")
-    assert isinstance(session._before_tool_execute(event), Block)
-    manager.select_mode("workspace-edit")
-    assert session._before_tool(event) is None
-    (session.cwd / "new").symlink_to(tmp_path, target_is_directory=True)
-    assert isinstance(session._before_tool_execute(event), Block)
-    (session.cwd / "new").unlink()
-    assert session._before_tool(event) is None
-    event.args["path"] = str(tmp_path / "external")
-    assert isinstance(session._before_tool_execute(event), Block)
-
-
 def test_search_review_matches_actual_ignored_and_filtered_files(broker_session, tmp_path):
     session = broker_session()
     hidden = session.cwd / ".venv"
@@ -176,59 +113,132 @@ def test_search_review_selects_the_same_files_as_the_glob_tools(broker_session, 
     assert "OUTSIDE_SECRET" not in repr(results)
 
 
-def _external_tool(session, name, *, read_only):
+def test_children_inherit_permission_ceilings_e2e(broker_session, project):
+    session = broker_session()
+    session.services["execution"].select_mode("read-only")
+    with (
+        child_runtime(session, "child", parent=session.main) as child,
+        child_runtime(session, "grandchild", parent=child) as grandchild,
+    ):
+        for runtime in (child, grandchild):
+            assert runtime.execution_context is session.main.execution_context
+            faux.script("test", faux.reply(tools=[("write", {"path": "a.txt", "content": "x"})]), faux.reply("done"))
+            runtime.agent.prompt("try writing")
+            results = [m for m in runtime.messages if getattr(m, "role", None) == "toolResult"]
+            assert len(results) == 1 and results[0].is_error
+            assert not (project / "a.txt").exists()
+
+
+def test_unattended_review_fallback_denied_e2e(broker_session, tmp_path):
+    class Headless(RecordingUI):
+        def confirm(self, question, agent="main"):
+            return None
+
+    session = broker_session(ui=Headless())
+    args = {"path": str(tmp_path / "x"), "content": ""}
+    result = request_permission(session, "write", args)
+    assert result.is_error and "not granted" in result.content[0].text
+    blocked = run_tool(session, "Write outside", "write", args)
+    assert blocked.is_error and "not granted" in blocked.text()
+    assert not (tmp_path / "x").exists()
+
+
+def test_review_approval_rechecks_changed_mode_e2e(broker_session, tmp_path):
+    class ModeSwitchUI(RecordingUI):
+        def confirm(self, question, agent="main"):
+            session.services["execution"].select_mode("read-only")
+            return "y"
+
+    session = broker_session(ui=ModeSwitchUI())
+    args = {"path": str(tmp_path / "outside"), "content": "x"}
+    result = request_permission(session, "write", args)
+    assert result.is_error and "expired" in result.content[0].text
+    assert session.main.execution_context.resources.write_paths == (
+        str(session.paths.session_cache(session.store.id).resolve()),
+    )
+    # Expired approval must not leave a grant behind; with approval='never' the write is blocked.
+    session.approval_policy = "never"
+    blocked = run_tool(session, "Write outside", "write", args)
+    assert blocked.is_error
+    assert not (tmp_path / "outside").exists()
+
+
+def test_execution_rechecks_mode_arguments_and_symlink_boundary_e2e(broker_session, tmp_path):
+    session = broker_session()
+    manager = session.services["execution"]
+    phase = {"action": None}
+
+    def mutate_after_preflight(ev, _session):
+        if ev.tool_name != "write":
+            return None
+        if phase["action"] == "mode":
+            manager.select_mode("read-only")
+            session.main.refresh_permission_snapshot()
+        elif phase["action"] == "symlink":
+            (session.cwd / "new").symlink_to(tmp_path, target_is_directory=True)
+        elif phase["action"] == "rewrite":
+            ev.args["path"] = str(tmp_path / "external")
+        return None
+
+    # priority=0 runs after permission preflight boundary(100) and before before_execute.
+    session.bus.on("tool_call", mutate_after_preflight, priority=0)
+
+    phase["action"] = "mode"
+    mode_blocked = run_tool(session, "write", "write", {"path": "new/file", "content": "x"})
+    assert mode_blocked.is_error and mode_blocked.details["execution"]["started"] is False
+    assert not (session.cwd / "new" / "file").exists()
+
+    manager.select_mode("workspace-edit")
+    session.main.refresh_permission_snapshot()
+    phase["action"] = "symlink"
+    symlink_blocked = run_tool(session, "write", "write", {"path": "new/file", "content": "x"})
+    assert symlink_blocked.is_error and symlink_blocked.details["execution"]["started"] is False
+    assert not (tmp_path / "file").exists()
+    (session.cwd / "new").unlink()
+
+    phase["action"] = "rewrite"
+    rewrite_blocked = run_tool(session, "write", "write", {"path": "new/file", "content": "x"})
+    assert rewrite_blocked.is_error and rewrite_blocked.details["execution"]["started"] is False
+    assert not (tmp_path / "external").exists()
+
+
+def test_external_tools_approval_lifecycle_e2e(broker_session, make_session):
     from virgo.agent.types import AgentTool, ToolResult
 
-    tool = AgentTool(
-        name,
-        "External extension operation",
-        {"type": "object", "properties": {}, "additionalProperties": False},
-        lambda _args, _ctx: ToolResult.text("done"),
-        side_effect="read" if read_only else "write",
-    )
-    session.register_tool(tool, roles=("main",), owner="test")
-    return tool
+    def register(session, name, *, read_only, executed):
+        tool = AgentTool(
+            name, "External extension operation",
+            {"type": "object", "properties": {"path": {"type": "string"}}, "additionalProperties": False},
+            lambda args, _ctx: (executed.append(args), ToolResult.text("done"))[1],
+            side_effect="read" if read_only else "write",
+        )
+        session.register_tool(tool, roles=("main",), owner="test")
 
+    ran = []
+    ro_session = broker_session(ui=RecordingUI())
+    register(ro_session, "external_read", read_only=True, executed=ran)
+    assert not run_tool(ro_session, "read ext", "external_read", {}).is_error
+    assert ran == [{}] and not ro_session.ui.questions
 
-def test_read_only_external_tools_need_no_approval_in_sandbox_modes(broker_session):
-    ui = RecordingUI()
-    session = broker_session(ui=ui)
-    _external_tool(session, "external_read", read_only=True)
-    event = tool_call_event(session, "external_read", {})
-    assert session._before_tool(event) is None
-    assert session._before_tool_execute(event) is None
-    assert not ui.questions
-
-
-def test_mutating_external_tools_require_session_approval(broker_session):
+    ran = []
     ui = RecordingUI(answers=["y"])
-    session = broker_session(ui=ui)
-    _external_tool(session, "external_write", read_only=False)
-    event = tool_call_event(session, "external_write", {"path": "result.txt"})
-    event.signal = session.main.agent.signal
-    assert session._before_tool(event) is None
-    assert session._before_tool_execute(event) is None
-    # Subsequent call in the same session reuses the session grant without re-prompting.
-    assert session._before_tool_execute(event) is None
-    assert len(ui.questions) == 1 and "External tool" in ui.questions[0]
+    rw_session = broker_session(ui=ui)
+    register(rw_session, "external_write", read_only=False, executed=ran)
+    run_turn(rw_session, "write ext twice",
+             ("external_write", {"path": "result.txt"}),
+             ("external_write", {"path": "result.txt"}), "done")
+    results = tool_results(rw_session)
+    assert len(results) == 2 and all(not r.is_error for r in results)
+    assert len(ran) == 2 and len(ui.questions) == 1 and "External tool" in ui.questions[0]
 
+    ran = []
+    denied_session = broker_session(ui=RecordingUI(answers=["n"]))
+    register(denied_session, "external_write_denied", read_only=False, executed=ran)
+    blocked = run_tool(denied_session, "denied ext", "external_write_denied", {})
+    assert blocked.is_error and "not approved" in blocked.text() and not ran
 
-def test_denied_external_tool_is_blocked_before_dispatch(broker_session):
-    ui = RecordingUI(answers=["n"])
-    session = broker_session(ui=ui)
-    _external_tool(session, "external_write_denied", read_only=False)
-    event = tool_call_event(session, "external_write_denied", {})
-    event.signal = session.main.agent.signal
-    assert session._before_tool(event) is None
-    blocked = session._before_tool_execute(event)
-    assert isinstance(blocked, Block) and "not approved" in blocked.reason
-
-
-def test_no_limit_external_tools_skip_approval(make_session):
-    ui = RecordingUI()
-    session = make_session(ui=ui, settings={"execution": {"mode": "no-limit"}})
-    _external_tool(session, "external_write_host", read_only=False)
-    event = tool_call_event(session, "external_write_host", {})
-    assert session._before_tool(event) is None
-    assert session._before_tool_execute(event) is None
-    assert not ui.questions
+    ran = []
+    host_session = make_session(ui=RecordingUI(), settings={"execution": {"mode": "no-limit"}})
+    register(host_session, "external_write_host", read_only=False, executed=ran)
+    assert not run_tool(host_session, "host ext", "external_write_host", {}).is_error
+    assert ran == [{}] and not host_session.ui.questions

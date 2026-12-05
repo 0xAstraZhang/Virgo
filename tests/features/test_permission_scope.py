@@ -6,87 +6,72 @@ import threading
 
 import pytest
 
-from virgo.agent.types import Block, ToolCallEvent, ToolContext
+from virgo.agent.types import ToolContext
 
 from tests.support.execution import request_permission
-from tests.support.harness import RecordingUI, tool_call_event
+from tests.support.harness import RecordingUI, run_tool
 
 
 @pytest.mark.parametrize("change", ["arguments", "environment", "run", "inode_replace", "cwd"])
-def test_session_grant_survives_benign_context_and_inode_changes(
-    broker_session, tmp_path, monkeypatch, change,
-):
+def test_session_grant_survives_benign_changes_e2e(broker_session, tmp_path, monkeypatch, change):
     session = broker_session(ui=RecordingUI(["y"]))
-    session.main.prepare_run()
     target = tmp_path / "external.txt"
     target.write_text("original")
     args = {"path": str(target), "content": "ok"}
     assert not request_permission(session, "write", args).is_error
 
-    event = tool_call_event(session, "write", args.copy())
-    event.signal = threading.Event()
-    assert session._before_tool(event) is None
+    write_args = dict(args)
     if change == "arguments":
-        event.args["content"] = "updated-content"
+        write_args["content"] = "updated-content"
     elif change == "environment":
         monkeypatch.setenv("GRANT_ENV_CHANGED", "1")
-    elif change == "run":
-        session.main.prepare_run()
     elif change == "inode_replace":
         replacement = tmp_path / "replacement.txt"
         replacement.write_text("atomic-save")
         replacement.replace(target)
     elif change == "cwd":
-        event.cwd = tmp_path
-    assert session._before_tool_execute(event) is None
-    # A second call in the same session also succeeds without additional prompts.
-    assert session._before_tool_execute(event) is None
+        session.bus.on("tool_call", lambda ev, _s: setattr(ev, "cwd", tmp_path), priority=200)
+
+    assert not run_tool(session, "write once", "write", write_args).is_error
+    assert not run_tool(session, "write twice", "write", write_args).is_error
+    assert target.read_text() == write_args["content"]
     assert len(session.ui.questions) == 1
 
 
 @pytest.mark.parametrize("boundary", ["origin", "mode", "revoke", "sibling"])
-def test_session_grant_does_not_leak_across_session_mode_revoke_or_sibling(
-    broker_session, tmp_path, boundary,
-):
+def test_session_grant_isolation_e2e(broker_session, tmp_path, boundary):
     session = broker_session(ui=RecordingUI(["y"]))
-    session.main.prepare_run()
     granted = tmp_path / "granted.txt"
     args = {"path": str(granted), "content": "ok"}
     assert not request_permission(session, "write", args).is_error
 
     provider = session.services["execution"]
-    check_path = str(granted)
+    check_path = tmp_path / "unapproved-sibling.txt" if boundary == "sibling" else granted
     if boundary == "origin":
         session.new_session()
     elif boundary == "mode":
         provider.select_mode("read-only")
-        session.main.prepare_run()
     elif boundary == "revoke":
         provider.revoke()
-    elif boundary == "sibling":
-        check_path = str(tmp_path / "unapproved-sibling.txt")
 
-    event = tool_call_event(session, "write", {"path": check_path, "content": "blocked"})
-    event.signal = threading.Event()
-    assert isinstance(session._before_tool_execute(event), Block)
-    assert len(session.ui.questions) == 1
+    result = run_tool(session, "blocked write", "write", {"path": str(check_path), "content": "blocked"})
+    assert result.is_error
+    assert not check_path.exists()
+    # The previous grant did not carry over, so the broker had to prompt again (and RecordingUI denied with 'n').
+    assert len(session.ui.questions) == 2
 
 
-def test_overlapping_dispatches_share_session_grants_cleanly(broker_session, tmp_path):
+def test_overlapping_dispatches_share_grants_e2e(broker_session, tmp_path):
     session = broker_session(ui=RecordingUI(["y", "y"]))
-    session.main.prepare_run()
-    runtime = session.main
-    provider = session.services["execution"]
-    signal = threading.Event()
     paths = []
     for filename in ("one.txt", "two.txt"):
         path = (tmp_path / filename).resolve()
+        path.write_text(filename)
         paths.append(str(path))
         args = {"path": str(path)}
         assert not request_permission(session, "read", args, permissions={"read_paths": [str(path)]}).is_error
-        event = ToolCallEvent("label", "read", args, session.tool("read"), "main", session.cwd,
-                              origin=runtime.origin, signal=signal)
-        assert session._before_tool_execute(event) is None
-    context = ToolContext("label", session.cwd, signal, origin=runtime.origin)
-    policy = provider.for_context(context)
+        result = run_tool(session, f"read {filename}", "read", args)
+        assert not result.is_error and filename in result.text()
+    context = ToolContext("label", session.cwd, threading.Event(), origin=session.main.origin)
+    policy = session.services["execution"].for_context(context)
     assert set(paths).issubset(set(policy.resources.read_paths))

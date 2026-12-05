@@ -18,6 +18,7 @@ import sys
 import threading
 import tracemalloc
 from contextlib import contextmanager
+from pathlib import Path
 
 import pytest
 
@@ -110,7 +111,7 @@ def test_background_output_reader_and_notification_are_bounded(make_session, eng
     invoke(session, python_command(selected(session), "import sys; sys.stdout.write('x'*32000000+'\\nFINAL\\n')"), background=True)
     job = next(iter(session.services["jobs"].jobs.values()))
     assert job.done.wait(15)
-    assert job.status == "completed" and job.log._path.stat().st_size > 32000000
+    assert job.status == "completed" and Path(str(job.log)).stat().st_size > 32000000
     gc.collect()
     tracemalloc.start()
     try:
@@ -224,7 +225,7 @@ def test_background_shell_receipt_opens_live_log_and_query_reports_captured_byte
         empty = poll_tool(session, "job_output", id=job.id)
         assert "[running]" in empty.text() and "0 bytes" in empty.text() and out_path in empty.text()
         (session.cwd / "print").touch()
-        wait_until(lambda: job.log._path.stat().st_size == 6, timeout=15)
+        wait_until(lambda: Path(str(job.log)).stat().st_size == 6, timeout=15)
         assert "READY" in poll_tool(session, "read", path=out_path).text()
         snapshot = poll_tool(session, "job_output", id=job.id)
         assert all(item in snapshot.text() for item in ("[running]", "6 bytes", out_path, "READY"))
@@ -248,7 +249,7 @@ def test_noisy_daemon_job_output_preview_and_full_spool(make_session, engine):
     invoke(session, command, background=True)
     job = next(iter(session.services["jobs"].jobs.values()))
     try:
-        wait_until(lambda: job.log._path.stat().st_size == len(payload), timeout=15)
+        wait_until(lambda: Path(str(job.log)).stat().st_size == len(payload), timeout=15)
         for status in ("running", "completed"):
             if status == "completed":
                 (session.cwd / "release").touch()
@@ -493,8 +494,8 @@ def test_two_sessions_keep_separate_background_logs(make_session, engine):
     b = second.services["jobs"].start_command(python_command(selected(second), "print('second session')"), second.cwd)
     wait_until(lambda: a.done.is_set() and b.done.is_set(), timeout=15)
     assert a.log != b.log
-    assert a.log._path.read_text().strip() == "first session"
-    assert b.log._path.read_text().strip() == "second session"
+    assert Path(str(a.log)).read_text().strip() == "first session"
+    assert Path(str(b.log)).read_text().strip() == "second session"
 
 
 def test_successful_foreground_command_reports_shell_exit_to_model(make_session):

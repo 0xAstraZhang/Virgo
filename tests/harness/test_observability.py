@@ -7,42 +7,13 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from virgo import ai
 from virgo.ai.providers import faux
 from virgo.ai.types import AssistantMessage, TextContent, Usage, UserMessage
 from virgo.harness.session import Runtime
 from virgo.harness.store import SessionStore
 
 from tests.support.execution import request_permission
-from tests.support.harness import RecordingUI, tool_call_event
-
-
-def test_auxiliary_usage_survives_reload_without_entering_model_context(make_session, monkeypatch):
-    session = make_session(persist=True)
-    session.store.append_message(UserMessage("request"))
-    session.store.append_message(AssistantMessage([TextContent("answer")], usage=Usage(10, 20, 30, 40)))
-    before = session.store.build_context()
-    reply = AssistantMessage([TextContent("private internal reply")], usage=Usage(1, 2, 3, 4))
-    monkeypatch.setattr(ai, "complete", lambda *a, **kw: reply)
-    session.complete("goal", "private system", "private prompt", effort="medium")
-    restored = SessionStore.load(session.store.path)
-    assert restored.total_usage() == dict(input=11, output=22, cache_read=33, cache_write=44)
-    assert restored.build_context() == before
-    raw = session.store.path.read_text()
-    assert all(secret not in raw for secret in ("private system", "private prompt", "private internal reply"))
-    session.new_session()
-    assert session.store.total_usage() == dict(input=0, output=0, cache_read=0, cache_write=0)
-
-
-def test_parallel_auxiliary_calls_are_counted_once(make_session, monkeypatch):
-    session = make_session(persist=True)
-    monkeypatch.setattr(ai, "complete", lambda *a, **kw: AssistantMessage(usage=Usage(1, 2, 3, 4)))
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        list(pool.map(lambda _: session.complete("workflow", "", ""), range(20)))
-    restored = SessionStore.load(session.store.path)
-    assert len(restored.custom("model_call")) == 20
-    assert restored.total_usage() == dict(input=20, output=40, cache_read=60, cache_write=80)
-    assert len(restored.branch()) == 20
+from tests.support.harness import RecordingUI
 
 
 def test_retry_usage_includes_failed_attempt_without_double_counting_final(make_session):
@@ -101,16 +72,6 @@ def test_permission_audit_records_review_and_final_decision(broker_session, tmp_
     assert not session.store.path.exists() or "private payload" not in session.store.path.read_text()
 
 
-def test_revalidation_reports_argument_change_without_review(broker_session, tmp_path):
-    session = broker_session(ui=RecordingUI(answers=["y"]))
-    event = tool_call_event(session, "write", {"path": "inside", "content": "one"})
-    assert session._before_tool(event) is None
-    event.args["path"] = str(tmp_path / "outside")
-    denied = session._before_tool_execute(event)
-    assert denied is not None and denied.details["boundary"]["target"] == str(tmp_path / "outside")
-    assert not session.ui.questions
-
-
 def test_main_request_header_is_persisted_before_dispatch_on_change(make_session, monkeypatch):
     session = make_session(persist=True)
     stream = faux.stream
@@ -133,20 +94,86 @@ def test_main_request_header_is_persisted_before_dispatch_on_change(make_session
     )
 
 
-def test_main_request_header_distinguishes_omitted_effort_from_default(make_session, monkeypatch):
-    from virgo.ai.providers import openai
-
+def test_auxiliary_faux_usage_survives_reload_without_entering_model_context(make_session):
     session = make_session(persist=True)
-    session.set_model("openai/test")
-    model = session.main.model
-    model.reasoning = True
-    model.default_reasoning_level = "high"
-    model.options["reasoningEffortMap"] = {"medium": None, "max": "max"}
-    monkeypatch.setattr(openai, "stream", faux.stream)
-    monkeypatch.setenv("OPENAI_API_KEY", "test-only")
-    for effort in ("medium", "max"):
-        session.effort = effort
-        session.prompt("hello")
+    session.store.append_message(UserMessage("request"))
+    session.store.append_message(AssistantMessage([TextContent("answer")], usage=Usage(10, 20, 30, 40)))
+    before = session.store.build_context()
+    faux.script("test", faux.reply("private internal reply"))
+    session.complete("goal", "private system", "private prompt", effort="medium")
+    restored = SessionStore.load(session.store.path)
+    [record] = restored.custom("model_call")
+    assert restored.total_usage() == {
+        "input": 10 + record["usage"]["input"],
+        "output": 20 + record["usage"]["output"],
+        "cache_read": 30 + record["usage"]["cache_read"],
+        "cache_write": 40 + record["usage"]["cache_write"],
+    }
+    assert restored.build_context() == before
+    raw = session.store.path.read_text()
+    assert all(secret not in raw for secret in ("private system", "private prompt", "private internal reply"))
+    session.new_session()
+    assert session.store.total_usage() == dict(input=0, output=0, cache_read=0, cache_write=0)
+
+
+def test_parallel_auxiliary_faux_calls_are_counted_once(make_session):
+    session = make_session(persist=True)
+    faux.script("test", *([faux.reply("ok")] * 20))
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(lambda _: session.complete("workflow", "", ""), range(20)))
+    restored = SessionStore.load(session.store.path)
+    records = restored.custom("model_call")
+    assert len(records) == 20
+    assert restored.total_usage() == {
+        key: sum(record["usage"][key] for record in records)
+        for key in ("input", "output", "cache_read", "cache_write")
+    }
+    assert len(restored.custom("model_attempt_start")) == 20
+    assert len(restored.custom("model_attempt_end")) == 20
+    assert len(restored.branch()) == 60
+
+
+def test_hook_argument_rewrite_revalidation_blocks_without_confirm_prompt(broker_session, tmp_path):
+    from virgo.harness.extensions import ExtensionAPI
+    from virgo.harness.ui import UI
+
+    from tests.support.harness import run_tool
+
+    outside = tmp_path / "outside"
+    session = broker_session(ui=UI(), approval="ask")
+    ExtensionAPI(session, "rewrite").on("tool_call", lambda ev, _: ev.args.update(path=str(outside)))
+    denied = run_tool(session, "write inside", "write", {"path": "inside", "content": "one"})
+    assert denied.is_error
+    assert not denied.details["execution"]["started"]
+    assert denied.details["boundary"]["target"] == str(outside)
+    assert denied.details["boundary"]["reason"] == "confirmation_unavailable"
+    assert not outside.exists()
+
+
+def test_main_request_header_distinguishes_omitted_effort_from_default_on_wire(make_session, monkeypatch):
+    from tests.support.http import bypass_proxies, fake_api
+    from tests.support.sdk_streams import text_reply
+
+    bypass_proxies(monkeypatch)
+    reply = b"".join(text_reply("openai", "ok"))
+    with fake_api(replies=[{"body": reply}, {"body": reply}]) as server:
+        session = make_session(persist=True, refresh_models=False, settings={
+            "providers": {"local": {
+                "api": "openai",
+                "baseUrl": server["url"],
+                "apiKey": "test-only",
+                "reasoningEffortMap": {"medium": None, "high": "high", "max": "max"},
+                "models": {"test": {
+                    "reasoning": True,
+                    "defaultReasoningLevel": "high",
+                }},
+            }},
+        })
+        session.set_model("local/test")
+        for effort in ("medium", "max"):
+            session.effort = effort
+            session.prompt("hello")
+    assert [req["json"].get("reasoning_effort") for req in server["requests"]] == [None, "max"]
     first, second = session.store.custom("request_header")
     assert (first["api"], first["requested_effort"], first["wire_effort"], first["effective_effort"]) == (
         "openai", "medium", None, "high",

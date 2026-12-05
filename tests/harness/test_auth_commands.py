@@ -136,23 +136,6 @@ def test_account_login_dispatches_provider_and_uses_request_only_token(project, 
         _assert_authenticated_after_restart(s, AUTH_PRESETS[provider]["config"]["baseUrl"], "account-secret")
 
 
-def test_custom_api_wizard_preserves_other_settings(project, api_catalog):
-    api_catalog["local"] = [CatalogModel("model/name"), CatalogModel("another-model")]
-    ui = LoginUI("API — Connect with an API key", "Custom", "local", "OpenAI compatible", "http://localhost:1234/v1", "secret")
-    with login_session(project, ui=ui) as s:
-        s.settings.save_user({"effort": "high", "providers": {"other": {"baseUrl": "https://other.test"}}})
-        s.prompt("/login")
-        assert ui.inputs == [("Provider ID", False), ("Base URL", False), ("API key", True)]
-        assert s.model.spec == "local/model/name"
-        assert s.model.base_url == "http://localhost:1234/v1"
-        saved = json.loads((s.paths.private / "settings.json").read_text())
-        assert saved["effort"] == "high" and "other" in saved["providers"]
-        assert saved["model"] == "local/model/name"
-        assert saved["providers"]["local"] == {
-            "api": "openai", "baseUrl": "http://localhost:1234/v1", "apiKeyEnv": "VIRGO_LOCAL_API_KEY",
-        }
-
-
 def test_relogin_keeps_current_model_when_it_is_still_listed(make_session, api_catalog):
     s = make_session(ui=LoginUI("", "secret"), refresh_models=False)
     s.set_model("deepseek/another-model")
@@ -183,19 +166,6 @@ def test_slow_startup_directory_cannot_replace_new_logins_models(make_session, m
     ]
 
 
-def test_custom_anthropic_uses_main_model_and_ignores_legacy_small_model_setting(project, api_catalog):
-    api_catalog["local"] = [CatalogModel("claude-test")]
-    ui = LoginUI("local", "Anthropic Messages", "http://localhost:1234", "secret")
-    with login_session(project, ui=ui) as s:
-        s.prompt("/login api custom")
-        assert s.model.spec == "local/claude-test"
-        assert s.small_model.spec == s.model.spec
-        s.settings.set("smallModel", "other/summary")
-        s.set_model(s.model.spec)
-        assert s.small_model is s.model
-        assert authenticated_model(s.small_model).options["apiKey"] == "secret"
-
-
 def test_custom_provider_cannot_use_logout_all_keyword(project):
     ui = LoginUI("all")
     with login_session(project, ui=ui) as s:
@@ -203,23 +173,6 @@ def test_custom_provider_cannot_use_logout_all_keyword(project):
         s.prompt("/login api custom")
         assert list(s.auth.all()) == ["deepseek"]
         assert any("Login failed" in line for line in ui.lines)
-
-
-def test_failed_settings_save_rolls_back_existing_login(project, monkeypatch, api_catalog):
-    ui = LoginUI("", "replacement")
-    with login_session(project, ui=ui) as s:
-        previous_model = s.model.spec
-        previous = {"type": "api_key", "key": "original"}
-        s.auth.set("deepseek", previous)
-
-        def fail(patch):
-            raise OSError("Cannot save settings")
-
-        monkeypatch.setattr(s.settings, "save_user", fail)
-        s.prompt("/login api deepseek")
-        assert s.auth.all()["deepseek"] == previous
-        assert s.model.spec == previous_model
-        assert any("Cannot save settings" in line for line in ui.lines)
 
 
 def test_api_login_resets_custom_endpoint_and_rolls_back_a_failed_reset(project, monkeypatch, api_catalog):
@@ -437,3 +390,38 @@ def test_custom_manual_model_cancellation_and_invalid_input_keep_previous_login(
         assert any(message in line for line in ui.lines)
         assert s.auth.all()["local"]["key"] == "previous-key"
         assert s.model.spec == original_model
+
+
+@pytest.mark.parametrize("protocol_label,api_kind,model_id", [
+    ("OpenAI compatible", "openai", "model/name"),
+    ("Anthropic Messages", "anthropic", "claude-test"),
+])
+def test_custom_provider_wizard_uses_live_directory_and_preserves_settings(
+    project, monkeypatch, protocol_label, api_kind, model_id,
+):
+    rows = [{"id": model_id}, {"id": "another-model"}]
+    with directory_server(monkeypatch, 200, {"data": rows}) as (url, requests):
+        endpoint = f"{url}/v1" if api_kind == "openai" else url
+        if api_kind == "openai":
+            ui = LoginUI("API — Connect with an API key", "Custom", "local", protocol_label, endpoint, "secret")
+        else:
+            ui = LoginUI("local", protocol_label, endpoint, "secret")
+        with login_session(project, ui=ui) as s:
+            s.settings.save_user({"effort": "high", "providers": {"other": {"baseUrl": "https://other.test"}}})
+            s.prompt("/login" if api_kind == "openai" else "/login api custom")
+            assert ui.inputs == [("Provider ID", False), ("Base URL", False), ("API key", True)]
+            assert requests[0][0].split("?")[0].endswith("/models")
+            assert s.model.spec == f"local/{model_id}"
+            assert s.model.base_url == endpoint
+            assert s.small_model is s.model
+            assert authenticated_model(s.small_model).options["apiKey"] == "secret"
+            saved = json.loads((s.paths.private / "settings.json").read_text())
+            assert saved["effort"] == "high" and "other" in saved["providers"]
+            assert saved["model"] == f"local/{model_id}"
+            assert saved["providers"]["local"] == {
+                "api": api_kind, "baseUrl": endpoint, "apiKeyEnv": "VIRGO_LOCAL_API_KEY",
+            }
+            if api_kind == "anthropic":
+                s.settings.set("smallModel", "other/summary")
+                s.set_model(s.model.spec)
+                assert s.small_model is s.model

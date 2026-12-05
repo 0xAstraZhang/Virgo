@@ -11,12 +11,15 @@ def test_canonical_cli_flags():
     args = parser.parse_args(["--permission", "read-only", "--approval", "never", "-p", "x"])
     assert args.permission == "read-only"
     assert args.approval == "never"
+    assert parser.parse_args(["--approval", "ask"]).approval == "ask"
+    assert "--permission-mode" not in parser.format_help()
 
 
 @pytest.mark.parametrize("retired", [
     ["--work-mode", "plan"], ["--plan"], ["--profile", "minimal"],
     ["--execution", "host"], ["--sandbox", "disabled"], ["--mode", "json"],
-], ids=["work-mode", "plan", "profile", "execution", "sandbox", "mode"])
+    ["--permission-mode", "accept-all"],
+], ids=["work-mode", "plan", "profile", "execution", "sandbox", "mode", "permission-mode"])
 def test_removed_cli_flags_are_rejected(retired, capsys):
     with pytest.raises(SystemExit) as exc:
         build_parser("en").parse_args([*retired, "-p", "x"])

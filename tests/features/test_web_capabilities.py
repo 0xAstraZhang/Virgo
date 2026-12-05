@@ -9,52 +9,13 @@ from virgo.ai.types import AssistantMessage, Model, TextContent, UserMessage
 from virgo.harness.session import Runtime
 
 from tests.support.harness import install_responses, run_tool, run_turn
+from tests.support.http import bypass_proxies, fake_api
 
 
 def context(session, model):
     session.main.model = model
     session.main.messages.append(UserMessage("Read https://example.com/article and cite it."))
     return session.main.request_context(session.main.messages)
-
-
-@pytest.mark.parametrize(("backend", "maximum"), [("duckduckgo", 2000), ("deepseek", 128)])
-def test_client_search_advertises_and_enforces_query_and_result_limits(make_session, monkeypatch, backend, maximum):
-    from virgo.ai.providers import faux
-
-    searched = []
-
-    def fetch(url, params, headers, timeout, ctx, *, json_body):
-        searched.append((timeout, json_body or params))
-        return '{"results": []}' if backend == "deepseek" else '<div class="no-results">No results found.</div>'
-
-    monkeypatch.setenv("VIRGO_TEST_SEARCH_KEY", "test-key")
-    monkeypatch.setattr("virgo.tools.web._fetch", fetch)
-    session = make_session(settings={"search": {
-        "mode": "builtin", "backend": backend, "apiKeyEnv": "VIRGO_TEST_SEARCH_KEY", "timeout": 90,
-    }})
-    sent = []
-
-    def inspect(request):
-        sent.append(next(tool.parameters for tool in request.tools if tool.name == "web_search"))
-        return faux.reply("done")
-
-    run_turn(session, "Inspect search", inspect)
-    properties = sent[0]["properties"]
-    assert (properties["query"]["minLength"], properties["query"]["maxLength"]) == (1, maximum)
-    assert (properties["limit"]["minimum"], properties["limit"]["maximum"]) == (1, 10)
-
-    for query, limit in [("x", 1), ("界" * maximum, 10)]:
-        result = run_tool(session, "Search", "web_search", {"query": query, "limit": limit})
-        assert not result.is_error, result.text()
-        timeout, arguments = searched[-1]
-        assert timeout == 30
-        if backend == "deepseek":
-            assert arguments == {"query": query, "count": limit, "need_content": False}
-        else:
-            assert arguments == {"q": query}
-    for query, limit in [("", 1), ("  ", 1), ("x" * (maximum + 1), 1), ("q", 0), ("q", 11)]:
-        assert run_tool(session, "Search", "web_search", {"query": query, "limit": limit}).is_error
-    assert len(searched) == 2
 
 
 @pytest.mark.parametrize("model", [
@@ -278,3 +239,43 @@ def test_runtime_max_uses_toggle_switches_between_hosted_and_client(make_session
     assert {"web_search", "web_fetch"} <= {t.name for t in ctx_capped.tools}
     s.settings.set("search.maxUses", None)
     assert s.main.request_context(s.main.messages).web_tools == [{"type": "web_search"}]
+
+
+@pytest.mark.parametrize(("backend", "maximum"), [("duckduckgo", 2000), ("deepseek", 128)])
+def test_client_search_advertises_and_enforces_query_and_result_limits_e2e(make_session, monkeypatch, backend, maximum):
+    from urllib.parse import parse_qs, urlsplit
+
+    from virgo.ai.providers import faux
+    from virgo.tools import web as search_http
+
+    bypass_proxies(monkeypatch)
+    monkeypatch.setenv("VIRGO_TEST_SEARCH_KEY", "test-key")
+    session = make_session(settings={"search": {
+        "mode": "builtin", "backend": backend, "apiKeyEnv": "VIRGO_TEST_SEARCH_KEY", "timeout": 90,
+    }})
+    sent = []
+
+    def inspect(request):
+        sent.append(next(tool.parameters for tool in request.tools if tool.name == "web_search"))
+        return faux.reply("done")
+
+    run_turn(session, "Inspect search", inspect)
+    properties = sent[0]["properties"]
+    assert (properties["query"]["minLength"], properties["query"]["maxLength"]) == (1, maximum)
+    assert (properties["limit"]["minimum"], properties["limit"]["maximum"]) == (1, 10)
+
+    body = b'{"results": []}' if backend == "deepseek" else b'<div class="no-results">No results found.</div>'
+    with fake_api(body=body, content_type="application/json" if backend == "deepseek" else "text/html") as server:
+        attr = "DEEPSEEK_URL" if backend == "deepseek" else "DUCKDUCKGO_URL"
+        monkeypatch.setattr(search_http, attr, server["url"] + "/search")
+        for query, limit in [("x", 1), ("界" * maximum, 10)]:
+            result = run_tool(session, "Search", "web_search", {"query": query, "limit": limit})
+            assert not result.is_error, result.text()
+            req = server["requests"][-1]
+            if backend == "deepseek":
+                assert req["json"] == {"query": query, "count": limit, "need_content": False}
+            else:
+                assert parse_qs(urlsplit(req["path"]).query) == {"q": [query]}
+        for query, limit in [("", 1), ("  ", 1), ("x" * (maximum + 1), 1), ("q", 0), ("q", 11)]:
+            assert run_tool(session, "Search", "web_search", {"query": query, "limit": limit}).is_error
+        assert len(server["requests"]) == 2

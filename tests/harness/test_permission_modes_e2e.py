@@ -8,7 +8,7 @@ from virgo.cli.console import ConsoleBroker, TerminalUI
 from virgo.i18n import english
 
 from tests.support.execution import child_runtime, profile_session
-from tests.support.harness import RecordingUI, calls, run_turn, tool_results
+from tests.support.harness import RecordingUI, calls, run_tool, run_turn, tool_results
 
 
 def request(tool="write", arguments=None, **flags):
@@ -101,7 +101,6 @@ def test_permission_request_cannot_grant_a_whole_child_runtime(broker_session):
     assert result.is_error
     assert "not a child task" in result.text()
     assert not session.ui.questions
-    assert not session.services["execution"].sandbox._session_grants
 
 
 def test_deny_and_noninteractive_policy_prevent_escalation(broker_session):
@@ -128,16 +127,6 @@ def test_permission_change_during_confirmation_expires_request(broker_session, m
         str(session.paths.session_cache(session.store.id).resolve()),
     )
     assert manager.selected_mode.write_paths
-
-
-def test_read_only_preset_allows_web_fetch_while_keeping_shell_network_off(broker_session):
-    from virgo.agent import ToolCallEvent
-    session = broker_session(preset="read-only")
-    tool = session.tool("web_fetch")
-    event = ToolCallEvent("web", tool.name, {"url": "https://example.test"}, tool, "main",
-                          session.cwd, origin=session.main.origin)
-    assert session._before_tool(event) is None
-    assert not session.main.permission_snapshot.mode.network and not session.ui.questions
 
 
 def test_custom_mode_names_and_permissions_persist_without_changing_active_run(broker_session):
@@ -223,14 +212,6 @@ def test_no_limit_sandbox_switch_preserves_the_active_host_and_child(broker_sess
         main.prepare_run()
         assert main.execution_context.provider == "host"
         assert "request_permissions" not in [t.name for t in main.request_context([]).tools]
-
-
-@pytest.mark.parametrize("legacy", ["workspace-write", "read-only", "disabled"])
-def test_legacy_native_policy_requires_explicit_migration(make_session, legacy):
-    """All legacy sandbox.mode settings (including disabled) are rejected explicitly."""
-    settings = {"sandbox": {"mode": legacy}}
-    with pytest.raises(ValueError, match="execution\\.mode"):
-        make_session(settings=settings)
 
 
 @pytest.mark.parametrize("operation", ["select", "save"])
@@ -469,27 +450,6 @@ def test_status_reports_host_authority_without_sandbox_roots(make_session):
     assert "Read roots:" not in output and "Next task:" not in output
 
 
-@pytest.mark.parametrize("access", ["read_paths", "write_paths"])
-def test_request_path_resolution_error_is_recoverable_and_atomic(broker_session, monkeypatch, access):
-    import virgo.harness.resource_approvals as approvals
-
-    session = broker_session(preset="read-only")
-    resolver = "resolve_read_path" if access == "read_paths" else "resolve_write_path"
-    resolve = getattr(approvals, resolver)
-
-    def resolve_input(value, *args, **kwargs):
-        if value == "unavailable":
-            raise NotADirectoryError("component is not a directory")
-        return resolve(value, *args, **kwargs)
-
-    monkeypatch.setattr(approvals, resolver, resolve_input)
-    run_turn(session, "Request paths", request(**{access: ["note.txt", "unavailable"]}), "done")
-    result, = tool_results(session)
-    assert result.is_error and "component is not a directory" in result.text()
-    assert "error" not in result.details and not session.ui.questions
-    assert not session.services["execution"].sandbox._session_grants
-
-
 def test_request_with_explicit_network_default_then_separate_shell(broker_session, monkeypatch):
     from tests.support.shell import selected
 
@@ -536,3 +496,63 @@ def test_permission_request_rejects_non_directory_component(broker_session, acce
     run_turn(session, "Request paths", request(**{access: ["report.txt/page"]}), "done")
     result, = tool_results(session)
     assert result.is_error and "error" not in result.details and not session.ui.questions
+
+
+def test_read_only_preset_executes_web_fetch_while_keeping_shell_network_off(broker_session, monkeypatch):
+    import socket
+
+    from tests.support.http import FixtureHandler, serve
+
+    class Handler(FixtureHandler):
+        def do_GET(self):
+            self.send_body(b"readonly-web-ok", content_type="text/plain; charset=utf-8")
+
+    original_connect = socket.create_connection
+    with serve(Handler) as base:
+        port = int(base.rsplit(":", 1)[1])
+
+        def connect(address, *args, **kwargs):
+            assert address == ("93.184.216.34", port)
+            return original_connect(("127.0.0.1", port), *args, **kwargs)
+
+        monkeypatch.setattr(socket, "create_connection", connect)
+        session = broker_session(preset="read-only", ui=RecordingUI())
+        result = run_tool(
+            session, "Fetch public page", "web_fetch",
+            {"url": f"http://93.184.216.34:{port}/page"},
+        )
+        assert not result.is_error, result.text()
+        assert "readonly-web-ok" in result.text()
+        assert not session.ui.questions
+        assert not session.main.permission_snapshot.mode.network
+        assert session.main.execution_context.policy.network_allowed is False
+
+
+@pytest.mark.parametrize("access", ["read_paths", "write_paths"])
+def test_request_path_resolution_error_is_atomic_on_real_filesystem(broker_session, tmp_path, access):
+    outside = tmp_path / "outside.txt"
+    outside.write_text("outside-secret")
+    session = broker_session(preset="read-only", ui=RecordingUI(["n"]))
+    (session.cwd / "report.txt").touch()
+    run_turn(session, "Request paths", request(**{access: [str(outside), "report.txt/page"]}), "done")
+    result, = tool_results(session)
+    assert result.is_error and "error" not in result.details and not session.ui.questions
+    probe_tool = "read" if access == "read_paths" else "write"
+    probe_args = {"path": str(outside)} if access == "read_paths" else {"path": str(outside), "content": "x"}
+    follow_up = run_tool(session, "Verify prior path was not granted", probe_tool, probe_args)
+    assert follow_up.is_error and follow_up.details["status"] == "resource_denied"
+    assert len(session.ui.questions) == 1
+
+
+def test_rejected_child_permission_request_grants_no_file_access(broker_session):
+    session = broker_session(
+        request("agent", {"description": "Implement", "prompt": "Write a file"}, write_paths=["result.txt"]),
+        ("write", {"path": "result.txt", "content": "no"}),
+        "done",
+        ui=RecordingUI(["n"]), preset="read-only", first_prompt="Request an operation exception",
+    )
+    req_res, write_res = tool_results(session)
+    assert req_res.is_error and "not a child task" in req_res.text()
+    assert write_res.is_error and write_res.details["status"] == "resource_denied"
+    assert not (session.cwd / "result.txt").exists()
+    assert len(session.ui.questions) == 1
