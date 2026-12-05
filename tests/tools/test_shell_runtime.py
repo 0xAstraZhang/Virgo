@@ -57,17 +57,15 @@ def test_foreground_spools_before_exit_with_bounded_memory(make_session, engine)
         out_dir = session.main.execution_context.outputs.directory
         logs = list(out_dir.glob("*.log"))
         assert len(logs) == 1, "output must exist on disk while the command is still running"
-        # The child can flush its pipe before the broker writes the last chunk to disk.
         wait_until(lambda: logs[0].stat().st_size >= size, timeout=15)
         assert tracemalloc.get_traced_memory()[1] - baseline < 8 * 1024 * 1024
         (session.cwd / "release").touch()
         worker.join(15)
         assert not worker.is_alive()
-        result = results[0]
-        assert not result.is_error and "FINAL" in result.text() and "中文尾部" in result.text()
-        assert len(result.text().encode()) < MAX_BYTES + 1024
-        assert result.details["truncated"] is True
-        assert result.details["output_path"] == str(logs[0])
+        res = results[0]
+        assert not res.is_error and "FINAL" in res.text() and "中文尾部" in res.text()
+        assert len(res.text().encode()) < MAX_BYTES + 1024 and "50KB" in res.text()
+        assert res.details["truncated"] is True and res.details["output_path"] == str(logs[0])
         with logs[0].open("rb") as log:
             assert log.read(6) == b"BEGIN\n"
             log.seek(-6, 2)
@@ -78,6 +76,12 @@ def test_foreground_spools_before_exit_with_bounded_memory(make_session, engine)
         session.abort()
         (session.cwd / "release").touch()
         worker.join(15)
+    single_line = invoke(session, python_command(selected(session), "print('x' * 60000)"))
+    assert single_line.details["truncated"] is True and "50KB" in single_line.text()
+    assert 49 * 1024 < len(single_line.text().encode()) <= MAX_BYTES
+    assert session.tool("read_output") is None
+    page = poll_tool(session, "read", path=single_line.details["output_path"])
+    assert page.text().startswith("1|" + "x" * 4000 + " ... [+")
 
 
 @pytest.mark.parametrize("engine", ENGINES)
@@ -88,10 +92,10 @@ def test_output_bytes_and_tail_are_preserved_on_failure_and_timeout(make_session
             "import sys,time; sys.stdout.buffer.write(b'\\xff\\xe4'); sys.stdout.buffer.flush(); "
             "time.sleep(0.01); sys.stdout.buffer.write(b'\\xb8\\xad\\nTAIL\\n'); sys.stdout.buffer.flush(); " + suffix
         ))
-        result = invoke(session, command, timeout=3)
-        assert result.is_error and result.details["status"] == expected
-        assert "中\nTAIL" in result.text()
-        assert result.details["output_path"] is None  # Short un-truncated output leaves no leftover file.
+        res = invoke(session, command, timeout=3)
+        assert res.is_error and res.details["status"] == expected
+        assert "中\nTAIL" in res.text()
+        assert res.details["output_path"] is None
 
 
 @pytest.mark.parametrize("engine", ENGINES)
@@ -100,8 +104,8 @@ def test_unwritable_output_destination_does_not_start_command(make_session, engi
     out_dir = session.main.execution_context.outputs.directory
     out_dir.parent.mkdir(parents=True, exist_ok=True)
     out_dir.write_text("not a directory")
-    result = invoke(session, python_command(selected(session), "from pathlib import Path; Path('started').touch()"))
-    assert result.is_error and not (session.cwd / "started").exists()
+    res = invoke(session, python_command(selected(session), "from pathlib import Path; Path('started').touch()"))
+    assert res.is_error and not (session.cwd / "started").exists()
 
 
 @pytest.mark.parametrize("engine", ENGINES)
@@ -115,8 +119,8 @@ def test_background_output_reader_and_notification_are_bounded(make_session, eng
     tracemalloc.start()
     try:
         run_turn(session, "show the job output", tool_reply("job_output", {"id": job.id}), "done")
-        result = next(m for m in reversed(session.main.messages) if isinstance(m, ToolResultMessage))
-        assert "FINAL" in result.text() and "truncated" in result.text().lower()
+        res = next(m for m in reversed(session.main.messages) if isinstance(m, ToolResultMessage))
+        assert "FINAL" in res.text() and "truncated" in res.text().lower()
         assert tracemalloc.get_traced_memory()[1] < 8 * 1024 * 1024
     finally:
         tracemalloc.stop()
@@ -136,8 +140,15 @@ def launch_log(session, data):
     return invoke(session, command, background=True)
 
 
-def test_job_output_heading_fits_with_actual_tail(make_session):
+def test_job_output_tail_and_whitespace_boundary(make_session):
     session = make_session()
+
+    # Complete tail keeps trailing whitespace.
+    small = "最終\t\r\n\n".encode()
+    small_tail = poll_tool(session, "job_output", id=launch_log(session, small).details["job_id"], wait=5)
+    assert not small_tail.details["truncated"] and small_tail.text().endswith(small.decode())
+
+    # Exact MAX_LINES overflow fits heading + actual tail within budget.
     data = b"x\n" * (MAX_LINES - 1) + "最終\n".encode()
     launch = launch_log(session, data)
     tail = poll_tool(session, "job_output", id=launch.details["job_id"], wait=5)
@@ -149,29 +160,13 @@ def test_job_output_heading_fits_with_actual_tail(make_session):
     assert len(tail.text().splitlines()) <= MAX_LINES and len(tail.text().encode()) <= 8192
 
 
-def test_job_output_keeps_whitespace_in_complete_tail(make_session):
-    session = make_session()
-    data = "最終\t\r\n\n".encode()
-    launch = launch_log(session, data)
-    tail = poll_tool(session, "job_output", id=launch.details["job_id"], wait=5)
-    assert not tail.details["truncated"] and tail.text().endswith(data.decode())
-
-
 def test_job_output_collapses_multiline_label_to_single_line_summary(make_session):
     session = make_session()
     shell = selected(session)
     if shell.tool_name == "powershell":
-        command = (
-            "$a = 'alpha'\n"
-            "  $b = '" + "x" * 120 + "'\n"
-            "Write-Output 'ok'\n"
-        )
+        command = "$a = 'alpha'\n  $b = '" + "x" * 120 + "'\nWrite-Output 'ok'\n"
     else:
-        command = (
-            "first_line=alpha\n"
-            "  second_line='" + "x" * 120 + "'\n"
-            "printf 'ok\\n'\n"
-        )
+        command = "first_line=alpha\n  second_line='" + "x" * 120 + "'\nprintf 'ok\\n'\n"
     launch = invoke(session, command, background=True)
     job_id = launch.details["job_id"]
     job = session.services["jobs"].get(job_id)
@@ -184,7 +179,6 @@ def test_job_output_collapses_multiline_label_to_single_line_summary(make_sessio
     assert "\n" not in label_part and len(label_part) <= 80 and label_part.endswith("…")
     assert lines[1].startswith("Captured ") and lines[-1] == "ok"
 
-    # Background completion notification and /jobs listing also collapse multiline labels.
     if not any(getattr(m, "kind", None) == "notification" for m in session.main.messages):
         faux.script("test", faux.reply("noted"))
         assert session.run_pending()
@@ -197,79 +191,68 @@ def test_job_output_collapses_multiline_label_to_single_line_summary(make_sessio
     assert len(jobs_lines) == 1 and job_id in jobs_lines[0] and "…" in jobs_lines[0]
 
 
-def test_log_search_with_grep_finds_progress_lines(make_session):
-    session = make_session()
-    data = "".join(f"hit-{i} progress done\n" for i in range(1, 22)).encode()
-    launch = launch_log(session, data)
-    out_path = poll_tool(session, "job_output", id=launch.details["job_id"], wait=5).details["output_path"]
-    page = poll_tool(session, "grep", path=out_path, pattern="hit-", limit=100)
-    visible = [int(n) for n in re.findall(r"hit-(\d+)", page.text())]
-    assert visible == list(range(1, 22)) and page.details["matches"] == 21
-
-
 @pytest.mark.parametrize("engine", ENGINES)
-def test_background_shell_receipt_opens_live_log_and_query_reports_captured_bytes(make_session, engine):
+def test_background_shell_live_spool_preview_grep_and_isolation(make_session, engine):
     session = make_session(first_prompt=f"/shell {engine}")
+    other = make_session()
+    head = b"[BOOT_START]\n"
+    probes = "".join(f"subsystem_probe_{i:03d} {'x' * 163}\n" for i in range(553))
+    rest = (probes + "界" * 3000 + "[BOOT_READY]\n").encode()
+    payload = head + rest
+    (session.cwd / "boot-rest.txt").write_bytes(rest)
     command = python_command(selected(session), (
-        "from pathlib import Path; import sys,time\n"
-        "while not Path('print').exists(): time.sleep(0.02)\n"
-        "sys.stdout.buffer.write(b'READY\\n'); sys.stdout.buffer.flush()\n"
-        "while not Path('release').exists(): time.sleep(0.02)\n"
+        "from pathlib import Path; import sys, time\n"
+        "while not Path('print-head').exists(): time.sleep(0.02)\n"
+        f"sys.stdout.buffer.write({head!r}); sys.stdout.buffer.flush()\n"
+        "while not Path('print-rest').exists(): time.sleep(0.02)\n"
+        "sys.stdout.buffer.write(Path('boot-rest.txt').read_bytes()); sys.stdout.buffer.flush()\n"
+        "while not Path('release').exists(): time.sleep(0.02)"
     ))
     receipt = invoke(session, command, background=True)
     job = next(iter(session.services["jobs"].jobs.values()))
+    other_job = other.services["jobs"].start_command(
+        python_command(selected(other), "print('other session')"), other.cwd,
+    )
     try:
         out_path = str(job.log)
         assert out_path in receipt.text() and receipt.details["output_path"] == out_path
         empty = poll_tool(session, "job_output", id=job.id)
         assert "[running]" in empty.text() and "0 bytes" in empty.text() and out_path in empty.text()
-        (session.cwd / "print").touch()
-        wait_until(lambda: job.log._path.stat().st_size == 6, timeout=15)
-        assert "READY" in poll_tool(session, "read", path=out_path).text()
-        snapshot = poll_tool(session, "job_output", id=job.id)
-        assert all(item in snapshot.text() for item in ("[running]", "6 bytes", out_path, "READY"))
-    finally:
-        (session.cwd / "release").touch()
-    terminal = poll_tool(session, "job_output", id=job.id, wait=5)
-    assert "[completed]" in terminal.text() and "exit code 0" in terminal.text()
 
+        (session.cwd / "print-head").touch()
+        wait_until(lambda: job.log._path.stat().st_size == len(head), timeout=15)
+        assert "[BOOT_START]" in poll_tool(session, "read", path=out_path).text()
+        live = poll_tool(session, "job_output", id=job.id)
+        assert all(item in live.text() for item in ("[running]", f"{len(head)} bytes", out_path, "[BOOT_START]"))
 
-@pytest.mark.parametrize("engine", ENGINES)
-def test_noisy_daemon_job_output_preview_and_full_spool(make_session, engine):
-    session = make_session(first_prompt=f"/shell {engine}")
-    probes = "".join(f"subsystem_probe_{i:03d} {'x' * 163}\n" for i in range(553))
-    payload = ("[BOOT_START]\n" + probes + "界" * 3000 + "[BOOT_READY]\n").encode()
-    (session.cwd / "boot.txt").write_bytes(payload)
-    command = python_command(selected(session), (
-        "from pathlib import Path; import sys, time\n"
-        "sys.stdout.buffer.write(Path('boot.txt').read_bytes()); sys.stdout.buffer.flush()\n"
-        "while not Path('release').exists(): time.sleep(0.02)"
-    ))
-    invoke(session, command, background=True)
-    job = next(iter(session.services["jobs"].jobs.values()))
-    try:
+        (session.cwd / "print-rest").touch()
         wait_until(lambda: job.log._path.stat().st_size == len(payload), timeout=15)
         for status in ("running", "completed"):
             if status == "completed":
                 (session.cwd / "release").touch()
                 assert job.done.wait(15)
             preview = poll_tool(session, "job_output", id=job.id)
-            size = len(preview.text().encode())
-            assert size <= 8192
+            assert len(preview.text().encode()) <= 8192
             heading, notice, tail = preview.text().split("\n", 2)
             assert f"{job.id} [{status}]" in heading and preview.details["status"] == status
-            assert "8KB" in notice and str(job.log) in notice and "Use read, grep, or shell tools" in notice
-            assert preview.details["output_path"] == str(job.log)
+            assert "8KB" in notice and out_path in notice and "Use read, grep, or shell tools" in notice
+            assert preview.details["output_path"] == out_path
             assert preview.details["output_bytes"] == len(payload) and preview.details["truncated"] is True
             assert tail.endswith("[BOOT_READY]\n") and "界" in tail and "\ufffd" not in tail
             assert payload.endswith(tail.encode())
+            if status == "completed":
+                assert "exit code 0" in heading
     finally:
+        (session.cwd / "print-head").touch()
+        (session.cwd / "print-rest").touch()
         (session.cwd / "release").touch()
 
-    rows = []
-    offset = 1
+    assert other_job.done.wait(15) and other_job.log != job.log
+    assert other_job.log._path.read_text().strip() == "other session"
+
+    rows, offset = [], 1
     while True:
-        page = poll_tool(session, "read", path=preview.details["output_path"], offset=offset)
+        page = poll_tool(session, "read", path=out_path, offset=offset)
         body, sep, _ = page.text().partition("\n[Showing ")
         rows.extend(row.partition("|")[2] for row in body.splitlines())
         if not sep:
@@ -277,63 +260,49 @@ def test_noisy_daemon_job_output_preview_and_full_spool(make_session, engine):
         offset = page.details["lines"][1] + 1
     assert "\n".join(rows).encode() + b"\n" == payload
 
+    grepped = poll_tool(session, "grep", path=out_path, pattern=r"subsystem_probe_\d{3}", offset=500, limit=53)
+    assert [int(n) for n in re.findall(r"subsystem_probe_(\d+)", grepped.text())] == list(range(500, 553))
+    assert grepped.details["matches"] == 53
 
-@pytest.mark.parametrize("long_error", [False, True], ids=["completed", "long-error"])
-def test_job_result_preview_spills_full_text(make_session, long_error):
+
+@pytest.mark.parametrize("case", ["completed", "long-error", "short-error"])
+def test_job_result_preview_spill_boundary(make_session, case):
     session = make_session()
-    # The result alone fits in 8 KiB. Its heading pushes it over the limit.
+    if case == "short-error":
+        model = "界" * 1500
+        error = capture_error("failed", phase="agent.run", context={"model": model})
+        job = session.services["jobs"].start_callable("worker", lambda _: ToolResult.error("短い\n", {"error": error}))
+        assert job.done.wait(5)
+        preview = poll_tool(session, "job_output", id=job.id)
+        assert preview.text().endswith("短い\n") and model in preview.text()
+        assert preview.details["output_bytes"] == len("短い\n".encode())
+        assert preview.details["truncated"] is False and preview.details["output_path"] is None
+        return
+
     payload = "始" + "x" * 8186 + "終"
     value = payload
-    if long_error:
+    if case == "long-error":
         error = capture_error("failed", phase="agent.run", context={"model": "界" * 4000})
         value = ToolResult.error(payload, {"error": error})
     job = session.services["jobs"].start_callable("worker", lambda _: value)
     assert job.done.wait(5)
 
     preview = poll_tool(session, "job_output", id=job.id)
-    size = len(preview.text().encode())
-    assert size <= 8192
+    assert len(preview.text().encode()) <= 8192
     assert preview.text().startswith(f"{job.id} [{job.status}]") and preview.text().endswith("終")
     assert "8KB" in preview.text() and "\ufffd" not in preview.text()
     assert preview.details["truncated"] is True and preview.details["output_bytes"] == 8192
     assert preview.details["output_path"] in preview.text()
-    if long_error:
+    if case == "long-error":
         assert preview.details["error"]["error_id"] == job.error_details["error_id"]
     page = poll_tool(session, "read", path=preview.details["output_path"], offset=1)
     assert page.text().startswith("1|" + payload[:4000]) and "[+" in page.text()
-
-
-def test_short_job_result_keeps_text_without_spilling(make_session):
-    session = make_session()
-    # A long diagnostic and a short body still fit together in the preview.
-    model = "界" * 1500
-    error = capture_error("failed", phase="agent.run", context={"model": model})
-    job = session.services["jobs"].start_callable("worker", lambda _: ToolResult.error("短い\n", {"error": error}))
-    assert job.done.wait(5)
-    preview = poll_tool(session, "job_output", id=job.id)
-    assert preview.text().endswith("短い\n")
-    assert preview.details["output_bytes"] == len("短い\n".encode())
-    assert preview.details["truncated"] is False and preview.details["output_path"] is None
-    assert model in preview.text()
-
-
-@pytest.mark.parametrize("engine", ENGINES)
-def test_foreground_preview_and_direct_read_keep_50_kib(make_session, engine):
-    session = make_session(first_prompt=f"/shell {engine}")
-    preview = invoke(session, python_command(selected(session), "print('x' * 60000)"))
-    assert preview.details["truncated"] is True and "50KB" in preview.text()
-    assert 49 * 1024 < len(preview.text().encode()) <= 50 * 1024
-    assert session.tool("read_output") is None
-    page = poll_tool(session, "read", path=preview.details["output_path"])
-    assert page.text().startswith("1|" + "x" * 4000 + " ... [+")
 
 
 CHILD_PROBE = """
 import os, time
 from pathlib import Path
 
-# Publish only after the child itself is running; the parent merely spawning it
-# is not enough to prove that the test actually observed a live descendant.
 created = ''
 if os.name == 'nt':
     import win32api, win32process
@@ -359,8 +328,6 @@ def observed_windows_child(directory):
 
     ready = directory / "child-ready"
     wait_until(ready.exists, timeout=15)
-    # Open before triggering cleanup and retain this exact process object through
-    # the assertion and failure cleanup; never re-open or terminate a recycled PID.
     pid, created = ready.read_text().split("\n", 1)
     rights = win32con.SYNCHRONIZE | win32con.PROCESS_TERMINATE | win32con.PROCESS_QUERY_INFORMATION
     handle = win32api.OpenProcess(rights, False, int(pid))
@@ -382,7 +349,6 @@ def observed_windows_child(directory):
                 try:
                     win32api.TerminateProcess(handle, 1)
                 except win32api.error:
-                    # The real job cleanup may win the race with failure cleanup.
                     if win32event.WaitForSingleObject(handle, 0) != win32event.WAIT_OBJECT_0:
                         raise
                 assert win32event.WaitForSingleObject(handle, 5000) == win32event.WAIT_OBJECT_0
@@ -430,6 +396,8 @@ def test_windows_job_owns_children_for_every_completion_path(make_session, engin
 @pytest.mark.skipif(os.name != "nt", reason="Windows kill-on-close acceptance")
 @pytest.mark.parametrize("engine", ENGINES)
 def test_windows_supervisor_crash_cleans_tree_without_inherited_job_handle(project, engine):
+    from virgo.tools.shell import probe_shell
+
     code = (
         "import os,time; from pathlib import Path; "
         "from virgo.harness.session import AgentSession; "
@@ -437,7 +405,6 @@ def test_windows_supervisor_crash_cleans_tree_without_inherited_job_handle(proje
         f"settings={{'execution':{{'mode':'no-limit'}}, 'shell':{{'executable':{shutil.which(engine)!r}}}}}); "
         "shell=s.services['shell'].current; "
     )
-    from virgo.tools.shell import probe_shell
     command = python_command(probe_shell(engine), CHILD_PROBE)
     code += (f"s.services['jobs'].start_command({command!r}, s.cwd); "
              "deadline=time.monotonic()+60\n"
@@ -463,46 +430,29 @@ def test_windows_supervisor_crash_cleans_tree_without_inherited_job_handle(proje
 def test_windows_repeated_commands_release_handles_and_isolate_jobs(make_session):
     import ctypes
     from ctypes import wintypes
+
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.GetCurrentProcess.restype = wintypes.HANDLE
     kernel.GetProcessHandleCount.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+
     def count():
         value = wintypes.DWORD()
         assert kernel.GetProcessHandleCount(kernel.GetCurrentProcess(), ctypes.byref(value))
         return value.value
+
     session = make_session()
     before = count()
     for _ in range(20):
         assert not invoke(session, "Write-Output done").is_error
     gc.collect()
     assert count() - before < 12
-    jobs = session.services['jobs']
+    jobs = session.services["jobs"]
     first = jobs.start_command("Start-Sleep 20", session.cwd)
     second = jobs.start_command("Start-Sleep 1; Write-Output independent", session.cwd)
     jobs.kill(first)
     wait_until(lambda: first.done.is_set() and second.done.is_set(), timeout=15)
     assert first.status == "killed" and second.status == "completed"
     assert "independent" in jobs.output(second)
-
-
-@pytest.mark.parametrize("engine", ENGINES)
-def test_two_sessions_keep_separate_background_logs(make_session, engine):
-    first = make_session(first_prompt=f"/shell {engine}")
-    second = make_session()
-    a = first.services["jobs"].start_command(python_command(selected(first), "print('first session')"), first.cwd)
-    b = second.services["jobs"].start_command(python_command(selected(second), "print('second session')"), second.cwd)
-    wait_until(lambda: a.done.is_set() and b.done.is_set(), timeout=15)
-    assert a.log != b.log
-    assert a.log._path.read_text().strip() == "first session"
-    assert b.log._path.read_text().strip() == "second session"
-
-
-def test_successful_foreground_command_reports_shell_exit_to_model(make_session):
-    session = make_session()
-    shell = selected(session)
-    run_turn(session, "check", tool_reply(shell.tool_name, {"command": python_command(shell, "print('checked')")}), "done")
-    observed = last_message_text(calls()[-1])
-    assert "checked" in observed and "Shell exit code: 0" in observed
 
 
 @pytest.mark.parametrize("background", [False, True])
@@ -515,10 +465,10 @@ def test_workdir_is_scoped_to_one_real_command(make_session, background):
     assert not receipt.is_error, receipt.text()
     if background:
         job = session.services["jobs"].get(receipt.details["job_id"])
-        assert job.done.wait(5)
-        assert job.cwd == directory
-    assert (directory / "marker").exists()
-    assert not (session.cwd / "marker").exists()
+        assert job.done.wait(5) and job.cwd == directory
+    else:
+        assert "Shell exit code: 0" in last_message_text(calls()[-1])
+    assert (directory / "marker").exists() and not (session.cwd / "marker").exists()
     assert not invoke(session, command).is_error
     assert (session.cwd / "marker").exists()
 
@@ -542,16 +492,7 @@ def test_fast_background_python_notification_does_not_trigger_faux_glob(make_ses
     )
     results = tool_results(session)
     assert [r.tool_name for r in results] == [shell.tool_name]
-    assert results[0].details["job_id"]
-    assert (session.cwd / "fast").exists()
-
-
-def test_missing_workdir_never_starts_payload(make_session):
-    session = make_session()
-    command = python_command(selected(session), "from pathlib import Path; Path('unexpected').touch()")
-    receipt = invoke(session, command, workdir="absent")
-    assert receipt.is_error
-    assert not (session.cwd / "unexpected").exists()
+    assert results[0].details["job_id"] and (session.cwd / "fast").exists()
 
 
 def test_workdir_used_for_final_command_review_after_argument_hook(make_session, monkeypatch):
@@ -577,44 +518,44 @@ def test_workdir_used_for_final_command_review_after_argument_hook(make_session,
     command = python_command(selected(session), "from pathlib import Path; Path('reviewed-marker').touch()")
     receipt = invoke(session, command, workdir=".")
     assert not receipt.is_error, receipt.text()
-    assert reviewed[-1] == (subdir, session.cwd)
-    assert (subdir / "reviewed-marker").is_file()
+    assert reviewed[-1] == (subdir, session.cwd) and (subdir / "reviewed-marker").is_file()
 
 
-@pytest.mark.parametrize("when", ["preflight", "after_hook"])
-@pytest.mark.parametrize("workdir", ["bad\0path", "missing", "file"])
-def test_invalid_explicit_workdir_is_recoverable(broker_session, monkeypatch, workdir, when):
-    session = broker_session()
+def test_invalid_workdir_blocks_start_and_recovers(broker_session, monkeypatch):
+    from tests.support.diagnostics import session_records
+
+    session = broker_session(persist=True)
+    command = python_command(selected(session), "from pathlib import Path; Path('unexpected').touch()")
+    for background in (False, True):
+        receipt = invoke(session, command, workdir="absent", background=background)
+        assert receipt.is_error and "error" not in receipt.details
+        assert not (session.cwd / "unexpected").exists()
+    assert not session.services["jobs"].jobs and not session_records(session)
+
     (session.cwd / "file").touch()
     started = []
     monkeypatch.setattr("virgo.tools.bash.spawn", lambda *a, **kw: started.append(True))
     shell = session.tool(selected(session).tool_name)
-    remove_hook = None
-    if when == "after_hook":
-        def rewrite(event, _session):
-            if event.tool_name == shell.name:
-                event.args["workdir"] = workdir
-
-        remove_hook = session.bus.on("tool_call", rewrite, priority=50)
-    receipt = invoke(session, "echo ready", workdir="." if when == "after_hook" else workdir)
-    assert receipt.is_error and "error" not in receipt.details, receipt.text()
-    assert "workdir" in receipt.text().lower()
-    assert receipt.details["boundary"]["payload_started"] is False
-    assert not started and not session.ui.questions
-    if remove_hook:
-        remove_hook()
+    for when in ("preflight", "after_hook"):
+        for workdir in ("bad\0path", "missing", "file"):
+            remove_hook = None
+            if when == "after_hook":
+                remove_hook = session.bus.on(
+                    "tool_call",
+                    lambda event, _s, w=workdir: event.args.__setitem__("workdir", w) if event.tool_name == shell.name else None,
+                    priority=50,
+                )
+            try:
+                receipt = invoke(session, "echo ready", workdir="." if when == "after_hook" else workdir)
+            finally:
+                if remove_hook:
+                    remove_hook()
+            assert receipt.is_error and "error" not in receipt.details, receipt.text()
+            assert "workdir" in receipt.text().lower()
+            assert receipt.details["boundary"]["payload_started"] is False
+            assert not started and not session.ui.questions
     monkeypatch.setattr(shell, "execute", lambda *_: started.append(True) or "ready")
-    corrected = invoke(session, "echo ready", workdir=".")
-    assert not corrected.is_error and started == [True]
-
-
-def test_missing_job_workdir_leaves_no_failed_job_or_diagnostic(broker_session):
-    from tests.support.diagnostics import session_records
-
-    session = broker_session(persist=True)
-    receipt = invoke(session, "echo ready", workdir="absent", background=True)
-    assert receipt.is_error and "error" not in receipt.details
-    assert not session.services["jobs"].jobs and not session_records(session)
+    assert not invoke(session, "echo ready", workdir=".").is_error and started == [True]
 
 
 @pytest.mark.parametrize("method", ["preflight", "before_execute"])
@@ -624,11 +565,7 @@ def test_workdir_does_not_hide_boundary_failure(broker_session, monkeypatch, met
     started = []
     shell = session.tool(selected(session).tool_name)
     monkeypatch.setattr(shell, "execute", lambda *_: started.append(True) or "ran")
-
-    def unavailable(event):
-        raise OSError("injected boundary failure")
-
-    monkeypatch.setattr(provider, method, unavailable)
+    monkeypatch.setattr(provider, method, lambda _ev: (_ for _ in ()).throw(OSError("injected boundary failure")))
     receipt = invoke(session, "echo ready", workdir=".")
     assert receipt.is_error and receipt.details["status"] == "execution_unavailable"
     assert receipt.details["error"]["phase"] == f"permission.{method}"
@@ -644,41 +581,34 @@ def test_sandbox_outside_workdir_is_resource_denied_and_supports_approval(broker
     other = tmp_path / "other-workdir"
     other.mkdir()
 
-    # 1. Declining inline prompt returns blocked resource_denied (never fatal, no payload start).
+    def assert_blocked(res, session, *, dimension, reason):
+        assert res.is_error and res.details["status"] == "resource_denied"
+        assert res.details["boundary"]["dimension"] == dimension
+        assert res.details["boundary"]["reason"] == reason
+        assert res.details["boundary"]["payload_started"] is False
+        assert res.details["error"]["kind"] == "blocked"
+        assert all(r["kind"] == "blocked" for r in session_records(session))
+
+    # 1. Declining inline prompt and protected-path workdir both fail closed without starting payload.
     ui_decline = RecordingUI(["n"])
     session = broker_session(ui=ui_decline, persist=True)
     started = []
     monkeypatch.setattr("virgo.tools.bash.spawn", lambda *a, **kw: started.append(True))
     denied = invoke(session, "echo ready", workdir=str(outside))
-    assert denied.is_error and denied.details["status"] == "resource_denied"
-    assert denied.details["boundary"]["dimension"] == "read_paths"
-    assert denied.details["boundary"]["reason"] == "user_declined"
-    assert denied.details["boundary"]["payload_started"] is False
-    assert denied.details["error"]["kind"] == "blocked"
+    assert_blocked(denied, session, dimension="read_paths", reason="user_declined")
     assert denied.details["error"]["error_id"] not in ui_decline.text
-    assert all(r["kind"] == "blocked" for r in session_records(session))
     assert len(ui_decline.questions) == 1 and not started
 
-    # 2. Protected path workdir is hard-denied without prompting and never escalates to fatal.
     protected = invoke(session, "echo secret", workdir=str(session.paths.private))
-    assert protected.is_error and protected.details["status"] == "resource_denied"
-    assert protected.details["boundary"]["dimension"] == "protected_path"
-    assert protected.details["boundary"]["reason"] == "protected_path"
+    assert_blocked(protected, session, dimension="protected_path", reason="protected_path")
     assert protected.details["boundary"]["escalation_available"] is False
-    assert protected.details["error"]["kind"] == "blocked"
-    assert all(r["kind"] == "blocked" for r in session_records(session))
     assert len(ui_decline.questions) == 1
 
-    # 3. Non-interactive / approval=never returns blocked resource_denied (not fatal).
+    # 2. Non-interactive / approval=never returns blocked resource_denied (not fatal).
     no_ask = broker_session(approval="never", persist=True)
-    blocked = invoke(no_ask, "echo ready", workdir=str(outside))
-    assert blocked.is_error and blocked.details["status"] == "resource_denied"
-    assert blocked.details["boundary"]["reason"] == "approval_disabled"
-    assert blocked.details["error"]["kind"] == "blocked"
-    assert all(r["kind"] == "blocked" for r in session_records(no_ask))
+    assert_blocked(invoke(no_ask, "echo ready", workdir=str(outside)), no_ask, dimension="read_paths", reason="approval_disabled")
 
-    # 4. Approving grants read_paths and admits execution; a second ungranted workdir still prompts cleanly
-    # instead of crashing inside before_execute when prior grants exist.
+    # 3. Approving grants read_paths; a second ungranted workdir still prompts cleanly.
     ui_allow = RecordingUI(["y", "n"])
     approved_session = broker_session(ui=ui_allow, persist=True)
     shell = approved_session.tool(selected(approved_session).tool_name)
@@ -694,8 +624,5 @@ def test_sandbox_outside_workdir_is_resource_denied_and_supports_approval(broker
     ok = invoke(approved_session, "echo ready", workdir=str(outside))
     assert not ok.is_error and seen == [(str(outside.resolve()), True)]
     second = invoke(approved_session, "echo ready", workdir=str(other))
-    assert second.is_error and second.details["status"] == "resource_denied"
-    assert second.details["boundary"]["reason"] == "user_declined"
-    assert second.details["error"]["kind"] == "blocked"
-    assert all(r["kind"] == "blocked" for r in session_records(approved_session))
+    assert_blocked(second, approved_session, dimension="read_paths", reason="user_declined")
     assert len(ui_allow.questions) == 2
