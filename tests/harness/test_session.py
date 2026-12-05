@@ -16,9 +16,9 @@ from copy import deepcopy
 
 import pytest
 
-from virgo.agent import AgentEvent, AgentTool, ToolResult
+from virgo.agent import AgentTool, ToolResult
 from virgo.ai.providers import faux
-from virgo.ai.stream import StreamEvent
+from virgo.ai.stream import EventStream, StreamEvent
 from virgo.ai.types import (
     AssistantMessage,
     ImageContent,
@@ -35,7 +35,8 @@ from virgo.ai.types import (
 from virgo.cli import main as cli
 from virgo.harness.session import AgentSession, Runtime
 from virgo.harness.settings import Paths
-from virgo.harness.store import SessionSaveError, SessionStore, _locked_file
+from virgo.harness.store import SessionSaveError, SessionStore
+from virgo.paths import locked_file
 
 from tests.support import REPO_ROOT
 from tests.support.harness import (
@@ -260,58 +261,99 @@ def test_run_boundaries_preserve_notification_runs_without_entering_context(make
     assert len(messages) == 4 and messages[2].kind == "notification"
 
 
-def test_stream_history_records_block_arrival_and_isolates_child_streams(make_session, project):
+def test_stream_history_records_block_arrival_and_isolates_child_streams(make_session, monkeypatch):
     session = make_session(persist=True)
-    message = AssistantMessage()
+    call_index = 0
 
-    def emit(kind, index):
-        session.main._on_event(AgentEvent(
-            "message_update", stream_event=StreamEvent(kind, message, index),
-        ))
+    def scripted_stream(model, _ctx, _opts):
+        nonlocal call_index
+        call_index += 1
+        out = AssistantMessage(api="faux", provider=model.provider, model=model.id)
+        if call_index == 1:
+            def events():
+                yield StreamEvent("start", out)
+                out.stop_reason = "error"
+                out.error_kind = "retryable"
+                out.error_message = "temporary"
+                yield StreamEvent("error", out)
+            return EventStream(events(), out)
+        if call_index == 2:
+            native = RawContent("openai-responses", {
+                "type": "web_search_call", "id": "search", "status": "in_progress", "action": {"query": "news"},
+            })
 
-    message.content.append(ThinkingContent("Plan"))
-    emit("thinking_start", 0)
-    emit("thinking_delta", 0)
-    message.content.append(TextContent("Checking"))
-    emit("text_start", 1)
-    message.content.append(ToolCall("local", "read", {"path": "file.txt"}))
-    emit("toolcall_start", 2)
-    native = RawContent("openai-responses", {
-        "type": "web_search_call", "id": "search", "status": "in_progress", "action": {"query": "news"},
-    })
-    message.content.append(native)
-    emit("native_tool_start", 3)
-    message.content.append(TextContent("While the search runs"))
-    emit("text_start", 4)
-    native.data["status"] = "searching"
-    emit("native_tool_delta", 3)
-    native.data["status"] = "completed"
-    emit("native_tool_end", 3)
-    for kind, index in (("text_delta", 4), ("text_end", 4), ("toolcall_delta", 2), ("thinking_end", 0)):
-        emit(kind, index)
-    emit("retry", -1)
-    session.main._on_event(AgentEvent("message_end", message=message))
+            def events():
+                yield StreamEvent("start", out)
+                out.content.append(ThinkingContent("Plan"))
+                yield StreamEvent("thinking_start", out, 0)
+                yield StreamEvent("thinking_delta", out, 0)
+                out.content.append(TextContent("Checking"))
+                yield StreamEvent("text_start", out, 1)
+                out.content.append(ToolCall("local", "agent", {"description": "Inspect", "prompt": "Check"}))
+                yield StreamEvent("toolcall_start", out, 2)
+                out.content.append(native)
+                yield StreamEvent("native_tool_start", out, 3)
+                out.content.append(TextContent("While the search runs"))
+                yield StreamEvent("text_start", out, 4)
+                native.data["status"] = "searching"
+                yield StreamEvent("native_tool_delta", out, 3)
+                native.data["status"] = "completed"
+                yield StreamEvent("native_tool_end", out, 3)
+                for kind, index in (("text_delta", 4), ("text_end", 4), ("toolcall_delta", 2), ("toolcall_end", 2), ("thinking_end", 0)):
+                    yield StreamEvent(kind, out, index)
+                out.stop_reason = "tool_use"
+                yield StreamEvent("done", out)
+            return EventStream(events(), out)
+        reply_text = "Child reply" if call_index == 3 else "Main done"
+
+        def events():
+            yield StreamEvent("start", out)
+            out.content.append(TextContent(reply_text))
+            yield StreamEvent("text_start", out, 0)
+            yield StreamEvent("text_delta", out, 0, reply_text)
+            yield StreamEvent("text_end", out, 0)
+            out.stop_reason = "stop"
+            yield StreamEvent("done", out)
+        return EventStream(events(), out)
+
+    monkeypatch.setattr(faux, "stream", scripted_stream)
+    session.prompt("go")
+    assert call_index == 4 and session.main.agent.last_text == "Main done"
 
     restored = SessionStore.load(session.store.path)
     records = restored.custom("transcript_stream")
     assert [(record["stream_type"], record["index"]) for record in records] == [
+        ("retry", -1),
         ("thinking_start", 0), ("text_start", 1), ("toolcall_start", 2),
         ("native_tool_start", 3), ("text_start", 4), ("native_tool_delta", 3),
-        ("native_tool_end", 3), ("retry", -1),
+        ("native_tool_end", 3),
+        ("text_start", 0),
     ]
-    assert all(set(record) == {"agent", "stream_type", "index", "block"} for record in records)
-    assert [records[index]["block"]["data"]["status"] for index in (3, 5, 6)] == ["in_progress", "searching", "completed"]
-    assert records[-1]["block"] is None
-    assert restored.build_context()[0] == [message]
+    assert all(record["agent"] == "main" and set(record) == {"agent", "stream_type", "index", "block"} for record in records)
+    assert records[0]["block"] is None
+    assert [records[index]["block"]["data"]["status"] for index in (4, 6, 7)] == ["in_progress", "searching", "completed"]
+
+    context, _ = restored.build_context()
+    assert [type(m).__name__ for m in context] == ["UserMessage", "AssistantMessage", "ToolResultMessage", "AssistantMessage"]
+    assert context[1].content == [
+        ThinkingContent("Plan"),
+        TextContent("Checking"),
+        ToolCall("local", "agent", {"description": "Inspect", "prompt": "Check"}),
+        RawContent("openai-responses", {
+            "type": "web_search_call", "id": "search", "status": "completed", "action": {"query": "news"},
+        }),
+        TextContent("While the search runs"),
+    ]
+    assert "Child reply" in context[2].text()
 
     # Child stream events stay in the child store without polluting main transcript history.
-    child_store = SessionStore.new(None, project)
-    child = Runtime(session, "worker", "subagent", store=child_store, tools=[])
-    child._on_event(AgentEvent("message_update", agent="worker", stream_event=StreamEvent(
-        "text_start", AssistantMessage([TextContent("Child reply")]), 0,
-    )))
-    assert len(child_store.custom("transcript_stream")) == 1
-    assert len(SessionStore.load(session.store.path).custom("transcript_stream")) == len(records)
+    children = session.subagent_store_for(session.store).list()
+    assert len(children) == 1
+    child_store = SessionStore.load(children[0]["path"])
+    child_records = child_store.custom("transcript_stream")
+    assert len(child_records) == 1 and child_records[0]["agent"] == children[0]["id"]
+    assert child_records[0]["block"]["type"] == "text" and child_records[0]["block"]["text"] == "Child reply"
+    assert child_store.build_context()[0][-1].text() == "Child reply"
 
 
 def test_session_numbers_outside_the_list_are_rejected(make_session, project, monkeypatch, capsys):
@@ -613,7 +655,7 @@ def _append_from_threads(path, writer, barrier):
 def test_concurrent_readers_and_appends_share_boundary(project):
     path = Paths(project).sessions / "20250101-000000_workers" / "session.jsonl"
     write_legacy_session(path, project, "2025-01-01")
-    with _locked_file(path, "rb"):
+    with locked_file(path, "rb"):
         subprocess.run(
             [sys.executable, "-c", "import sys; from virgo.harness.store import SessionStore; "
              "SessionStore.load(sys.argv[1])", str(path)],

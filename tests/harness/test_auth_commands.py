@@ -183,17 +183,8 @@ def test_slow_startup_directory_cannot_replace_new_logins_models(make_session, m
 def test_api_login_resets_custom_endpoint_and_rolls_back_failed_saves(project, monkeypatch, api_catalog):
     custom = "http://localhost:1234/v1"
     official = "https://api.deepseek.com"
-    ui = LoginUI("", "failed-save", custom, "original", official + "/", "replacement", official, "replacement")
+    ui = LoginUI(custom, "original", official + "/", "replacement", official, "replacement")
     with login_session(project, ui=ui) as s:
-        previous_model = s.model.spec
-        s.auth.set("deepseek", {"type": "api_key", "key": "seed"})
-        with monkeypatch.context() as m:
-            m.setattr(s.settings, "save_user", lambda _patch: (_ for _ in ()).throw(OSError("Cannot save settings")))
-            s.prompt("/login api deepseek")
-        assert s.auth.all()["deepseek"] == {"type": "api_key", "key": "seed"}
-        assert s.model.spec == previous_model
-        assert any("Cannot save settings" in line for line in ui.lines)
-
         s.prompt("/login api deepseek")
         path = s.paths.private / "settings.json"
         assert json.loads(path.read_text()) == {

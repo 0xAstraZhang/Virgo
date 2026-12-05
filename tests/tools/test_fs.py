@@ -143,7 +143,7 @@ def test_file_tools_enforce_scope_symlinks_and_private_paths(project):
     try:
         link.symlink_to(hidden)
     except OSError:
-        return
+        pytest.skip("symlinks require privilege on this host")
     for tool in (READ, GREP):
         arguments = {"path": "link.txt", **({"pattern": "private"} if tool is GREP else {})}
         res = make_file_tool(tool, lambda _ctx: scoped).execute(arguments, ctx(project))
@@ -231,13 +231,39 @@ def test_grep_context_dedup_wide_excerpts_and_chunk_boundaries(project):
     chunk = GREP.execute({"pattern": "needle", "path": "mixed", "context": 1}, ctx(project)).as_text().splitlines()
     assert chunk == ["mixed-4096-pre", "mixed:4097:needle", "mixed-4098-next\ufffd"]
 
+    fixed_dir = project / "fixed"
+    fixed_dir.mkdir()
+    (fixed_dir / "a.py").write_text("foo(bar[0])\nfoo(bar[0]) + 1\nother\n")
+    (fixed_dir / "b.py").write_text("foo(bar[0])\n")
+    (fixed_dir / "c.py").write_text("foo_regex_only\n")
+    lit = GREP.execute({"path": "fixed", "pattern": "foo(bar[0])", "fixed_strings": True, "mode": "files"}, ctx(project))
+    assert not lit.is_error
+    assert [Path(p).as_posix() for p in lit.as_text().splitlines()] == ["fixed/a.py", "fixed/b.py"]
+    assert lit.details == {"files": 2, "mode": "files"}
+    counted = GREP.execute({"path": "fixed", "pattern": "foo(bar[0])", "fixed_strings": True, "mode": "count"}, ctx(project))
+    assert not counted.is_error
+    assert [Path(p).as_posix() for p in counted.as_text().splitlines()] == ["fixed/a.py:2", "fixed/b.py:1"]
+    assert counted.details == {"files": 2, "matches": 3, "mode": "count"}
+
+    for idx, newline in enumerate(("\n", "\r\n")):
+        ml_dir = project / f"ml_{idx}"
+        ml_dir.mkdir()
+        (ml_dir / "app.py").write_text("def foo(\n    x,\n    y,\n):\n    return x\n", newline=newline)
+        (ml_dir / "app_test.py").write_text("def foo(\n    x,\n):\n    return x\n", newline=newline)
+        (ml_dir / "notes.md").write_text("def foo(\n    doc,\n):\n    pass\n", newline=newline)
+        ml = GREP.execute({"path": ml_dir.name, "pattern": r"def foo\(\r?\n\s+x,", "multiline": True, "glob": "app.py"}, ctx(project))
+        assert not ml.is_error, ml.as_text()
+        assert f"{ml_dir.name}/app.py:1:" in ml.as_text() and "app_test.py" not in ml.as_text()
+        single = GREP.execute({"path": ml_dir.name, "pattern": r"def foo\(\r?\n\s+x,", "glob": "app.py"}, ctx(project))
+        assert not single.is_error and single.as_text() == "(no matches)"
+
 
 @pytest.mark.parametrize("raw,pattern,options,expected", [
     ("K".encode(), "k", {"ignore_case": True}, 1),
     ("中文".encode(), r"^\w+$", {"multiline": True}, 1),
     (b"a\nb", r"a\nb", {}, 0),
     (b"a\r\nb", "a\r\nb", {"fixed_strings": True}, 0),
-    (b"\xff", "", {"fixed_strings": True}, 1),
+    (b"\xff", "\ufffd", {"fixed_strings": True}, 1),
     (b"", "", {"fixed_strings": True}, 0),
 ])
 def test_grep_modes_agree_on_text_matches(project, raw, pattern, options, expected):
@@ -329,6 +355,19 @@ def test_glob_segments_braces_depth_types_and_cancel(project):
     assert found("**/*.{ts,tsx}") == {"src/a.ts", "src/b.tsx"}
     assert found("./*.py") == {"main.py"} and found(r"src\*.ts") == {"src/a.ts"}
     assert found("*", max_depth=1) == {"main.py", "root.md"}
+
+    def searched(glob, **kw):
+        out = GREP.execute({"pattern": "value", "glob": glob, **kw}, ctx(project))
+        assert not out.is_error, out.as_text()
+        lines = [Path(line.split(":", 1)[0]).as_posix() for line in out.as_text().splitlines()]
+        return set() if lines == ["(no matches)"] else set(lines)
+
+    assert searched("*.py") == searched("**/*.py") == nested | {"main.py", "docs/a.py"}
+    assert searched("src/**/*.py") == nested
+    assert searched("src/*.py") == {"src/top.py"}
+    assert searched("*.md") == {"root.md", "src/pkg/notes.md"}
+    assert searched("{main.py,notes.md}", mode="files") == {"main.py", "src/pkg/notes.md"}
+    assert searched("**/*.{ts,tsx}") == {"src/a.ts", "src/b.tsx"}
 
     limited = GLOB.execute({"pattern": "**/*", "limit": 2}, ctx(project))
     assert not limited.is_error and len(limited.as_text().splitlines()) == 3 and "more" in limited.as_text()

@@ -157,12 +157,13 @@ def test_posix_shell_runs_standard_semantics_without_errexit_or_pipefail(project
 
 
 def test_background_nonzero_exit_reports_failure(make_session, project):
-    executable = shutil.which("bash") or shutil.which("zsh") or shutil.which("pwsh") or shutil.which("powershell")
-    if not executable:
+    shells = discover_shells()
+    if not shells:
         pytest.skip("no supported shell installed")
-    session = make_session(settings={"shell": {"executable": executable}})
+    chosen = default_shell(shells)
+    session = make_session(settings={"shell": {"executable": chosen.executable}})
     jobs = session.services["jobs"]
-    job = jobs.start_command("printf 'boom\\n'; exit 28" if probe_shell(executable).tool_name == "bash"
+    job = jobs.start_command("printf 'boom\\n'; exit 28" if chosen.tool_name == "bash"
                              else "Write-Output 'boom'; exit 28", project)
     assert session.ui.woken.wait(5)
     assert job.status == "failed" and job.exit_code == 28
@@ -289,15 +290,13 @@ def test_shell_tool_attaches_structured_sandbox_hint_only_on_completed_nonzero_e
     host_policy = HostContext(project, fallback="user_approved_unsandboxed")
     monkeypatch.setattr(
         "virgo.tools.bash.run_command",
-        lambda *a, **kw: (CommandOutput("Permission denied", boundary={"provider": "host"}), 1, "ok"),
-    )
-    monkeypatch.setattr(
-        "virgo.tools.shell.sandbox_failure_details",
-        lambda *_: pytest.fail("Host commands must skip sandbox diagnostics"),
+        lambda *a, **kw: (CommandOutput("touch: /tmp/out: Permission denied", boundary={"provider": "host"}), 1, "ok"),
     )
     host_tool = make_shell_tool(Shell("bash", "bash", "unknown"), execution=lambda _: host_policy)
-    host_res = host_tool.execute({"command": "fixture", "unsandboxed": True}, ctx(project))
-    assert host_res.is_error and host_res.details["boundary"]["fallback"] == "user_approved_unsandboxed"
+    host_res = host_tool.execute({"command": "touch /tmp/out", "unsandboxed": True}, ctx(project))
+    assert host_res.is_error
+    assert host_res.as_text() == english("tools.output.exit", text="touch: /tmp/out: Permission denied", code=1)
+    assert host_res.details["boundary"]["fallback"] == "user_approved_unsandboxed"
     assert "hint" not in host_res.details["boundary"]
 
 

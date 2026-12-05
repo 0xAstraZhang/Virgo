@@ -114,7 +114,7 @@ def test_background_output_reader_and_notification_are_bounded(make_session, eng
     invoke(session, python_command(selected(session), "import sys; sys.stdout.write('x'*32000000+'\\nFINAL\\n')"), background=True)
     job = next(iter(session.services["jobs"].jobs.values()))
     assert job.done.wait(15)
-    assert job.status == "completed" and job.log._path.stat().st_size > 32000000
+    assert job.status == "completed" and job.log.path.stat().st_size > 32000000
     gc.collect()
     tracemalloc.start()
     try:
@@ -220,13 +220,13 @@ def test_background_shell_live_spool_preview_grep_and_isolation(make_session, en
         assert "[running]" in empty.text() and "0 bytes" in empty.text() and out_path in empty.text()
 
         (session.cwd / "print-head").touch()
-        wait_until(lambda: job.log._path.stat().st_size == len(head), timeout=15)
+        wait_until(lambda: job.log.path.stat().st_size == len(head), timeout=15)
         assert "[BOOT_START]" in poll_tool(session, "read", path=out_path).text()
         live = poll_tool(session, "job_output", id=job.id)
         assert all(item in live.text() for item in ("[running]", f"{len(head)} bytes", out_path, "[BOOT_START]"))
 
         (session.cwd / "print-rest").touch()
-        wait_until(lambda: job.log._path.stat().st_size == len(payload), timeout=15)
+        wait_until(lambda: job.log.path.stat().st_size == len(payload), timeout=15)
         for status in ("running", "completed"):
             if status == "completed":
                 (session.cwd / "release").touch()
@@ -248,7 +248,7 @@ def test_background_shell_live_spool_preview_grep_and_isolation(make_session, en
         (session.cwd / "release").touch()
 
     assert other_job.done.wait(15) and other_job.log != job.log
-    assert other_job.log._path.read_text().strip() == "other session"
+    assert other_job.log.path.read_text().strip() == "other session"
 
     rows, offset = [], 1
     while True:
@@ -495,40 +495,47 @@ def test_fast_background_python_notification_does_not_trigger_faux_glob(make_ses
     assert results[0].details["job_id"] and (session.cwd / "fast").exists()
 
 
-def test_workdir_used_for_final_command_review_after_argument_hook(make_session, monkeypatch):
-    from virgo.harness import execution
+def test_workdir_used_for_final_command_review_after_argument_hook(make_session, tmp_path):
+    from tests.support.harness import RecordingUI
 
-    session = make_session(settings={"permissions": {"confirmHighRisk": True}})
-    original = execution.detect_high_risk_command
-    reviewed = []
-
-    def review(command, cwd, workspace, **kwargs):
-        reviewed.append((cwd, workspace))
-        return original(command, cwd, workspace, **kwargs)
-
-    monkeypatch.setattr(execution, "detect_high_risk_command", review)
+    ui = RecordingUI(["n"])
+    session = make_session(ui=ui, settings={"execution": {"mode": "no-limit"}, "permissions": {"confirmHighRisk": True}})
+    outside = tmp_path / "outside-review"
+    victim = outside / "victim"
+    victim.mkdir(parents=True)
     subdir = session.cwd / "reviewed"
     subdir.mkdir()
 
+    target_workdir = str(outside)
+    tool_name = selected(session).tool_name
+
     def rewrite(event, _session):
-        if event.tool_name == selected(session).tool_name:
-            event.args["workdir"] = subdir.name
+        if event.tool_name == tool_name:
+            event.args["workdir"] = target_workdir
 
     session.bus.on("tool_call", rewrite, priority=1000)
-    command = python_command(selected(session), "from pathlib import Path; Path('reviewed-marker').touch()")
-    receipt = invoke(session, command, workdir=".")
-    assert not receipt.is_error, receipt.text()
-    assert reviewed[-1] == (subdir, session.cwd) and (subdir / "reviewed-marker").is_file()
+    delete_cmd = "Remove-Item -Recurse -Force ./victim" if tool_name == "powershell" else "rm -rf ./victim"
+    receipt = invoke(session, delete_cmd, workdir=".")
+    assert receipt.is_error and receipt.details["status"] == "high_risk_denied"
+    assert len(ui.questions) == 1 and victim.exists()
+
+    target_workdir = subdir.name
+    safe_cmd = python_command(selected(session), "from pathlib import Path; Path('reviewed-marker').touch()")
+    safe_receipt = invoke(session, safe_cmd, workdir=".")
+    assert not safe_receipt.is_error, safe_receipt.text()
+    assert len(ui.questions) == 1 and (subdir / "reviewed-marker").is_file()
 
 
-def test_invalid_workdir_blocks_start_and_recovers(broker_session, monkeypatch):
+@pytest.mark.parametrize("mode", ["host", "sandbox"])
+def test_invalid_workdir_blocks_start_and_recovers(make_session, broker_session, monkeypatch, mode):
     from tests.support.diagnostics import session_records
 
-    session = broker_session(persist=True)
+    session = make_session(persist=True) if mode == "host" else broker_session(persist=True)
     command = python_command(selected(session), "from pathlib import Path; Path('unexpected').touch()")
     for background in (False, True):
         receipt = invoke(session, command, workdir="absent", background=background)
         assert receipt.is_error and "error" not in receipt.details
+        assert "workdir" in receipt.text().lower()
         assert not (session.cwd / "unexpected").exists()
     assert not session.services["jobs"].jobs and not session_records(session)
 
