@@ -25,19 +25,18 @@ from .output import (
 from .shell_env import shell_environment
 
 DEFAULT_TIMEOUT = 120
-MAX_TIMEOUT = 3600
 _STATUS_RESERVE = 256
 
 BASH_PARAMS = {
     "type": "object",
     "properties": {
         "command": {"type": "string", "minLength": 1, "description": english("tools.shell.param_command")},
+        "unsandboxed": {"type": "boolean", "description": english("tools.shell.param_unsandboxed")},
         "workdir": {"type": "string", "minLength": 1, "description": english("tools.shell.param_workdir")},
         "timeout": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": MAX_TIMEOUT,
-            "description": english("tools.shell.param_timeout", default=DEFAULT_TIMEOUT, maximum=MAX_TIMEOUT),
+            "description": english("tools.shell.param_timeout", default=DEFAULT_TIMEOUT),
         },
     },
     "required": ["command"],

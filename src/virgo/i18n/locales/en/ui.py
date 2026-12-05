@@ -9,6 +9,13 @@ MESSAGES = {
     "This trusted extension runs outside the native sandbox and may modify host state.",
     "ui.approval.high_risk": "High-risk command detected ({category}): {risk}\nCommand: {command}\n"
     "Working directory: {cwd}\nApprove executing this command once?",
+    "ui.approval.unsandboxed": "Command: {command}\nWorking directory: {cwd}\n"
+    "Run this single command outside the sandbox with No-Limit (Host) authority? "
+    "The session stays in {mode}. To switch permanently, use /permissions no-limit.",
+    "ui.approval.unsandboxed_high_risk": "High-risk command detected ({category}): {risk}\n"
+    "Command: {command}\nWorking directory: {cwd}\n"
+    "Run this single command outside the sandbox with No-Limit (Host) authority? "
+    "The session stays in {mode}. To switch permanently, use /permissions no-limit.",
     "ui.approval.no_limit": "Native sandbox is unavailable: {error}\nCommand: {command}\n"
     "Working directory: {cwd}\nRun this single command with No-Limit (Host) authority? "
     "(Session remains in {mode}; switch permanently with /permissions no-limit.)",

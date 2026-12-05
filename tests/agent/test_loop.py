@@ -131,19 +131,17 @@ def test_external_abort_and_interrupt_cancel_parallel_batch_and_join_workers():
     assert agent2.last_text == "restarted"
 
 
-def test_prerequisite_failure_and_invalid_sequential_call_ordering():
+def test_invalid_sequential_call_does_not_serialize_reads_and_hook_recovery_continues():
     barrier = threading.Barrier(2, timeout=1)
     probe = AgentTool("probe", "Meet both readers", {}, lambda *_: (barrier.wait(), "met")[1], side_effect="read")
-    gate = AgentTool("gate", "Serial tool", {"required": ["target"]}, lambda *_: "unexpected",
-                     sequential=True, prerequisite_for="process")
+    gate = AgentTool("gate", "Serial tool", {"required": ["target"]}, lambda *_: "unexpected", sequential=True)
     agent, _ = run_agent([probe, gate], faux.reply(tools=[("probe", {}), ("gate", {}), ("probe", {})]), faux.reply("done"))
     results = _tool_results(agent)
     assert results[1].is_error and results[0].text() == results[2].text() == "met"
 
-    # A failed prerequisite still blocks later calls in its scope even if after_tool_call recovers the result.
     started = []
     process = AgentTool("process", "", {}, lambda _, ctx: started.append(ctx.call_id) or "ran", execution_scope="process")
-    request = AgentTool("request", "", {}, lambda *_: ToolResult.error("denied"), prerequisite_for="process")
+    request = AgentTool("request", "", {}, lambda *_: ToolResult.error("denied"), sequential=True)
     agent2, _ = run_agent(
         [process, request, echo_tool("observe"), echo_tool("barrier", sequential=True)],
         faux.reply(tools=[("process", {}, "before"), ("request", {}), ("observe", {}),
@@ -153,8 +151,7 @@ def test_prerequisite_failure_and_invalid_sequential_call_ordering():
     )
     results2 = _tool_results(agent2)
     assert results2[1].text() == "handled" and not results2[1].is_error
-    assert started == ["before"]
-    assert results2[-1].is_error and "request failed" in results2[-1].text()
+    assert started == ["before", "after"] and not results2[-1].is_error and results2[-1].text() == "ran"
 
 
 def test_tool_dispatch_validation_and_runtime_errors_become_tool_results():

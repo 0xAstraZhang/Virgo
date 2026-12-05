@@ -6,7 +6,6 @@ from dataclasses import replace
 
 import pytest
 
-from virgo import ai
 from virgo.agent import AgentTool
 from virgo.ai.providers import faux, responses
 from virgo.ai.types import (
@@ -561,78 +560,3 @@ def test_length_limited_compaction_bounds_recovery_and_resets_cleanly(make_sessi
     install_responses(monkeypatch, length_limited(), "done")
     s2.prompt("Continue")
     assert s2.main.agent.last_text == "done"
-
-
-@pytest.mark.parametrize("fault", ["error", "length", "empty", "cancelled", "exception"])
-def test_model_requested_compaction_handles_failures_and_exceptions(make_session, monkeypatch, fault):
-    session = make_session("Earlier findings " * 100, persist=True, first_prompt="Record findings.",
-                           settings={"compaction": {"keepRecentTokens": 1}})
-    rt = session.main
-    before = []
-    session.bus.on("before_compact", lambda _: before.append((list(rt.messages), list(rt.ids))))
-    req = AssistantMessage([ToolCall("first", "compact_context", {})], stop_reason="tool_use")
-    retry = AssistantMessage([ToolCall("again", "compact_context", {})], stop_reason="tool_use")
-    if fault == "exception":
-        seen = install_responses(monkeypatch, req, "Continue with findings.")
-        orig_stream = ai.stream
-
-        def fail_summary(model, ctx, opts):
-            if _is_summary_request(ctx):
-                raise ConnectionError("Summary connection closed")
-            return orig_stream(model, ctx, opts)
-
-        monkeypatch.setattr(ai, "stream", fail_summary)
-        session.prompt("Start handoff.")
-        assert rt.agent.last_text == "Continue with findings." and session.store.last_compaction() is None
-        assert any(isinstance(m, UserMessage) and "Context compaction failed" in m.text() for m in seen[-1][1].messages)
-        return
-
-    failure = {
-        "empty": AssistantMessage(),
-        "error": AssistantMessage(stop_reason="error", error_message="model unavailable", error_kind="fatal"),
-        "length": AssistantMessage([TextContent("incomplete")], stop_reason="length"),
-        "cancelled": AssistantMessage(stop_reason="aborted"),
-    }[fault]
-    seen = install_responses(monkeypatch, req, failure, retry, "Continuing.")
-    session.prompt("Start next phase.")
-    assert len(before) == 1 and session.store.last_compaction() is None
-    assert rt.messages[:len(before[0][0])] == before[0][0]
-    if fault == "cancelled":
-        assert len(seen) == 2 and rt.messages[-1].stop_reason == "aborted"
-        session.prompt("Continue after cancel.")
-    assert sum(1 for _, ctx in seen if _is_summary_request(ctx)) == 1
-    assert any(isinstance(m, UserMessage) and m.kind == "notification" and fault in m.text() for m in seen[2][1].messages)
-    if fault != "cancelled":
-        assert any(isinstance(m, UserMessage) and "compaction skipped" in m.text() for m in seen[3][1].messages)
-    assert SessionStore.load(session.store.path).build_context() == (rt.messages, rt.ids)
-
-
-def test_model_requested_compaction_skips_when_disabled_empty_or_without_growth(make_session, monkeypatch):
-    # Disabled compaction hides compact_context and rejects direct calls before execution.
-    disabled = make_session(settings={"compaction": {"enabled": False}})
-    run_turn(disabled, "Work", "Done.")
-    req = AssistantMessage([ToolCall("skip", "compact_context", {})], stop_reason="tool_use")
-    seen = install_responses(monkeypatch, req, "Working.")
-    disabled.prompt("Request checkpoint.")
-    assert all(t.name != "compact_context" for t in seen[0][1].tools)
-    assert seen[-1][1].messages[-1].is_error and disabled.store.last_compaction() is None
-
-    # Enabled with no eligible earlier prefix skips cleanly.
-    empty = make_session(settings={"compaction": {"enabled": True}})
-    seen_empty = install_responses(monkeypatch, req, "Working.")
-    empty.prompt("Request checkpoint.")
-    notice = seen_empty[-1][1].messages[-1]
-    assert notice.kind == "notification" and "skipped" in notice.text() and "eligible" in notice.text()
-
-    # Back-to-back requests without task growth skip until new work accumulates.
-    s = make_session("First phase " * 200, first_prompt="Phase one.", settings={"compaction": {"keepRecentTokens": 1}})
-    r1 = AssistantMessage([ToolCall("c1", "compact_context", {})], stop_reason="tool_use")
-    r2 = AssistantMessage([ToolCall("c2", "compact_context", {"focus": "same"})], stop_reason="tool_use")
-    r3 = AssistantMessage([ToolCall("c3", "compact_context", {})], stop_reason="tool_use")
-    seen_g = install_responses(monkeypatch, r1, "First summary", r2, "Next phase", r3, "Second summary", "Done")
-    s.prompt("Checkpoint phase one.")
-    assert [_is_summary_request(ctx) for _, ctx in seen_g] == [False, True, False, False]
-    assert "skipped" in seen_g[-1][1].messages[-1].text()
-    s.prompt("Second phase work to summarize. " * 2000)
-    assert [_is_summary_request(ctx) for _, ctx in seen_g[4:]] == [False, True, False]
-    assert s.main.messages[0].kind == "summary" and "Second summary" in s.main.messages[0].text()

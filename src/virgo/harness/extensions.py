@@ -47,7 +47,7 @@ from .contracts import ExtensionHost
 
 # These bundled implementations retain their reserved IDs during file discovery.
 FIXED_EXTENSIONS = ("skills", "ask_user", "subagent", "background", "web")
-BUILTIN_EXTENSIONS = (*FIXED_EXTENSIONS, "mcp", "todo")
+BUILTIN_EXTENSIONS = (*FIXED_EXTENSIONS, "mcp")
 
 ROLES_ALL = ("main", "subagent")
 
@@ -222,14 +222,6 @@ class ExtensionAPI:
     def add_runtime_system_section(self, name: str, fn: Callable, order: int = 50) -> None:
         """fn(RuntimeContext) -> text; construction errors reject the candidate."""
         self._add_ordered(self._session.runtime_sections, name, fn, order)
-
-    def add_request_system_section(self, name: str, fn: Callable, order: int = 50) -> None:
-        """fn(Runtime) -> instructions evaluated for every request and compaction.
-
-        This changes task instructions only; tools and execution permissions are
-        owned by the normal registry and permission policies.
-        """
-        self._add_ordered(self._session.request_sections, name, fn, order)
 
     def add_request_preparer(self, name: str, fn: Callable, order: int = 50) -> None:
         """fn(Runtime, Context, Model) -> None invoked before every model or compaction request."""

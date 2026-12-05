@@ -248,15 +248,12 @@ def test_print_accepts_input_fully_handled_by_an_extension(project, monkeypatch,
 
 @pytest.mark.parametrize("fmt", ["text", "json"])
 def test_print_fails_if_background_work_is_pending_at_the_idle_deadline(project, monkeypatch, capsys, fmt):
-    from virgo.harness.session import AgentSession
-
     extensions = Path(os.environ["VIRGO_HOME"]) / "extensions"
     extensions.mkdir(exist_ok=True)
     (extensions / "pending.py").write_text(
         'def setup(api):\n    api.on("pending_work", lambda session: True)\n'
     )
-    wait_idle = AgentSession.wait_idle
-    monkeypatch.setattr(AgentSession, "wait_idle", lambda session: wait_idle(session, timeout=0.01))
+    monkeypatch.setattr("virgo.harness.session.DEFAULT_IDLE_TIMEOUT", 0.01)
     monkeypatch.setattr(sys, "stdin", io.StringIO())
     faux.script("test", faux.reply("working in the background"))
     code = cli.main(["-p", "--format", fmt, "-C", str(project), "-m", "faux/test",

@@ -6,8 +6,8 @@
   due in the same turn, apply L1 only if it is projected to bring usage below L2.
   Persisted as lightweight ``mode="prune"`` entries so resume matches live context while
   keeping normal turns strictly append-only for prompt caching.
-- L2 (Structured Full Compaction): at ``triggerRatio`` (default 80%), on manual
-  ``/compact [focus]``, or after a model-requested checkpoint, generate a 4-section structured summary. Proactive runs use
+- L2 (Structured Full Compaction): at ``triggerRatio`` (default 80%) or on manual
+  ``/compact [focus]``, generate a 4-section structured summary. Proactive runs use
   cache-warm in-context summarization on the active model (reusing the ``system + tools +
   messages[:cut]`` prefix), falling back to out-of-band serialized summarization on
   context overflow or an unexpected tool call.
@@ -50,8 +50,6 @@ class CompactionHost(Protocol):
     name: str
     role: str
     cwd: Path
-    store: Any
-    compaction_epoch: tuple[object, str | None] | None
     messages: list
     ids: list
     model: Any
@@ -73,7 +71,6 @@ class CompactionHost(Protocol):
     def previous_summary_user_notes(self) -> list[str]: ...
     def on_compaction_before(self) -> None: ...
     def on_compaction_error(self, detail: str) -> None: ...
-    def report_error(self, error, *, phase: str) -> dict: ...
     def commit_prune(self, updates: list[tuple[int, str]], *, tokens_before: int, reclaimed: int, reason: str) -> dict: ...
     def commit_summary(
         self,
@@ -641,7 +638,7 @@ def summarize_context(
     cut = find_cut(messages, keep)
     prev = messages[0] if messages and getattr(messages[0], "kind", None) == "summary" else None
     start = 1 if prev else 0
-    if reason == "model_requested" or (reason == "auto" and (window <= 0 or rt.context_tokens() < window)):
+    if reason == "auto" and (window <= 0 or rt.context_tokens() < window):
         cut = _protect_unread_tool_batch(messages, cut, start)
     to_summarize = messages[start:cut]
     if not to_summarize:
@@ -752,56 +749,6 @@ def summarize_context(
 # ---------------------------------------------------------------------------
 
 
-_REQUEST_NOTICE = '<notification source="compaction">'
-
-
-def _request_notice(message) -> bool:
-    return isinstance(message, UserMessage) and message.kind == "notification" and message.text().startswith(_REQUEST_NOTICE)
-
-
-@dataclass(frozen=True)
-class _CompactionRequest:
-    focus: str | None
-    receipt_index: int
-
-
-def _pending_request(messages: list) -> _CompactionRequest | None:
-    """Find the first registered request in the complete, unread batch on this branch."""
-    start = _unread_tool_batch_start(messages)
-    if start is None or not isinstance(messages[start], AssistantMessage):
-        return None
-    calls = messages[start].tool_calls()
-    if not any(call.name == "compact_context" for call in calls):
-        return None
-    end = start + 1 + len(calls)
-    results = messages[start + 1:end]
-    if len(results) != len(calls) or any(_request_notice(message) for message in messages[end:]):
-        return None
-    for call, result in zip(calls, results, strict=True):
-        if not isinstance(result, ToolResultMessage) or (result.tool_call_id, result.tool_name) != (call.id, call.name):
-            return None
-    for index, result in enumerate(results, start + 1):
-        if result.tool_name == "compact_context" and not result.is_error and isinstance(result.details, dict):
-            request = result.details.get("compaction_request")
-            if isinstance(request, dict):
-                return _CompactionRequest(request.get("focus"), index)
-    return None
-
-
-def _has_task_growth(messages: list) -> bool:
-    """An immediate retry and its own harness receipts cannot justify another summary."""
-    for message in reversed(messages):
-        if _request_notice(message):
-            return False
-        if isinstance(message, UserMessage) and message.kind is None:
-            return True
-        if isinstance(message, ToolResultMessage) and message.tool_name != "compact_context":
-            return True
-        if isinstance(message, AssistantMessage) and not any(c.name == "compact_context" for c in message.tool_calls()):
-            return True
-    return True
-
-
 class CompactionController:
     """Owns automatic L1/L2 thresholds, growth floors, and L3 overflow recovery for a Runtime."""
 
@@ -894,64 +841,11 @@ class CompactionController:
         self._auto_floor = self.cap_floor(floor, model.context_window)
         self._awaiting_usage = True
 
-    def _notify_request(self, text: str) -> None:
-        self.rt.agent.append_message(UserMessage(f"{_REQUEST_NOTICE}\n{text}\n</notification>", kind="notification"))
-
-    def finish_run(self) -> None:
-        messages = self.rt.messages
-        last = messages[-1] if messages else None
-        reason = last.stop_reason if isinstance(last, AssistantMessage) else None
-        if reason in ("aborted", "turn_limit"):
-            # The loop can append a terminal marker before the next request boundary.
-            messages = messages[:-1]
-        elif not self.rt.agent.signal.is_set():
-            return
-        if _pending_request(messages) is not None and self.rt.can_run():
-            self._notify_request("Context compaction skipped at the turn limit." if reason == "turn_limit"
-                                 else "Context compaction cancelled before summarization.")
-
-    def _run_requested(self, request: _CompactionRequest, model) -> Literal["ok", "cancelled"]:
-        rt = self.rt
-        # A journal can reopen between committing the checkpoint and appending its notice.
-        epoch = rt.compaction_epoch
-        checkpoint = rt.store.by_id.get(epoch[1], {}) if epoch and rt.store is not None else {}
-        if checkpoint.get("reason") == "model_requested" and rt.ids[request.receipt_index] in checkpoint.get("kept_ids", ()):
-            self._notify_request("Context compaction completed.")
-        elif not rt.compaction or not rt.session.settings.get("compaction.enabled", True):
-            self._notify_request("Context compaction skipped because it is disabled.")
-        elif not _has_task_growth(rt.messages) or (self._auto_floor and rt.context_tokens() < self._auto_floor):
-            self._notify_request("Context compaction skipped. Continue the task until more context accumulates.")
-        else:
-            try:
-                outcome = self.compact_outcome(request.focus, reason="model_requested", model=model)
-            except Exception as error:
-                if not rt.can_run():
-                    raise  # Journal failures latch cancellation and prevent further model calls.
-                rt.report_error(error, phase="compaction.request")
-                if rt.compaction_epoch != epoch:
-                    self._notify_request("Context compaction completed. A post-compaction operation failed.")
-                    return "ok"
-                outcome = "cancelled" if rt.agent.signal.is_set() else "error"
-            if isinstance(outcome, dict):
-                self._notify_request("Context compaction completed.")
-            elif outcome is None:
-                self._notify_request("Context compaction skipped. There are no earlier turns eligible for summarization.")
-            elif outcome == "cancelled":
-                self._notify_request("Context compaction cancelled. The original context is available.")
-            else:
-                self._notify_request(f"Context compaction failed ({outcome}). Continue with the original context.")
-            self._arm_post_compaction_floor(model)
-            if outcome == "cancelled":
-                return "cancelled"
-        return "ok"
-
     def before_request(self, model=None) -> Literal["ok", "cancelled"]:
         target = model or self.rt.model
         self.reset(unless_model=target)
         if not self.rt.can_run():
             return "ok"
-        if request := _pending_request(self.rt.messages):
-            return self._run_requested(request, target)
         action = self._due_action(target)
         if action == "summary":
             if self._length_recovery is None:

@@ -5,19 +5,17 @@ import copy
 import json
 from dataclasses import replace
 from pathlib import Path
-from stat import S_ISDIR
 
 from .. import execution_policy
-from ..agent import AgentTool, Block, ToolResult
+from ..agent import Block, ToolResult
 from ..ai.validate import validate
-from ..execution import ExecutionUnavailable, FileAccessDenied, SandboxContext, SandboxExecutor
+from ..execution import FileAccessDenied, SandboxContext, SandboxExecutor
 from ..execution_policy import (
     PathRule,
     PermissionSnapshot,
     default_deny_rules,
     default_private_paths,
     default_user_readable_paths,
-    parse_network,
 )
 from ..file_access import resolve_read_path, resolve_write_path
 from ..i18n import english
@@ -60,25 +58,6 @@ class HostExecutionProvider:
         return None
 
 
-def _grant_root(target: Path, workspace: Path, *, read: bool, for_process: bool) -> Path:
-    """Only a missing process write target can require a grant on its existing parent."""
-    candidate = target
-    while True:
-        try:
-            mode = candidate.stat(follow_symlinks=read).st_mode
-        except FileNotFoundError:
-            if candidate == candidate.parent:
-                raise
-            candidate = candidate.parent
-            continue
-        break
-    if candidate != target and not S_ISDIR(mode):
-        raise NotADirectoryError(f"Expected a directory at {candidate}")
-    if for_process and not read and candidate != target and not workspace.is_relative_to(candidate):
-        return candidate.resolve(strict=True)
-    return target
-
-
 def manage_grants(session, command):
     rules = ResourceRules(session.paths.private)
     project = str(session.main.execution_context.workspace)
@@ -101,27 +80,15 @@ def _extend(base, grants):
     if not grants:
         return base
     rules = []
-    network = base.policy.network_allowed
     for kind, target in grants:
-        if kind == "network_allowed":
-            network = True
-        elif kind == "read_paths":
+        if kind == "read_paths":
             rules.append(PathRule(Path(target), "read", "allow"))
         elif kind == "write_paths":
             rules.append(PathRule(Path(target), "write", "allow"))
-    if not rules and network == base.policy.network_allowed:
+    if not rules:
         return base
-    policy = replace(base.policy.grant(*rules), network_allowed=network)
+    policy = base.policy.grant(*rules)
     return replace(base, resources=replace(base.resources, policy=policy))
-
-
-def _covered(context, kind, target):
-    if kind == "network_allowed":
-        return context.policy.network_allowed
-    if kind == "external_tool":
-        return False
-    access = "read" if kind == "read_paths" else "write"
-    return context.policy.allows(Path(target), access)
 
 
 def _as_block(result):
@@ -297,9 +264,8 @@ class ResourceApprovals:
             missing = (("external_tool", target),)
             if missing[0] in self._effective_grants(event, base):
                 return None
-        elif dimension in {"read_paths", "write_paths", "network_allowed"}:
-            missing = tuple(boundary.get("missing_resources") or
-                            ((dimension, "true" if dimension == "network_allowed" else boundary["target"]),))
+        elif dimension in {"read_paths", "write_paths"}:
+            missing = tuple(boundary.get("missing_resources") or ((dimension, boundary["target"]),))
         else:
             return block
         caller = self.session.ui.confirmation_handler()
@@ -332,90 +298,15 @@ class ResourceApprovals:
             self._run_denials.clear()
             self._context_cache.clear()
 
-    def request_permissions(self, args, context):
-        runtime = self.session.runtime_for_context(context)
-        base = runtime.execution_context if runtime else None
-        if runtime is None or context.signal is None or context.signal.is_set():
-            return self._approval_error(base, "cancelled")
-        snapshot = runtime.permission_snapshot
-        if snapshot is None or snapshot.approval == "never" or self.session.approval_policy == "never":
-            return self._approval_error(base, "approval_disabled")
-
-        tool = None
-        raw_tool = args.get("tool")
-        if raw_tool is not None:
-            tool = next((t for t in runtime.tools if t.name == raw_tool), None)
-            if tool is None or tool.execution_scope not in {"file", "process"}:
-                return ToolResult.error(
-                    "Request one managed file or process operation, not a child task or external service"
-                )
-            if args.get("arguments") is not None:
-                arguments = copy.deepcopy(args["arguments"])
-                if tool.prepare_arguments:
-                    arguments = tool.prepare_arguments(arguments)
-                _, errors = validate(arguments, tool.parameters)
-                if errors:
-                    return ToolResult.error("Invalid requested operation: " + "; ".join(errors))
-
-        source_for(self.session, context)
-        for_process = tool is None or tool.execution_scope == "process"
-        delta = args["permissions"]
-        requested: list[tuple[str, str]] = []
-        for kind in ("read_paths", "write_paths"):
-            resolve = resolve_read_path if kind == "read_paths" else resolve_write_path
-            for value in delta.get(kind, []):
-                try:
-                    target = resolve(value, context.cwd)
-                except (ValueError, OSError, RuntimeError) as error:
-                    return ToolResult.error(f"Invalid {kind} path: {error}")
-                if base.policy.hard_denied(target):
-                    return self._denial(base, english("features.permission.protected_path", path=target),
-                                        "protected_path", target, reason="protected_path")
-                try:
-                    root = _grant_root(target, base.workspace, read=kind == "read_paths", for_process=for_process)
-                except (OSError, RuntimeError) as error:
-                    return ToolResult.error(f"Invalid {kind} path: {error}")
-                if root != target and base.policy.hard_denied(root):
-                    return self._denial(base, english("features.permission.protected_path", path=root),
-                                        "protected_path", root, reason="protected_path")
-                requested.append((kind, str(root)))
-        try:
-            if parse_network(delta.get("network_allowed", False)):
-                requested.append(("network_allowed", "true"))
-        except ValueError as error:
-            return ToolResult.error(str(error))
-
-        if not requested:
-            return ToolResult.error("Request at least one read path, write path or network_allowed=true.")
-        current = _extend(base, self._effective_grants(context, base))
-        missing = tuple(dict.fromkeys(item for item in requested if not _covered(current, *item)))
-        if self._run_denied(context, missing):
-            return self._approval_error(base, "already_denied_this_turn", missing)
-        if missing and self.session.ui.confirmation_handler() is None:
-            return self._approval_error(base, "confirmation_unavailable", missing)
-        candidate = _extend(current, missing)
-        if for_process:
-            try:
-                candidate.validate_native(context.cwd)
-            except (ExecutionUnavailable, FileAccessDenied) as error:
-                return ToolResult.error(str(error))
-        if not missing:
-            grants = [{"resource": kind, "target": target} for kind, target in dict.fromkeys(requested)]
-            return ToolResult.text("The current mode and active grants already cover the requested resources. "
-                                   + json.dumps(grants, ensure_ascii=False), {"grants": grants})
-        return self._confirm(context, base, missing, args["reason"], tool_name=raw_tool, tool_args=args.get("arguments"))
-
-    def _confirm(self, context_or_event, base, missing, reason, *, tool_name=None, tool_args=None):
+    def _confirm(self, context_or_event, base, missing, reason):
         cwd = Path(getattr(context_or_event, "cwd", base.workspace)).resolve()
         project = Path(base.workspace).resolve()
-        display_tool = tool_name or getattr(context_or_event, "tool_name", "request_permissions")
-        display_args = tool_args if tool_args is not None else getattr(context_or_event, "args", {})
+        display_tool = getattr(context_or_event, "tool_name", "permission")
+        display_args = getattr(context_or_event, "args", {})
         lines = []
         for kind, target in missing:
             if kind in {"read_paths", "write_paths"}:
                 lines.append(self.session.t(f"features.permission.{kind}", path=target))
-            elif kind == "network_allowed":
-                lines.append(self.session.t("features.permission.network_allowed"))
             else:
                 lines.append(json.dumps((kind, target), ensure_ascii=False))
         operation = display_tool
@@ -523,19 +414,19 @@ class SandboxExecutionProvider(ResourceApprovals, HostExecutionProvider):
         context.validate(runtime.cwd)
         return context
 
-    def can_request_permissions(self, runtime) -> bool:
+    def can_escalate_shell(self, runtime) -> bool:
         base = getattr(runtime, "execution_context", None)
         if base is None or getattr(base, "provider", None) == "host":
             return False
         tools = getattr(runtime, "tools", None)
-        if tools is not None and not any(tool.name == "request_permissions" for tool in tools):
+        if tools is not None and not any(tool.execution_scope == "process" for tool in tools):
             return False
         snapshot = getattr(base, "permission_snapshot", None)
         return (
             snapshot is not None
             and snapshot.approval != "never"
             and self.session.approval_policy != "never"
-            and self.session.ui.confirmation_handler() is not None
+            and self.session.ui.confirmation_handler(prefer_persistent=False) is not None
         )
 
     def instructions(self, runtime):
@@ -576,18 +467,14 @@ class SandboxExecutionProvider(ResourceApprovals, HostExecutionProvider):
                 )
             else:
                 backend_guidance = ""
-        if self.can_request_permissions(runtime):
-            shell_needs = (
-                "additional paths"
-                if (boundary.get("mode_defaults") or {}).get("network_allowed", False)
-                else "additional paths or network_allowed"
-            )
+        if self.can_escalate_shell(runtime):
+            needs = ("host services or paths outside the sandbox" if boundary["mode_defaults"]["network_allowed"]
+                     else "host services, paths outside the sandbox, or network access")
             guidance = (
-                "Call file, web, and external tools directly; Virgo prompts the user on demand and executes "
-                f"immediately upon approval. Use request_permissions when a Shell command needs {shell_needs} "
-                "(you may emit request_permissions right before the Shell call in the same turn)."
-                " If the user declines a permission or high-risk confirmation, do not retry it or request a broader "
-                "grant for that access in the same turn."
+                "Call file, web, and external tools directly. They prompt on demand and execute upon approval. "
+                f"When a Shell command needs {needs}, pass unsandboxed=true on that call for one-time user approval. "
+                "If declined, do not retry the same unsandboxed command in the same turn. Respect other permission "
+                "and high-risk denials too. Do not request broader access to a declined resource."
             )
         else:
             guidance = (
@@ -609,31 +496,3 @@ class SandboxExecutionProvider(ResourceApprovals, HostExecutionProvider):
             + "Trusted extensions, hooks, MCP services and model transport are outside this boundary."
             + "</execution_boundary>"
         )
-
-
-def install_resource_tool(api, provider):
-    tool = AgentTool.builtin(
-        "request_permissions", provider.request_permissions,
-        {
-            "tool": {"type": "string"},
-            "arguments": {"type": "object"},
-            "reason": {"type": "string", "minLength": 1},
-            "permissions": {
-                "type": "object", "minProperties": 1,
-                "description": None,
-                "properties": {
-                    "read_paths": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
-                    "write_paths": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
-                    "network_allowed": {"type": "boolean"},
-                },
-                "additionalProperties": False,
-            },
-        },
-        required=["reason", "permissions"],
-        additional_properties=False,
-        execution_scope="broker",
-        side_effect="read",
-        sequential=True, prerequisite_for="process",
-    )
-    api.register_tool(tool, roles=("main", "subagent"))
-    return tool

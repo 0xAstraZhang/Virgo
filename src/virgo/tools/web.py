@@ -232,10 +232,10 @@ def make_web_search(
             if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_RESULTS:
                 raise SearchError(english("tools.search.limit"))
             config = settings() if callable(settings) else settings
-            timeout = float(config.get("timeout", 15))
-            if not math.isfinite(timeout) or timeout <= 0:
+            configured_timeout = config.get("timeout", 15)
+            timeout = float(configured_timeout)
+            if isinstance(configured_timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
                 raise SearchError(english("tools.search.timeout_config"))
-            timeout = min(timeout, 30)
             backend = resolve_backend(ctx) if resolve_backend else config.get("backend", "duckduckgo")
             headers = {"User-Agent": "Virgo/0.3 (web search)", "Accept": "text/html"}
             json_body = None

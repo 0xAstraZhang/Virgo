@@ -315,18 +315,18 @@ def test_first_user_save_preserves_fresh_default_across_projects_and_cli_overrid
 def test_extension_settings_validate_ids_and_switches(project):
     settings = Settings.load(Paths(project), {"extensions": {"my.addon": {"enabled": False}}})
     assert not settings.extension_enabled("my.addon")
-    assert settings.extension_enabled("todo")
+    assert settings.extension_enabled("mcp")
 
     for invalid in (
         {"extensions": "bad"},
-        {"extensions": {"todo": True}},
-        {"extensions": {"todo": {"enabled": "false"}}},
+        {"extensions": {"mcp": True}},
+        {"extensions": {"mcp": {"enabled": "false"}}},
         {"extensions": {"custom": {"enabled": None}}},
         {"extensions": {"web": {"searchEnabled": 1}}},
-        {"extensions": {" ../todo": {}}},
-        {"extensions": {"sub\\todo": {}}},
+        {"extensions": {" ../mcp": {}}},
+        {"extensions": {"sub\\mcp": {}}},
         {"extensions": {" ": {}}},
-        {"extensions": {"disabled": ["todo"]}},
+        {"extensions": {"disabled": ["mcp"]}},
         {"plugins": {"plan": {"enabled": True}, "code_review": {"enabled": True}}},
     ):
         with pytest.raises(ValueError):

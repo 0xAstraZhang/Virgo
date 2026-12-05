@@ -7,7 +7,7 @@ from virgo.agent.types import Block
 from virgo.ai.providers import faux
 from virgo.execution_policy import APPROVAL_POLICIES, normalize_approval_policy
 
-from tests.support.execution import child_runtime, request_permission
+from tests.support.execution import admit_inline, child_runtime
 from tests.support.harness import RecordingUI, tool_call_event, tool_results
 
 
@@ -86,8 +86,8 @@ def test_unattended_review_fallback_is_denied(broker_session, tmp_path):
 
     session = broker_session(ui=Headless())
     args = {"path": str(tmp_path / "x"), "content": ""}
-    result = request_permission(session, "write", args)
-    assert result.is_error and "not granted" in result.content[0].text
+    result = admit_inline(session, "write", args)
+    assert isinstance(result, Block) and "not granted" in result.reason
     assert isinstance(session._before_tool(tool_call_event(session, "write", args)), Block)
     assert not (tmp_path / "x").exists()
 
@@ -101,8 +101,8 @@ def test_review_and_human_approval_recheck_changed_mode(broker_session, tmp_path
         return "y"
 
     monkeypatch.setattr(session.ui, "confirm", confirm)
-    result = request_permission(session, "write", args)
-    assert result.is_error and "expired" in result.content[0].text
+    result = admit_inline(session, "write", args)
+    assert isinstance(result, Block) and "expired" in result.reason
     assert session.main.execution_context.resources.write_paths == (
         str(session.paths.session_cache(session.store.id).resolve()),
     )

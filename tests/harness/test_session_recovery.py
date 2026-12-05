@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from virgo.agent import ToolContext
+from virgo.agent import ToolCallEvent, ToolContext
 from virgo.ai.providers import faux
 from virgo.harness.store import SessionSaveError, SessionStore
 
@@ -169,8 +169,9 @@ def test_approval_and_background_save_failure_finish_and_report_once(broker_sess
         accounting = workers.submit(session.complete, "background", "", "work",
                                     model=session.main.model, accounting_store=origin.root)
         assert writing.wait(5), accounting.exception(timeout=1)
-        approval = workers.submit(execution.resource_tool.execute,
-                                  {"tool": "write", "permissions": {"write_paths": [str(target)]}, "reason": "save"}, context)
+        event = ToolCallEvent(context.call_id, "write", {"path": str(target), "content": "save"},
+                              session.tool("write"), "main", session.cwd, origin=origin, signal=context.signal)
+        approval = workers.submit(execution.before_execute, event)
         assert auditing.wait(5)
         for operation in [approval, accounting]:
             with pytest.raises(SessionSaveError) as failed:

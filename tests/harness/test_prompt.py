@@ -19,8 +19,7 @@ from tests.support.harness import RecordingUI
 
 MAIN_TOOLS = {
     "read", "write", "edit", "glob", "grep", "web_search", "web_fetch",
-    "agent", "bash", "job_output", "job_kill", "job_list", "todo_write",
-    "compact_context",
+    "agent", "bash", "job_output", "job_kill", "job_list",
 }
 
 
@@ -183,7 +182,7 @@ def test_sandbox_backend_service_guidance_in_request_prefix(broker_session, monk
 
 
 @pytest.mark.parametrize(("preset", "expects_network_hint"), [("read-only", True), ("workspace-edit", False)])
-def test_sandbox_request_permissions_guidance_follows_mode_network_default(
+def test_sandbox_unsandboxed_guidance_follows_mode_network_default(
     broker_session, preset, expects_network_hint
 ):
     session = broker_session(preset=preset, ui=RecordingUI([]))
@@ -191,8 +190,8 @@ def test_sandbox_request_permissions_guidance_follows_mode_network_default(
     boundary = system.split("<execution_boundary>")[1].split("</execution_boundary>")[0]
     descriptor, guidance = boundary.split("\n", 1)
     assert json.loads(descriptor)["mode_defaults"]["network_allowed"] is (not expects_network_hint)
-    assert "Use request_permissions when a Shell command needs additional paths" in guidance
-    assert ("or network_allowed" in guidance) is expects_network_hint
+    assert "pass unsandboxed=true" in guidance
+    assert ("or network access" in guidance) is expects_network_hint
     assert "web_search, web_fetch" in system and "over shell commands" in system
 
 
@@ -223,7 +222,7 @@ def test_user_system_and_project_context_survive_for_their_roles(make_session, p
         for text in ("project appendix", "user context", "project context"):
             assert text in context.system
         if role != "main":
-            assert not {"agent", "ask_user", "memory", "todo_write", "team_spawn"} & {t.name for t in context.tools}
+            assert not {"agent", "ask_user", "memory", "team_spawn"} & {t.name for t in context.tools}
 
 
 @pytest.mark.parametrize("relative_path,linked_part", [
