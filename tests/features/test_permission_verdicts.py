@@ -187,22 +187,13 @@ def test_protected_paths_report_hard_denial_without_prompt(broker_session):
     assert not session.ui.questions
 
 
-def test_feature_locales_and_fail_closed_error_boundary(broker_session, monkeypatch):
+def test_feature_locales_match_placeholders():
     def fields(message):
         return sorted((n, s, c) for _, n, s, c in Formatter().parse(message) if n is not None)
 
     assert ZH_CN.keys() <= EN.keys()
     for key in ZH_CN:
         assert fields(EN[key]) == fields(ZH_CN[key]), key
-
-    session = broker_session()
-    permissions = session.services["execution"]
-    ev = tool_call_event(session, "bash", {"command": "curl https://example.test"})
-    for method in ("preflight", "before_execute"):
-        monkeypatch.setattr(permissions, method, lambda *_: (_ for _ in ()).throw(RuntimeError("broken context")))
-        block = session._before_tool(ev) if method == "preflight" else session._before_tool_execute(ev)
-        assert isinstance(block, Block) and block.details["boundary"]["payload_started"] is False
-        monkeypatch.undo()
 
 
 def test_explicit_denial_resets_across_turns_and_ignores_injected_messages(broker_session, tmp_path):

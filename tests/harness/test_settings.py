@@ -57,10 +57,11 @@ def test_home_directory_project_isolation(project, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("trusted", [False, True])
-def test_subagent_settings_scope_and_validation(project, trusted):
+@pytest.mark.parametrize("local_model", [None, "faux/project"])
+def test_subagent_settings_scope_and_validation(project, trusted, local_model):
     paths = Paths(project)
     paths.project.mkdir()
-    (paths.project / "settings.json").write_text(json.dumps({"subagents": {"model": "faux/project", "maxTurns": 7}}))
+    (paths.project / "settings.json").write_text(json.dumps({"subagents": {"model": local_model, "maxTurns": 7}}))
     settings = Settings.load(paths, trust_project_extensions=trusted)
     assert settings.get("subagents.model") is None and settings.sources["subagents.model"] == "default"
 

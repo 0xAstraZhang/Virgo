@@ -1,7 +1,10 @@
 """Origin binding survives UI switches, background work and history branches."""
 from __future__ import annotations
 
-from virgo.agent.types import AgentTool, Block, ToolCallEvent, ToolResult
+import threading
+from types import SimpleNamespace
+
+from virgo.agent.types import AgentTool, Block, ToolCallEvent, ToolContext, ToolResult
 from virgo.ai.providers import faux
 from virgo.ai.types import UserMessage
 from virgo.harness.extensions import ExtensionAPI
@@ -50,7 +53,7 @@ def test_direct_main_and_unbound_origin_isolation(make_session):
     assert source_for(session, tool_call_event(session, "read", {"path": "README.md"})) is not original
 
     session.approval_policy = "never"
-    assert origin_key(session, event(session)) != origin_key(session, ev)
+    assert origin_key(session, ev) != key
 
     orphan = tool_call_event(session, "read", {"path": "README.md"}, agent="orphan")
     assert source_for(session, orphan) is None
@@ -58,12 +61,24 @@ def test_direct_main_and_unbound_origin_isolation(make_session):
     assert not session.ui.questions
 
 
-def test_subagent_keeps_parent_task_and_marks_delegation(make_session):
-    session = make_session()
+def test_subagent_keeps_parent_task_and_marks_delegation(make_session, monkeypatch):
+    session = make_session("child done")
     old_main = session.main
     add(old_main, UserMessage("Original task."))
     source = old_main.origin
+    jobs = session.services["jobs"]
+    pending, parents = [], []
+    monkeypatch.setattr(jobs, "start_callable", lambda _label, fn, **kwargs: (pending.append(fn) or SimpleNamespace(id="job", status="running")))
+    session.bus.on("runtime_created", lambda rt: parents.append(rt.parent.origin) if rt.role == "subagent" else None)
+    # Direct tool integrations without a pre-attached source (ctx.origin is None)
+    # must capture the active runtime before new_session() or worker start.
+    ctx = ToolContext("spawn", session.cwd, threading.Event())
+    spawned = session.tool("agent").execute({"description": "Inspect", "prompt": "Read file", "background": True}, ctx)
+    assert not spawned.is_error
     session.new_session()
+    add(session.main, UserMessage("Unrelated task."))
+    child_result = pending[0](threading.Event())
+    assert not child_result.is_error and parents == [source]
     with child_runtime(session, "worker", parent=old_main) as child:
         ev = event(session, child)
         assert source_for(session, ev).root is source.root

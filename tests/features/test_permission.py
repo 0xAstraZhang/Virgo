@@ -9,7 +9,7 @@ import pytest
 from virgo.agent.types import AgentTool, Block, ToolResult
 from virgo.ai.providers import faux
 
-from tests.support.harness import RecordingUI, tool_call_event, tool_results
+from tests.support.harness import RecordingUI, run_tool, tool_call_event, tool_results
 
 
 def test_workspace_writes_execute_without_asking_while_virgo_dir_prompts(broker_session, project):
@@ -107,24 +107,23 @@ def test_external_tool_admission_respects_mode_and_side_effect(
         if mode == "no-limit"
         else broker_session(ui=ui, preset=mode)
     )
+    executed = []
     tool = AgentTool(
         "external_op", "External extension operation",
         {"type": "object", "properties": {}, "additionalProperties": False},
-        lambda _args, _ctx: ToolResult.text("done"),
+        lambda _args, _ctx: (executed.append(1) or ToolResult.text("done")),
         side_effect="read" if read_only else "write",
     )
     session.register_tool(tool, roles=("main",), owner="test")
-    event = tool_call_event(session, "external_op", {})
-    event.signal = session.main.agent.signal
-    assert session._before_tool(event) is None
-    outcome = session._before_tool_execute(event)
+    result = run_tool(session, "Invoke external tool", "external_op", {})
     if not allowed:
-        assert isinstance(outcome, Block) and "not approved" in outcome.reason
+        assert result.is_error and "not approved" in result.text() and executed == []
         return
-    assert outcome is None
+    assert not result.is_error and result.text() == "done" and len(executed) == 1
     if answer is None:
         assert not ui.questions
     else:
         # Subsequent call in the same session reuses the session grant without re-prompting.
-        assert session._before_tool_execute(event) is None
+        second = run_tool(session, "Invoke external tool again", "external_op", {})
+        assert not second.is_error and second.text() == "done" and len(executed) == 2
         assert len(ui.questions) == 1 and "External tool" in ui.questions[0]

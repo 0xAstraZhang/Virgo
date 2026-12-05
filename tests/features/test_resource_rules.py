@@ -96,19 +96,24 @@ def test_resource_rules_cache_validation_and_db_guards(broker_session, tmp_path,
     # Legacy/retired rows, relative paths, and targets that turned into symlinks are ignored on match and allow.
     session = broker_session(preset="read-only")
     project, proj_rules = str(session.cwd), ResourceRules(session.paths.private)
+    rows = [
+        (project, "read-only", "network_allowed", "true"),
+        (project, "read-only", "read_paths", "relative/path"),
+    ]
     outside = tmp_path / "outside.txt"
     outside.write_text("secret")
     symlink = tmp_path / "alias.txt"
-    symlink.symlink_to(outside)
+    try:
+        symlink.symlink_to(outside)
+    except OSError:
+        pass
+    else:
+        rows.insert(1, (project, "read-only", "read_paths", str(symlink)))
     with proj_rules.database(create=True) as db:
         db.executemany(
             "INSERT INTO resource_grants (project, mode, resource, target) VALUES (?, ?, ?, ?)",
-            [(project, "read-only", "network_allowed", "true"),
-             (project, "read-only", "read_paths", str(symlink)),
-             (project, "read-only", "read_paths", "relative/path")],
+            rows,
         )
     assert proj_rules.match(project, "read-only") == []
     proj_rules.allow(project, "read-only", [("unsandboxed", "echo ok"), ("network_allowed", "false")])
-    assert [(k, t) for _, _, k, t in proj_rules.list(project)] == [
-        ("network_allowed", "true"), ("read_paths", str(symlink)), ("read_paths", "relative/path"),
-    ]
+    assert [(k, t) for _, _, k, t in proj_rules.list(project)] == [(k, t) for _, _, k, t in rows]
