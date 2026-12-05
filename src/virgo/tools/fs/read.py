@@ -1,4 +1,4 @@
-"""Read numbered text pages or whole images, write files, and present file paths."""
+"""Read numbered text pages or whole images and write files."""
 
 from __future__ import annotations
 
@@ -115,38 +115,6 @@ READ = AgentTool.builtin(
         "offset": {"type": "integer", "minimum": 1},
         "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LINES},
         "tail": {"type": "boolean"},
-    },
-    required=["path"],
-    additional_properties=False,
-    side_effect="read",
-    execution_scope="file",
-)
-
-
-def _present_file(args: dict, ctx: ToolContext, *, access) -> ToolResult:
-    try:
-        path = resolve_read_path(args["path"], ctx.cwd)
-        if any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in str(path)):
-            return ToolResult.error(english("tools.present_file.control"))
-        # A zero-byte budget still opens and checks the regular file, including empty files.
-        access.read_bytes(path, max_bytes=0)
-    except FileAccessDenied:
-        raise
-    except FileNotFoundError:
-        return ToolResult.error(english("tools.fs.file_missing", path=args["path"]))
-    except IsADirectoryError:
-        return ToolResult.error(english("tools.fs.is_directory", path=args["path"]))
-    except (OSError, ValueError) as error:
-        reason = error.strerror if isinstance(error, OSError) else str(error)
-        return ToolResult.error(english("tools.present_file.failed", error=f"{args['path']}: {reason}"))
-    return ToolResult.text(str(path), details={"presented_file": str(path)})
-
-
-PRESENT_FILE = AgentTool.builtin(
-    "present_file",
-    _present_file,
-    {
-        "path": {"type": "string", "minLength": 1},
     },
     required=["path"],
     additional_properties=False,

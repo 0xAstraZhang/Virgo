@@ -455,23 +455,3 @@ async def test_markdown_code_blocks_keep_native_terminal_colors(theme):
         await view.add_notice("✻ Worked for 1s")
         await pilot.pause()
         assert view.query_one(".notice").region.y == final_label.region.bottom + 1
-
-
-async def test_presented_path_visible_in_full_during_run_and_replay(make_session, project):
-
-    name = "a long label " * 5 + "[v1]_KV-cache.pdf"
-    paper = project / name
-    paper.write_bytes(b"paper")
-    session = make_session(("present_file", {"path": name}), "Done", persist=True)
-    session.prompt("Present the file.")
-
-    async with mounted_transcript(size=(50, 20)) as (view, pilot):
-        for event in session.ui.events:
-            await view.consume(event)
-        for replay in (False, True):
-            if replay:
-                await view.load_history(session.store.entries)
-            await pilot.pause()
-            row = view.query_one(ToolView)
-            assert row.output.display
-            assert str(row.output.content) == str(paper.resolve())

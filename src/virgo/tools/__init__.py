@@ -2,9 +2,9 @@
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from .fs import EDIT, GLOB, GREP, PRESENT_FILE, READ, WRITE
+    from .fs import EDIT, GLOB, GREP, READ, WRITE
 
-__all__ = ["EDIT", "GLOB", "GREP", "PRESENT_FILE", "READ", "WRITE"]
+__all__ = ["EDIT", "GLOB", "GREP", "READ", "WRITE"]
 
 
 def __getattr__(name):

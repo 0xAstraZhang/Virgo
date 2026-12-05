@@ -18,7 +18,6 @@ from virgo.harness.session import Runtime
 from tests.support.harness import RecordingUI
 
 MAIN_TOOLS = {
-    "present_file",
     "read", "write", "edit", "glob", "grep", "web_search", "web_fetch",
     "agent", "bash", "job_output", "job_kill", "job_list", "todo_write",
     "compact_context",
