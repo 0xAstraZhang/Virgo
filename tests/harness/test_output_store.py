@@ -26,12 +26,17 @@ def read_saved(session, *queries):
     return tool_results(session)[-len(calls):]
 
 
-def test_display_output_reports_custom_byte_budget():
+def test_display_output_reports_custom_byte_and_line_budgets():
     output = CommandOutput("界" * 3000, truncated=True, total_bytes=9000)
     preview = display_output(output, max_bytes=4096)
     heading, tail = preview.split("\n", 1)
     assert "Output truncated" in heading and "4KB" in heading
     assert len(preview.encode()) <= 4096 and tail and output.text.endswith(tail)
+
+    lines = CommandOutput("first\n" + "x\n" * (MAX_LINES - 3) + "last", path=Path("command.log"))
+    heading, tail = display_output(lines, reserved_lines=4).split("\n", 1)
+    assert f"{MAX_LINES - 5} lines" in heading and len(tail.splitlines()) == MAX_LINES - 5
+    assert tail.endswith("last") and "first" not in tail
 
 
 @pytest.mark.parametrize("truncate", [output.truncate_head, output.truncate_tail])

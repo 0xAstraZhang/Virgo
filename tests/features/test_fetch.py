@@ -20,6 +20,7 @@ from virgo.ai.types import AssistantMessage, Model, TextContent, ToolCall
 from virgo.i18n import english
 from virgo.output_store import OutputPipe
 from virgo.tools import web_fetch
+from virgo.tools.output_text import MAX_BYTES, MAX_LINES
 
 from tests.support.harness import calls, install_responses, run_tool, run_turn, tool_results
 from tests.support.http import bypass_proxies
@@ -134,8 +135,11 @@ def test_fetch_roundtrip_and_credential_isolation(make_session, monkeypatch, htt
         _use_deepseek(s)
     result, seen = _fetch(s, monkeypatch)
     assert not result.is_error, result.text()
-    data = json.loads(result.text())
-    assert data["backend"] == backend and data["title"] == "论文" and "42" in data["content"] and not data["truncated"]
+    meta, page = result.content
+    data = json.loads(meta.text)
+    assert data["backend"] == backend and data["title"] == "论文" and "42" in page.text
+    assert data["characters"] == len(page.text) and data["total_bytes"] == len(page.text.encode())
+    assert "output_path" not in result.details
     assert "42" in seen[1][1].messages[-1].text()
     assert any("42" in m.text() for m in s.store.build_context()[0] if hasattr(m, "text"))
     request, = http["requests"]
@@ -145,8 +149,8 @@ def test_fetch_roundtrip_and_credential_isolation(make_session, monkeypatch, htt
     else:
         assert request.url.host == "93.184.216.34" and request.headers["host"] == "example.com"
         assert request.extensions["sni_hostname"] == "example.com" and "authorization" not in request.headers
-        assert "steal" not in data["content"] and "noise" not in data["content"]
-        assert "https://example.com/details" in data["content"]
+        assert "steal" not in page.text and "noise" not in page.text
+        assert "https://example.com/details" in page.text
 
     # Proxy keys never leak to HTTP fetch, and explicit fetch.apiKeyEnv never reuses search.apiKeyEnv.
     if backend == "http":
@@ -154,7 +158,7 @@ def test_fetch_roundtrip_and_credential_isolation(make_session, monkeypatch, htt
         s_proxy = make_session()
         s_proxy.main.model = Model("deepseek", "deepseek-flash", "openai", "https://proxy.example", options={"apiKey": "proxy-secret"})
         res_proxy, _ = _fetch(s_proxy, monkeypatch)
-        assert json.loads(res_proxy.text())["backend"] == "http" and "authorization" not in http["requests"][0].headers
+        assert json.loads(res_proxy.content[0].text)["backend"] == "http" and "authorization" not in http["requests"][0].headers
 
         http["requests"].clear()
         monkeypatch.setenv("SEARCH_KEY", "search-only-secret")
@@ -163,6 +167,17 @@ def test_fetch_roundtrip_and_credential_isolation(make_session, monkeypatch, htt
                                         "fetch": {"mode": "builtin", "backend": "deepseek", "apiKeyEnv": "FETCH_KEY"}})
         assert not _fetch(s_keys, monkeypatch)[0].is_error
         assert http["requests"][0].headers["authorization"] == "Bearer fetch-only-secret"
+
+
+def test_deepseek_oversized_title_preserves_metadata(make_session, monkeypatch, http):
+    session = make_session()
+    _use_deepseek(session)
+    title = "界  文\n" * 10_000
+    http["deepseek_handler"] = lambda _: httpx.Response(200, json={"title": title, "content": "body"})
+    result, _ = _fetch(session, monkeypatch)
+    meta, page = result.content
+    assert not result.is_error and json.loads(meta.text)["title"] == " ".join(title.split())[:1000]
+    assert page.text == "body" and "output_path" not in result.details
 
 
 @pytest.mark.parametrize("failure", [404, 429, 500, "invalid", "invalid-unicode", "timeout"])
@@ -182,7 +197,7 @@ def test_deepseek_auto_retrieval_failure_falls_back_to_http(make_session, monkey
 
     http["deepseek_handler"] = deepseek_fail
     result, _ = _fetch(s, monkeypatch, "https://arxiv.org/search/?query=KV+cache")
-    assert not result.is_error and json.loads(result.text())["backend"] == "http"
+    assert not result.is_error and json.loads(result.content[0].text)["backend"] == "http"
     assert [r.url.host for r in http["requests"]] == ["api.deepseek.com", "93.184.216.34"]
 
 
@@ -270,6 +285,7 @@ def test_unsafe_and_private_urls_or_dns_never_connect(fetch_tool, monkeypatch, h
     monkeypatch.setattr(web_fetch, "_addresses", lambda *args: dns_calls.append(args) or [])
     for url in (
         "file:///etc/passwd", "https://user:password@example.com", "https://example.com/" + "a" * 8192,
+        "https://example.com/" + "界" * 1000,  # Percent encoding exceeds the URL limit.
         "https://example.org/a b", "http://127.0.0.1:8080/secret", "http://10.0.0.1/", "http://192.168.1.1/",
         "http://[::1]/", "http://169.254.169.254/", "http://198.18.2.29/", "http://localhost/admin", "http://app.localhost./",
     ):
@@ -340,7 +356,9 @@ def test_fetch_output_budget_spilling_redirect_and_storage_failure(make_session,
     # 1. Short body stays inline without creating an output file; oversized UTF-8 & redirected pages spill cleanly and remain readable.
     for url, body, expect_spill, redirect_to in (
         ("https://example.com/short", "A short page.\n你好。", False, None),
-        ("https://example.com/exact", "x" * (32 * 1024), False, None),
+        ("https://example.com/quotes", '"' * 40_000, False, None),
+        ("https://example.com/boundary", '"' * MAX_BYTES, True, None),
+        ("https://example.com/lines", "line\n" * MAX_LINES, True, None),
         ("https://example.com/large", "界文🌎" * 12000, True, "https://redirect.example/large"),
     ):
         def make_handler(b=body, dest=redirect_to):
@@ -353,37 +371,31 @@ def test_fetch_output_budget_spilling_redirect_and_storage_failure(make_session,
 
         http["http_handler"] = make_handler()
         session = make_session(settings={"compaction": {"enabled": False}})
-        created = []
-        orig_create = session.main.execution_context.outputs.create
-        monkeypatch.setattr(session.main.execution_context.outputs, "create",
-                            lambda label, c=created, fn=orig_create: c.append(label) or fn(label))
         with monkeypatch.context() as turn:
             result, seen = _fetch(session, turn, url)
         model, ctx = seen[1]
         prepared = normalize(ctx.messages, model)
         wire_text = openai.convert_messages(ctx.system, prepared)[-1]["content"] if model.api == "openai" else prepared[-1].text()
-        payload = result.text()
-        assert not result.is_error and wire_text == payload and len(payload.encode()) <= 51200
-        data = json.loads(payload)
-        assert data["truncated"] is expect_spill
+        assert not result.is_error and wire_text == result.text()
+        assert len(wire_text.encode()) <= MAX_BYTES and len(wire_text.splitlines()) <= MAX_LINES
+        meta, page = result.content
+        data = json.loads(meta.text)
+        assert data["url"] == url and data["final_url"] == (redirect_to or url)
+        assert data["characters"] == len(body) and data["total_bytes"] == len(body.encode())
+        assert data["retrieved_at"] and data["format"] == "text" and data["backend"] == "http"
+        logs = list(session.main.execution_context.outputs.directory.glob("*.log"))
         if not expect_spill:
-            assert data["content"] == body and "output_path" not in data and not created
+            assert page.text == body and "output_path" not in result.details and not logs
         else:
-            assert data["url"] == redirect_to and created == ["web-fetch"]
-            out_path = Path(data["output_path"])
-            assert out_path.read_text() == body
-            assert data["content"] == body.encode()[:32 * 1024].decode(errors="ignore")
-            page = run_tool(session, "Read saved", "read", {"path": str(out_path), "limit": 1})
-            assert not page.is_error and page.text().startswith("1|" + body[:4000])
+            out_path = Path(result.details["output_path"])
+            assert logs == [out_path] and out_path.read_bytes() == body.encode()
+            shown, notice = page.text.rsplit("\n\n", 1)
+            assert shown and body.startswith(shown) and "showing the first" in notice and str(out_path) in notice
+            saved = run_tool(session, "Read saved", "read", {"path": str(out_path), "limit": 1})
+            assert not saved.is_error and saved.text().startswith("1|" + body.splitlines()[0][:4000])
 
-    # 2. Oversized JSON-escaped envelope still obeys the harness output budget.
+    # Failed storage leaves retrieval metadata intact and no partial log.
     http["http_handler"] = None
-    http.update(body='"' * 28_000, headers={"content-type": "text/plain"})
-    res_env, seen_env = _fetch(make_session(), monkeypatch)
-    visible = seen_env[1][1].messages[-1].text()
-    assert not res_env.is_error and len(visible.encode()) <= 50 * 1024 and "Output truncated" in visible
-
-    # 3. Disk-full during spill reports ENOSPC cleanly after a single retrieval and leaves no partial log file.
     def fail_write(*args, **kwargs):
         raise OSError(errno.ENOSPC, "disk full")
 
@@ -399,12 +411,14 @@ def test_fetch_output_budget_spilling_redirect_and_storage_failure(make_session,
             http["deepseek_handler"] = None
             http.update(body=body_big, headers={"content-type": "text/plain"})
         res_err, _ = _fetch(s_err, monkeypatch)
-        err_data = json.loads(res_err.text())
-        assert res_err.is_error and "ENOSPC" in err_data["error"] and "output_path" not in err_data
+        meta, failure = res_err.content
+        assert json.loads(meta.text)["backend"] == backend and res_err.is_error
+        assert failure.text == english("tools.output.store_failed") and "output_path" not in res_err.details
+        assert "disk full" in res_err.details["error"]["message"]
         assert not list(s_err.main.execution_context.outputs.directory.glob("*.log")) and len(http["requests"]) == 1
 
 
-def test_slow_fetch_keeps_bounded_json_and_duration_in_next_request(make_session, monkeypatch, http):
+def test_slow_fetch_keeps_metadata_body_and_duration_in_next_request(make_session, monkeypatch, http):
     elapsed = 0
     monkeypatch.setattr(web_fetch, "time", SimpleNamespace(monotonic=lambda: elapsed))
 
@@ -417,9 +431,9 @@ def test_slow_fetch_keeps_bounded_json_and_duration_in_next_request(make_session
     session = make_session(settings={"compaction": {"enabled": False}})
     run_turn(session, "Read slow page", ("web_fetch", {"url": "https://example.com/article"}), "Done")
     wire = calls()[1]["messages"][-1]
-    payload, duration = wire["content"]
-    assert duration["text"] == "[Tool duration: 11s]" and json.loads(payload["text"])["duration_seconds"] == 11
-    assert len(payload["text"].encode()) <= 51200
+    meta, body, duration = wire["content"]
+    assert duration["text"] == "[Tool duration: 11s]" and json.loads(meta["text"])["duration_seconds"] == 11
+    assert body["text"] == "page text" * 3000
 
 
 def test_read_only_fetch_and_spill_need_no_grant_and_keep_shell_network_off(broker_session, monkeypatch, http):
@@ -429,7 +443,7 @@ def test_read_only_fetch_and_spill_need_no_grant_and_keep_shell_network_off(brok
     before = list(session.cwd.iterdir())
     result, _ = _fetch(session, monkeypatch)
     assert not result.is_error, result.text()
-    output_path = Path(json.loads(result.text())["output_path"])
+    output_path = Path(result.details["output_path"])
     assert output_path.is_relative_to(session.output_store_for(session.store).directory)
     assert session.main.execution_context.read_bytes(output_path) == http["body"].encode()
     assert list(session.cwd.iterdir()) == before
@@ -483,7 +497,7 @@ def test_http_fetch_extracts_readable_html_structured_types_and_selected_offer(m
     ):
         http.update(body=body, headers={"content-type": f"{media_type}; charset=utf-8"})
         res = fetch_tool("https://export.arxiv.org/api/query")
-        assert not res.is_error and json.loads(res.as_text())["content"] == body
+        assert not res.is_error and res.content[1].text == body
 
     # Readable HTML preserves article/main headers, named anchors, and malformed links while stripping outer nav/header.
     http["headers"] = {"content-type": "text/html"}
@@ -494,7 +508,7 @@ def test_http_fetch_extracts_readable_html_structured_types_and_selected_offer(m
         ("<main><nav>Menu<nav>Submenu</nav>More</nav><p>Body</p><a href='https://[invalid'>broken</a></main>", ["Body", "broken"]),
     ):
         http["body"] = html
-        lines = [line for line in json.loads(fetch_tool().as_text())["content"].splitlines() if line]
+        lines = [line for line in fetch_tool().content[1].text.splitlines() if line]
         assert lines == expected
 
     # Client execution follows the selected WebOffer rather than adapter list order.
@@ -505,4 +519,4 @@ def test_http_fetch_extracts_readable_html_structured_types_and_selected_offer(m
         web.WebOffer("a-fetch", frozenset({"fetch"}), backend="http"),
     ]])
     res_offer, _ = _fetch(make_session(refresh_models=False), monkeypatch)
-    assert json.loads(res_offer.text())["backend"] == "http" and http["requests"][0].method == "GET"
+    assert json.loads(res_offer.content[0].text)["backend"] == "http" and http["requests"][0].method == "GET"

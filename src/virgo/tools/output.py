@@ -28,15 +28,6 @@ def save_output(text: str, cwd: Path, prefix: str, *, execution_context=None) ->
     return save_output_bytes(_encode(text), cwd, prefix, execution_context=execution_context)
 
 
-def bound(text: str, cwd: Path, prefix: str, keep: str = "head", *, max_bytes: int = MAX_BYTES, max_lines: int = MAX_LINES,
-          execution_context=None) -> CommandOutput:
-    """Bound in-memory text, spilling the full text to private storage when it is cut."""
-    shown, cut = (truncate_tail if keep == "tail" else truncate_head)(text, max_bytes=max_bytes, max_lines=max_lines)
-    record = save_output(text, cwd, prefix, execution_context=execution_context) if cut else None
-    size = len(text) if text.isascii() else len(_encode(text))
-    return CommandOutput(shown, record, cut, size)
-
-
 def budget(text: str, cwd: Path, prefix: str, keep: str = "head", *, execution_context=None) -> str:
     """Fit the preview within the byte and line limits."""
     return budget_with_record(text, cwd, prefix, keep, execution_context=execution_context)[0]
@@ -44,12 +35,13 @@ def budget(text: str, cwd: Path, prefix: str, keep: str = "head", *, execution_c
 
 def budget_with_record(
     text: str, cwd: Path, prefix: str, keep: str = "head", *, execution_context=None,
-    max_bytes: int = MAX_BYTES, max_lines: int = MAX_LINES,
+    max_bytes: int = MAX_BYTES, max_lines: int = MAX_LINES, record: OutputRecord | None = None,
 ) -> tuple[str, OutputRecord | None]:
     """Fit both the preview and its private output ID within the byte and line limits."""
     if not exceeds_budget(text, max_bytes, max_lines):
         return text, None
-    record = save_output(text, cwd, prefix, execution_context=execution_context)
+    if record is None:
+        record = save_output(text, cwd, prefix, execution_context=execution_context)
     total = len(text.splitlines())
     where = english("tools.output.last" if keep == "tail" else "tools.output.first")
 
@@ -72,9 +64,6 @@ def _text_preview_plan(content):
         return content, MAX_BYTES, MAX_LINES
     if sum(map(len, texts)) + count - 1 <= MAX_BYTES and not exceeds_budget("\n".join(texts)):
         return content, MAX_BYTES, MAX_LINES
-    if count == len(content) and (count > 64 or all(not exceeds_budget(text) for text in texts)):
-        # Many individually small blocks should require just one output lookup.
-        return [TextContent("\n".join(texts))], MAX_BYTES, MAX_LINES
     if count > 64:
         # Per-block receipts would themselves consume the budget. Index the images in the saved text.
         images, parts = [], []
@@ -92,6 +81,10 @@ def _text_preview_plan(content):
         byte_share, line_share = remaining_bytes // len(pending), remaining_lines // len(pending)
         small = [t for t in pending if not exceeds_budget(t, byte_share, line_share)]
         if not small:
+            # Combine individually fitting text blocks only if several would need receipts.
+            # A single large body can spill on its own, preserving adjacent metadata.
+            if count == len(content) and len(pending) > 1 and all(not exceeds_budget(t) for t in pending):
+                return [TextContent("\n".join(texts))], MAX_BYTES, MAX_LINES
             return content, byte_share, line_share
         remaining_bytes -= sum(len(_encode(t)) for t in small)
         remaining_lines -= sum(len(t.splitlines()) for t in small)
@@ -119,6 +112,7 @@ def budget_result_text(result, cwd, name, execution_context, *, page_with_cursor
             else:
                 try:
                     preview, record = budget_with_record(block.text, cwd, name, execution_context=execution_context,
+                                                         keep=getattr(result, "keep", "head"),
                                                          max_bytes=max_bytes, max_lines=max_lines)
                     records.append(record)
                     block = TextContent(preview)
@@ -193,12 +187,14 @@ def display_output(output: CommandOutput, *, max_bytes: int = MAX_BYTES, reserve
                    reserved_lines: int = 3) -> str:
     """Render within the total preview budget. By default leave three lines for foreground status."""
     available = max(0, max_bytes - reserved_bytes)
+    max_body_lines = max(1, MAX_LINES - reserved_lines)
     text = output.text.rstrip() or english("tools.output.empty")
-    if not output.truncated and len(_encode(text)) <= available:
+    if not output.truncated and len(_encode(text)) <= available and len(text.splitlines()) <= max_body_lines:
         return text
 
-    header = english("tools.output.truncated", max_lines=MAX_LINES, max_kb=f"{max_bytes / 1024:g}",
+    body_line_limit = max(1, MAX_LINES - reserved_lines - 1)
+    header = english("tools.output.truncated", max_lines=body_line_limit, max_kb=f"{max_bytes / 1024:g}",
                      total=output.total_bytes, path=output.path)
     text, _ = truncate_tail(output.source_tail.decode(errors="replace") if output.source_tail is not None else output.text,
-                            max_bytes=available - len(_encode(header)), max_lines=MAX_LINES - reserved_lines - 1)
+                            max_bytes=max(0, available - len(_encode(header))), max_lines=body_line_limit)
     return _encode(header)[:available].decode(errors="ignore") + text

@@ -12,7 +12,6 @@ from ...diagnostics import safe_text
 from ...harness.extensions import ExtensionAPI
 from ...harness.subagents import SubagentBusyError, SubagentLookupError, SubagentModeConflictError
 from ...i18n import english
-from ...tools.output_text import exceeds_budget
 
 
 def _user_message_text(entry):
@@ -109,6 +108,11 @@ def _failure_progress(messages, details):
     return english("features.agent.progress", count=total) + "\n".join(lines)
 
 
+def _attach_agent_id(result: ToolResult, agent_id: str) -> ToolResult:
+    result.content.append(TextContent(f"[agent_id: {agent_id}]"))
+    return result
+
+
 class Subagents:
     def __init__(self, api: ExtensionAPI):
         self.api = api
@@ -160,16 +164,7 @@ class Subagents:
 
         if not background:
             result = run_child(signal)
-            if not result.is_error:
-                footer = TextContent(f"[agent_id: {handle.id}]")
-                answer = result.as_text()
-                # The harness combines individually fitting blocks if their sum spills.
-                # Keep the ID in the visible prefix in that one case.
-                if not exceeds_budget(answer) and exceeds_budget(answer + "\n" + footer.text):
-                    result.content.insert(0, footer)
-                else:
-                    result.content.append(footer)
-            return result
+            return result if result.is_error else _attach_agent_id(result, handle.id)
 
         def bind(job):
             job.child_agent_id = handle.id
@@ -247,7 +242,7 @@ class Subagents:
         def failed(text: str) -> ToolResult:
             messages = (entry["message"] for entry in handle.store.entries[trace_start:] if entry["type"] == "message")
             text += _failure_progress(messages, details)
-            return ToolResult.error(f"{text}\n\n[agent_id: {name}]", details=details)
+            return _attach_agent_id(ToolResult.error(text, details), name)
 
         if failure or cleanup_error:
             return failed(english("features.agent.failed", error=details["error"]["message"]))

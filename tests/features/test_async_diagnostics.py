@@ -208,7 +208,7 @@ def test_subagent_cancellation_before_first_call_or_tools_is_not_a_fault(make_se
     else:
         signal.set()
     result = session.services["subagents"].run("private prompt", "private label", signal)
-    assert result.is_error and result.as_text() == "Sub-agent was aborted.\n\n[agent_id: subagent-1]"
+    assert result.is_error and result.as_text() == "Sub-agent was aborted.\n[agent_id: subagent-1]"
     assert result.details["status"] == "aborted" and "error" not in result.details
     assert len(calls()) == int(before_tools)
     assert not session_records(session)

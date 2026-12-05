@@ -18,6 +18,7 @@ import sys
 import threading
 import tracemalloc
 from contextlib import contextmanager
+from pathlib import Path
 
 import pytest
 
@@ -64,7 +65,7 @@ def test_foreground_spools_before_exit_with_bounded_memory(make_session, engine)
         assert not worker.is_alive()
         res = results[0]
         assert not res.is_error and "FINAL" in res.text() and "中文尾部" in res.text()
-        assert len(res.text().encode()) < MAX_BYTES + 1024 and "50KB" in res.text()
+        assert len(res.text().encode()) <= MAX_BYTES and "50KB" in res.text()
         assert res.details["truncated"] is True and res.details["output_path"] == str(logs[0])
         with logs[0].open("rb") as log:
             assert log.read(6) == b"BEGIN\n"
@@ -96,6 +97,24 @@ def test_output_bytes_and_tail_are_preserved_on_failure_and_timeout(make_session
         assert res.is_error and res.details["status"] == expected
         assert "中\nTAIL" in res.text()
         assert res.details["output_path"] is None
+
+
+@pytest.mark.parametrize(("finish", "status"), [("sys.exit(7)", "[Exit code 7]"),
+                                               ("time.sleep(20)", "[Command timed out after 2s]")])
+def test_shell_line_boundary_preserves_tail_and_single_raw_log(make_session, finish, status):
+    session = make_session()
+    command = python_command(selected(session), (
+        f"import sys,time; sys.stdout.buffer.write(b'FIRST\\n' + b'x\\n' * {MAX_LINES - 2} + b'LAST\\n'); "
+        f"sys.stdout.flush(); {finish}"
+    ))
+    res = invoke(session, command, timeout=2)
+    text = res.text()
+    assert res.is_error and text.endswith(status) and res.details["truncated"]
+    assert "tail preview" in text and "LAST" in text and "FIRST" not in text
+    assert len(text.splitlines()) <= MAX_LINES and len(text.encode()) <= MAX_BYTES
+    [path] = session.main.execution_context.outputs.directory.glob("*.log")
+    assert str(path) == res.details["output_path"] and str(path) in text
+    assert path.read_bytes() == b"FIRST\n" + b"x\n" * (MAX_LINES - 2) + b"LAST\n"
 
 
 @pytest.mark.parametrize("engine", ENGINES)
@@ -157,7 +176,7 @@ def test_job_output_tail_and_whitespace_boundary(make_session):
     out_path = launch.details["output_path"]
     assert tail.details["output_path"] == out_path and out_path in tail.text()
     assert data.endswith(tail.text().split("tools to inspect.]\n", 1)[1].encode())
-    assert len(tail.text().splitlines()) <= MAX_LINES and len(tail.text().encode()) <= 8192
+    assert len(tail.text().splitlines()) <= MAX_LINES and len(tail.text().encode()) <= MAX_BYTES
 
 
 def test_job_output_collapses_multiline_label_to_single_line_summary(make_session):
@@ -232,10 +251,10 @@ def test_background_shell_live_spool_preview_grep_and_isolation(make_session, en
                 (session.cwd / "release").touch()
                 assert job.done.wait(15)
             preview = poll_tool(session, "job_output", id=job.id)
-            assert len(preview.text().encode()) <= 8192
+            assert 49 * 1024 < len(preview.text().encode()) <= MAX_BYTES
             heading, notice, tail = preview.text().split("\n", 2)
             assert f"{job.id} [{status}]" in heading and preview.details["status"] == status
-            assert "8KB" in notice and out_path in notice and "Use read, grep, or shell tools" in notice
+            assert "50KB" in notice and out_path in notice and "Use read, grep, or shell tools" in notice
             assert preview.details["output_path"] == out_path
             assert preview.details["output_bytes"] == len(payload) and preview.details["truncated"] is True
             assert tail.endswith("[BOOT_READY]\n") and "界" in tail and "\ufffd" not in tail
@@ -265,36 +284,48 @@ def test_background_shell_live_spool_preview_grep_and_isolation(make_session, en
     assert grepped.details["matches"] == 53
 
 
-@pytest.mark.parametrize("case", ["completed", "long-error", "short-error"])
+@pytest.mark.parametrize("case", ["completed", "long-error", "short-error", "many-header-lines"])
 def test_job_result_preview_spill_boundary(make_session, case):
     session = make_session()
-    if case == "short-error":
-        model = "界" * 1500
+    if case in {"short-error", "many-header-lines"}:
+        model = "界" * 1500 if case == "short-error" else "detail\n" * 1100
         error = capture_error("failed", phase="agent.run", context={"model": model})
         job = session.services["jobs"].start_callable("worker", lambda _: ToolResult.error("短い\n", {"error": error}))
         assert job.done.wait(5)
         preview = poll_tool(session, "job_output", id=job.id)
-        assert preview.text().endswith("短い\n") and model in preview.text()
+        assert preview.text().endswith("短い\n")
         assert preview.details["output_bytes"] == len("短い\n".encode())
-        assert preview.details["truncated"] is False and preview.details["output_path"] is None
+        if case == "short-error":
+            assert model in preview.text() and not preview.details["truncated"] and preview.details["output_path"] is None
+        else:
+            [log] = session.main.execution_context.outputs.directory.glob("*.log")
+            assert preview.details["truncated"] and preview.details["output_path"] == str(log)
+            assert str(log) in preview.text() and model in log.read_text() and len(preview.text().splitlines()) <= MAX_LINES
         return
 
-    payload = "始" + "x" * 8186 + "終"
+    payload = "始" + "x" * (MAX_BYTES - 6) + "終"
     value = payload
     if case == "long-error":
-        error = capture_error("failed", phase="agent.run", context={"model": "界" * 4000})
+        error = capture_error("failed", phase="agent.run", context={"model": "🚀" * 7000})
         value = ToolResult.error(payload, {"error": error})
     job = session.services["jobs"].start_callable("worker", lambda _: value)
     assert job.done.wait(5)
 
     preview = poll_tool(session, "job_output", id=job.id)
-    assert len(preview.text().encode()) <= 8192
-    assert preview.text().startswith(f"{job.id} [{job.status}]") and preview.text().endswith("終")
-    assert "8KB" in preview.text() and "\ufffd" not in preview.text()
-    assert preview.details["truncated"] is True and preview.details["output_bytes"] == 8192
-    assert preview.details["output_path"] in preview.text()
+    assert len(preview.text().encode()) <= MAX_BYTES
+    assert preview.text().startswith(f"{job.id} [{job.status}]") and "始" in preview.text() and "終" not in preview.text()
+    assert "showing the first" in preview.text() and "\ufffd" not in preview.text()
+    assert preview.details["truncated"] is True and preview.details["output_bytes"] == MAX_BYTES
+    assert preview.details["output_path"] == str(job.log) and str(job.log) in preview.text()
+    assert job.log.path.read_text() == payload
     if case == "long-error":
         assert preview.details["error"]["error_id"] == job.error_details["error_id"]
+        body_path, head_path = map(Path, preview.details["output_paths"])
+        assert body_path == job.log.path and str(head_path) in preview.text()
+        assert "🚀" * 7000 in head_path.read_text()
+        assert set(job.log.path.parent.glob("*.log")) == {head_path, body_path}
+    else:
+        assert list(job.log.path.parent.glob("*.log")) == [job.log.path]
     page = poll_tool(session, "read", path=preview.details["output_path"], offset=1)
     assert page.text().startswith("1|" + payload[:4000]) and "[+" in page.text()
 

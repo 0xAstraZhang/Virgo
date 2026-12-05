@@ -7,7 +7,7 @@ import threading
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from ..ai.stream import EventStream, StreamEvent
 from ..ai.types import AssistantMessage, ImageContent, TextContent, ToolResultMessage, ToolSpec
@@ -20,6 +20,7 @@ class ToolResult:
     details: Any = None  # UI / state only, never sent to the model
     is_error: bool = False
     terminate: bool = False
+    keep: Literal["head", "tail"] = field(default="head", kw_only=True, repr=False, compare=False)
     _budgeted_blocks: tuple | None = field(default=None, init=False, repr=False, compare=False)
     error_kind: str | None = field(default=None, kw_only=True)  # "fatal" | "blocked" | None
 
@@ -28,8 +29,8 @@ class ToolResult:
         return ToolResult([TextContent(text)], details=details, **kw)
 
     @staticmethod
-    def error(text: str, details: Any = None, *, error_kind: str | None = None) -> ToolResult:
-        return ToolResult([TextContent(text)], details=details, is_error=True, error_kind=error_kind)
+    def error(text: str, details: Any = None, *, error_kind: str | None = None, **kw) -> ToolResult:
+        return ToolResult.text(text, details, is_error=True, error_kind=error_kind, **kw)
 
     def as_text(self) -> str:
         return "\n".join(b.text for b in self.content if isinstance(b, TextContent))

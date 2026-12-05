@@ -13,7 +13,6 @@ from ..agent.types import ToolResult
 from ..execution_types import ExecutionFailed, ProcessRequest, cleanup_process
 from ..i18n import english
 from .output import (
-    MAX_BYTES,
     CommandOutput,
     display_output,
     open_deferred_output,
@@ -22,10 +21,12 @@ from .output import (
     save_output_bytes,
     truncate_tail,
 )
+from .output_text import MAX_BYTES, MAX_LINES, _encode, exceeds_budget
 from .shell_env import shell_environment
 
 DEFAULT_TIMEOUT = 120
 _STATUS_RESERVE = 256
+_STATUS_LINES = 3
 
 BASH_PARAMS = {
     "type": "object",
@@ -114,6 +115,10 @@ def _finish_foreground(proc, signal, timeout, execution_context):
     return status, boundary
 
 
+def _needs_status_space(text: str) -> bool:
+    return len(_encode(text.rstrip())) > MAX_BYTES - _STATUS_RESERVE or len(text.splitlines()) > MAX_LINES - _STATUS_LINES
+
+
 def run_command(
     command: str, cwd: Path, timeout: float, signal: threading.Event, *, interpreter, execution_context,
 ) -> tuple[CommandOutput, int | None, str]:
@@ -141,11 +146,7 @@ def run_command(
         raw = deferred.data
         text = raw.decode("utf-8", errors="replace")
         shown, cut = truncate_tail(text)
-        truncated = (
-            cut
-            or len(raw) > MAX_BYTES
-            or len(shown.rstrip().encode("utf-8", errors="replace")) > MAX_BYTES - _STATUS_RESERVE
-        )
+        truncated = cut or len(raw) > MAX_BYTES or _needs_status_space(shown)
         record = None
         if truncated or status == "execution_failed":
             record = save_output_bytes(raw, cwd, prefix, execution_context=execution_context)
@@ -165,11 +166,7 @@ def run_command(
         status, boundary = _finish_foreground(proc, signal, timeout, execution_context)
     captured = read_output(record, execution_context=execution_context)
     # Normal un-truncated foreground commands must not leak spool files on disk.
-    truncated = (
-        captured.truncated
-        or captured.total_bytes > MAX_BYTES
-        or len(captured.text.rstrip().encode("utf-8", errors="replace")) > MAX_BYTES - _STATUS_RESERVE
-    )
+    truncated = captured.truncated or captured.total_bytes > MAX_BYTES or _needs_status_space(captured.text)
     if not truncated and status != "execution_failed":
         record.unlink(missing_ok=True)
         captured = replace(captured, path=None)
@@ -181,8 +178,34 @@ def format_output(
     code: int | None,
     status: str,
     timeout: float,
+    *, hint: str = "", cwd: Path | None = None, prefix: str = "bash", execution_context=None,
 ) -> ToolResult:
-    text = display_output(output, reserved_bytes=_STATUS_RESERVE)
+    suffix = ""
+    if status == "execution_failed":
+        suffix = f"\n[Process cleanup failed: {output.boundary['cleanup_error']}]"
+    elif status == "timeout":
+        suffix = english("tools.output.timeout", text="", timeout=timeout)
+    elif status == "aborted":
+        suffix = english("tools.output.aborted", text="")
+    elif code:
+        suffix = english("tools.output.exit", text="", code=code)
+    if hint:
+        suffix += "\n" + hint
+
+    reserved_bytes = len(_encode(suffix))
+    reserved_lines = len(("x" + suffix).splitlines()) - 1
+    shown = output.text.rstrip() or english("tools.output.empty")
+    if not output.truncated and exceeds_budget(shown, MAX_BYTES - reserved_bytes, MAX_LINES - reserved_lines):
+        record = output.path
+        if record is None and (cwd is not None or execution_context is not None):
+            raw = output.source_tail if output.source_tail is not None else _encode(output.text)
+            record = save_output_bytes(raw, cwd, prefix, execution_context=execution_context)
+        output = replace(output, truncated=True, path=record)
+    if output.truncated and suffix:
+        # A raw tail can end in a line break. Count the suffix relative to that actual ending.
+        end = output.text[-1:]
+        reserved_lines = len((end + suffix).splitlines()) - len(end.splitlines())
+    text = display_output(output, reserved_bytes=reserved_bytes, reserved_lines=reserved_lines) + suffix
     details = {
         "exit_code": code,
         "status": status,
@@ -190,13 +213,6 @@ def format_output(
         "output_bytes": output.total_bytes,
         "output_path": str(output.path) if output.path else None,
     }
-    if status == "execution_failed":
-        return ToolResult.error(f"{text}\n[Process cleanup failed: {output.boundary['cleanup_error']}]", details)
-    if status == "timeout":
-        return ToolResult.error(english("tools.output.timeout", text=text, timeout=timeout), details)
     if status == "aborted":
         details["cancelled"] = True
-        return ToolResult.error(english("tools.output.aborted", text=text), details)
-    if code:
-        return ToolResult.error(english("tools.output.exit", text=text, code=code), details)
-    return ToolResult.text(text, details)
+    return ToolResult.text(text, details, is_error=status != "ok" or bool(code), keep="tail")

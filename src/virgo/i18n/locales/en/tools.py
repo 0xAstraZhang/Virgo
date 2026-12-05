@@ -48,7 +48,6 @@ MESSAGES = {
     "tools.fetch.public_only": "Web fetch only supports public Internet addresses.",
     "tools.fetch.redirects": "Web fetch exceeded the 5 redirect limit.",
     "tools.fetch.size_config": "fetch.maxBytes must be an integer from 1 to 16777216.",
-    "tools.fetch.store_failed": "The page was retrieved. Virgo could not save the full page text to local storage ({reason}).",
     "tools.fetch.timeout": "Web fetch timed out before a complete page was received. A later request may succeed.",
     "tools.fetch.timeout_config": "fetch.timeout must be a positive number of seconds.",
     "tools.fetch.unknown": "unknown",

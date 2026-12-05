@@ -77,9 +77,9 @@ def test_auto_fetch_shares_deadline(make_session, monkeypatch, reader_seconds, p
 
         monkeypatch.setattr(socket, "create_connection", local_connect)
         result = run_tool(session, "Read the page", "web_fetch", {"url": f"http://{public_ip}:{port}/page"})
-        receipt = json.loads(result.text())
+        receipt = json.loads(result.content[0].text)
         if outcome == "success":
-            assert not result.is_error and receipt["backend"] == "http" and receipt["content"] == "Evidence"
+            assert not result.is_error and receipt["backend"] == "http" and result.content[1].text == "Evidence"
         else:
             assert result.is_error and receipt["error"] == english(f"tools.fetch.{outcome}"), receipt
             if outcome == "cancelled":

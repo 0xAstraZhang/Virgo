@@ -321,14 +321,17 @@ class JobManager:
         limit = _NOTIFICATION_PREVIEW_CHARS
         child = job.kind == "agent"
         output, total, unit = job.result, len(job.result), "chars"
+        truncated = total > limit
         try:
             try:
-                if child and total > limit:
+                if child and truncated:
                     job.log = save_output(output, job.cwd, job.id, execution_context=job.execution_context)
                     output = output[:limit]
                 elif not child:
                     captured = read_output(job.log, max_bytes=4 * limit, execution_context=job.execution_context)
-                    output, total, unit = captured.text.strip()[-limit:], captured.total_bytes, "bytes"
+                    raw_text = captured.text.strip()
+                    output, total, unit = raw_text[-limit:], captured.total_bytes, "bytes"
+                    truncated = captured.truncated or len(raw_text) > limit
                     if status == "failed" and job.exit_code and timeout is None:
                         hint = sandbox_failure_details(job.label, captured.text, job.boundary)
                         if hint:
@@ -351,7 +354,7 @@ class JobManager:
                            code=english("features.jobs.exit_code", code=job.exit_code) if job.exit_code is not None else "",
                            heading=english("features.jobs.result" if child else "features.jobs.last_output"),
                            output=output or english("tools.output.empty"))
-            if job.log and total > limit:
+            if job.log and truncated:
                 text += english("features.jobs.more", total=total, unit=english("features.jobs.unit." + unit), id=job.id)
                 text += f" [Output file: {job.log}]"
             if hint := (job.boundary or {}).get("hint"):

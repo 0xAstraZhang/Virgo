@@ -29,10 +29,13 @@ def split_lines(text: str) -> list[str]:
     return [line.removesuffix("\r") for line in text.split("\n")]
 
 
-def format_line(lineno: int, line: str, *, max_chars: int = MAX_DISPLAY_LINE_CHARS) -> str:
+def truncate_display_line(line: str, *, max_chars: int = MAX_DISPLAY_LINE_CHARS) -> str:
     body = line.rstrip("\r\n")
-    shown = body if len(body) <= max_chars else f"{body[:max_chars]} ... [+{len(body) - max_chars} chars]"
-    return f"{lineno}|{shown}"
+    return body if len(body) <= max_chars else f"{body[:max_chars]} ... [+{len(body) - max_chars} chars]"
+
+
+def format_line(lineno: int, line: str, *, max_chars: int = MAX_DISPLAY_LINE_CHARS) -> str:
+    return f"{lineno}|{truncate_display_line(line, max_chars=max_chars)}"
 
 
 def display_path(p: Path, cwd: Path) -> str:

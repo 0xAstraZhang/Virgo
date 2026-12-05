@@ -11,10 +11,8 @@ from ..execution import FileAccessDenied
 from ..harness.extensions import ExtensionAPI
 from ..harness.jobs import JobManager
 from ..i18n import english
-from ..tools.output import bound, display_output, read_output
-from ..tools.output_text import MAX_LINES, exceeds_budget, truncate_head
-
-_PREVIEW_BYTES = 8192
+from ..tools.output import add_output_records, budget_with_record, display_output, read_output
+from ..tools.output_text import MAX_BYTES, MAX_LINES, _encode, exceeds_budget
 
 
 def _summary(job):
@@ -48,37 +46,58 @@ def _single_output(job, ended):
         head += "\n" + error_summary(job.error_details)
 
     captured = None
-    if job.log:
+    quiet = False
+    keep = "head" if job.kind == "agent" else "tail"
+    if job.kind != "agent" and job.log:
         with job.inspection_lock:
-            captured = read_output(job.log, max_bytes=_PREVIEW_BYTES, execution_context=job.execution_context)
+            captured = read_output(job.log, max_bytes=MAX_BYTES, execution_context=job.execution_context)
             previous, job.last_output_bytes = job.last_output_bytes, captured.total_bytes
+        total = captured.total_bytes
         if status == "running":
             head += " " + english("features.jobs.completion_notification")
             if previous is not None:
                 delta = captured.total_bytes - previous
                 details["new_output_bytes"] = delta
                 head += " " + english("features.jobs.output_change", count=delta)
-                if delta == 0 and not interrupted:
-                    details.update(output_bytes=captured.total_bytes, truncated=captured.truncated)
-                    return ToolResult.text(head + "\n" + english("features.jobs.captured", count=captured.total_bytes,
-                                                                output_path=str(job.log)), details)
-        if not captured.truncated:
-            head += "\n" + english("features.jobs.captured", count=captured.total_bytes, output_path=str(job.log))
+                quiet = delta == 0 and not interrupted
+        if quiet or not captured.truncated:
+            head += "\n" + english("features.jobs.captured", count=total, output_path=str(job.log))
+    elif job.log:
+        # Validate the existing receipt in its originating store without loading the child result again.
+        store = job.execution_context.outputs if job.execution_context is not None else job.log.store
+        _, total, _ = store.read(job.log, limit=0)
+    else:
+        total = len(job.result) if job.result.isascii() else len(_encode(job.result))
 
-    reserve = min(len(head.encode()) + 1, _PREVIEW_BYTES // 2)
-    lines = min(len(head.splitlines()), MAX_LINES // 2)
+    head, head_record = budget_with_record(head, job.cwd, job.id, keep="head", max_bytes=MAX_BYTES // 2,
+                                            max_lines=MAX_LINES // 2, execution_context=job.execution_context)
+    if head_record:
+        add_output_records(details, [head_record])
+    details.update(output_bytes=total, truncated=head_record is not None)
+    if quiet:
+        details["truncated"] |= captured.truncated
+        return ToolResult.text(head, details, keep=keep)
+
+    reserve = len(_encode(head)) + 1
+    lines = len((head + "\n").splitlines())
     if captured is None:
-        captured = bound(job.result, job.cwd, job.id, keep="tail", max_bytes=_PREVIEW_BYTES - reserve,
-                         max_lines=MAX_LINES - lines, execution_context=job.execution_context)
-    elif exceeds_budget(captured.text, _PREVIEW_BYTES - reserve, MAX_LINES - lines):
-        captured = replace(captured, truncated=True)
-    body = (display_output(captured, max_bytes=_PREVIEW_BYTES, reserved_bytes=reserve, reserved_lines=lines)
-            if captured.truncated else captured.text or english("tools.output.empty"))
-    head, cut = truncate_head(head, max_bytes=_PREVIEW_BYTES - len(body.encode()) - 1,
-                              max_lines=MAX_LINES - len(body.splitlines()))
-    details.update(output_path=str(captured.path) if captured.path else None, output_bytes=captured.total_bytes,
-                   truncated=cut or captured.truncated)
-    return ToolResult.text(head + "\n" + body, details)
+        body, record = budget_with_record(job.result or english("tools.output.empty"), job.cwd, job.id, keep=keep,
+                                          max_bytes=MAX_BYTES - reserve, max_lines=MAX_LINES - lines,
+                                          execution_context=job.execution_context, record=job.log)
+        if record:
+            add_output_records(details, [record])
+            details["truncated"] = True
+        elif job.log:
+            notice = english("features.jobs.captured", count=total, output_path=str(job.log))
+            if not exceeds_budget(notice + "\n" + body, MAX_BYTES - reserve, MAX_LINES - lines):
+                body = notice + "\n" + body
+    else:
+        body = captured.text or english("tools.output.empty")
+        if captured.truncated or exceeds_budget(body, MAX_BYTES - reserve, MAX_LINES - lines):
+            body = display_output(replace(captured, truncated=True), max_bytes=MAX_BYTES,
+                                  reserved_bytes=reserve, reserved_lines=lines)
+            details["truncated"] = True
+    return ToolResult.text(head + "\n" + body, details, keep=keep)
 
 
 def setup(api: ExtensionAPI) -> None:
