@@ -38,27 +38,33 @@ def test_search_uses_saved_timeout_in_current_and_new_sessions(make_session, mon
         assert [r["path"] for r in server["requests"]] == ["/search?q=evidence"] * 3
 
 
-@pytest.mark.parametrize(("reader_seconds", "page_seconds", "outcome"), [
-    (19, 0.5, "success"),
-    (19, 2, "timeout"),
-    (20, None, "timeout"),
-    (19, None, "cancelled"),
-], ids=["within-budget", "over-budget", "exhausted", "cancelled"])
-def test_auto_fetch_shares_deadline(make_session, monkeypatch, reader_seconds, page_seconds, outcome):
-    elapsed = 0
+@pytest.mark.parametrize(("mode", "timeout", "reader_budget", "reader_seconds", "page_seconds", "outcome"), [
+    ("auto", 20, 12, 0.4, 19.5, "success"),
+    ("auto", 20, 12, 12, 7.5, "success"),
+    ("auto", 10, 6, 6, 3.5, "success"),
+    ("auto", 60, 52, 52, 7.5, "success"),
+    ("auto", 20, 12, 12, 8, "timeout"),
+    ("auto", 20, 12, 20, None, "timeout"),
+    ("auto", 20, 12, 0.4, None, "cancelled"),
+    ("builtin", 20, 20, 19, None, "reader-error"),
+], ids=["fast-failure", "reserved-budget", "short-budget", "reserve-cap", "http-expired", "total-expired",
+        "cancelled", "explicit-reader"])
+def test_auto_fetch_shares_deadline(make_session, monkeypatch, mode, timeout, reader_budget, reader_seconds, page_seconds, outcome):
+    now = 100.0
     bypass_proxies(monkeypatch)
-    monkeypatch.setattr(web_fetch, "time", SimpleNamespace(monotonic=lambda: elapsed))
+    monkeypatch.setattr(web_fetch, "time", SimpleNamespace(monotonic=lambda: now))
     monkeypatch.setenv("FETCH_TEST_KEY", "test-key")
-    session = make_session(refresh_models=False, settings={"fetch": {"backend": "deepseek", "apiKeyEnv": "FETCH_TEST_KEY"}})
+    config = {"mode": mode, "timeout": timeout, "backend": "deepseek", "apiKeyEnv": "FETCH_TEST_KEY"}
+    session = make_session(refresh_models=False, settings={"fetch": config})
 
     def respond(request):
-        nonlocal elapsed
+        nonlocal now
         if request["path"] == "/reader":
-            elapsed += reader_seconds
+            now += reader_seconds
             if outcome == "cancelled":
                 session.main.agent.signal.set()
             return {"status": 503}
-        elapsed += page_seconds or 0
+        now += page_seconds or 0
         return {"content_type": "text/plain", "body": b"Evidence"}
 
     with fake_api(replies=respond) as server:
@@ -66,6 +72,7 @@ def test_auto_fetch_shares_deadline(make_session, monkeypatch, reader_seconds, p
         port = int(server["url"].rsplit(":", 1)[1])
         public_ip = "93.184.216.34"
         connect = socket.create_connection
+        reader_timeouts = []
         page_timeouts = []
 
         def local_connect(address, timeout, **kwargs):
@@ -73,6 +80,7 @@ def test_auto_fetch_shares_deadline(make_session, monkeypatch, reader_seconds, p
                 page_timeouts.append(timeout)
             else:
                 assert address == ("127.0.0.1", port)
+                reader_timeouts.append(timeout)
             return connect(("127.0.0.1", port), timeout, **kwargs)
 
         monkeypatch.setattr(socket, "create_connection", local_connect)
@@ -80,10 +88,16 @@ def test_auto_fetch_shares_deadline(make_session, monkeypatch, reader_seconds, p
         receipt = json.loads(result.content[0].text)
         if outcome == "success":
             assert not result.is_error and receipt["backend"] == "http" and result.content[1].text == "Evidence"
+        elif outcome == "cancelled":
+            assert result.is_error and result.details["cancelled"]
+            assert receipt == {"error": english("tools.fetch.cancelled")}
+        elif outcome == "reader-error":
+            assert result.is_error and receipt["backend"] == "deepseek" and "503" in receipt["error"]
+            assert "deepseek_error" not in receipt
         else:
-            assert result.is_error and receipt["error"] == english(f"tools.fetch.{outcome}"), receipt
-            if outcome == "cancelled":
-                assert result.details["cancelled"]
+            assert result.is_error and receipt["error"] == receipt["deepseek_error"] == english("tools.fetch.timeout")
+            assert receipt["backend"] == ("deepseek" if page_seconds is None else "http")
         paths = [r["path"] for r in server["requests"]]
         assert paths == (["/reader"] if page_seconds is None else ["/reader", "/page"])
-        assert page_timeouts == ([] if page_seconds is None else [20 - reader_seconds])
+        assert reader_timeouts == [reader_budget]
+        assert page_timeouts == pytest.approx([] if page_seconds is None else [timeout - reader_seconds])
