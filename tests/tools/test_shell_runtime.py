@@ -374,8 +374,18 @@ def observed_windows_child(directory):
     import win32process
 
     ready = directory / "child-ready"
-    wait_until(ready.exists, timeout=15)
-    pid, created = ready.read_text().split("\n", 1)
+    payload = None
+
+    def read_ready():
+        nonlocal payload
+        try:
+            payload = ready.read_text()
+        except (FileNotFoundError, PermissionError):
+            return False
+        return "\n" in payload
+
+    wait_until(read_ready, timeout=15)
+    pid, created = payload.split("\n", 1)
     rights = win32con.SYNCHRONIZE | win32con.PROCESS_TERMINATE | win32con.PROCESS_QUERY_INFORMATION
     handle = win32api.OpenProcess(rights, False, int(pid))
     identified = False
