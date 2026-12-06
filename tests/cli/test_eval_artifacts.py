@@ -1,6 +1,7 @@
 """Evaluation evidence survives a fresh CLI process and an interrupted run."""
 from __future__ import annotations
 
+import gzip
 import io
 import json
 import os
@@ -15,6 +16,7 @@ import pytest
 from virgo.ai.providers import faux
 from virgo.cli.main import main
 from virgo.execution import FileAccessDenied
+from virgo.harness.store import SessionStore
 
 from tests.support.harness import run_tool, wait_until
 
@@ -171,28 +173,47 @@ def test_raw_provider_response_is_readable_before_cli_finishes(project, tmp_path
     body, = root.glob("**/responses/*.body")
     assert body.name == f"{start['id']}.1.body"
     assert body.read_bytes() == (prefix if hard_stop else prefix + suffix)
+    request, = root.glob("**/requests/*.json.gz")
+    assert request.name == f"{start['id']}.1.json.gz"
+    sent, = (r["json"] for r in server["requests"] if r["json"] is not None)
+    assert json.loads(gzip.decompress(request.read_bytes())) == sent
     if os.name == "posix":
         assert body.stat().st_mode & 0o077 == 0
+        assert request.stat().st_mode & 0o777 == 0o600
     elif os.name == "nt":
         import win32api
         import win32con
         import win32security
 
-        sd = win32security.GetFileSecurity(str(body), win32security.DACL_SECURITY_INFORMATION)
-        dacl = sd.GetSecurityDescriptorDacl()
-        assert dacl.GetAceCount() == 1
         token = win32security.OpenProcessToken(win32api.GetCurrentProcess(), win32con.TOKEN_QUERY)
         try:
             sid, _ = win32security.GetTokenInformation(token, win32security.TokenUser)
-            assert dacl.GetAce(0)[2] == sid
+            for path in (body, request):
+                sd = win32security.GetFileSecurity(str(path), win32security.DACL_SECURITY_INFORMATION)
+                dacl = sd.GetSecurityDescriptorDacl()
+                assert dacl.GetAceCount() == 1
+                assert dacl.GetAce(0)[2] == sid
         finally:
             token.Close()
     if persistent:
         journal = body.parent.parent / "session.jsonl"
         records = [json.loads(line) for line in journal.read_bytes().splitlines()]
-        phases = [r["kind"] for r in records if r.get("data", {}).get("attempt_id") == start["id"]]
-        assert "model_attempt_start" in phases
+        phases = {r["kind"]: r["data"] for r in records if r.get("data", {}).get("attempt_id") == start["id"]}
+        assert phases["model_attempt_start"]["started_at"]
         assert ("model_attempt_end" in phases) is not hard_stop
+        if not hard_stop:
+            end = phases["model_attempt_end"]
+            assert phases["model_attempt_start"]["started_at"] <= end["started_at"] <= end["ended_at"]
+            assert 0 <= end["ttft_s"] <= end["duration_s"]
+            assert end["request_count"] == end["response_count"] == 1
+            assert end["response_received"] is True and end["http_status"] == 200
+            assert end["endpoint"] == server["url"] + "/chat/completions"
+            assert end["request_headers"]["authorization"] == "[redacted]"
+            assert end["usage"]["input_tokens"] == 12
+            assistant, = (r for r in records if r.get("message", {}).get("role") == "assistant")
+            assert assistant["attempt_id"] == start["id"] and "attempt_id" not in assistant["message"]
+            messages, ids = SessionStore.load(journal).build_context()
+            assert ids[-1] == assistant["id"] and messages[-1].text() == "received"
     else:
         assert body.parent.parent.parent == artifacts / "runs"
         assert not list(artifacts.rglob("*.jsonl"))
@@ -213,6 +234,7 @@ def test_cli_existing_directory_and_no_session(project, tmp_path, server):
 
     run([*argv, "without history"])
     assert not list(home.rglob("*.body")) and not list(home.rglob("*.jsonl"))
+    assert not list(home.rglob("*.json.gz"))
     argv.remove("--no-session")
     run([*argv, "first session"])
     first, = home.glob("sessions/*/*/session.jsonl")
@@ -277,8 +299,15 @@ def test_overlapping_calls_keep_origin_after_switch(make_session, server, trash,
         call, = store.custom("model_call")
         body, = (store.path.parent / "responses").glob("*.body")
         assert body.name == f"{call['attempt_id']}.1.body" and body.read_bytes() == reply
+        request, = (store.path.parent / "requests").glob("*.json.gz")
+        assert request.name == f"{call['attempt_id']}.1.json.gz"
+        prompt = "first" if store is first else "second"
+        assert prompt in str(json.loads(gzip.decompress(request.read_bytes()))["messages"][-1])
     if child_agent:
-        assert b"first" in (first.path.parent / "subagents/subagent-1.jsonl").read_bytes()
+        child = SessionStore.load(first.path.parent / "subagents/subagent-1.jsonl")
+        assistant, = (r for r in child.entries if r.get("message", {}).get("role") == "assistant")
+        assert assistant["attempt_id"] == first.custom("model_attempt_end")[0]["attempt_id"]
+        assert "attempt_id" not in assistant["message"] and child.build_context()[0][-1].text() == "first"
         assert not (second.path.parent / "subagents").exists()
         assert not (second.path.parent / "outputs").exists()
     session.trash_session(first.path)

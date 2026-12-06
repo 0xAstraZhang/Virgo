@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
 import os
 import queue
@@ -20,7 +21,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..stream import EventStream, StreamEvent, aborted_event
-from ._errors import is_content_filter_error
+from ._errors import _endpoint, is_content_filter_error, sanitize_headers
 
 if TYPE_CHECKING:
     import httpx
@@ -94,8 +95,26 @@ def _track_sdk_iterators():
 
 async def _trace_request(request):
     active = _request.get()
+    if active is None:
+        return
     active.check_signal()
     request.extensions["trace"] = active.handshake.trace
+    active.request_count += 1
+    if active.request_dir is not None:
+        path = active.request_dir / f"{active.observation_id}.{active.request_count}.json.gz"
+        try:
+            raw = await request.aread()
+            if active.request_dir.is_symlink():
+                raise OSError("Request directory is a symbolic link")
+            active.request_dir.mkdir(mode=0o700, exist_ok=True)
+            with _open_private_body(path) as output:
+                output.write(gzip.compress(raw, compresslevel=1))
+                output.flush()
+        except OSError as error:
+            raise active.capture_failure(path, error, kind="request") from error
+    if active.on_request is not None:
+        active.on_request({"endpoint": _endpoint(request.url), "request_count": active.request_count,
+                           "request_headers": sanitize_headers(request.headers, secrets=active.request_secrets)})
     if active.on_dispatch is not None:
         active.on_dispatch()
 
@@ -193,11 +212,11 @@ class AsyncSDKBridge:
         request = _request.get()
         if request is None:
             return
+        request.response_count += 1
         if request.on_response is not None:
-            request.on_response(response.status_code)
+            request.on_response(response.status_code, request.response_count)
         if request.response_dir is None:
             return
-        request.response_count += 1
         path = request.response_dir / f"{request.observation_id}.{request.response_count}.body"
         read_bytes = response.aiter_bytes
 
@@ -342,7 +361,7 @@ class _SDKRequest:
     drain_timeout = 0.2
 
     def __init__(self, bridge, signal, open_stream, on_dispatch=None, observation_id=None, response_dir=None,
-                 on_response=None):
+                 on_response=None, *, request_dir=None, on_request=None, request_secrets=()):
         self.bridge = bridge
         self.signal = signal
         self.aborted = threading.Event()
@@ -352,8 +371,12 @@ class _SDKRequest:
         self.open_stream = open_stream
         self.observation_id = observation_id or uuid.uuid4().hex
         self.response_dir = response_dir
+        self.request_dir = request_dir
+        self.on_request = on_request
+        self.request_secrets = request_secrets
         self.capture_error = None
         self.response_count = 0
+        self.request_count = 0
         self.on_dispatch = on_dispatch
         self.on_response = on_response
         self.items = queue.SimpleQueue()
@@ -381,8 +404,8 @@ class _SDKRequest:
             self.generators[:] = [g for g in self.generators if g.ag_frame is not None]
         self.generators.append(gen)
 
-    def capture_failure(self, path, error):
-        self.capture_error = ProviderError(f"Could not save provider response at {path}: {error}", "fatal")
+    def capture_failure(self, path, error, *, kind: str = "response"):
+        self.capture_error = ProviderError(f"Could not save provider {kind} at {path}: {error}", "fatal")
         return self.capture_error
 
     async def close_generators(self):
@@ -471,7 +494,8 @@ def sdk_stream(out, opts, get_client, create, parse, on_error):
     def events():
         bridge = opts.io_bridge or AsyncSDKBridge()
         request = _SDKRequest(bridge, opts.signal, open_stream, opts.on_dispatch, opts.observation_id, opts.response_dir,
-                              on_response=opts.on_response)
+                              on_response=opts.on_response, request_dir=opts.request_dir, on_request=opts.on_request,
+                              request_secrets=opts.request_secrets)
         failure = terminal = None
         try:
             request.check_signal()
@@ -572,7 +596,7 @@ def _parse_events(lines) -> Iterator[dict]:
 @contextmanager
 def json_events(url: str, headers: dict, body: dict, signal=None, *, io_bridge=None,
                 codex_session: str | None = None, on_dispatch=None, on_response=None, observation_id=None,
-                response_dir=None):
+                response_dir=None, request_dir=None, on_request=None, request_secrets=()):
     """Yield the SSE iterator and a callback permitting a brief drain after successful completion."""
     async def open_stream(request, resources):
         request.check_signal()
@@ -594,7 +618,8 @@ def json_events(url: str, headers: dict, body: dict, signal=None, *, io_bridge=N
 
     bridge = io_bridge or AsyncSDKBridge()
     request = _SDKRequest(bridge, signal, open_stream, on_dispatch, observation_id, response_dir,
-                          on_response=on_response)
+                          on_response=on_response, request_dir=request_dir, on_request=on_request,
+                          request_secrets=request_secrets)
 
     def iterate() -> Iterator[dict]:
         try:

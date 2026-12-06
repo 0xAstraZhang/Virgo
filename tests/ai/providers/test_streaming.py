@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import copy
+import gzip
 import json
+import os
+import stat
 import threading
+from datetime import UTC, datetime
 from functools import partial
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -23,8 +28,8 @@ from virgo.ai.types import (
 from virgo.ai.validate import INVALID_ARGUMENTS
 
 from tests.support.anthropic import ANTHROPIC_EVENTS, block_events
-from tests.support.http import sse
-from tests.support.sdk_streams import chat_chunk
+from tests.support.http import FixtureHandler, bypass_proxies, serve, sse
+from tests.support.sdk_streams import chat_chunk, text_reply
 
 
 @pytest.fixture
@@ -308,48 +313,148 @@ def test_body_write_failure_is_local_and_terminal(server, sdk_stream, tmp_path):
     assert len(server["requests"]) == 1
 
 
+@pytest.mark.parametrize("symlink", [False, True], ids=["file", "symlink"])
+def test_request_capture_failure_prevents_dispatch(server, sdk_stream, tmp_path, symlink):
+    directory = tmp_path / "requests"
+    if symlink:
+        target = tmp_path / "target"
+        target.mkdir()
+        directory.symlink_to(target, target_is_directory=True)
+    else:
+        directory.touch()
+    attempts = []
+    msg = sdk_stream("openai", request_dir=directory, attempt_observer=attempts.append).result()
+    assert msg.error_kind == "fatal" and "Could not save provider request" in msg.error_message
+    assert not server["requests"]
+    assert [event["phase"] for event in attempts] == ["attempt_start", "attempt_end"]
+    assert attempts[0]["started_at"] <= attempts[1]["ended_at"]
+    assert "duration_s" not in attempts[1] and "request_count" not in attempts[1]
+    if symlink:
+        assert not list(target.iterdir())
+
+
 def test_redirect_bodies_share_one_attempt(tmp_path, monkeypatch):
-    from tests.support.http import bypass_proxies, fake_api
+    from tests.support.http import fake_api
 
     bypass_proxies(monkeypatch)
     complete = sse([openai_chunk({}, finish="stop")])
 
     def redirect(request):
-        if request["path"] != "/final":
-            return {"status": 307, "response_headers": {"Location": "/final"}, "body": b"redirect"}
+        if request["path"] != "/final?private=123":
+            return {"status": 307, "response_headers": {"Location": "/final?private=123"}, "body": b"redirect"}
         return {"body": complete}
 
     with fake_api(replies=redirect) as server:
         model = ai.Model("fixture", "test", "openai", base_url=server["url"], options={"apiKey": "fixture"})
-        msg = ai.stream(model, Context("", [UserMessage("hello")]), StreamOptions(response_dir=tmp_path)).result()
+        events = []
+        opts = StreamOptions(response_dir=tmp_path, request_dir=tmp_path / "requests", request_observer=events.append)
+        msg = ai.stream(model, Context("", [UserMessage("hello")]), opts).result()
     assert msg.stop_reason == "stop"
     assert (tmp_path / f"{msg.attempt_id}.1.body").read_bytes() == b"redirect"
     assert (tmp_path / f"{msg.attempt_id}.2.body").read_bytes() == complete
+    assert [event["phase"] for event in events] == ["start", "end"]
+    assert events[-1]["request_count"] == events[-1]["response_count"] == len(server["requests"]) == 2
+    assert events[-1]["endpoint"] == server["url"] + "/final"
+    for count, request in enumerate(server["requests"], 1):
+        path = opts.request_dir / f"{msg.attempt_id}.{count}.json.gz"
+        assert json.loads(gzip.decompress(path.read_bytes())) == request["json"]
 
 
 @pytest.mark.parametrize("api", ["openai", "openai-responses", "anthropic", "openai-codex"])
-def test_request_observer_records_http_response_status_on_ok_and_error(server, api):
-    for status, body in ((200, None), (429, b'{"error":{"message":"rate limited"}}')):
-        if status == 200:
-            if api == "anthropic":
-                server["body"] = sse(ANTHROPIC_EVENTS, named=True)
-            elif api == "openai":
-                server["body"] = sse([openai_chunk({"content": "ok"}, finish="stop")])
+def test_wire_request_capture_and_http_telemetry(tmp_path, monkeypatch, api):
+    bypass_proxies(monkeypatch)
+    received = []
+    reply = b"".join(text_reply("responses" if api.startswith("openai-") else api, "ok"))
+
+    class Handler(FixtureHandler):
+        def do_POST(self):  # noqa: N802
+            received.append((self.path, self.headers, self.rfile.read(int(self.headers["Content-Length"]))))
+            if len(received) == 1:
+                self.send_body(reply, content_type="text/event-stream")
             else:
-                server["body"] = sse(
-                    [{"type": "response.completed", "response": {"status": "completed", "output": []}}],
-                    named=api == "openai-responses",
-                )
-        else:
-            server["body"] = body
-        server["status"] = status
-        observed = []
-        model = ai.Model(provider=api, id="fixture", api=api, base_url=server["url"],
-                         options={"apiKey": "test-key", "authMetadata": {"accountId": "fixture"}})
-        ai.stream(model, Context("", [UserMessage("hi")]), StreamOptions(request_observer=observed.append)).result()
-        end, = (e for e in observed if e["phase"] == "end")
-        assert end["response_received"] is True
-        assert end["http_status"] == status
+                self.send_body(b'{"error":{"message":"rate limited"}}', status=429, content_type="application/json")
+
+    sensitive = {
+        "Authorization": "Bearer test-key",
+        "X-Api-Key": "test-key",
+        "X-Key": "private-gateway-key",
+        "Ocp-Apim-Subscription-Key": "azure-subscription-key",
+        "X-Auth": "custom-auth-value",
+        "X-Gateway-Sig": "opaque-gateway-signature",
+        "Cookie": "sid=private",
+        "x-codex-turn-state": "opaque",
+        "chatgpt-account-id": "account",
+        "X-Client-Secret": "private",
+    }
+    headers = {**sensitive, "User-Agent": "virgo-test-agent/1.0",
+               "X-Echo": "test-key extra-credential private-gateway-key",
+               "X-Ref": "https://example.org/path?private=secret-value"}
+    ctx = Context("wire system", [UserMessage("wire prompt ☃")], [ToolSpec("read", "Read a file", {"type": "object"})])
+    with serve(Handler) as url:
+        model = ai.Model(api, "fixture", api, base_url=url.replace("://", "://user:pw@"),
+                         options={"apiKey": "test-key", "token": "extra-credential",
+                                  "authMetadata": {"accountId": "account"}, "headers": headers})
+        for status in (200, 429):
+            attempts, calls = [], []
+            opts = StreamOptions(request_dir=tmp_path / "requests", attempt_observer=attempts.append,
+                                 request_observer=calls.append)
+            msg = ai.stream(model, ctx, opts).result()
+            begin, dispatch, end = attempts
+            assert calls == [dispatch, end]
+            assert (begin["phase"], dispatch["phase"], end["phase"]) == ("attempt_start", "start", "end")
+            assert begin["id"] == dispatch["id"] == end["id"] == msg.attempt_id
+            assert end["response_received"] is True and end["http_status"] == status
+            assert end["request_count"] == end["response_count"] == 1
+            times = [datetime.fromisoformat(value) for value in (begin["started_at"], end["started_at"], end["ended_at"])]
+            assert all(t.tzinfo == UTC and t.microsecond % 1000 == 0 for t in times)
+            assert times == sorted(times) and end["duration_s"] >= 0
+            if status == 200:
+                assert msg.text() == "ok" and 0 <= end["ttft_s"] <= end["duration_s"]
+            else:
+                assert end["ttft_s"] is None
+
+            path, wire_headers, raw = received[-1]
+            assert end["endpoint"] == url + urlsplit(path).path
+            captured = opts.request_dir / f"{msg.attempt_id}.1.json.gz"
+            assert gzip.decompress(captured.read_bytes()) == raw
+            if os.name == "posix":
+                assert stat.S_IMODE(captured.stat().st_mode) == 0o600
+            body = json.loads(raw)
+            assert "wire system" in str(body.get("system") or body.get("instructions") or body["messages"])
+            assert "wire prompt ☃" in str(body.get("messages") or body["input"]) and "read" in str(body["tools"])
+
+            saved = end["request_headers"]
+            for name in sensitive:
+                if name == "Cookie" and api == "openai-codex":  # The account route supplies its own cookies.
+                    continue
+                assert saved[name.lower()] == "[redacted]"
+            for secret in ("private-gateway-key", "azure-subscription-key", "custom-auth-value",
+                           "opaque-gateway-signature", "extra-credential"):
+                assert secret not in json.dumps(saved)
+            for name in ("content-type", "user-agent"):
+                assert saved[name] == wire_headers[name]
+            if api == "anthropic":
+                assert saved["anthropic-version"] == wire_headers["anthropic-version"]
+            if api == "openai-codex":
+                assert saved["openai-beta"] == wire_headers["openai-beta"]
+            assert saved["x-echo"] == "[redacted]"
+            assert saved["x-ref"] == "[redacted]"
+
+    from virgo.ai.providers._errors import sanitize_headers
+
+    assert sanitize_headers({
+        "X-Key": "private-gateway-value",
+        "Ocp-Apim-Subscription-Key": "azure-secret",
+        "X-Auth": "custom-auth",
+        "Anthropic-Beta": "interleaved-thinking-2025-05-14",
+        "Content-Type": "application/json",
+    }) == {
+        "x-key": "[redacted]",
+        "ocp-apim-subscription-key": "[redacted]",
+        "x-auth": "[redacted]",
+        "anthropic-beta": "interleaved-thinking-2025-05-14",
+        "content-type": "application/json",
+    }
 
 
 def test_request_observer_distinguishes_pre_response_drop_from_mid_stream_drop(server, sdk_stream, monkeypatch):
@@ -380,6 +485,7 @@ def test_request_observer_distinguishes_pre_response_drop_from_mid_stream_drop(s
     end_pre, = (e for e in observed_pre if e["phase"] == "end")
     assert end_pre["response_received"] is False
     assert end_pre["http_status"] is None
+    assert end_pre["request_count"] == 1 and end_pre["response_count"] == 0 and end_pre["ttft_s"] is None
 
     # 2. Server sends HTTP 200 headers then drops mid-stream -> response_received is True, http_status is 200.
     server["drop"] = True
