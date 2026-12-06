@@ -318,12 +318,11 @@ class ModeExecutionProvider(HostExecutionProvider):
         base = super().for_context(event)
         if isinstance(event.tool, ShellTool) and event.args.get("unsandboxed") is True and base.provider != "host":
             return self._admit_unsandboxed(event, base, confirm=True)
-        block = self._check_high_risk(event, base, confirm=True)
-        if block is not None:
-            return block
         if base.provider != "host":
-            return self.sandbox.before_execute(event)
-        return None
+            block = self.sandbox.before_execute(event)
+            if block is not None:
+                return block
+        return self._check_high_risk(event, base, confirm=True)
 
     def instructions(self, runtime):
         if runtime.execution_context.provider == "host":
