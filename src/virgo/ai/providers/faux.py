@@ -141,7 +141,7 @@ def _events(responder: Responder, ctx: Context, out: AssistantMessage, opts: Str
         yield StreamEvent("error", out)
         return
     if opts.on_response is not None:
-        opts.on_response(None)
+        opts.on_response(None, None)
     if r.thinking:
         out.content.append(ThinkingContent(r.thinking, signature="faux-sig"))
         idx = len(out.content) - 1

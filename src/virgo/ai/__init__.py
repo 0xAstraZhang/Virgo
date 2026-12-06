@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-import os
 import time
 import uuid
 from dataclasses import replace
+from datetime import UTC, datetime
 
 from ..diagnostics import capture_error, safe_text
 from .models import resolve_model
 from .observed_usage import empty_usage
+from .providers._errors import auth_secrets
 from .providers.reasoning import resolved_effort
 from .stream import EventStream, StreamEvent, aborted_event, error_message
 from .transform import normalize
@@ -30,19 +31,31 @@ from .types import (
 )
 
 
+def _utc_now_iso() -> str:
+    return datetime.now(UTC).isoformat(timespec="milliseconds")
+
+
 def stream(model: Model, context: Context, options: StreamOptions | None = None) -> EventStream:
     """Stream one assistant message. Never raises: failures arrive as an `error` event."""
     options = options or StreamOptions()
     request_observer = options.request_observer
     attempt_observer = options.attempt_observer
-    request_id = uuid.uuid4().hex if request_observer or attempt_observer or options.response_dir else None
+    request_id = None
+    if request_observer or attempt_observer or options.response_dir or options.request_dir:
+        request_id = uuid.uuid4().hex
+    attempt_started_at = _utc_now_iso()
+    dispatched_at: str | None = None
     started = None
+    ttft_s: float | None = None
+    endpoint: str | None = None
+    request_headers: dict[str, str] | None = None
+    request_count = response_count = 0
     response_received = False
     http_status: int | None = None
 
     if attempt_observer is not None:
         attempt_observer({"id": request_id, "phase": "attempt_start", "api": model.api,
-                          "provider": model.provider, "model": model.id})
+                          "provider": model.provider, "model": model.id, "started_at": attempt_started_at})
 
     def dispatched_event(event: dict) -> None:
         if request_observer is not None:
@@ -56,18 +69,26 @@ def stream(model: Model, context: Context, options: StreamOptions | None = None)
         observed = terminal if terminal is not None else last
         event = {
             "id": request_id,
+            "ended_at": _utc_now_iso(),
             "stop_reason": terminal.stop_reason if terminal is not None else "incomplete",
             "error_kind": getattr(observed, "error_kind", None),
         }
         if started is not None:
             dispatched_event({
                 **event, "phase": "end", "duration_s": round(time.monotonic() - started, 6),
+                "started_at": dispatched_at or attempt_started_at, "ttft_s": ttft_s,
+                "endpoint": endpoint, "request_headers": request_headers,
+                "request_count": request_count, "response_count": response_count,
                 "response_received": response_received,
                 "http_status": http_status,
                 "usage": getattr(observed, "reported_usage", None) or empty_usage(),
-                "provider_reported_cost_usd": None,
+                "provider_reported_cost_usd": getattr(observed, "provider_reported_cost_usd", None),
             })
         elif attempt_observer is not None:
+            if endpoint:
+                event["endpoint"] = endpoint
+            if request_count:
+                event["request_count"] = request_count
             attempt_observer({**event, "phase": "attempt_end"})
 
     def aborted_stream(message):
@@ -102,10 +123,11 @@ def stream(model: Model, context: Context, options: StreamOptions | None = None)
                 return aborted_stream(fallback)
 
         def dispatch():
-            nonlocal started
+            nonlocal started, dispatched_at
             if started is not None:
                 return
             started = time.monotonic()
+            dispatched_at = _utc_now_iso()
             dispatched_event({
                 "id": request_id, "phase": "start", "api": model.api,
                 "provider": model.provider, "model": model.id,
@@ -116,20 +138,28 @@ def stream(model: Model, context: Context, options: StreamOptions | None = None)
                 "output_budget": options.dispatch_budget,
             })
 
-        def record_response(status: int | None) -> None:
-            nonlocal response_received, http_status
+        def record_request(meta: dict) -> None:
+            nonlocal endpoint, request_headers, request_count
+            endpoint = meta["endpoint"]
+            request_headers = meta["request_headers"]
+            request_count = meta["request_count"]
+
+        def record_response(status: int | None, count: int | None = None) -> None:
+            nonlocal response_received, http_status, response_count
             response_received = True
             http_status = status
+            if count is not None:
+                response_count = count
 
         if request_id is not None:
-            options = replace(options, on_dispatch=dispatch, on_response=record_response, observation_id=request_id)
+            options = replace(options, on_dispatch=dispatch, on_request=record_request, on_response=record_response,
+                              observation_id=request_id, request_secrets=options.request_secrets or auth_secrets(model))
         result = impl.stream(model, context, options)
     except Exception as e:  # noqa: BLE001 - e.g. optional dependency missing
         msg = AssistantMessage(api=model.api, provider=model.provider, model=model.id, stop_reason="error")
         if options.signal is not None and options.signal.is_set():
             return aborted_stream(msg)
-        secrets = (model.options.get("apiKey"), model.options.get("token"),
-                   os.environ.get(model.api_key_env or ""))
+        secrets = auth_secrets(model)
         msg.error_kind = "fatal"
         msg.error_details = capture_error(
             e, phase="model.request", context={"api": model.api, "provider": model.provider, "model": model.id},
@@ -140,12 +170,18 @@ def stream(model: Model, context: Context, options: StreamOptions | None = None)
         return EventStream(iter([StreamEvent("error", msg)]), msg)
 
     def events():
+        nonlocal ttft_s
         from .web import add_source_links
 
         terminal = last = None
         try:
             for event in result:
                 last = event.partial
+                if started is not None and ttft_s is None and (
+                    (event.type in ("text_delta", "thinking_delta") and event.delta)
+                    or event.type in ("toolcall_start", "toolcall_delta", "native_tool_start", "native_tool_delta")
+                ):
+                    ttft_s = round(time.monotonic() - started, 6)
                 if event.type in ("done", "error"):
                     terminal = event.partial
                     terminal.attempt_id = request_id
@@ -211,6 +247,7 @@ def complete(
     attempt_observer=None,
     io_bridge=None,
     response_dir=None,
+    request_dir=None,
 ) -> AssistantMessage:
     """One-shot, tool-free completion (used for compaction summaries).
 
@@ -222,7 +259,7 @@ def complete(
     ctx = Context(system=system, messages=[UserMessage(prompt)], tools=[])
     message = stream(model, ctx, StreamOptions(signal=signal, max_tokens=limit, effort=effort,
                                                request_observer=request_observer,
-                                               io_bridge=io_bridge, response_dir=response_dir,
+                                               io_bridge=io_bridge, response_dir=response_dir, request_dir=request_dir,
                                                attempt_observer=attempt_observer)).result()
     # Internal request metadata is deliberately not a dataclass field or model-visible content.
     message.request_metadata = completion_request_metadata(model, effort, limit)

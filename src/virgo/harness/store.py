@@ -641,7 +641,10 @@ class SessionStore:
         return entry
 
     def append_message(self, msg: Message) -> str:
-        return self.append("message", message=message_to_dict(msg))["id"]
+        data = {"message": message_to_dict(msg)}
+        if isinstance(attempt_id := getattr(msg, "attempt_id", None), str) and attempt_id:
+            data["attempt_id"] = attempt_id
+        return self.append("message", **data)["id"]
 
     # -- reading --------------------------------------------------------------
     def _ancestors(self, leaf: str | None, stop: str | None = None):

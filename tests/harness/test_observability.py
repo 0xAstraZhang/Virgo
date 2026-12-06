@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import copy
+import gzip
+import json
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -13,8 +15,10 @@ from virgo.ai.types import AssistantMessage, TextContent, Usage, UserMessage
 from virgo.harness.session import Runtime
 from virgo.harness.store import SessionStore
 
+from tests.support.anthropic import block_events, message_end, message_start
 from tests.support.execution import admit_inline
 from tests.support.harness import RecordingUI, tool_call_event
+from tests.support.http import bypass_proxies, fake_api, sse
 
 
 def test_auxiliary_usage_survives_reload_without_entering_model_context(make_session, monkeypatch):
@@ -22,12 +26,27 @@ def test_auxiliary_usage_survives_reload_without_entering_model_context(make_ses
     session.store.append_message(UserMessage("request"))
     session.store.append_message(AssistantMessage([TextContent("answer")], usage=Usage(10, 20, 30, 40)))
     before = session.store.build_context()
-    reply = AssistantMessage([TextContent("private internal reply")], usage=Usage(1, 2, 3, 4))
-    monkeypatch.setattr(ai, "complete", lambda *a, **kw: reply)
-    session.complete("goal", "private system", "private prompt", effort="medium")
+    bypass_proxies(monkeypatch)
+    body = sse([
+        message_start(input_tokens=1, cache_read_input_tokens=3, cache_creation_input_tokens=4, output_tokens=1),
+        *block_events(0, {"type": "text", "text": ""}, {"type": "text_delta", "text": "private internal reply"}),
+        *message_end("end_turn", 2),
+    ], named=True)
+    with fake_api(body=body) as server:
+        model = ai.Model("fixture", "test", "anthropic", base_url=server["url"], options={"apiKey": "test-key"})
+        reply = session.complete("goal", "private system", "private prompt", model=model, effort="medium")
+    assert reply.text() == "private internal reply"
     restored = SessionStore.load(session.store.path)
     assert restored.total_usage() == dict(input=11, output=22, cache_read=33, cache_write=44)
     assert restored.build_context() == before
+    start, = restored.custom("model_attempt_start")
+    end, = restored.custom("model_attempt_end")
+    assert start["attempt_id"] == end["attempt_id"] == reply.attempt_id
+    assert end["usage"] == dict(input_tokens=8, cached_input_tokens=3, cache_write_tokens=4,
+                                output_tokens=2, reasoning_tokens=None)
+    assert "provider_reported_cost_usd" not in end
+    request = restored.artifact_path("requests") / f"{reply.attempt_id}.1.json.gz"
+    assert json.loads(gzip.decompress(request.read_bytes())) == server["requests"][0]["json"]
     raw = session.store.path.read_text()
     assert all(secret not in raw for secret in ("private system", "private prompt", "private internal reply"))
     session.new_session()
