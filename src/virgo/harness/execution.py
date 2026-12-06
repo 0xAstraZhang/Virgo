@@ -87,6 +87,7 @@ class ModeExecutionProvider(HostExecutionProvider):
                 Path(runtime.accounting_store.cwd).resolve(),
                 executor=self.executor,
                 outputs=self.session.output_store_for(runtime.accounting_store),
+                session_dir=self.session.session_scratch_dir(runtime.accounting_store),
             )
         return self.load_sandbox().context_for_mode(runtime, mode, revision)
 
@@ -139,7 +140,7 @@ class ModeExecutionProvider(HostExecutionProvider):
         snapshot = getattr(context, "permission_snapshot", None)
         if snapshot is not None:
             snapshot = replace(snapshot, mode=READ_ONLY_MODE, read_only_grants_from=snapshot.grant_mode_id)
-        return replace(context, resources=resources, permission_snapshot=snapshot)
+        return replace(context, resources=resources, permission_snapshot=snapshot, session_dir=None)
 
     def _approval_allowed(self, base, signal) -> bool:
         caller = self.session.ui.confirmation_handler(prefer_persistent=False)
@@ -233,6 +234,7 @@ class ModeExecutionProvider(HostExecutionProvider):
             base.workspace,
             executor=self.executor,
             outputs=self.session.output_store_for(runtime.accounting_store),
+            session_dir=self.session.session_scratch_dir(runtime.accounting_store),
         )
 
     def _admit_unsandboxed(self, event, base, *, confirm: bool):
@@ -290,6 +292,7 @@ class ModeExecutionProvider(HostExecutionProvider):
             self._once_host_grants[(id(runtime), id(base), event.call_id)] = HostContext(
                 base.workspace, executor=self.executor, outputs=self.session.output_store_for(runtime.accounting_store),
                 fallback="user_approved_unsandboxed",
+                session_dir=self.session.session_scratch_dir(runtime.accounting_store),
             )
         return None
 
@@ -337,8 +340,7 @@ class ModeExecutionProvider(HostExecutionProvider):
                 "<execution_boundary>No-Limit: Host tools run with the current account's rights. "
                 "Task instructions express user intent. "
                 f"Put non-project downloads, one-off scripts, temporary data, and intermediate outputs in {session_dir} "
-                "(persisted with this session); do not write to Desktop, Downloads, or unrelated workspace paths "
-                "unless the user asks.</execution_boundary>"
+                "(persisted with this session).</execution_boundary>"
             )
         return self.sandbox.instructions(runtime)
 

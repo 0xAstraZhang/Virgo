@@ -1750,7 +1750,9 @@ def test_native_user_dir_layout_private_skills_and_session_artifacts(make_sessio
     scratch_file = scratch_dir / "scratch.txt"
     output_tamper = saved_path.parent / "tampered.txt"
     journal_tamper = native.store.path
-    probe = f"""from pathlib import Path
+    probe = f"""import os
+from pathlib import Path
+assert os.environ['VIRGO_SESSION_DIR'] == {str(scratch_dir)!r}
 def ok(fn):
     try: fn(); return True
     except OSError: return False

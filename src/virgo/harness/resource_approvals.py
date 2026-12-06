@@ -397,11 +397,13 @@ class SandboxExecutionProvider(ResourceApprovals, HostExecutionProvider):
             for path in default_user_readable_paths(user_dir)
             if not workspace.is_relative_to(path) and not path.is_relative_to(workspace)
         ]
+        session_dir: Path | None = None
         if not workspace.is_relative_to(session_scratch):
             session_scratch.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             session_scratch.mkdir(mode=0o700, exist_ok=True)
             extra_allow.append(PathRule(session_scratch, "read", "allow"))
             extra_allow.append(PathRule(session_scratch, "write", "allow"))
+            session_dir = session_scratch
         outputs = self.session.output_store_for(runtime.accounting_store)
         outputs_dir = outputs.directory.parent.resolve() / outputs.directory.name
         if (
@@ -419,6 +421,7 @@ class SandboxExecutionProvider(ResourceApprovals, HostExecutionProvider):
             self.executor,
             PermissionSnapshot(mode, approval, revision),
             outputs=outputs,
+            session_dir=session_dir,
         )
         context.validate(runtime.cwd)
         return context
@@ -460,8 +463,7 @@ class SandboxExecutionProvider(ResourceApprovals, HostExecutionProvider):
         if workspace_writable and session_dir:
             storage_guidance = (
                 " Write project files in the workspace. Put non-project downloads, one-off scripts, "
-                f"temporary data, and intermediate outputs in {session_dir} (persisted with this session); "
-                "do not write to Desktop, Downloads, or unrelated workspace paths unless the user asks."
+                f"temporary data, and intermediate outputs in {session_dir} (persisted with this session)."
             )
         elif workspace_writable:
             storage_guidance = (

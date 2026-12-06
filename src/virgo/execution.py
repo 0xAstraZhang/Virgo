@@ -98,7 +98,9 @@ class SandboxExecutor:
     def policy(self, context):
         return self.native.policy(context)
 
-    def run_process(self, request: ProcessRequest, context=None, cancellation=None) -> ProcessHandle:
+    def run_process(
+        self, request: ProcessRequest, context=None, cancellation=None, *, session_dir: Path | None = None,
+    ) -> ProcessHandle:
         if cancellation is not None and cancellation.is_set():
             raise ExecutionCancelled("Execution cancelled before process start")
         if not request.argv or not all(isinstance(part, str) for part in request.argv) or not request.argv[0]:
@@ -106,6 +108,8 @@ class SandboxExecutor:
         if context is not None and not context.policy.unrestricted:
             return self.native.run_process(request, context, cancellation)
         env = _merge_environment(request.env, environment_overrides(request.env_overrides))
+        if session_dir is not None:
+            env = _merge_environment(env, {"VIRGO_SESSION_DIR": str(session_dir)})
         if os.name == "nt":
             from .process import WindowsProcess
 
@@ -162,6 +166,7 @@ class HostContext(_BrokerFiles):
     resources: ExecutionMode = HOST_MODE
     outputs: OutputStore = field(default_factory=private_output_store, compare=False, repr=False)
     fallback: str | None = None
+    session_dir: Path | None = None
 
     @classmethod
     def unrestricted(cls, workspace: Path, executor: SandboxExecutor | None = None,
@@ -185,7 +190,9 @@ class HostContext(_BrokerFiles):
         return self.outputs.create_deferred(prefix, spill_after=spill_after)
 
     def run_process(self, request: ProcessRequest, cancellation=None):
-        return self.executor.run_process(request, cancellation=cancellation)
+        if self.session_dir is not None:
+            self.session_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return self.executor.run_process(request, cancellation=cancellation, session_dir=self.session_dir)
 
     def describe(self) -> dict:
         return {
@@ -206,6 +213,7 @@ class SandboxContext(_BrokerFiles):
     permission_snapshot: PermissionSnapshot | None = None
     provider: str = "sandbox"
     outputs: OutputStore = field(default_factory=private_output_store, compare=False, repr=False)
+    session_dir: Path | None = None
 
     @property
     def revision(self) -> int:

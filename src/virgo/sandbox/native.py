@@ -182,6 +182,7 @@ class NativeExecutor:
             env_overrides=request.env_overrides,
             session_pool=self._get_windows_pool(),
             posix_session_dir=self._get_posix_session_dir(),
+            session_dir=getattr(context, "session_dir", None),
             ensure_probed=self._ensure_seatbelt_probed if self.backend == "seatbelt" else None,
         )
         return NativeProcess(proc, context)

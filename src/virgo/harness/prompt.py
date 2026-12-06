@@ -341,7 +341,7 @@ def build_system(
             and str(session_dir) in authority.resources.write_paths
         )
         if can_write_scratch:
-            env_lines.append(f"Session directory: {session_dir}")
+            env_lines.append(f"Session directory: {session_dir} (env: VIRGO_SESSION_DIR)")
     branch = _git_branch(cwd, workspace, access)
     if branch:
         env_lines.append(f"Git branch: {branch}")

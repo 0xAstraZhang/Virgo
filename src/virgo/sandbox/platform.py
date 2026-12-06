@@ -329,6 +329,7 @@ class NativePolicy:
         env_overrides: dict[str, str] | None = None,
         session_pool=None,
         posix_session_dir: Path | None = None,
+        session_dir: Path | None = None,
         ensure_probed=None,
     ) -> subprocess.Popen:
         if cancellation is not None and cancellation.is_set():
@@ -345,6 +346,7 @@ class NativePolicy:
             return spawn(
                 self, argv, cwd, env, stdout, cancellation, stdin=stdin,
                 stderr=stderr, env_overrides=explicit_env, session_pool=session_pool,
+                session_dir=session_dir,
             )
         if launcher.is_relative_to(self.workspace):
             raise SandboxUnavailable("Workspace must not contain the sandbox launcher")
@@ -404,6 +406,8 @@ class NativePolicy:
                 TEMP=str(scratch_path),
                 VIRGO="1",
             )
+            if session_dir is not None:
+                clean_env["VIRGO_SESSION_DIR"] = str(session_dir)
 
             if cancellation is not None and cancellation.is_set():
                 raise SandboxCancelled("Sandbox launch cancelled before payload start")

@@ -1189,6 +1189,8 @@ class WindowsSandboxSession:
         source: dict[str, str],
         explicit: dict[str, str],
         command_scratch: Path,
+        *,
+        session_dir: Path | None = None,
     ) -> dict[str, str]:
         filtered = filter_sandbox_environment(source)
         result = {key.upper(): value for key, value in filtered.items()}
@@ -1232,6 +1234,8 @@ class WindowsSandboxSession:
             POWERSHELL_UPDATECHECK="Off",
             DOTNET_CLI_TELEMETRY_OPTOUT="1",
         )
+        if session_dir is not None:
+            result["VIRGO_SESSION_DIR"] = str(session_dir)
         return result
 
     def close(self, *, unmap_drive: bool = True) -> None:
@@ -1271,6 +1275,7 @@ class _CommandEnvelope:
         cancellation,
         *,
         env_overrides: dict[str, str] | None = None,
+        session_dir: Path | None = None,
     ) -> None:
         self.session = session
         self.policy = policy
@@ -1293,7 +1298,7 @@ class _CommandEnvelope:
             self._acquired = True
             self.cwd = _map_cwd_to_drive(cwd, session.workspace, session.dos_drive)
             self.environment = session.build_environment(
-                env, env_overrides or {}, self.command_scratch
+                env, env_overrides or {}, self.command_scratch, session_dir=session_dir
             )
             self._check_cancelled()
         except BaseException:
@@ -1465,6 +1470,7 @@ def spawn(
     stderr=subprocess.STDOUT,
     env_overrides: dict[str, str] | None = None,
     session_pool: WindowsSessionPool | None = None,
+    session_dir: Path | None = None,
 ):
     """Launch a command inside a session-scoped Standard AppContainer via WindowsProcess."""
     from ..process import WindowsProcess
@@ -1506,6 +1512,7 @@ def spawn(
             env,
             cancellation,
             env_overrides=env_overrides,
+            session_dir=session_dir,
         )
         proc = WindowsProcess(
             argv,

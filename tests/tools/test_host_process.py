@@ -79,12 +79,18 @@ def test_host_command_observes_committed_file_without_native_backend(tmp_path, m
     monkeypatch.setattr(sandbox_platform, "platform_backend", unavailable)
     monkeypatch.setattr(sandbox_native, "platform_backend", unavailable)
 
-    host = HostContext(tmp_path)
+    scratch = tmp_path / "session-scratch"
+    host = HostContext(tmp_path, session_dir=scratch)
     source = tmp_path / "message.txt"
     with host.open_mutation(source, create=True) as (stream, _, commit):
         stream.write(b"from the editor")
         commit()
-    command = "from pathlib import Path; print(Path('message.txt').read_text())"
+    command = (
+        "import os; from pathlib import Path; "
+        "assert os.environ['VIRGO_SESSION_DIR'] == str(Path('session-scratch').resolve()); "
+        "assert Path(os.environ['VIRGO_SESSION_DIR']).is_dir(); "
+        "print(Path('message.txt').read_text())"
+    )
     process = host.run_process(ProcessRequest((sys.executable, "-c", command), tmp_path, dict(os.environ)))
     try:
         assert process.wait(timeout=5) == 0
