@@ -29,6 +29,7 @@ from tests.support.http import bypass_proxies
 
 @pytest.fixture
 def http(monkeypatch):
+    bypass_proxies(monkeypatch)
     state = {
         "requests": [], "status": 200, "headers": {"content-type": "text/html"},
         "body": "<html><title>论文</title><nav>noise</nav>"
@@ -204,13 +205,14 @@ def test_deepseek_auto_retrieval_failure_falls_back_to_http(make_session, monkey
 
 def test_deepseek_non_fallback_errors_and_failure_evidence(make_session, monkeypatch, http):
     # Auth/billing statuses (401/402/403) and explicit deepseek builtin never fall back to HTTP.
-    for status, settings in [(401, {}), (403, {}), (404, {"fetch": {"mode": "builtin", "backend": "deepseek"}})]:
+    for status, settings in [(401, {}), (402, {}), (403, {}), (404, {"fetch": {"mode": "builtin", "backend": "deepseek"}})]:
         http["requests"].clear()
         http["status"] = status
         s = make_session(refresh_models=False, settings={"compaction": {"enabled": False}, **settings})
         _use_deepseek(s, "key")
         res, seen = _fetch(s, monkeypatch)
         assert res.is_error and str(status) in res.text() and len(http["requests"]) == 1
+        assert json.loads(res.text())["backend"] == "deepseek"
         if status == 404:
             assert "target page status is unknown" in seen[1][1].messages[-1].text()
 
@@ -227,6 +229,17 @@ def test_deepseek_non_fallback_errors_and_failure_evidence(make_session, monkeyp
     assert "503" in evidence["deepseek_error"] and '"Retry-After": "8"' in evidence["deepseek_error"]
     assert "429" in evidence["error"] and '"Retry-After": "4"' in evidence["error"] and "rate-limited" in evidence["error"]
 
+    with monkeypatch.context() as mp:
+        mp.setattr(web_fetch, "_addresses", lambda *_: ["10.0.0.5"])
+        http["deepseek_handler"] = lambda _: httpx.Response(404)
+        http["requests"].clear()
+        res, _ = _fetch(s_dual, mp)
+        receipt = json.loads(res.text())
+        assert res.is_error and receipt["backend"] == "http" and "404" in receipt["deepseek_error"]
+        assert receipt["error"] == english("tools.fetch.dns_nonpublic_fallback")
+        assert "/fetch auto" not in receipt["error"] and "/fetch deepseek" not in receipt["error"]
+        assert [r.url.host for r in http["requests"]] == ["api.deepseek.com"]
+
     # Incomplete page timeout is clearly distinguished from an HTTP status and hides raw diagnostic text.
     http["deepseek_handler"] = None
     http["http_handler"] = lambda _: (_ for _ in ()).throw(httpx.ReadTimeout("private request context"))
@@ -235,7 +248,7 @@ def test_deepseek_non_fallback_errors_and_failure_evidence(make_session, monkeyp
     assert res_to.is_error and "timed out before a complete page" in msg and "private request context" not in msg
 
 
-@pytest.mark.parametrize("no_proxy", ["", "api.deepseek.com"], ids=["proxy", "bypass"])
+@pytest.mark.parametrize("no_proxy", ["", "api.deepseek.com,example.com"], ids=["proxy", "bypass"])
 def test_deepseek_proxy_routing_and_bad_proxy_error(make_session, project, monkeypatch, no_proxy):
     bypass_proxies(monkeypatch)
     proxy_url = "http://proxy.example:8080"
@@ -252,13 +265,16 @@ def test_deepseek_proxy_routing_and_bad_proxy_error(make_session, project, monke
                 return httpx.Response(200, json={"results": []})
             if request.url.path == "/v1/tools/fetch":
                 return httpx.Response(200, stream=httpx.ByteStream(b'{"title":"Title","content":"Body"}'))
-            assert request.headers["host"] == request.extensions["sni_hostname"] == "example.com"
+            assert request.headers["host"] == "example.com"
+            if not proxy:
+                assert request.extensions["sni_hostname"] == "example.com"
             return httpx.Response(200, headers={"content-type": "text/plain"}, stream=httpx.ByteStream(b"Body"))
 
         return httpx.MockTransport(handle)
 
     monkeypatch.setattr("httpx._client.HTTPTransport", transport)
-    monkeypatch.setattr(web_fetch, "_addresses", lambda *args: ["93.184.216.34"])
+    dns = []
+    monkeypatch.setattr(web_fetch, "_addresses", lambda host, *_: dns.append(host) or ["93.184.216.34"])
     backend = {"mode": "builtin", "backend": "deepseek", "apiKeyEnv": "WEB_TEST_KEY"}
     session = make_session(refresh_models=False, settings={"search": backend, "fetch": backend})
     assert not run_tool(session, "Find", "web_search", {"query": "guide"}).is_error
@@ -269,15 +285,26 @@ def test_deepseek_proxy_routing_and_bad_proxy_error(make_session, project, monke
     assert routes == [
         ("/v1/tools/search", "api.deepseek.com", reader_route),
         ("/v1/tools/fetch", "api.deepseek.com", reader_route),
-        ("/guide", "93.184.216.34", None),
+        ("/guide", "93.184.216.34" if no_proxy else "example.com", reader_route),
     ]
+    assert dns == (["example.com"] if no_proxy else [])
 
     if not no_proxy:
-        monkeypatch.setenv("HTTPS_PROXY", "ftp://fixture-user@proxy.example")
-        tool = web_fetch.make_web_fetch({"mode": "builtin"}, resolve_backend=lambda _: "deepseek", resolve_api_key=lambda _: "k")
-        err_res = tool.execute({"url": "https://example.com/guide"}, ToolContext("fetch", project, threading.Event()))
-        err_text = json.loads(err_res.as_text())["error"]
-        assert err_res.is_error and "proxy" in err_text.lower() and "fixture-user" not in err_text and "proxy.example" not in err_text
+        routes.clear()
+        for host in ("127.0.0.1", "127.0.0.1.", "127.1", "localhost", "app.localhost.", "[64:ff9b::198.18.2.29]"):
+            result = run_tool(session, "Read page", "web_fetch", {"url": f"https://{host}/"})
+            assert result.is_error and json.loads(result.text())["error"] == english("tools.fetch.public_only")
+        assert not routes and not dns
+
+        monkeypatch.setenv("HTTPS_PROXY", "ftp://fixture-user:secret@proxy.example")
+        for name, key in [("deepseek", "tools.fetch.deepseek_client"), ("http", "tools.fetch.http_client")]:
+            tool = web_fetch.make_web_fetch({"mode": "builtin"}, resolve_backend=lambda _, backend=name: backend,
+                                            resolve_api_key=lambda _: "k")
+            result = tool.execute({"url": "https://example.com/guide"}, ToolContext("fetch", project, threading.Event()))
+            assert result.is_error and json.loads(result.as_text()) == {
+                "error": english(key, reason="ValueError"), "backend": name,
+            }
+        assert not routes and not dns
 
 
 def test_unsafe_and_private_urls_or_dns_never_connect(fetch_tool, monkeypatch, http):
@@ -290,6 +317,7 @@ def test_unsafe_and_private_urls_or_dns_never_connect(fetch_tool, monkeypatch, h
         "https://example.org/a b", "http://127.0.0.1:8080/secret", "http://10.0.0.1/", "http://192.168.1.1/",
         "http://[::1]/", "http://169.254.169.254/", "http://198.18.2.29/", "http://localhost/admin", "http://app.localhost./",
         "http://[64:ff9b::127.0.0.1]/", "http://[64:ff9b::169.254.169.254]/",
+        "http://[64:ff9b::198.18.2.29]/", "http://[::ffff:198.18.2.29]/",
     ):
         res = fetch_tool(url)
         assert res.is_error, f"Expected rejection for {url}"
@@ -297,18 +325,22 @@ def test_unsafe_and_private_urls_or_dns_never_connect(fetch_tool, monkeypatch, h
             assert "space" in res.as_text().lower() or "whitespace" in res.as_text().lower()
     assert not dns_calls and not http["requests"]
 
-    # Public hostnames resolving to any non-public IP (including NAT64 private IPv4) never connect or leak the IP.
-    for addresses in (["198.18.2.29"], ["10.0.0.5"], ["93.184.216.34", "127.0.0.1"], ["64:ff9b::10.0.0.1"]):
+    # Validate the whole DNS answer before connecting, even when its first address is usable.
+    for addresses in (["10.0.0.5"], ["93.184.216.34", "127.0.0.1"], ["198.18.2.29", "127.0.0.1"],
+                      ["64:ff9b::10.0.0.1"], ["::ffff:169.254.169.254"], ["100.64.0.1"], ["fc00::1"]):
         monkeypatch.setattr(web_fetch, "_addresses", lambda *args, addrs=addresses: addrs)
         res = fetch_tool()
         assert res.is_error and not http["requests"]
         msg = res.as_text()
         assert all(ip not in msg for ip in addresses) and json.loads(msg)["error"] == english("tools.fetch.dns_nonpublic")
 
-    # Legitimate NAT64 public IPv4 targets remain reachable; TLS certificate errors stop without retrying other IPs.
-    monkeypatch.setattr(web_fetch, "_addresses", lambda *args: ["64:ff9b::8.8.8.8"])
-    assert not fetch_tool().is_error
-    http["requests"].clear()
+    for address in ("198.18.2.29", "::ffff:198.18.2.29", "64:ff9b::198.18.2.29", "64:ff9b::8.8.8.8"):
+        monkeypatch.setattr(web_fetch, "_addresses", lambda *_, addr=address: [addr])
+        assert not fetch_tool().is_error
+        request, = http["requests"]
+        assert request.url.host == address and request.headers["host"] == request.extensions["sni_hostname"] == "example.com"
+        http["requests"].clear()
+
     monkeypatch.setattr(web_fetch, "_addresses", lambda *args: ["2606:2800:220:1:248:1893:25c8:1946", "93.184.216.34"])
 
     def tls_fail(_request):

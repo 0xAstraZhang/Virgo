@@ -14,11 +14,12 @@ from virgo.i18n import english
 from virgo.tools import web_fetch
 
 from tests.support.harness import install_responses, run_tool, tool_results
-from tests.support.http import FixtureHandler, serve
+from tests.support.http import FixtureHandler, bypass_proxies, fake_api, serve
 
 
 @pytest.fixture
 def fetch_chunks(make_session, monkeypatch):
+    bypass_proxies(monkeypatch)
     original_connect = socket.create_connection
 
     def fetch(encoding, chunks, *, maximum=1024):
@@ -95,6 +96,7 @@ def test_deflate_bad_checksum(fetch_chunks):
     "plain", "gzip", "bomb", "short-http-body", "cancel", "deadline", "cancel-mid-body", "deadline-mid-body",
 ])
 def test_real_http_stream_boundaries(make_session, monkeypatch, case):
+    bypass_proxies(monkeypatch)
     ready, release = threading.Event(), threading.Event()
     mid_body = case.endswith("-mid-body")
     body = b"Evidence: 42."
@@ -140,7 +142,6 @@ def test_real_http_stream_boundaries(make_session, monkeypatch, case):
         port = int(base.rsplit(":", 1)[1])
         monkeypatch.setattr(socket, "create_connection", connect)
         monkeypatch.setattr(web_fetch, "_addresses", lambda *args: ["93.184.216.34"])
-        monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
         timeout = 0.2 if case.startswith("deadline") else 5
         s = make_session(settings={"compaction": {"enabled": False}, "fetch": {"maxBytes": 1024, "timeout": timeout}})
         install_responses(monkeypatch,
@@ -172,7 +173,40 @@ def test_real_http_stream_boundaries(make_session, monkeypatch, case):
             worker.join(3)
 
 
+def test_http_proxy_redirect_and_no_proxy(make_session, monkeypatch):
+    bypass_proxies(monkeypatch)
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.setenv("NO_PROXY", "direct.example")
+    url = "http://public.example/page"
+    dns, connections = [], []
+    fake_ip = "198.18.2.29"
+    monkeypatch.setattr(web_fetch, "_addresses", lambda host, *_: dns.append(host) or [fake_ip])
+    connect = socket.create_connection
+
+    with fake_api(status=302, response_headers={"Location": "http://169.254.169.254/"}) as origin:
+        port = int(origin["url"].rsplit(":", 1)[1])
+        redirect = f"http://direct.example:{port}/next"
+        with fake_api(status=302, response_headers={"Location": redirect}) as proxy:
+            monkeypatch.setenv("HTTP_PROXY", proxy["url"])
+            proxy_port = int(proxy["url"].rsplit(":", 1)[1])
+
+            def local_connect(address, *args, **kwargs):
+                assert address in {("127.0.0.1", proxy_port), (fake_ip, port)}
+                connections.append(address)
+                return connect(("127.0.0.1", address[1]), *args, **kwargs)
+
+            monkeypatch.setattr(socket, "create_connection", local_connect)
+            result = run_tool(make_session(), "Read the page", "web_fetch", {"url": url})
+            assert result.is_error and json.loads(result.text())["error"] == english("tools.fetch.public_only")
+            assert dns == ["direct.example"] and connections == [("127.0.0.1", proxy_port), (fake_ip, port)]
+            proxied, = proxy["requests"]
+            direct, = origin["requests"]
+            assert proxied["path"] == url and proxied["headers"]["host"] == "public.example"
+            assert direct["path"] == "/next" and direct["headers"]["host"] == f"direct.example:{port}"
+
+
 def test_web_fetch_deflate_multi_address_fallback_and_html_tables(make_session, monkeypatch):
+    bypass_proxies(monkeypatch)
     html = (
         "<html><head><title>Spec</title></head><body>"
         "<nav><a href='/x'>Menu</a>"  # intentionally unclosed <nav>

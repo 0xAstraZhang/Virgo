@@ -30,14 +30,16 @@ MESSAGES = {
     "tools.fetch.deepseek_http": "The DeepSeek page reader returned HTTP {status}. The target page status is unknown.",
     "tools.fetch.deepseek_invalid": "DeepSeek returned an invalid fetch response.",
     "tools.fetch.dns": "Could not resolve the page hostname.",
-    "tools.fetch.dns_nonpublic": "DNS resolved the hostname to a non-public address. This can happen on a "
-    "private network or with VPN Fake-IP DNS. Direct HTTP fetch only connects to public Internet addresses. "
-    "Other public URLs may hit the same DNS restriction. Ask the user to select /fetch auto or /fetch deepseek, or disable "
-    "Fake-IP DNS if enabled.",
+    "tools.fetch.dns_nonpublic": "DNS resolved the hostname to a non-public address that direct HTTP fetch blocks. "
+    "If the DeepSeek reader is available, ask the user to select /fetch deepseek.",
+    "tools.fetch.dns_nonpublic_fallback": "Direct HTTP fallback failed because DNS resolved the hostname to a non-public address. "
+    "Both DeepSeek reader and direct HTTP failed in this network environment; do not repeatedly retry web_fetch on similar URLs—"
+    "prefer web_search or inform the user.",
     "tools.fetch.empty": "No readable page content was retrieved.",
     "tools.fetch.encoding": "Unsupported HTTP content encoding.",
     "tools.fetch.rate_limited": "The target site rate-limited this request (HTTP 429).",
     "tools.fetch.http": "The target site returned HTTP {status}.",
+    "tools.fetch.http_client": "Could not initialize the web fetch connection ({reason}). Check the proxy and CA certificate settings.",
     "tools.fetch.key": "DeepSeek fetch requires an official API key; ask the user to run /login api deepseek or "
     "DEEPSEEK_API_KEY.",
     "tools.fetch.large": "Web fetch response exceeds fetch.maxBytes.",
