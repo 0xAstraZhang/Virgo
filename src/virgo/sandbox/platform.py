@@ -296,6 +296,7 @@ class NativePolicy:
             lines.extend([
                 '(allow network-outbound (remote tcp) (remote udp) '
                 '(literal "/private/var/run/mDNSResponder") (control-name "com.apple.netsrc"))',
+                '(allow mach-lookup (global-name "com.apple.TrustEvaluationAgent"))',
                 "(allow network-bind network-inbound (local tcp) (local udp))",
             ])
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -12,9 +13,20 @@ import pytest
 import virgo.execution as ex
 from virgo.ai.providers import faux
 from virgo.execution import ExecutionUnavailable
+from virgo.sandbox.platform import NativePolicy
 
 from tests.support.execution import profile_session
 from tests.support.harness import RecordingUI, run_turn, tool_reply, tool_results
+
+
+@pytest.mark.parametrize("network_allowed", [False, True])
+def test_macos_trust_evaluation_requires_network_permission(tmp_path, network_allowed):
+    policy = NativePolicy(tmp_path, read_only=True, network_allowed=network_allowed, private_paths=(), grants=())
+    _, _, profile = policy._macos(Path("/usr/bin/sandbox-exec"), tmp_path)
+    if network_allowed:
+        assert '(allow mach-lookup (global-name "com.apple.TrustEvaluationAgent"))' in profile.splitlines()
+    else:
+        assert "com.apple.TrustEvaluationAgent" not in profile
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX metadata symlink")
