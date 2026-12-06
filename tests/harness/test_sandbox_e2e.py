@@ -902,6 +902,12 @@ def test_native_network_permission_supports_system_name_resolution(native):
     result = run(native, python_command(native, source))
     assert not result.is_error and 'connected' in result.text(), result.text()
 
+    if sys.platform == "darwin" and Path("/usr/bin/curl").is_file():
+        curl = ["/usr/bin/curl", "-I", "-sS", "-m", "10", "-o", "/dev/null", f"https://{host}/"]
+        if subprocess.run(curl, capture_output=True).returncode == 0:
+            result = run(native, shlex.join(curl))
+            assert not result.is_error, result.text()
+
 
 @pytest.mark.native
 @pytest.mark.parametrize('read_only', [False, True])
