@@ -61,6 +61,14 @@ def test_read_paging_budget_tail_and_image_validation(make_session, project, pix
     near = READ.execute({"path": "near_limit.txt"}, ctx(project))
     assert not near.is_error and len(near.as_text().encode("utf-8")) <= MAX_BYTES and "[+" in near.as_text()
 
+    # The bounded seek used for files over 10 MiB applies the same display-line cap.
+    with path.open("wb") as stream:
+        for _ in range(10):
+            stream.write(b"row\n" * (256 * 1024))
+        stream.write(("界" * 4500 + "\n").encode())
+    tail = READ.execute({"path": path.name, "tail": True, "limit": 1}, ctx(project))
+    assert tail.as_text().splitlines()[0] == "界" * 4000 + " ... [+500 chars]"
+
     # Images must be requested whole without paging arguments.
     for paging in ({"offset": 1}, {"limit": 2}, {"tail": True}, {"tail": False}):
         page = READ.execute({"path": "pixel.png", **paging}, ctx(project))

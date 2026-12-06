@@ -65,7 +65,7 @@ def test_chunked_compression(fetch_chunks, encoding, layout):
         "whole": [body], "first-byte": [body[:1], body[1:]], "bytewise": [bytes([byte]) for byte in body],
     }[layout]
     result = fetch_chunks(encoding, chunks)
-    assert not result.is_error and json.loads(result.text())["content"] == payload.decode()
+    assert not result.is_error and result.content[1].text == payload.decode()
 
 
 @pytest.mark.parametrize("encoding", ["gzip", "deflate"])
@@ -77,12 +77,12 @@ def test_compressed_size_limits(fetch_chunks, encoding, size, excess):
     maximum = len(payload if size == "decoded" else body) - excess
     result = fetch_chunks(encoding, [body], maximum=maximum)
     assert result.is_error is bool(excess), result.text()
-    receipt = json.loads(result.text())
     if excess:
+        receipt = json.loads(result.text())
         key = "tools.fetch.large" if size == "encoded" else "tools.fetch.large_decoded"
         assert receipt["error"] == english(key)
     else:
-        assert receipt["content"] == payload.decode()
+        assert result.content[1].text == payload.decode()
 
 
 def test_deflate_bad_checksum(fetch_chunks):
@@ -222,8 +222,7 @@ def test_web_fetch_deflate_multi_address_fallback_and_html_tables(make_session, 
         s.prompt("Read spec")
         result = tool_results(s)[-1]
         assert not result.is_error, result.text()
-        payload = json.loads(result.text())
-        content = payload["content"]
+        content = result.content[1].text
         assert "alpha" in content and "`42`" in content
         assert "alpha42" not in content
         assert "[](https://example.org/empty)" not in content

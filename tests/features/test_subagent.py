@@ -12,7 +12,7 @@ from virgo.ai.providers import faux
 from virgo.ai.types import ImageContent, TextContent, ToolResultMessage, UserMessage
 from virgo.harness.resource_rules import ResourceRules
 from virgo.harness.subagents import SubagentStore
-from virgo.tools.output import MAX_BYTES
+from virgo.tools.output import MAX_BYTES, MAX_LINES
 
 from tests.support.harness import RecordingUI, faux_replies, run_turn, tool_reply, tool_results
 from tests.support.shell import selected
@@ -119,20 +119,20 @@ def test_subagent_runs_past_parent_turn_limit_and_retired_turn_settings(make_ses
     assert not resumed.subagent_store_for().get(handle.id).active
 
 
-@pytest.mark.parametrize(("answer", "exact_fit"), [
+@pytest.mark.parametrize(("answer", "failed"), [
     (("fixture line\n" * 5000) + "END", False),
     ("fixture " * 8000 + "END", False),
-    ("x" * MAX_BYTES, True),
-], ids=["many-lines", "one-line", "only-footer-exceeds"])
-def test_foreground_long_answer_preserves_resume_id_within_budget(make_session, answer, exact_fit):
+    ("x" * MAX_BYTES, False),
+    ("failure\n" + "x\n" * (MAX_LINES + 50), True),
+], ids=["many-lines", "one-line", "only-footer-exceeds", "oversized-failure"])
+def test_foreground_long_answer_preserves_resume_id_within_budget(make_session, answer, failed):
     session = make_session(("agent", {"description": "read", "prompt": "inspect"}),
-                           faux.reply(answer), "done", first_prompt="delegate")
+                           faux.error(answer) if failed else faux.reply(answer), "done", first_prompt="delegate")
     result, = tool_results(session)
     text = result.text()
-    assert result.details["output_path"] in text and "[agent_id: subagent-1]" in text
-    assert len(text.encode()) <= MAX_BYTES
-    if not exact_fit:
-        assert text.endswith("[agent_id: subagent-1]") and "END" not in text
+    assert result.is_error is failed and result.details["output_path"] in text
+    assert text.endswith("[agent_id: subagent-1]") and answer[:8] in text and "END" not in text
+    assert len(text.splitlines()) <= MAX_LINES and len(text.encode()) <= MAX_BYTES
 
 
 @pytest.mark.parametrize("cancelled", [False, True], ids=["fatal-after-compaction", "cancelled-after-write"])

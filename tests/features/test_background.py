@@ -15,6 +15,7 @@ from virgo.ai.types import UserMessage
 from virgo.extensions import background
 from virgo.harness import jobs as supervision
 from virgo.harness import session as session_mod
+from virgo.tools.output_text import MAX_BYTES, MAX_LINES
 
 from tests.support.harness import (
     RecordingUI,
@@ -37,7 +38,8 @@ def test_background_shell_lifecycle_eof_list_and_notification(make_session, pyth
     ui = RecordingUI()
     s = make_session(ui=ui)
     shell = selected(s)
-    command = python_command("import sys, time; time.sleep(0.2); print('EOF:', repr(sys.stdin.read()))", shell=shell)
+    command = python_command("import sys, time; time.sleep(0.2); "
+                             "sys.stdout.buffer.write(('界' * 1100 + ' EOF: ' + repr(sys.stdin.read())).encode())", shell=shell)
     run_turn(s, "build in background", tool_reply(shell.tool_name, {"command": command, "background": True}), "started")
     launch = tool_results(s)[0]
     job_id = launch.details["job_id"]
@@ -47,6 +49,8 @@ def test_background_shell_lifecycle_eof_list_and_notification(make_session, pyth
     assert s.run_pending()
     note = next(m.text() for m in s.main.messages if getattr(m, "kind", None) == "notification")
     assert job_id in note and "completed" in note and "EOF: ''" in note
+
+    assert "界" * 1100 in note and "Output file:" not in note and "job_output" not in note
 
     out = run_tool(s, "inspect", "job_output", {"id": job_id})
     assert not out.is_error and "EOF: ''" in out.text()
@@ -206,7 +210,7 @@ def test_running_child_reports_only_this_runs_observed_tool_results(make_session
 
 def test_long_child_notification_allows_query_followup_and_rejects_stale_handles(make_session):
     release = threading.Event()
-    answer = "FIRST\n" + "界" * 21000 + "\nEND"
+    answer = "FIRST\n" + ("界" * 70 + "\n") * 300 + "END"
     session = make_session(persist=True, settings={"language": "zh-CN"})
 
     def respond(ctx):
@@ -228,7 +232,11 @@ def test_long_child_notification_allows_query_followup_and_rejects_stale_handles
     assert len(note.encode()) < 8 * 1024 and all(key in note for key in (job_id, "subagent-1", "job_output"))
     run_turn(session, "read the job", tool_reply("job_output", {"id": job_id}), "done")
     result = tool_results(session)[-1]
-    assert "END" in result.text() and "Use read, grep, or shell tools" in result.text()
+    assert all("FIRST" in text and "END" not in text for text in (note, result.text()))
+    assert "showing the first" in result.text() and "Use read, grep, or shell tools" in result.text()
+    assert 49 * 1024 < len(result.text().encode()) <= MAX_BYTES and len(result.text().splitlines()) <= MAX_LINES
+    [record] = session.main.execution_context.outputs.directory.glob("*.log")
+    assert str(record) == result.details["output_path"] and record.read_text() == answer
     out_path = result.details["output_path"]
     assert out_path in note and "Output file:" in note
     path = session.store.path
@@ -529,7 +537,7 @@ def test_failed_background_sandbox_command_surfaces_structured_hint_in_notificat
     assert job_notes and "Sandbox hint" in job_notes[-1] and "$TMPDIR" in job_notes[-1]
 
     output = tool_results(session)[-1]
-    assert not output.is_error and len(output.text().encode("utf-8")) <= 8192
+    assert not output.is_error and len(output.text().encode("utf-8")) <= MAX_BYTES
     assert output.details["boundary"]["hint"] == hint
     assert output.details["error"]["error_id"] == job.error_details["error_id"]
     assert job.error_details["error_id"] in output.text()
@@ -704,4 +712,4 @@ def test_cancelled_output_wait_preserves_snapshot(make_session, python_command, 
         assert result.details["pending"] == [{"job_id": job.id, "status": "running", "output_path": str(job.log)}]
     else:
         assert result.content[0].text.rstrip().endswith("ready") and result.details["job_id"] == job.id
-        assert len(result.as_text().encode()) <= 8192
+        assert len(result.as_text().encode()) <= MAX_BYTES

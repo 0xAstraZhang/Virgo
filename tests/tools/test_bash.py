@@ -17,7 +17,7 @@ from virgo.execution import HostContext
 from virgo.execution_types import ExecutionFailed
 from virgo.i18n import english
 from virgo.tools import bash as bash_mod
-from virgo.tools.output import MAX_LINES, CommandOutput
+from virgo.tools.output import MAX_BYTES, MAX_LINES, CommandOutput
 from virgo.tools.shell import (
     Shell,
     default_shell,
@@ -291,6 +291,34 @@ def test_sandbox_failure_details_classifies_policy_denials():
         ("touch /tmp/out", "touch: /tmp/out: Permission denied", _boundary("seatbelt", workspace, unrestricted=True)),
     ):
         assert sandbox_failure_hint(cmd, diag, policy) is None
+
+
+def test_long_sandbox_hint_and_hook_expansion_keep_shell_tail(make_session, monkeypatch):
+    from tests.support.shell import invoke
+
+    session = make_session()
+    boundary = _boundary("windows-appcontainer", r"C:\work")
+    command = r"Set-Content C:\outside.txt hi"
+    raw = ("FIRST" + "x" * (MAX_BYTES - 256 - len("FIRST\nAccess is denied.")) + "\nAccess is denied.").encode()
+    out = CommandOutput(raw.decode(), total_bytes=len(raw), boundary=boundary, source_tail=raw)
+    monkeypatch.setattr(bash_mod, "run_command", lambda *a, **kw: (out, 1, "ok"))
+    result = invoke(session, command)
+    text = result.text()
+    hint = result.details["boundary"]["hint"]["message"]
+    assert len(hint.encode()) > 256 and text.endswith("[Exit code 1]\n" + hint)
+    assert result.details["truncated"] and "FIRST" not in text and "Access is denied." in text
+    assert len(text.encode()) <= MAX_BYTES and len(text.splitlines()) <= MAX_LINES
+    [log] = session.main.execution_context.outputs.directory.glob("*.log")
+    assert result.details["output_path"] == str(log) and log.read_bytes() == raw
+
+    def expand(result, *_):
+        result.content[0].text = "FIRST" + "y" * MAX_BYTES + "LAST"
+        return result
+
+    session.bus.on("tool_result", expand)
+    monkeypatch.setattr(bash_mod, "run_command", lambda *a, **kw: (CommandOutput("ok"), 0, "ok"))
+    expanded = invoke(session, "echo ok").text()
+    assert "showing the last" in expanded and "LAST" in expanded and "FIRST" not in expanded
 
 
 def test_shell_tool_attaches_structured_sandbox_hint_only_on_completed_nonzero_exit(project, monkeypatch):

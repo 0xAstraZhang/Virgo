@@ -12,7 +12,7 @@ from ...file_access import resolve_read_path, resolve_write_path
 from ...i18n import english
 from ..images import IMAGE_TYPES, MAX_IMAGE_BYTES
 from ..output_text import MAX_BYTES, MAX_LINES, truncate_tail
-from ._common import display_path, file_errors, format_line, get_file_lock, split_lines
+from ._common import display_path, file_errors, format_line, get_file_lock, split_lines, truncate_display_line
 
 
 def _image(path, mime, access):
@@ -35,7 +35,7 @@ def _read_page(stream, size, path, args, signal):
         stream.seek(size - MAX_BYTES)
         rows = split_lines(stream.read(MAX_BYTES).decode(errors="replace"))
         footer = f"[Showing the tail of a {size}-byte file. Line numbers unavailable.]"
-        body, _ = truncate_tail("\n".join(rows[-limit:]), max_lines=MAX_LINES - 1,
+        body, _ = truncate_tail("\n".join(truncate_display_line(row) for row in rows[-limit:]), max_lines=MAX_LINES - 1,
                                 max_bytes=MAX_BYTES - len(footer) - 1)
         return ToolResult.text(body + "\n" + footer, details={"path": str(path), "total_bytes": size})
     stream.seek(0)

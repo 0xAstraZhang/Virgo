@@ -201,27 +201,24 @@ def make_shell_tool(shell: Shell, jobs=None, *, execution=None, on_unavailable=N
             interpreter=shell,
             execution_context=policy,
         )
-        result = _bash.format_output(out, code, status, timeout)
-        result.details.update(shell=shell.kind, executable=shell.executable, version=shell.version)
-        if out.boundary is not None:
-            result.details["boundary"] = dict(out.boundary)
+        hint = None
         if status == "ok" and code:
             effective_boundary = {**(policy.describe() if policy is not None else {}), **(out.boundary or {})}
             evidence = out.text
-            if effective_boundary.get("provider") != "sandbox":
-                return result
-            if out.truncated and out.path and policy is not None:
+            if effective_boundary.get("provider") == "sandbox" and out.truncated and out.path and policy is not None:
                 try:
                     prefix, _, _ = policy.outputs.read(out.path, limit=8192)
                 except OSError:
                     prefix = b""
                 evidence = prefix.decode("utf-8", errors="replace") + "\n" + evidence
             hint = sandbox_failure_details(args["command"], evidence, effective_boundary)
+        result = _bash.format_output(out, code, status, timeout, hint=hint.message if hint else "",
+                                     cwd=ctx.cwd, prefix=shell.tool_name, execution_context=policy)
+        result.details.update(shell=shell.kind, executable=shell.executable, version=shell.version)
+        if out.boundary is not None or hint is not None:
+            result.details["boundary"] = dict(out.boundary or {})
             if hint is not None:
-                boundary = dict(result.details.get("boundary") or {})
-                boundary["hint"] = hint.to_dict()
-                result.content[0].text += "\n" + hint.message
-                result.details["boundary"] = boundary
+                result.details["boundary"]["hint"] = hint.to_dict()
         return result
 
     params = {**_bash.BASH_PARAMS, "properties": {**_bash.BASH_PARAMS["properties"]}}

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import errno
 import ipaddress
 import json
 import math
@@ -16,16 +15,15 @@ from datetime import UTC, datetime
 from urllib.parse import urljoin, urlsplit
 
 from ..agent.types import AgentTool, ToolResult
+from ..ai.types import TextContent
 from ..i18n import english
 from ._http_status import http_failure_status
 from ._web_page import _Page
-from .output import save_output
 
 DEEPSEEK_URL = "https://api.deepseek.com/v1/tools/fetch"
 _DEEPSEEK_NO_FALLBACK_STATUSES = frozenset({401, 402, 403})
 _HTML_TYPES = frozenset({"text/html", "application/xhtml+xml"})
 _TEXT_TYPES = frozenset({"text/plain", "text/markdown", "application/json", "application/xml", "text/xml"})
-_PREVIEW_BYTES = 32 * 1024
 _SURROGATES = re.compile(r"[\ud800-\udfff]")
 
 
@@ -107,6 +105,8 @@ def validate_url(url):
         normalized = str(httpx.URL(url).copy_with(fragment=None))
     except (ValueError, httpx.InvalidURL) as error:
         raise FetchError(english("tools.fetch.url_format")) from error
+    if len(normalized) > 8192:
+        raise FetchError(english("tools.fetch.url_size"))
     try:
         address = ipaddress.ip_address(host)
     except ValueError:
@@ -218,10 +218,10 @@ def _deepseek(url, key, maximum, ctx, deadline):
         raise FetchError(english("tools.fetch.deepseek_invalid"))
     if not data["content"].strip():
         raise FetchError(english("tools.fetch.empty"))
-    return data["title"], data["content"], "markdown", None
+    return " ".join(data["title"].split())[:1000], data["content"], "markdown", None
 
 
-def make_web_fetch(settings, *, resolve_backend, resolve_api_key, before_fetch=None, review_redirect=None, execution_context=None):
+def make_web_fetch(settings, *, resolve_backend, resolve_api_key, before_fetch=None, review_redirect=None):
     def execute(args, ctx):
         import httpx
 
@@ -259,27 +259,14 @@ def make_web_fetch(settings, *, resolve_backend, resolve_api_key, before_fetch=N
             _check(ctx, deadline)
             if not content.strip():
                 raise FetchError(english("tools.fetch.empty"))
-            raw = content.encode("utf-8")
-            cut = len(raw) > _PREVIEW_BYTES
             duration = time.monotonic() - started
-            details = {"backend": backend, "characters": len(content), "truncated": cut,
-                       "duration": duration, "result_format": "json"}
-            receipt = {"url": final or url, "title": title, "content": content, "truncated": cut}
-            if cut:
-                try:
-                    access = execution_context(ctx) if execution_context else None
-                    record = save_output(content, ctx.cwd, "web-fetch", execution_context=access)
-                except (OSError, ValueError, RuntimeError) as error:
-                    reason = errno.errorcode.get(getattr(error, "errno", None), type(error).__name__)
-                    return ToolResult.error(json.dumps({"error": english("tools.fetch.store_failed", reason=reason)}), details)
-                receipt["content"] = raw[:_PREVIEW_BYTES].decode("utf-8", errors="ignore")
-                receipt["output_path"] = details["output_path"] = str(record)
-            else:
-                receipt.update(url=url, final_url=final, format=fmt, backend=backend, retrieved_at=datetime.now(UTC).isoformat(),
-                               characters=len(content), total_bytes=len(raw))
-                if duration >= 10:
-                    receipt["duration_seconds"] = round(duration, 3)
-            return ToolResult.text(json.dumps(receipt, ensure_ascii=False), details)
+            details = {"backend": backend, "characters": len(content), "duration": duration}
+            metadata = {"url": url, "final_url": final, "title": title, "format": fmt, "backend": backend,
+                        "retrieved_at": datetime.now(UTC).isoformat(), "characters": len(content),
+                        "total_bytes": len(content.encode("utf-8"))}
+            if duration >= 10:
+                metadata["duration_seconds"] = round(duration, 3)
+            return ToolResult([TextContent(json.dumps(metadata, ensure_ascii=False)), TextContent(content)], details)
         except (httpx.HTTPError, OSError, ValueError, TypeError) as error:
             receipt = {"error": _failure_message(error)}
             details = {"result_format": "json"}
