@@ -137,6 +137,7 @@ RECOVERY_FOCUS = (
 )
 
 PRUNE_PREFIX = "[Pruned tool result:"
+CONTENT_FILTER_PRUNE_PREFIX = "[Tool output omitted: rejected by provider content filter"
 PRUNE_MIN_CHARS = 1500
 AGGRESSIVE_PRUNE_MIN_CHARS = 400
 
@@ -245,15 +246,22 @@ def find_cut(messages: list, keep_tokens: int) -> int:
     return cut
 
 
+def _unread_tool_results(messages: list) -> range:
+    """Results still awaiting their next assistant turn, including after steering."""
+    end = len(messages)
+    while end and isinstance(messages[end - 1], UserMessage):
+        end -= 1
+    start = end
+    while start and isinstance(messages[start - 1], ToolResultMessage):
+        start -= 1
+    return range(start, end)
+
+
 def _unread_tool_batch_start(messages: list) -> int | None:
-    """Find results still awaiting their next assistant turn, including after steering."""
-    i = len(messages)
-    while i and isinstance(messages[i - 1], UserMessage):
-        i -= 1
-    if not i or not isinstance(messages[i - 1], ToolResultMessage):
+    results = _unread_tool_results(messages)
+    if not results:
         return None
-    while i > 0 and isinstance(messages[i - 1], ToolResultMessage):
-        i -= 1
+    i = results.start
     if i > 0 and isinstance(messages[i - 1], AssistantMessage) and messages[i - 1].tool_calls():
         return i - 1
     return i
@@ -269,9 +277,26 @@ def _protect_unread_tool_batch(messages: list, cut: int, start: int) -> int:
     return start
 
 
+def _content_filter_omissions(messages: list) -> set[int]:
+    """Exclude rejected inputs before splitting the transcript or preserving exact user notes."""
+    omitted = set()
+    for i, m in enumerate(messages):
+        if (isinstance(m, AssistantMessage) and m.error_kind == "content_filter"
+                and m.stop_reason == "error" and not m.native_started
+                and not m.tool_calls() and not m.text().strip()):
+            omitted.add(i)
+            while i and isinstance(messages[i - 1], UserMessage) and messages[i - 1].kind != "summary":
+                i -= 1
+                omitted.add(i)
+    return omitted
+
+
 def serialize(messages: list) -> str:
     out: list[str] = []
-    for m in messages:
+    omitted = _content_filter_omissions(messages)
+    for i, m in enumerate(messages):
+        if i in omitted:
+            continue
         if isinstance(m, UserMessage):
             label = {"notification": "Notification", "continue": "Harness"}.get(m.kind or "", "User")
             out.append(f"[{label}]: {m.text()}")
@@ -356,8 +381,7 @@ def _files(messages: list, cwd: Path) -> tuple[set[str], set[str]]:
     return read, modified
 
 
-def _retained_tail(rt: CompactionHost, cut: int) -> tuple[list, list]:
-    messages = rt.messages
+def _retained_tail(messages: list, entry_ids: list, cut: int) -> tuple[list, list]:
     tail = messages[cut:]
     if not tail:
         return [], []
@@ -371,11 +395,11 @@ def _retained_tail(rt: CompactionHost, cut: int) -> tuple[list, list]:
     for i, message in enumerate(tail, cut):
         for m in strip_thinking([message]):
             kept.append(compacted_message(m))
-            ids.append(rt.ids[i] if i < len(rt.ids) else None)
+            ids.append(entry_ids[i] if i < len(entry_ids) else None)
     # Stripping a thinking-only response can also leave the request with no tail to own.
     if kept and owner is not None:
         kept.insert(0, messages[owner])
-        ids.insert(0, rt.ids[owner] if owner < len(rt.ids) else None)
+        ids.insert(0, entry_ids[owner] if owner < len(entry_ids) else None)
     return kept, ids
 
 
@@ -519,6 +543,24 @@ def prune_tool_results(rt: CompactionHost, *, model, reason: str = "auto", aggre
     return _apply_prune_plan(rt, plan, reason=reason) if plan else None
 
 
+def prune_content_filter_results(rt: CompactionHost) -> dict | None:
+    updates = []
+    reclaimed = 0
+    for i in _unread_tool_results(rt.messages):
+        msg = rt.messages[i]
+        if msg.text().startswith(CONTENT_FILTER_PRUNE_PREFIX):
+            continue
+        stub = (f"{CONTENT_FILTER_PRUNE_PREFIX} ({msg.tool_name}). Continue using other sources "
+                "or a different query without repeating the blocked content.]")
+        updates.append((i, stub))
+        reclaimed += _message_tokens(msg) - _text_tokens(stub)
+    if not updates:
+        return None
+    return rt.commit_prune(
+        updates, tokens_before=rt.context_tokens(), reclaimed=max(0, reclaimed), reason="content_filter",
+    )
+
+
 # ---------------------------------------------------------------------------
 # L2: Structured Full Compaction (Cache-Warm In-Context + Serialized Fallback)
 # ---------------------------------------------------------------------------
@@ -651,6 +693,10 @@ def summarize_context(
     """L2: Replace evicted turns with a structured summary and retain recent turns."""
     session = rt.session
     messages = rt.messages
+    ids = rt.ids
+    if omitted := _content_filter_omissions(messages):
+        messages = [m for i, m in enumerate(messages) if i not in omitted]
+        ids = [entry_id for i, entry_id in enumerate(ids) if i not in omitted]
     window = model.context_window
     keep = _keep_recent_tokens(rt, window)
     window_cap = min(SUMMARY_TOKENS, max(256, window // 32)) if window > 0 else SUMMARY_TOKENS
@@ -686,7 +732,7 @@ def summarize_context(
     evicted_tokens = sum(_message_tokens(message) for message in messages[:cut])
     bounded = reason != "overflow" and not concise and evicted_tokens >= _BOUNDED_PREFIX_TOKENS
     envelope = min(_CHECKPOINT_TOKENS, window_cap, evicted_tokens // 2) if bounded else None
-    kept_msgs, kept_ids = _retained_tail(rt, cut)
+    kept_msgs, kept_ids = _retained_tail(messages, ids, cut)
     user_notes: list[str] = []
     if (
         reason != "overflow" and not concise and window > 0

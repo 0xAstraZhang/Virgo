@@ -198,6 +198,12 @@ def test_responses_stream_error_redacts_access_token(server):
     pytest.param({"type": "error", "error": {"type": "invalid_request_error", "code": "invalid_request_error",
                                             "message": "bad param"}},
                  "fatal", "bad param", id="nested-error-fatal"),
+    pytest.param(terminal_response("failed", error={"code": "content_policy_violation", "message": "Rejected"}),
+                 "content_filter", "Rejected", id="input-policy-code"),
+    pytest.param({"type": "error", "message": "Rejected by the safety system"},
+                 "content_filter", "Rejected by the safety system", id="input-policy-message"),
+    pytest.param({"type": "error", "code": "content_filter", "message": "Prompt is too long"},
+                 "overflow", "Prompt is too long", id="input-overflow-before-policy"),
 ])
 def test_responses_sse_error_classification_and_nested_unwrap(event, expected_kind, expected_message):
     out, parsed = replay_responses(model(), [event])

@@ -559,6 +559,7 @@ class Runtime:
         wait_budget = max(0.0, float(s.settings.get("retry.maxWaitSeconds", 120)))
         retries = overloaded = 0
         overflow_pruned = False
+        content_filter_pruned = False
         overflow_summarized = False
         request_fallbacks = 0
         model = self.model
@@ -612,8 +613,19 @@ class Runtime:
             if failed.native_started:
                 # Hosted work may already have been billed. Preserve its evidence
                 # and let the user resume rather than silently replaying the turn.
-                yield StreamEvent("error", failed)
-                return
+                break
+            if failed.error_kind == "content_filter":
+                if content_filter_pruned or signal.is_set() or messages is not self.messages:
+                    break
+                prune = compaction_mod.prune_content_filter_results(self)
+                if not prune:
+                    break
+                s.ui.print(s.t("harness.content_filter.pruned", count=prune["pruned_count"]), "warn")
+                record_call(self.accounting_store, request_model, failed, purpose="retry",
+                            started=self._call_started, duration=duration, effort=opts.effort, agent=self.name)
+                content_filter_pruned = True
+                yield StreamEvent("retry", failed)
+                continue
             fallback_purpose = None
             if request_fallbacks < 2 and not signal.is_set():
                 for _order, _name, handler, _matches in sorted(s.request_fallbacks, key=lambda item: item[0]):
@@ -675,5 +687,9 @@ class Runtime:
                 record_call(self.accounting_store, request_model, failed, purpose="retry",
                             started=self._call_started, duration=duration, effort=opts.effort, agent=self.name)
                 continue
-            yield StreamEvent("error", failed)
-            return
+            break
+        if failed.error_kind == "content_filter":
+            guidance = s.t("harness.content_filter.guidance")
+            if guidance not in (failed.error_message or ""):
+                failed.error_message = f"{failed.error_message}\n{guidance}" if failed.error_message else guidance
+        yield StreamEvent("error", failed)

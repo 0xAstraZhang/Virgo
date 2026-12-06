@@ -134,6 +134,8 @@ MESSAGES = {
     "harness.preferences.not_offered": "所选模型不在可选列表中",
     "harness.preferences.persisted": "已保存为默认设置",
     "harness.preferences.session_only": "仅限当前会话",
+    "harness.content_filter.pruned": "服务商内容审核拦截了最近的工具输出。已省略 {count} 条未读工具结果，正在重试。",
+    "harness.content_filter.guidance": "请求被服务商内容审核拦截（可能来自最新输入或此前上下文）。请换一种方式提问，或使用 /model 切换模型、使用 /new 开始新会话。",
     "harness.retry.budget": "[服务商要求的重试等待时间超过 retry.maxWaitSeconds 的剩余额度。]",
     "harness.retry.fallback": "[正在切换至备用模型 {model}]",
     "harness.retry.wait": "[{error} — {delay:.1f} 秒后重试（{retries}/{maximum}）]",

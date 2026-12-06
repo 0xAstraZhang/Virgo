@@ -46,6 +46,26 @@ def test_structured_context_overflow_reaches_recovery(server, adapter, api, wire
     assert result.error_details["context"]["http"]["error_code"] == "context_length_exceeded"
 
 
+@pytest.mark.parametrize("adapter,api,status,code,message,kind", [
+    (openai, "openai", 400, "invalid_request_error", "Content Exists Risk (request_id: abc)", "content_filter"),
+    (openai, "openai", 400, "invalid_request_error", "Missing tool call ID", "fatal"),
+    (codex, "openai-codex", 400, "invalid_request_error", "Unknown parameter: 'content_filter'", "fatal"),
+    (openai, "openai", 400, "invalid_request_error", "The model 'content_filter' does not exist", "fatal"),
+    (anthropic, "anthropic", 400, "invalid_request_error", "Invalid value for 'content_filter'", "fatal"),
+    (responses, "openai-responses", 400, "CONTENT_POLICY_VIOLATION", "Request rejected", "content_filter"),
+    (codex, "openai-codex", 422, "content_filter", None, "content_filter"),
+    (anthropic, "anthropic", 400, "content_filter", "Request rejected", "content_filter"),
+    (openai, "openai", 400, "content_filter", "Prompt is too long", "overflow"),
+    (anthropic, "anthropic", 403, "content_filter", "Content filtering policy", "fatal"),
+])
+def test_input_error_classification(server, adapter, api, status, code, message, kind):
+    error = {"type": "invalid_request_error", "code": code, "message": message, "param": None}
+    server.update(status=status, body=json.dumps({"error": error}).encode())
+    result = adapter.stream(model_for(api, server["url"]), Context("", [UserMessage("hi")]), StreamOptions()).result()
+    assert (result.stop_reason, result.error_kind) == ("error", kind)
+    assert result.error_details["context"]["http"]["error_code"] == code
+
+
 @pytest.mark.parametrize("adapter,api", ADAPTERS)
 @pytest.mark.parametrize("status", [429, 500])
 def test_http_failure_has_correlation_without_response_payload(server, adapter, api, status):

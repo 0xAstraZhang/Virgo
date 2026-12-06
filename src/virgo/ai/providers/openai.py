@@ -27,7 +27,7 @@ from ..types import (
     UserMessage,
 )
 from ..validate import parse_tool_arguments
-from ._errors import attach_error
+from ._errors import attach_error, is_content_filter_error, sdk_error_fields
 from ._http import ProviderError, sdk_stream
 from .reasoning import chat_effort
 
@@ -145,11 +145,13 @@ def classify_error(e: Exception) -> tuple[str, str]:
     if isinstance(e, ProviderError):
         return e.kind, str(e)
     status = getattr(e, "status_code", None)
-    text = getattr(e, "message", None) or str(e)
-    if getattr(e, "code", None) == "context_length_exceeded":
+    code, text = sdk_error_fields(e)
+    if code == "context_length_exceeded":
         return "overflow", text
-    if status in (400, 413) and _OVERFLOW.search(text):
+    if status in (400, 413, 422, None) and _OVERFLOW.search(text):
         return "overflow", text
+    if is_content_filter_error(status, code, text):
+        return "content_filter", text
     dropped = isinstance(e, (openai.APIConnectionError, httpx2.TimeoutException, httpx2.NetworkError,
                              httpx2.RemoteProtocolError))
     if dropped or status in (408, 409, 429) or (status and status >= 500):

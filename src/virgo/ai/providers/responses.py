@@ -28,9 +28,9 @@ from ..types import (
 )
 from ..validate import parse_tool_arguments
 from ..web import declarations, is_web_unsupported
-from ._errors import attach_error
+from ._errors import attach_error, is_content_filter_error
 from ._http import ProviderError, sdk_stream
-from .openai import _client, classify_error, sdk_history
+from .openai import _OVERFLOW, _client, classify_error, sdk_history
 from .reasoning import responses_effort
 
 
@@ -215,8 +215,10 @@ def parse_events(events: Iterable, model: Model, out: AssistantMessage, opts: St
             or "try again later" in lower
         )
         out.error_kind = "retryable" if retryable else "fatal"
-        if code == "context_length_exceeded":
+        if code == "context_length_exceeded" or _OVERFLOW.search(out.error_message):
             out.error_kind = "overflow"
+        elif is_content_filter_error(None, code, out.error_message):
+            out.error_kind = "content_filter"
         if web_search and code in ("invalid_request_error", "unsupported_tool", "unsupported_value", "unknown_tool"):
             exception = ProviderError(out.error_message, body=payload)
             if is_web_unsupported(exception, "search"):

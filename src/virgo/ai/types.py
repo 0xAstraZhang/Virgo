@@ -166,7 +166,7 @@ class AssistantMessage:
     usage: Usage = field(default_factory=Usage)
     stop_reason: str = "stop"
     error_message: str | None = None
-    error_kind: str | None = None  # "retryable" | "overflow" | "search_unsupported" | "fatal"
+    error_kind: str | None = None  # "retryable" | "overflow" | "content_filter" (input) | "search_unsupported" | "fatal"
     timestamp: float = field(default_factory=time.time)
     role: Literal["assistant"] = "assistant"
     native_started: bool = False  # server-side web work may have incurred costs; do not blindly replay
