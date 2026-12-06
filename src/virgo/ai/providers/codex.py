@@ -71,6 +71,7 @@ def _events(model: Model, ctx: Context, opts: StreamOptions, out: AssistantMessa
             _endpoint(model), headers, opts.request_params(body), opts.signal,
             io_bridge=opts.io_bridge, codex_session=opts.prompt_cache_key or "", on_dispatch=opts.on_dispatch,
             on_response=opts.on_response, observation_id=opts.observation_id, response_dir=opts.response_dir,
+            request_dir=opts.request_dir, on_request=opts.on_request, request_secrets=opts.request_secrets or (token,),
         ) as (events, allow_drain):
             for event in responses.parse_events(
                 _normalize_events(events), model, out, opts, web_search=bool(ctx.web_tools),

@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import os
 import re
+from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from urllib.parse import urlsplit, urlunsplit
@@ -83,14 +84,21 @@ def _header(headers, name):
         return None
 
 
-def model_secrets(model, token: str = "") -> tuple[str, ...]:
-    """Collect credentials from the authenticated request model for diagnostics."""
+def auth_secrets(model, token: str = "") -> tuple[str, ...]:
+    """Credentials that must be redacted even when echoed in an ordinary header."""
     env = model.api_key_env
     if not env and model.provider in {"anthropic", "openai"}:
         env = model.provider.upper() + "_API_KEY"
-    values = [token, model.options.get("apiKey"), os.environ.get(env) if isinstance(env, str) else None]
+    values = [token, model.options.get("apiKey"), model.options.get("token"),
+              os.environ.get(env) if isinstance(env, str) else None]
     if model.provider == "anthropic":
         values.append(os.environ.get("ANTHROPIC_AUTH_TOKEN"))
+    return tuple(value for value in values if isinstance(value, str) and value)
+
+
+def model_secrets(model, token: str = "") -> tuple[str, ...]:
+    """Collect credentials from the authenticated request model for diagnostics."""
+    values = list(auth_secrets(model, token))
     # Custom authentication headers need the same treatment as a normal API key.
     headers = model.options.get("headers")
     if isinstance(headers, dict):
@@ -100,6 +108,26 @@ def model_secrets(model, token: str = "") -> tuple[str, ...]:
                 if isinstance(value, str) and value.lower().startswith(("bearer ", "basic ")):
                     values.append(value.partition(" ")[2])
     return tuple(value for value in values if isinstance(value, str) and value)
+
+
+_SENSITIVE_HEADER = re.compile(r"authorization|api[-_]?key|token|cookie|secret|password|passwd|credential", re.I)
+
+
+def sanitize_headers(headers, *, secrets: Iterable[str] = ()) -> dict[str, str]:
+    if hasattr(headers, "multi_items"):
+        headers = headers.multi_items()
+    elif isinstance(headers, Mapping):
+        headers = headers.items()
+    result = {}
+    secrets = tuple(secrets)
+    for name, value in headers:
+        name = (name.decode("ascii") if isinstance(name, bytes) else name).lower()
+        if name in {"x-codex-turn-state", "chatgpt-account-id"} or _SENSITIVE_HEADER.search(name):
+            result[name] = "[redacted]"
+        else:
+            value = safe_text(value.decode("latin-1") if isinstance(value, bytes) else value, secrets=secrets)
+            result[name] = f"{result[name]}, {value}" if name in result else value
+    return result
 
 
 def _endpoint(value) -> str | None:

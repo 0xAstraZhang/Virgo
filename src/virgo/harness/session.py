@@ -437,6 +437,7 @@ class AgentSession:
         telemetry = (self.run_telemetry.observer(purpose, agent, model_call_id=model_call_id, attempt=attempt)
                      if self.run_telemetry is not None else None)
         response_dir = store.artifact_path("responses")
+        request_dir = store.artifact_path("requests")
         if response_dir is None:
             return {"attempt_observer": telemetry}
         context = {"purpose": purpose, "agent": agent, "model_call_id": model_call_id, "attempt": attempt}
@@ -447,25 +448,38 @@ class AgentSession:
             if phase in ("attempt_start", "attempt_end", "end"):
                 with self._lock:
                     if phase == "attempt_start":
-                        if store.artifact_path("responses") != response_dir:
+                        if (store.artifact_path("responses") != response_dir
+                                or store.artifact_path("requests") != request_dir):
                             raise ValueError("Cannot start a request for a deleted session")
                         if store.path is not None:
                             store.append("custom", kind="model_attempt_start", data={
                                 **context, "attempt_id": identifier, "model": event["model"],
                                 "provider": event["provider"], "api": event["api"],
+                                **({"started_at": event["started_at"]} if "started_at" in event else {}),
                             })
                         self._writing_attempts[identifier] = store.id
                     else:
                         self._writing_attempts.pop(identifier, None)
                         if store.path is not None:
-                            store.append("custom", kind="model_attempt_end", data={
-                                **context, "attempt_id": identifier, "stop_reason": event["stop_reason"],
-                                "error_kind": event["error_kind"],
-                            })
+                            data = {**context, "attempt_id": identifier, "stop_reason": event["stop_reason"],
+                                    "error_kind": event["error_kind"]}
+                            if phase == "end":
+                                data.update(response_received=event["response_received"], duration_s=event["duration_s"])
+                            for key in ("started_at", "ended_at", "ttft_s", "http_status", "endpoint",
+                                        "provider_reported_cost_usd"):
+                                if event.get(key) is not None:
+                                    data[key] = event[key]
+                            for key in ("request_headers", "usage"):
+                                if isinstance(value := event.get(key), dict) and value:
+                                    data[key] = value
+                            for key in ("request_count", "response_count"):
+                                if event.get(key, 0) > 0:
+                                    data[key] = event[key]
+                            store.append("custom", kind="model_attempt_end", data=data)
             if telemetry is not None:
                 telemetry(event)
 
-        return {"attempt_observer": observe, "response_dir": response_dir}
+        return {"attempt_observer": observe, "response_dir": response_dir, "request_dir": request_dir}
 
     def complete(self, purpose: str, system: str, prompt: str, *, model=None,
                  effort=_DEFAULT_EFFORT, max_tokens=None, signal=None, agent="main", tool_call_id=None,
