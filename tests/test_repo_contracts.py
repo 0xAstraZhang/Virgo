@@ -195,6 +195,12 @@ def test_example_project_fixtures_load_through_real_loaders(make_session, tmp_pa
     session = make_session(cwd=example_root, trust_project_extensions=True)
     blocked = run_tool(session, "write env", "write", {"path": ".env", "content": "SECRET=1"})
     assert blocked.is_error and "protect_env" in blocked.text()
+    from virgo.ai.types import Model, UserMessage
+
+    session.main.model = Model("anthropic", "claude-sonnet-4-6", "anthropic")
+    assert {d["name"] for d in session.main.request_context([UserMessage("Search")]).web_tools} == {
+        "web_search", "web_fetch",
+    }
 
 
 def test_documentation_parity_links_and_repo_references() -> None:

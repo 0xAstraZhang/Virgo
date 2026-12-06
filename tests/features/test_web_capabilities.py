@@ -52,7 +52,7 @@ def test_client_search_advertises_and_enforces_query_and_result_limits(make_sess
 def test_bundled_hosted_offers_conflicts_and_subagent_isolation(make_session):
     # Bundled native search+fetch hides both client tools on OpenAI/Codex/xAI.
     for model in (
-        Model("openai", "gpt-6-luna", "openai"),
+        Model("openai", "gpt-6-luna", "openai-responses"),
         Model("openai-codex", "gpt-6.1-terra", "openai-codex"),
         Model("xai", "grok-4.3", "openai-responses", "https://api.x.ai/v1"),
     ):
@@ -61,7 +61,7 @@ def test_bundled_hosted_offers_conflicts_and_subagent_isolation(make_session):
         assert not {"web_search", "web_fetch"} & {t.name for t in ctx.tools}
 
     # Any conflicting setting or nativeFetch=False removes the bundled offer cleanly.
-    openai_model = Model("openai", "gpt-6-luna", "openai")
+    openai_model = Model("openai", "gpt-6-luna", "openai-responses")
     for settings, expect_fetch in (
         ({"search": {"mode": "off"}}, True),
         ({"fetch": {"mode": "off"}}, False),
@@ -97,7 +97,7 @@ def test_unknown_vendor_adapts_without_planner_changes(make_session, monkeypatch
 
 def test_combination_fallback_is_cached_and_invalidated_on_model_change(make_session, monkeypatch):
     s = make_session(settings={"compaction": {"enabled": False}})
-    s.main.model = Model("openai", "gpt-6-luna", "openai")
+    s.main.model = Model("openai", "gpt-6-luna", "openai-responses")
     seen = install_responses(
         monkeypatch,
         AssistantMessage(stop_reason="error", error_kind="search_unsupported", error_message="unsupported web_search"),
@@ -145,7 +145,7 @@ def test_explicit_max_uses_routing_fallback_toggle_and_native_fail_closed(make_s
     s.settings.set("search.maxUses", None)
     assert s.main.request_context(s.main.messages).web_tools == [{"type": "web_search"}]
 
-    gpt4o = Model("openai", "gpt-4o", "openai")
+    gpt4o = Model("openai", "gpt-4o", "openai-responses")
     ctx_fetch_cap = _context(make_session(settings={"fetch": {"maxUses": 1}}), gpt4o)
     assert ctx_fetch_cap.web_tools == [{"type": "web_search"}] and "web_fetch" in {t.name for t in ctx_fetch_cap.tools}
     ctx_search_cap = _context(make_session(settings={"search": {"maxUses": 2}}), gpt4o)
@@ -156,8 +156,14 @@ def test_explicit_max_uses_routing_fallback_toggle_and_native_fail_closed(make_s
     by_name = {d["name"]: d for d in _context(s_anth, Model("anthropic", "claude-sonnet-4-6", "anthropic")).web_tools}
     assert by_name["web_search"]["max_uses"] == 2 and by_name["web_fetch"]["max_uses"] == 1
 
+    # Single-capability native opt-out reports a non-combined reason.
+    s_disabled = make_session(settings={"search": {"mode": "native"}})
+    s_disabled.main.model = Model("anthropic", "claude-sonnet-4-6", "anthropic", options={"nativeSearch": False})
+    err_single = s_disabled.main.call_model([], s_disabled.main.agent.signal).result()
+    assert err_single.stop_reason == "error" and "combined" not in err_single.error_message.lower()
+
     s_err = make_session(settings={"fetch": {"maxUses": 1}})
-    _context(s_err, Model("openai", "gpt-6-luna", "openai"))
+    _context(s_err, Model("openai", "gpt-6-luna", "openai-responses"))
     s_err.set_language("zh-CN", persist=False)
     s_err.prompt("/fetch")
     assert "fetch.maxUses" in s_err.ui.text and "不支持" in s_err.ui.text

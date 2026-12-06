@@ -136,7 +136,7 @@ def test_main_request_header_is_persisted_before_dispatch_on_change(make_session
 def test_main_request_header_distinguishes_omitted_effort_from_default(make_session, monkeypatch):
     from virgo.ai.providers import openai
 
-    session = make_session(persist=True)
+    session = make_session(persist=True, settings={"providers": {"openai": {"api": "openai"}}})
     session.set_model("openai/test")
     model = session.main.model
     model.reasoning = True

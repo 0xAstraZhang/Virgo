@@ -29,7 +29,7 @@ from typing import Any, Literal, Protocol
 
 from .. import ai
 from ..ai.providers._errors import retry_after_seconds
-from ..ai.transform import strip_thinking
+from ..ai.transform import portable_document, strip_thinking
 from ..ai.types import (
     AssistantMessage,
     RawContent,
@@ -158,6 +158,23 @@ def _text_tokens(text: str) -> int:
     return ascii_chars // 4 + (non_ascii * 2) // 3
 
 
+def _raw_tokens(data: dict) -> int:
+    if data.get("type") == "web_fetch_tool_result":
+        fetched = data.get("content")
+        document = fetched.get("content") if isinstance(fetched, dict) else None
+        source = document.get("source") if isinstance(document, dict) else None
+        if isinstance(source, dict) and source.get("type") != "text" and isinstance(source.get("data"), str):
+            raw_len = len(source["data"])
+            meta_bytes = {
+                **fetched,
+                "content": {**document, "source": {**source, "data": ""}},
+            }
+            return _text_tokens(json.dumps(meta_bytes, ensure_ascii=False, default=str)) + min(
+                32_000, max(1200, raw_len // 64)
+            )
+    return _text_tokens(json.dumps(data, ensure_ascii=False, default=str))
+
+
 def _message_tokens(m) -> int:
     if isinstance(m, AssistantMessage):
         n = 0
@@ -168,7 +185,7 @@ def _message_tokens(m) -> int:
             if hasattr(b, "arguments"):
                 n += _text_tokens(json.dumps(b.arguments, ensure_ascii=False, default=str))
             elif isinstance(b, RawContent):
-                n += _text_tokens(json.dumps(b.data, ensure_ascii=False, default=str))
+                n += _raw_tokens(b.data)
         return n
     if isinstance(m.content, str):
         return _text_tokens(m.content)
@@ -259,6 +276,10 @@ def serialize(messages: list) -> str:
             label = {"notification": "Notification", "continue": "Harness"}.get(m.kind or "", "User")
             out.append(f"[{label}]: {m.text()}")
         elif isinstance(m, AssistantMessage):
+            for b in m.content:
+                if isinstance(b, RawContent) and b.data.get("type") == "web_fetch_tool_result":
+                    if doc := portable_document(b.data):
+                        out.append(doc.text)
             if text := m.text():
                 out.append(f"[Assistant]: {text}")
             for c in m.tool_calls():

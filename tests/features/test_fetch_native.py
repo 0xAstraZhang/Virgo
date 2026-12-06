@@ -77,6 +77,12 @@ def test_native_fetch_roundtrip_and_provider_switch(read_page, fetch_server):
     assert URL in foreign[0].text() and "The measured result is 42." in foreign[0].text()
     assert any("web_fetch_tool_result" in json.dumps(entry) for entry in s.store.branch())
 
+    # Transcript stream skips empty server_tool_use deltas and duplicate result end snapshots (2 turns -> 2 starts).
+    stream_entries = s.store.custom("transcript_stream")
+    assert not any(r["stream_type"] == "native_tool_delta" for r in stream_entries)
+    fetch_streams = [r for r in stream_entries if (r.get("block") or {}).get("data", {}).get("type") == "web_fetch_tool_result"]
+    assert len(fetch_streams) == 2 and all(r["stream_type"] == "native_tool_start" for r in fetch_streams)
+
 
 
 def test_fetch_interruption_keeps_evidence_without_retry(read_page, fetch_server):
@@ -118,7 +124,7 @@ def test_native_pdf_and_error_preserve_protocol_without_fake_plaintext(read_page
         result["content"]["content"]["source"] = {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0xLjQ="}
     else:
         result["content"] = {"type": "web_fetch_tool_result_error", "error_code": "url_not_accessible"}
-    _, msg = read_page(events=wire(result))
+    s, msg = read_page(events=wire(result), persist=True)
     assert msg.content[1].data == result
     assert msg.native_started and msg.stop_reason == "stop"
     info = native_event(result)
@@ -127,3 +133,6 @@ def test_native_pdf_and_error_preserve_protocol_without_fake_plaintext(read_page
     assert "JVBERi0xLjQ=" not in json.dumps(info) + foreign[0].text()
     if kind == "pdf":
         assert "not portable" in foreign[0].text()
+        stream_json = json.dumps(s.store.custom("transcript_stream"))
+        assert "JVBERi0xLjQ=" not in stream_json and "[PDF document]" in stream_json
+        assert "JVBERi0xLjQ=" in json.dumps(s.store.branch())

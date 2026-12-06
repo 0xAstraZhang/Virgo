@@ -12,6 +12,7 @@ from virgo.ai.types import (
     AssistantMessage,
     ImageContent,
     Model,
+    RawContent,
     TextContent,
     ThinkingContent,
     ToolCall,
@@ -101,6 +102,15 @@ def test_context_token_estimation_tracks_instructions_tools_cjk_and_usage(make_s
     tool.description += "t" * 400
     assert estimate_tokens(msgs, system="s" * 400, tools=[tool]) > with_tools
     assert estimate_tokens([UserMessage("中" * 300)]) > estimate_tokens([UserMessage("a" * 300)]) * 2
+    pdf_fetch = AssistantMessage([RawContent("anthropic", {
+        "type": "web_fetch_tool_result", "tool_use_id": "srv_pdf", "content": {
+            "type": "web_fetch_result", "url": "https://example.com/spec.pdf",
+            "content": {"type": "document", "title": "Spec", "source": {
+                "type": "base64", "media_type": "application/pdf", "data": "A" * 1_000_000,
+            }},
+        },
+    })])
+    assert 1200 <= estimate_tokens([pdf_fetch]) <= 32_500
 
     # Reported usage already includes system/cache overhead until a reset invalidates it.
     with_usage = [AssistantMessage(usage=Usage(input=100, output=20, cache_read=60, cache_write=20)), UserMessage("next")]
@@ -128,6 +138,25 @@ def test_serialization_preserves_tool_evidence_and_omits_middle_when_over_budget
         ToolResultMessage("check", "bash", [TextContent(output)], is_error=True),
     ])
     assert command in full and output in full and "(error)" in full and "omitted" not in full
+
+    # Hosted web_fetch documents project readable text into L2 serialized summaries without dumping PDF bytes.
+    hosted_text = serialize([AssistantMessage([RawContent("anthropic", {
+        "type": "web_fetch_tool_result", "tool_use_id": "srv_1", "content": {
+            "type": "web_fetch_result", "url": "https://example.com/doc",
+            "content": {"type": "document", "title": "Doc", "source": {
+                "type": "text", "media_type": "text/plain", "data": "Critical hosted evidence 42.",
+            }},
+        },
+    }), RawContent("anthropic", {
+        "type": "web_fetch_tool_result", "tool_use_id": "srv_2", "content": {
+            "type": "web_fetch_result", "url": "https://example.com/doc.pdf",
+            "content": {"type": "document", "title": "PDF", "source": {
+                "type": "base64", "media_type": "application/pdf", "data": "JVBERi0xLjQ=",
+            }},
+        },
+    })])])
+    assert "https://example.com/doc" in hosted_text and "Critical hosted evidence 42." in hosted_text
+    assert "JVBERi0xLjQ=" not in hosted_text and "not portable" in hosted_text
 
     monkeypatch.setattr(compaction, "MAX_INPUT_CHARS", 4000)
     trimmed = serialize([

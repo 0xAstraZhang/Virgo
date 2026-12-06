@@ -48,7 +48,8 @@ def _has_native_search(context: Context) -> bool:
 
 @pytest.mark.parametrize("model,expected", [
     (_selected_model(), "web_search_20250305"),
-    (Model("openai", "gpt-6-luna", "openai"), "web_search"),
+    (Model("openai", "gpt-6-luna", "openai-responses"), "web_search"),
+    (Model("openai", "gpt-6-luna", "openai"), None),
     (Model("openai-codex", "gpt-6.1-terra", "openai-codex"), "web_search"),
     (Model("xai", "grok-4.3", "openai-responses", "https://api.x.ai/v1"), "web_search"),
     (_selected_model(base_url="https://proxy.example/v1"), None),
@@ -56,7 +57,7 @@ def _has_native_search(context: Context) -> bool:
     (_selected_model(base_url="http://api.anthropic.com"), None),
     (_selected_model(base_url="https://api.anthropic.com:8443"), None),
     (_selected_model(base_url="https://user@api.anthropic.com"), None),
-    (Model("openai", "gpt-6-realtime", "openai"), None),
+    (Model("openai", "gpt-6-realtime", "openai-responses"), None),
     (Model("deepseek", "deepseek-flash", "openai", "https://api.deepseek.com"), None),
     (_selected_model(options={"nativeSearch": False}), None),
     (_selected_model(base_url="https://proxy.example", options={"nativeSearch": True}), "web_search_20250305"),
@@ -188,6 +189,26 @@ def test_custom_tool_hooks_route_search_through_client_execution(make_session, m
     remove()
     assert runtime.request_context(runtime.messages).web_tools
 
+    # Tool-scoped command hooks and extension hooks leave unrelated native web tools intact.
+    s_scoped = make_session(settings={"hooks": {
+        "PreToolUse": [{"matcher": "bash", "command": "true"}],
+        "PostToolUse": [{"matcher": "edit|write", "command": "true"}],
+    }})
+    ctx_scoped = _select(s_scoped).request_context([UserMessage("Search")])
+    assert {d["name"] for d in ctx_scoped.web_tools} == {"web_search", "web_fetch"}
+
+    # A hook matching only web_fetch degrades native fetch while preserving native search on Anthropic.
+    s_fetch_hook = make_session(settings={"hooks": {
+        "PreToolUse": [{"matcher": "web_fetch", "command": "true"}],
+    }})
+    ctx_fetch_hook = _select(s_fetch_hook).request_context([UserMessage("Search")])
+    assert [d["name"] for d in ctx_fetch_hook.web_tools] == ["web_search"]
+    assert "web_fetch" in {t.name for t in ctx_fetch_hook.tools}
+
+    # Wildcard command hooks stay fail-closed and route all web tools through client execution.
+    s_wild = make_session(settings={"hooks": {"PreToolUse": [{"matcher": "*", "command": "true"}]}})
+    assert not _select(s_wild).request_context([UserMessage("Search")]).web_tools
+
 
 @pytest.mark.parametrize("status,body,text,expected", [
     (400, {"error": {"message": "web_search is not supported"}}, "Bad request", True),
@@ -225,10 +246,11 @@ def test_server_pause_continues_with_native_history_up_to_three_times(make_sessi
 
 
 def test_unified_stream_routes_openai_responses_and_emits_portable_citations(make_session, monkeypatch):
-    model = Model("openai", "gpt-6-luna", "openai")
+    model = ai.resolve_model("openai/gpt-6-luna")
+    assert model.api == "openai-responses"
     session = make_session(settings={"language": "zh-CN"})
     context = session.main.request_context([UserMessage("Python docs")], model)
-    authenticated, requests = [], []
+    authenticated, requests, chat_requests = [], [], []
 
     def respond(selected, ctx, opts):
         tools = responses.build_params(selected, ctx, opts)["tools"]
@@ -237,13 +259,28 @@ def test_unified_stream_routes_openai_responses_and_emits_portable_citations(mak
             "Python docs", citations=[{"type": "url_citation", "url": "https://docs.python.org", "title": "Python"}],
         )]))
 
+    def chat_respond(selected, _ctx, _opts):
+        chat_requests.append(selected.api)
+        return response_stream(AssistantMessage(api=selected.api, content=[TextContent("Chat reply")]))
+
     monkeypatch.setattr("virgo.ai.auth.authenticated_model", lambda m, _s=None: authenticated.append(m.api) or m)
     monkeypatch.setattr("virgo.ai.providers.responses.stream", respond)
+    monkeypatch.setattr("virgo.ai.providers.openai.stream", chat_respond)
     stream = ai.stream(model, context, StreamOptions())
     events = list(stream)
     result = stream.result()
-    assert authenticated == ["openai"] and requests == [("openai-responses", [{"type": "web_search"}])]
-    assert "[Python](<https://docs.python.org>)" in result.text() and events[-1].type == "done" and model.api == "openai"
+    assert authenticated == ["openai-responses"] and requests == [("openai-responses", [{"type": "web_search"}])]
+    assert "[Python](<https://docs.python.org>)" in result.text() and events[-1].type == "done"
+
+    # Disabling web tools keeps the same Responses API; explicit Chat Completions never switches mid-stream.
+    session.settings.set("search.mode", "off")
+    off_ctx = session.main.request_context([UserMessage("Python docs")], model)
+    assert not off_ctx.web_tools
+    ai.stream(model, off_ctx, StreamOptions()).result()
+    assert requests[-1] == ("openai-responses", [])
+    explicit_chat = Model("openai", "gpt-6-luna", "openai")
+    ai.stream(explicit_chat, Context("", [UserMessage("Hi")], web_tools=[{"type": "web_search"}]), StreamOptions()).result()
+    assert chat_requests == ["openai"]
 
 
 def test_citations_and_interrupted_native_searches_normalize_across_providers():

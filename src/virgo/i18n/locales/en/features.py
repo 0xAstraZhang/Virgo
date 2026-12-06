@@ -109,6 +109,7 @@ MESSAGES = {
     "features.web.client_disabled": "Web {operation} is provided by the selected native tool; client execution "
     "is disabled.",
     "features.web.combined": "combined capability disabled or explicitly assigned to a client backend",
+    "features.web.disabled_by_config": "native capability disabled or explicitly assigned to a client backend",
     "features.web.context": "Web {operation} requires the calling agent's model context.",
     "features.web.credentials": "{backend} credentials unavailable; configure /login api {backend}",
     "features.web.disabled": "Web {operation} is disabled.",

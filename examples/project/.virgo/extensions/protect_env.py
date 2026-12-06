@@ -12,7 +12,7 @@ def setup(api):
             return Block(f"{path} is protected by the protect_env extension.")
         return None
 
-    api.on("tool_call", guard, priority=90)  # runs right after the permission check
+    api.on("tool_call", guard, priority=90, tools=("write", "edit"))  # runs right after the permission check
 
     def stats(session, args):
         runtime = api.current_runtime()

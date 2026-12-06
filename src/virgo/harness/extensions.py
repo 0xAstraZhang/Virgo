@@ -31,9 +31,10 @@ import re
 import subprocess
 import sys
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from functools import wraps
 from operator import attrgetter
 from pathlib import Path
 from typing import Any
@@ -66,20 +67,31 @@ class EventBus:
         self._handlers: dict[str, list] = defaultdict(list)
         self._seq = 0
         self._owners: dict[tuple[str, int], str] = {}
+        self._tool_matchers: dict[tuple[str, int], Callable[[str], bool] | None] = {}
         self.on_error = on_error or (lambda msg: print(msg, file=sys.stderr))
         self.on_diagnostic = on_diagnostic
 
-    def on(self, event: str, fn: Callable, priority: int = 0, *, owner: str = "host") -> Callable[[], None]:
+    def on(
+        self,
+        event: str,
+        fn: Callable,
+        priority: int = 0,
+        *,
+        owner: str = "host",
+        tool_matcher: Callable[[str], bool] | None = None,
+    ) -> Callable[[], None]:
         self._seq += 1
         entry = (-priority, self._seq, fn)
         self._handlers[event].append(entry)
         self._handlers[event].sort(key=lambda e: (e[0], e[1]))
         self._owners[event, self._seq] = owner
+        self._tool_matchers[event, self._seq] = tool_matcher
 
         def unsubscribe():
             if entry in self._handlers[event]:
                 self._handlers[event].remove(entry)
             self._owners.pop((event, entry[1]), None)
+            self._tool_matchers.pop((event, entry[1]), None)
 
         return unsubscribe
 
@@ -98,11 +110,23 @@ class EventBus:
                 return result
         return None
 
-    def has_handlers(self, event: str, *, exclude=None, exclude_owners: tuple[str, ...] = ()) -> bool:
-        return any(
-            fn != exclude and self._owners.get((event, seq)) not in exclude_owners
-            for _, seq, fn in self._handlers.get(event, [])
-        )
+    def has_handlers(
+        self,
+        event: str,
+        *,
+        exclude=None,
+        exclude_owners: tuple[str, ...] = (),
+        tool_name: str | None = None,
+    ) -> bool:
+        for _, seq, fn in self._handlers.get(event, []):
+            if fn == exclude or self._owners.get((event, seq)) in exclude_owners:
+                continue
+            if tool_name is not None:
+                matcher = self._tool_matchers.get((event, seq))
+                if matcher is not None and not matcher(tool_name):
+                    continue
+            return True
+        return False
 
     def _call(self, event: str, fn: Callable, args: tuple) -> Any:
         try:
@@ -194,8 +218,25 @@ class ExtensionAPI:
         """Translate an extension-owned key using the current session language."""
         return self.session.t(key, **values)
 
-    def on(self, event: str, fn: Callable, priority: int = 0):
-        unsubscribe = self._session.bus.on(event, fn, priority, owner=self.name)
+    def on(self, event: str, fn: Callable, priority: int = 0, *, tools: Collection[str] | None = None):
+        tool_matcher = None
+        if tools is not None:
+            if event not in ("tool_call", "tool_result"):
+                raise ValueError("tools filter is only valid for tool_call and tool_result events")
+            allowed = frozenset(tools)
+            if not all(isinstance(name, str) and name for name in allowed):
+                raise ValueError("tools filter entries must be non-empty strings")
+            tool_matcher = allowed.__contains__
+            handler = fn
+            if event == "tool_call":
+                @wraps(handler)
+                def fn(ev, session, *, _allowed=allowed, _handler=handler):
+                    return _handler(ev, session) if ev.tool_name in _allowed else None
+            else:
+                @wraps(handler)
+                def fn(res, ev, session, *, _allowed=allowed, _handler=handler):
+                    return _handler(res, ev, session) if ev.tool_name in _allowed else None
+        unsubscribe = self._session.bus.on(event, fn, priority, owner=self.name, tool_matcher=tool_matcher)
         self._undos.append(unsubscribe)
         return unsubscribe
 
@@ -299,10 +340,10 @@ class ExtensionAPI:
     def authorize_tool(self, event):
         return self._session._before_tool(event) or self._session._before_tool_execute(event)
 
-    def has_tool_hooks(self):
+    def has_tool_hooks(self, tool_name: str | None = None):
         return (
-            self._session.bus.has_handlers("tool_call")
-            or self._session.bus.has_handlers("tool_result", exclude_owners=("core:execution",))
+            self._session.bus.has_handlers("tool_call", tool_name=tool_name)
+            or self._session.bus.has_handlers("tool_result", exclude_owners=("core:execution",), tool_name=tool_name)
         )
 
     def report_error(self, error, **kwargs):
@@ -508,7 +549,10 @@ def install_command_hooks(session: ExtensionHost) -> None:
             )
             return Block(err or out or english("harness.hooks.blocked", index=index)) if code == 2 else None
 
-        session.bus.on("tool_call", pre, priority=50)
+        session.bus.on(
+            "tool_call", pre, priority=50,
+            tool_matcher=lambda name, matcher=hook.get("matcher"): _matches(matcher, name),
+        )
 
     for index, hook in enumerate(valid_entries("PostToolUse"), 1):
 
@@ -530,7 +574,10 @@ def install_command_hooks(session: ExtensionHost) -> None:
                 return _with_feedback(res, english("harness.hooks.feedback", text=err or out))
             return None
 
-        session.bus.on("tool_result", post)
+        session.bus.on(
+            "tool_result", post,
+            tool_matcher=lambda name, matcher=hook.get("matcher"): _matches(matcher, name),
+        )
 
     for index, hook in enumerate(valid_entries("UserPromptSubmit"), 1):
 

@@ -183,7 +183,11 @@ def _fetch(
 
     _check_cancelled(ctx)
     deadline = time.monotonic() + timeout
-    with httpx.Client(timeout=timeout, follow_redirects=False) as client:
+    try:
+        client = httpx.Client(timeout=timeout, follow_redirects=False)
+    except (httpx.InvalidURL, ImportError, OSError, ValueError) as error:
+        raise SearchError(english("tools.search.client", reason=type(error).__name__)) from error
+    with client:
         with client.stream(
             "POST" if json_body is not None else "GET", url, params=params, headers=headers, json=json_body
         ) as response:

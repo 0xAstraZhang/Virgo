@@ -25,6 +25,7 @@ __all__ = [
     "is_web_unsupported",
     "native_event",
     "offers_for",
+    "preview_native_block",
     "started",
 ]
 
@@ -50,6 +51,23 @@ def started(message) -> bool:
     return bool(message.native_started)
 
 
+def preview_native_block(data: dict) -> dict:
+    """Return a UI-sized copy of a native block, replacing PDF bytes and long fetched text."""
+    preview = copy.deepcopy(data)
+    if preview.get("type") == "web_fetch_tool_result":
+        content = preview.get("content")
+        document = content.get("content") if isinstance(content, dict) else None
+        if isinstance(document, dict) and isinstance(document.get("source"), dict):
+            source = document["source"]
+            text = source.get("data", "")
+            source["data"] = (
+                "[PDF document]"
+                if source.get("type") != "text"
+                else text[:2000] + ("\n[Preview truncated]" if len(text) > 2000 else "")
+            )
+    return preview
+
+
 def native_event(data: dict) -> dict | None:
     """Portable UI metadata; keep provider payloads in RawContent, never dump PDF bytes."""
     kind = data.get("type", "")
@@ -60,16 +78,8 @@ def native_event(data: dict) -> dict | None:
     if kind == "server_tool_use":
         return {"name": data.get("name", "web"), "id": data.get("id"), "args": data.get("input", {}), "status": "in_progress"}
     if kind in {"web_search_tool_result", "web_fetch_tool_result"}:
-        content = data.get("content") or {}
-        error = isinstance(content, dict) and "error" in content.get("type", "")
-        details = copy.deepcopy(content)
-        if kind == "web_fetch_tool_result" and isinstance(details, dict):
-            document = details.get("content") or {}
-            if isinstance(document, dict) and "source" in document:
-                source = document["source"]
-                text = source.get("data", "")
-                source["data"] = ("[PDF document]" if source.get("type") != "text" else
-                                  text[:2000] + ("\n[Preview truncated]" if len(text) > 2000 else ""))
+        details = preview_native_block(data).get("content") or {}
+        error = isinstance(details, dict) and "error" in details.get("type", "")
         return {"name": kind.removesuffix("_tool_result"), "id": data.get("tool_use_id"), "args": {},
                 "status": "failed" if error else "completed", "result": details}
     return None

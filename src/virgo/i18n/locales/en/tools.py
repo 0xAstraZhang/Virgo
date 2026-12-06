@@ -148,6 +148,7 @@ MESSAGES = {
     "tools.search.balance": "Search service account has insufficient balance. Top up the account before "
     "retrying.",
     "tools.search.cancelled": "Web search cancelled.",
+    "tools.search.client": "Could not initialize the web search connection ({reason}). Check the proxy and CA certificate settings.",
     "tools.search.challenge": "Search service requested a browser challenge. Try later or configure another "
     "backend.",
     "tools.search.ddg_challenge": "DuckDuckGo requested a browser challenge. Try later or configure the "

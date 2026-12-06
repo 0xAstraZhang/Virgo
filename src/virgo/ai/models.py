@@ -23,7 +23,7 @@ RETIRED_PROVIDERS = {"google-gemini-cli": "Google account login was removed; run
 BUILTIN_PROVIDERS = {
     **{k: v["config"] for k, v in {**AUTH_PRESETS, **API_PRESETS}.items()},
     "anthropic": {"api": "anthropic", "apiKeyEnv": "ANTHROPIC_API_KEY", "baseUrlEnv": "ANTHROPIC_BASE_URL"},
-    "openai": {"api": "openai", "apiKeyEnv": "OPENAI_API_KEY", "baseUrlEnv": "OPENAI_BASE_URL"},
+    "openai": {"api": "openai-responses", "apiKeyEnv": "OPENAI_API_KEY", "baseUrlEnv": "OPENAI_BASE_URL"},
     "faux": {"api": "faux"},
 }
 

@@ -237,7 +237,7 @@ def message_from_dict(d: dict) -> Message:
 class Model:
     provider: str  # settings key, e.g. "anthropic", "openai", "deepseek"
     id: str
-    api: str  # "anthropic" | "openai" | "faux"
+    api: str  # "anthropic" | "openai" | "openai-responses" | "openai-codex" | "faux"
     base_url: str | None = None
     api_key_env: str | None = None
     context_window: int = 200_000

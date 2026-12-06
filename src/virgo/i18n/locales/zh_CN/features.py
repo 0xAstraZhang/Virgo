@@ -38,6 +38,7 @@ MESSAGES = {
     "features.skills.unavailable": "本次选择的技能 {name!r} 不可用。请重新打开 /skills 选择。",
     "features.web.fallback": "[{model} 的原生 {capability} 功能不可用，改用内置工具 web_{capability}]",
     "features.web.combined": "组合能力已禁用，或明确指定使用客户端服务",
+    "features.web.disabled_by_config": "原生能力已禁用，或明确指定使用客户端服务",
     "features.web.credentials": "{backend} 凭据不可用；请用 /login api {backend} 配置",
     "features.web.permissions": "原生能力无法满足权限规则或工具钩子的要求",
     "features.web.rejected": "服务商拒绝了此能力",

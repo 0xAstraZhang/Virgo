@@ -52,8 +52,11 @@ def test_model_reasoning_metadata(model_id, metadata, reasoning, levels, default
     ("deepseek/deepseek-flash", "high", {"deepseek-flash": {"supportedReasoningLevels": ["low", "high"]}}, "high"),
 ], ids=["disabled-default", "remapped-level", "remapped-explicit-levels"])
 def test_provider_effort_mapping(spec, medium, models, default):
+    provider = spec.split("/")[0]
     config = {"reasoningEffortMap": {"low": None, "medium": medium, "high": "high"}, "models": models}
-    model = resolve_model(spec, {spec.split("/")[0]: config})
+    if provider == "openai":
+        config["api"] = "openai"
+    model = resolve_model(spec, {provider: config})
     assert (model.reasoning, model.supported_reasoning_levels, model.default_reasoning_level) == (True, ("high",), default)
 
 
@@ -64,7 +67,7 @@ def test_existing_builtin_reasoning_transports_advertise_low(spec):
 
 def test_gpt6_family_is_recognized_as_reasoning_without_inventing_levels():
     model = resolve_model("openai/gpt-6-unknown")
-    assert model.reasoning and model.supported_reasoning_levels is None
+    assert model.api == "openai-responses" and model.reasoning and model.supported_reasoning_levels is None
 
 
 @pytest.mark.parametrize("model_id,limit,reasoning", [

@@ -3,6 +3,7 @@
 import errno
 import gzip
 import json
+import ssl
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -288,6 +289,7 @@ def test_unsafe_and_private_urls_or_dns_never_connect(fetch_tool, monkeypatch, h
         "https://example.com/" + "界" * 1000,  # Percent encoding exceeds the URL limit.
         "https://example.org/a b", "http://127.0.0.1:8080/secret", "http://10.0.0.1/", "http://192.168.1.1/",
         "http://[::1]/", "http://169.254.169.254/", "http://198.18.2.29/", "http://localhost/admin", "http://app.localhost./",
+        "http://[64:ff9b::127.0.0.1]/", "http://[64:ff9b::169.254.169.254]/",
     ):
         res = fetch_tool(url)
         assert res.is_error, f"Expected rejection for {url}"
@@ -295,13 +297,28 @@ def test_unsafe_and_private_urls_or_dns_never_connect(fetch_tool, monkeypatch, h
             assert "space" in res.as_text().lower() or "whitespace" in res.as_text().lower()
     assert not dns_calls and not http["requests"]
 
-    # Public hostnames resolving to any non-public IP never connect and never leak the resolved IP.
-    for addresses in (["198.18.2.29"], ["10.0.0.5"], ["93.184.216.34", "127.0.0.1"]):
+    # Public hostnames resolving to any non-public IP (including NAT64 private IPv4) never connect or leak the IP.
+    for addresses in (["198.18.2.29"], ["10.0.0.5"], ["93.184.216.34", "127.0.0.1"], ["64:ff9b::10.0.0.1"]):
         monkeypatch.setattr(web_fetch, "_addresses", lambda *args, addrs=addresses: addrs)
         res = fetch_tool()
         assert res.is_error and not http["requests"]
         msg = res.as_text()
         assert all(ip not in msg for ip in addresses) and json.loads(msg)["error"] == english("tools.fetch.dns_nonpublic")
+
+    # Legitimate NAT64 public IPv4 targets remain reachable; TLS certificate errors stop without retrying other IPs.
+    monkeypatch.setattr(web_fetch, "_addresses", lambda *args: ["64:ff9b::8.8.8.8"])
+    assert not fetch_tool().is_error
+    http["requests"].clear()
+    monkeypatch.setattr(web_fetch, "_addresses", lambda *args: ["2606:2800:220:1:248:1893:25c8:1946", "93.184.216.34"])
+
+    def tls_fail(_request):
+        cert_err = ssl.SSLCertVerificationError(1, "certificate verify failed")
+        err = httpx.ConnectError("TLS failure")
+        err.__cause__ = cert_err
+        raise err
+
+    http["http_handler"] = tls_fail
+    assert fetch_tool().is_error and len(http["requests"]) == 1
 
 
 def test_redirect_rechecks_dns_and_tool_hooks(make_session, monkeypatch, http):
@@ -481,6 +498,14 @@ def test_web_quotas_apply_across_rounds_and_reset_on_user_turn(make_session, mon
     s2.prompt("Search and read")
     assert len(search_hits) == 1 and not http["requests"]
     assert not tool_results(s2)[0].is_error and tool_results(s2)[1].is_error and "maxCalls" in tool_results(s2)[1].text()
+    # A subagent spawned during the same root user request shares the root web budget and cannot bypass maxCalls.
+    child = s2.create_runtime("worker", "subagent", parent=s2.main, compaction=False)
+    try:
+        child_ctx = ToolContext("child-fetch", child.cwd, child.agent.signal, agent=child.name, origin=child.origin)
+        child_res = s2.tool("web_fetch").execute({"url": "https://example.com/child"}, child_ctx)
+        assert child_res.is_error and "maxCalls" in child_res.as_text() and not http["requests"]
+    finally:
+        s2.release_runtime(child)
     assert not _fetch(s2, monkeypatch)[0].is_error and len(http["requests"]) == 1
     s2.settings.set("search.mode", "auto")
     s2.settings.set("fetch.mode", "auto")

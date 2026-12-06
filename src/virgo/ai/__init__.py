@@ -82,8 +82,6 @@ def stream(model: Model, context: Context, options: StreamOptions | None = None)
         from .auth import authenticated_model
 
         model = authenticated_model(model, options.signal)
-        if context.web_tools and model.api == "openai":
-            model = replace(model, api="openai-responses")
         context = replace(context, messages=normalize(context.messages, model))
         if model.api == "anthropic":
             from .providers import anthropic as impl

@@ -41,9 +41,9 @@ def native_tool(model, max_uses: int = 3) -> dict | None:
     ):
         # Basic version avoids provisioning code execution just to filter results.
         return {"type": "web_search_20250305", "name": "web_search", "max_uses": max_uses}
-    if model.api in {"openai", "openai-responses", "openai-codex"}:
+    if model.api in {"openai-responses", "openai-codex"}:
         supported = (
-            model.api != "openai-codex" and host == "api.openai.com"
+            model.api == "openai-responses" and host == "api.openai.com"
             and re.match(r"^(?:gpt-[56](?:[.-]|$)|gpt-4[.](?:1|o)|gpt-4o|o3(?:-|$))", name)
             and not any(part in name for part in ("audio", "realtime", "search", "chat-latest"))
         ) or (
@@ -51,7 +51,7 @@ def native_tool(model, max_uses: int = 3) -> dict | None:
         ) or (
             model.api == "openai-responses" and host == "api.x.ai" and name.startswith("grok-4")
         )
-        if supported or override is True and model.api != "openai":
+        if supported or override is True:
             return {"type": "web_search"}
     return None
 

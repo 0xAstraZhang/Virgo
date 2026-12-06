@@ -71,18 +71,20 @@ class Web:
         return paths
 
     def consume(self, runtime, operation, operation_limit):
-        """Reserve one client operation, shared by search and fetch for this user request."""
+        """Reserve one client operation, shared by search and fetch across a root user request."""
+        origin = getattr(runtime, "origin", None)
+        owner = origin.root_runtime if origin is not None else runtime
         request = next(
-            (m for m in reversed(runtime.messages) if isinstance(m, UserMessage) and m.kind is None), None
+            (m for m in reversed(owner.messages) if isinstance(m, UserMessage) and m.kind is None), None
         )
         with self.lock:
-            previous, counts = self._uses.get(runtime, (None, {}))
+            previous, counts = self._uses.get(owner, (None, {}))
             counts = counts if previous is request else {}
             if self.max_calls is not None and sum(counts.values()) >= self.max_calls:
                 raise ValueError(english("features.web.call_limit"))
             if operation_limit is not None and counts.get(operation, 0) >= operation_limit:
                 raise ValueError(english("features.web.operation_limit", operation=operation))
-            self._uses[runtime] = (request, {**counts, operation: counts.get(operation, 0) + 1})
+            self._uses[owner] = (request, {**counts, operation: counts.get(operation, 0) + 1})
 
     def clear(self):
         with self.lock:
@@ -141,7 +143,8 @@ class Web:
                 services[c].mode == "builtin" or model.options.get("native" + c.title()) is False
                 for c in caps
             ):
-                reasons.update(dict.fromkeys(caps, ("features.web.combined", {})))
+                key = "features.web.combined" if len(caps) > 1 else "features.web.disabled_by_config"
+                reasons.update(dict.fromkeys(caps, (key, {})))
                 continue
             if model_key is None:
                 model_key = next(iter(services.values())).key(model)
@@ -159,7 +162,7 @@ class Web:
                     paths[c] = offer.backend
                     backends[c] = offer.backend
             else:
-                if not all(services[c]._permitted(runtime, model) for c in sorted(caps)):
+                if not all(services[c]._permitted() for c in sorted(caps)):
                     reasons.update(dict.fromkeys(caps, ("features.web.permissions", {})))
                     continue
                 declaration = copy.deepcopy(offer.declaration)

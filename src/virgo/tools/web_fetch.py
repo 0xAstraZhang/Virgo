@@ -8,6 +8,7 @@ import math
 import queue
 import re
 import socket
+import ssl
 import threading
 import time
 from dataclasses import replace
@@ -25,6 +26,7 @@ _DEEPSEEK_NO_FALLBACK_STATUSES = frozenset({401, 402, 403})
 _HTML_TYPES = frozenset({"text/html", "application/xhtml+xml"})
 _TEXT_TYPES = frozenset({"text/plain", "text/markdown", "application/json", "application/xml", "text/xml"})
 _SURROGATES = re.compile(r"[\ud800-\udfff]")
+_NAT64_WELL_KNOWN = ipaddress.IPv6Network("64:ff9b::/96")
 
 
 class FetchError(ValueError):
@@ -84,9 +86,26 @@ def _wait(call, ctx, deadline):
 
 def _public(address, *, error_key="tools.fetch.public_only"):
     ip = ipaddress.ip_address(address)
-    mapped = getattr(ip, "ipv4_mapped", None)
-    if not ip.is_global or ip.is_multicast or (mapped and (not mapped.is_global or mapped.is_multicast)):
+    if isinstance(ip, ipaddress.IPv6Address):
+        embedded = ip.ipv4_mapped or (
+            ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF) if ip in _NAT64_WELL_KNOWN else None
+        )
+        if embedded is not None:
+            _public(embedded, error_key=error_key)
+            return
+    if not ip.is_global or ip.is_multicast or ip.is_reserved:
         raise FetchError(english(error_key))
+
+
+def _is_tls_cert_error(error: BaseException) -> bool:
+    seen: set[int] = set()
+    cur: BaseException | None = error
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, ssl.SSLCertVerificationError):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
 
 
 def validate_url(url):
@@ -162,9 +181,12 @@ def _http(url, maximum, ctx, deadline, review):
             headers = {"Host": parsed.netloc.decode(), "Accept-Encoding": "gzip, deflate", "User-Agent": "Virgo/0.3 (web fetch)"}
             for idx, address in enumerate(addresses):
                 # Pin the validated IP while preserving HTTP Host, TLS SNI and certificate verification.
+                remaining = _check(ctx, deadline)
+                left = len(addresses) - idx
+                timeout = httpx.Timeout(remaining, connect=min(remaining / left, 5.0)) if left > 1 else remaining
                 try:
                     with client.stream("GET", parsed.copy_with(host=address), headers=headers,
-                                       extensions={"sni_hostname": parsed.host}, timeout=_check(ctx, deadline)) as response:
+                                       extensions={"sni_hostname": parsed.host}, timeout=timeout) as response:
                         _check(ctx, deadline)
                         status = response.status_code
                         if status in {301, 302, 303, 307, 308}:
@@ -181,8 +203,8 @@ def _http(url, maximum, ctx, deadline, review):
                         if media not in _HTML_TYPES and media not in _TEXT_TYPES and not structured:
                             raise FetchError(english("tools.fetch.content_type", type=media or english("tools.fetch.unknown")))
                         body = _body(response, maximum, ctx, deadline).decode(response.encoding or "utf-8", errors="replace")
-                except (httpx.ConnectError, httpx.ConnectTimeout, OSError):
-                    if idx + 1 == len(addresses):
+                except (httpx.ConnectError, httpx.ConnectTimeout, OSError) as error:
+                    if _is_tls_cert_error(error) or idx + 1 == len(addresses):
                         raise
                     continue
                 if media in _HTML_TYPES:

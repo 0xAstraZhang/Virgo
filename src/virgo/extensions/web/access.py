@@ -109,9 +109,9 @@ class WebAccess:
         return (model.provider, endpoint(model), model.api, model.id,
                 hashlib.sha256(identity.encode()).hexdigest())
 
-    def _permitted(self, runtime, model) -> bool:
+    def _permitted(self) -> bool:
         provider = self.api.services.get("execution")
-        return provider is not None and not self.api.has_tool_hooks()
+        return provider is not None and not self.api.has_tool_hooks(f"web_{self.operation}")
 
     def execution_backend(self, ctx):
         runtime = self._runtime(ctx)

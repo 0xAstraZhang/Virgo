@@ -135,6 +135,13 @@ def test_network_errors_are_safe_tool_results(context, transport, error, message
     assert result.is_error and message in result.as_text() and "private details" not in result.as_text()
 
 
+def test_bad_proxy_env_is_redacted(context, monkeypatch):
+    monkeypatch.setenv("HTTPS_PROXY", "ftp://secret-user@proxy.example:8080")
+    result = search(context)
+    assert result.is_error and "proxy" in result.as_text().lower()
+    assert "secret-user" not in result.as_text() and "proxy.example" not in result.as_text()
+
+
 def test_cancel_before_request(context, transport):
     context.signal.set()
     result = search(context)

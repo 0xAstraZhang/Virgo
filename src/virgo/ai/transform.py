@@ -79,7 +79,7 @@ def _observed_result(
     return message
 
 
-def _portable_document(data: dict) -> TextContent | None:
+def portable_document(data: dict) -> TextContent | None:
     fetched = data.get("content")
     if not isinstance(fetched, dict) or fetched.get("type") != "web_fetch_result":
         return None
@@ -164,7 +164,7 @@ def normalize(messages: list, model: Model) -> list:
                 elif isinstance(b, RawContent):
                     kind = b.data.get("type")
                     if not same_provider and kind == "web_fetch_tool_result":
-                        if document := _portable_document(b.data):
+                        if document := portable_document(b.data):
                             documents.append(document)
                     if b.api != model.api or (not same_provider and kind in {
                         "web_search_call", "server_tool_use", "web_search_tool_result", "web_fetch_tool_result",

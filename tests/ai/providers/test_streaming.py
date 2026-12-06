@@ -32,9 +32,10 @@ def sdk_stream(server, monkeypatch):
     """Resolve a catalog model with test credentials and dispatch through its real SDK."""
     models = {"anthropic": "claude-opus-5-5", "openai": "gpt-5", "deepseek": "deepseek-flash"}
 
-    def send(provider, ctx=None, **options):
+    def send(provider, ctx=None, *, api=None, **options):
         monkeypatch.setenv(f"{provider.upper()}_API_KEY", "test-key")
-        model = ai.resolve_model(f"{provider}/{models[provider]}")
+        providers = {provider: {"api": api}} if api else None
+        model = ai.resolve_model(f"{provider}/{models[provider]}", providers)
         model.base_url = server["url"]
         if ctx is None:
             ctx = Context("", [UserMessage("x")])
@@ -153,7 +154,7 @@ def test_stream_dropped_mid_response_is_retryable(server, sdk_stream, provider):
         server["body"] = sse(ANTHROPIC_EVENTS[:7], named=True)
     else:
         server["body"] = sse([openai_chunk({"role": "assistant", "content": "Hel"})], done=False)
-    msg = sdk_stream(provider).result()
+    msg = sdk_stream(provider, api="openai" if provider == "openai" else None).result()
     assert msg.stop_reason == "error" and msg.error_kind == "retryable" and msg.error_message
     assert msg.text()  # the partial output arrived before the drop
 
@@ -250,7 +251,7 @@ def test_openai_streaming_roundtrip(server, sdk_stream):
     ]
     server["body"] = sse(chunks, named=False)
     ctx = Context("SYS", [UserMessage("hi")], [ToolSpec("read", "Read", {"type": "object"})])
-    msg = sdk_stream("openai", ctx, effort="xhigh").result()
+    msg = sdk_stream("openai", ctx, api="openai", effort="xhigh").result()
     assert msg.stop_reason == "tool_use" and msg.text() == "Hello"
     assert msg.tool_calls()[0].arguments == {"path": "a"} and msg.usage.output == 4
     body = server["requests"][0]["json"]

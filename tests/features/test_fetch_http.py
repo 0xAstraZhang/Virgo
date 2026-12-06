@@ -182,7 +182,7 @@ def test_web_fetch_deflate_multi_address_fallback_and_html_tables(make_session, 
         "<a href='https://example.org/ok'>Docs</a></main></body></html>"
     )
     body = zlib.compress(html.encode("utf-8"))
-    attempts: list[str] = []
+    attempts: list[tuple[str, float]] = []
 
     class Handler(FixtureHandler):
         def do_GET(self):
@@ -194,13 +194,13 @@ def test_web_fetch_deflate_multi_address_fallback_and_html_tables(make_session, 
 
     original_connect = socket.create_connection
 
-    def connect(address, *args, **kwargs):
+    def connect(address, timeout=None, *args, **kwargs):
         host, port = address
-        attempts.append(host)
+        attempts.append((host, timeout))
         if host == "2606:2800:220:1:248:1893:25c8:1946":
             raise OSError("IPv6 unreachable")
         assert host == "93.184.216.34"
-        return original_connect(("127.0.0.1", port), *args, **kwargs)
+        return original_connect(("127.0.0.1", port), timeout, *args, **kwargs)
 
     with serve(Handler) as base:
         port = int(base.rsplit(":", 1)[1])
@@ -210,7 +210,7 @@ def test_web_fetch_deflate_multi_address_fallback_and_html_tables(make_session, 
             "_addresses",
             lambda *args: ["2606:2800:220:1:248:1893:25c8:1946", "93.184.216.34"],
         )
-        s = make_session(settings={"compaction": {"enabled": False}, "fetch": {"timeout": 5}})
+        s = make_session(settings={"compaction": {"enabled": False}, "fetch": {"timeout": 20}})
         install_responses(
             monkeypatch,
             AssistantMessage(
@@ -227,4 +227,5 @@ def test_web_fetch_deflate_multi_address_fallback_and_html_tables(make_session, 
         assert "alpha42" not in content
         assert "[](https://example.org/empty)" not in content
         assert "[Docs](https://example.org/ok)" in content
-        assert attempts == ["2606:2800:220:1:248:1893:25c8:1946", "93.184.216.34"]
+        assert [host for host, _ in attempts] == ["2606:2800:220:1:248:1893:25c8:1946", "93.184.216.34"]
+        assert attempts[0][1] <= 5.0 and attempts[1][1] > attempts[0][1]
