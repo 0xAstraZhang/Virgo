@@ -25,8 +25,6 @@ from .output_text import MAX_BYTES, MAX_LINES, _encode, exceeds_budget
 from .shell_env import shell_environment
 
 DEFAULT_TIMEOUT = 120
-_STATUS_RESERVE = 256
-_STATUS_LINES = 3
 
 BASH_PARAMS = {
     "type": "object",
@@ -115,10 +113,6 @@ def _finish_foreground(proc, signal, timeout, execution_context):
     return status, boundary
 
 
-def _needs_status_space(text: str) -> bool:
-    return len(_encode(text.rstrip())) > MAX_BYTES - _STATUS_RESERVE or len(text.splitlines()) > MAX_LINES - _STATUS_LINES
-
-
 def run_command(
     command: str, cwd: Path, timeout: float, signal: threading.Event, *, interpreter, execution_context,
 ) -> tuple[CommandOutput, int | None, str]:
@@ -146,7 +140,7 @@ def run_command(
         raw = deferred.data
         text = raw.decode("utf-8", errors="replace")
         shown, cut = truncate_tail(text)
-        truncated = cut or len(raw) > MAX_BYTES or _needs_status_space(shown)
+        truncated = cut or len(raw) > MAX_BYTES
         record = None
         if truncated or status == "execution_failed":
             record = save_output_bytes(raw, cwd, prefix, execution_context=execution_context)
@@ -166,7 +160,7 @@ def run_command(
         status, boundary = _finish_foreground(proc, signal, timeout, execution_context)
     captured = read_output(record, execution_context=execution_context)
     # Normal un-truncated foreground commands must not leak spool files on disk.
-    truncated = captured.truncated or captured.total_bytes > MAX_BYTES or _needs_status_space(captured.text)
+    truncated = captured.truncated or captured.total_bytes > MAX_BYTES
     if not truncated and status != "execution_failed":
         record.unlink(missing_ok=True)
         captured = replace(captured, path=None)

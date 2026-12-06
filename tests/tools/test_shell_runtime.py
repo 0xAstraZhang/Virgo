@@ -99,22 +99,38 @@ def test_output_bytes_and_tail_are_preserved_on_failure_and_timeout(make_session
         assert res.details["output_path"] is None
 
 
-@pytest.mark.parametrize(("finish", "status"), [("sys.exit(7)", "[Exit code 7]"),
-                                               ("time.sleep(20)", "[Command timed out after 2s]")])
-def test_shell_line_boundary_preserves_tail_and_single_raw_log(make_session, finish, status):
+@pytest.mark.parametrize(("finish", "shell_tail", "status"), [
+    ("pass", "", None),
+    ("pass", "; exit 7", "[Exit code 7]"),
+    ("time.sleep(20)", "", "[Command timed out after 2s]"),
+], ids=["exact-ok", "exit-overflow", "timeout-overflow"])
+def test_shell_line_boundary_preserves_tail_and_single_raw_log(make_session, finish, shell_tail, status):
     session = make_session()
-    command = python_command(selected(session), (
+    shell = selected(session)
+    expected = b"FIRST\n" + b"x\n" * (MAX_LINES - 2) + b"LAST\n"
+    command = python_command(shell, (
         f"import sys,time; sys.stdout.buffer.write(b'FIRST\\n' + b'x\\n' * {MAX_LINES - 2} + b'LAST\\n'); "
         f"sys.stdout.flush(); {finish}"
-    ))
+    )) + shell_tail
     res = invoke(session, command, timeout=2)
     text = res.text()
+    out_dir = session.main.execution_context.outputs.directory
+    if status is None:
+        assert not res.is_error and not res.details["truncated"] and res.details["output_path"] is None
+        assert text == expected.decode().rstrip() and not list(out_dir.glob("*.log"))
+        exact_bytes = invoke(session, python_command(
+            shell, f"import sys; sys.stdout.buffer.write(b'A' + b'x' * {MAX_BYTES - 2} + b'Z')"
+        ))
+        assert not exact_bytes.is_error and not exact_bytes.details["truncated"]
+        assert exact_bytes.details["output_path"] is None and not list(out_dir.glob("*.log"))
+        assert exact_bytes.text() == "A" + "x" * (MAX_BYTES - 2) + "Z"
+        return
     assert res.is_error and text.endswith(status) and res.details["truncated"]
     assert "tail preview" in text and "LAST" in text and "FIRST" not in text
     assert len(text.splitlines()) <= MAX_LINES and len(text.encode()) <= MAX_BYTES
-    [path] = session.main.execution_context.outputs.directory.glob("*.log")
+    [path] = out_dir.glob("*.log")
     assert str(path) == res.details["output_path"] and str(path) in text
-    assert path.read_bytes() == b"FIRST\n" + b"x\n" * (MAX_LINES - 2) + b"LAST\n"
+    assert path.read_bytes() == expected
 
 
 @pytest.mark.parametrize("engine", ENGINES)
