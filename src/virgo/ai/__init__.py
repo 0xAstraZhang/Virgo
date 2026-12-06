@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from ..diagnostics import capture_error, safe_text
 from .models import resolve_model
 from .observed_usage import empty_usage
-from .providers._errors import auth_secrets
+from .providers._errors import model_secrets
 from .providers.reasoning import resolved_effort
 from .stream import EventStream, StreamEvent, aborted_event, error_message
 from .transform import normalize
@@ -153,13 +153,13 @@ def stream(model: Model, context: Context, options: StreamOptions | None = None)
 
         if request_id is not None:
             options = replace(options, on_dispatch=dispatch, on_request=record_request, on_response=record_response,
-                              observation_id=request_id, request_secrets=options.request_secrets or auth_secrets(model))
+                              observation_id=request_id, request_secrets=options.request_secrets or model_secrets(model))
         result = impl.stream(model, context, options)
     except Exception as e:  # noqa: BLE001 - e.g. optional dependency missing
         msg = AssistantMessage(api=model.api, provider=model.provider, model=model.id, stop_reason="error")
         if options.signal is not None and options.signal.is_set():
             return aborted_stream(msg)
-        secrets = auth_secrets(model)
+        secrets = model_secrets(model)
         msg.error_kind = "fatal"
         msg.error_details = capture_error(
             e, phase="model.request", context={"api": model.api, "provider": model.provider, "model": model.id},

@@ -374,10 +374,21 @@ def test_wire_request_capture_and_http_telemetry(tmp_path, monkeypatch, api):
             else:
                 self.send_body(b'{"error":{"message":"rate limited"}}', status=429, content_type="application/json")
 
-    sensitive = {"Authorization": "Bearer test-key", "X-Api-Key": "test-key", "Cookie": "sid=private",
-                 "x-codex-turn-state": "opaque", "chatgpt-account-id": "account", "X-Client-Secret": "private"}
-    headers = {**sensitive, "X-Trace-Id": "debug-42", "X-Echo": "test-key extra-credential",
-               "X-Ref": "https://example.org/path?private=secret-value", "Anthropic-Beta": "test-beta"}
+    sensitive = {
+        "Authorization": "Bearer test-key",
+        "X-Api-Key": "test-key",
+        "X-Key": "private-gateway-key",
+        "Ocp-Apim-Subscription-Key": "azure-subscription-key",
+        "X-Auth": "custom-auth-value",
+        "X-Gateway-Sig": "opaque-gateway-signature",
+        "Cookie": "sid=private",
+        "x-codex-turn-state": "opaque",
+        "chatgpt-account-id": "account",
+        "X-Client-Secret": "private",
+    }
+    headers = {**sensitive, "User-Agent": "virgo-test-agent/1.0",
+               "X-Echo": "test-key extra-credential private-gateway-key",
+               "X-Ref": "https://example.org/path?private=secret-value"}
     ctx = Context("wire system", [UserMessage("wire prompt ☃")], [ToolSpec("read", "Read a file", {"type": "object"})])
     with serve(Handler) as url:
         model = ai.Model(api, "fixture", api, base_url=url.replace("://", "://user:pw@"),
@@ -417,12 +428,33 @@ def test_wire_request_capture_and_http_telemetry(tmp_path, monkeypatch, api):
                 if name == "Cookie" and api == "openai-codex":  # The account route supplies its own cookies.
                     continue
                 assert saved[name.lower()] == "[redacted]"
-            for name in ("content-type", "anthropic-beta", "x-trace-id"):
+            for secret in ("private-gateway-key", "azure-subscription-key", "custom-auth-value",
+                           "opaque-gateway-signature", "extra-credential"):
+                assert secret not in json.dumps(saved)
+            for name in ("content-type", "user-agent"):
                 assert saved[name] == wire_headers[name]
+            if api == "anthropic":
+                assert saved["anthropic-version"] == wire_headers["anthropic-version"]
             if api == "openai-codex":
                 assert saved["openai-beta"] == wire_headers["openai-beta"]
-            assert saved["x-echo"] == "[redacted] [redacted]"
-            assert saved["x-ref"] == "https://example.org/path?[redacted]"
+            assert saved["x-echo"] == "[redacted]"
+            assert saved["x-ref"] == "[redacted]"
+
+    from virgo.ai.providers._errors import sanitize_headers
+
+    assert sanitize_headers({
+        "X-Key": "private-gateway-value",
+        "Ocp-Apim-Subscription-Key": "azure-secret",
+        "X-Auth": "custom-auth",
+        "Anthropic-Beta": "interleaved-thinking-2025-05-14",
+        "Content-Type": "application/json",
+    }) == {
+        "x-key": "[redacted]",
+        "ocp-apim-subscription-key": "[redacted]",
+        "x-auth": "[redacted]",
+        "anthropic-beta": "interleaved-thinking-2025-05-14",
+        "content-type": "application/json",
+    }
 
 
 def test_request_observer_distinguishes_pre_response_drop_from_mid_stream_drop(server, sdk_stream, monkeypatch):

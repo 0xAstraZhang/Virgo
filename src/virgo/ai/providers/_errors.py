@@ -84,8 +84,8 @@ def _header(headers, name):
         return None
 
 
-def auth_secrets(model, token: str = "") -> tuple[str, ...]:
-    """Credentials that must be redacted even when echoed in an ordinary header."""
+def model_secrets(model, token: str = "") -> tuple[str, ...]:
+    """Collect credentials from the authenticated request model for diagnostics."""
     env = model.api_key_env
     if not env and model.provider in {"anthropic", "openai"}:
         env = model.provider.upper() + "_API_KEY"
@@ -93,12 +93,6 @@ def auth_secrets(model, token: str = "") -> tuple[str, ...]:
               os.environ.get(env) if isinstance(env, str) else None]
     if model.provider == "anthropic":
         values.append(os.environ.get("ANTHROPIC_AUTH_TOKEN"))
-    return tuple(value for value in values if isinstance(value, str) and value)
-
-
-def model_secrets(model, token: str = "") -> tuple[str, ...]:
-    """Collect credentials from the authenticated request model for diagnostics."""
-    values = list(auth_secrets(model, token))
     # Custom authentication headers need the same treatment as a normal API key.
     headers = model.options.get("headers")
     if isinstance(headers, dict):
@@ -110,7 +104,10 @@ def model_secrets(model, token: str = "") -> tuple[str, ...]:
     return tuple(value for value in values if isinstance(value, str) and value)
 
 
-_SENSITIVE_HEADER = re.compile(r"authorization|api[-_]?key|token|cookie|secret|password|passwd|credential", re.I)
+_SENSITIVE_HEADER = re.compile(
+    r"authorization|(?<![a-z])(?:auth|key)(?![a-z])|api[-_]?key|token|cookie|secret|password|passwd|credential",
+    re.I,
+)
 
 
 def sanitize_headers(headers, *, secrets: Iterable[str] = ()) -> dict[str, str]:
