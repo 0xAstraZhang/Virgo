@@ -4,11 +4,33 @@ from __future__ import annotations
 
 import math
 import os
+import re
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from urllib.parse import urlsplit, urlunsplit
 
 from ...diagnostics import capture_error, safe_text
+
+_CONTENT_FILTER = re.compile(
+    r"\b(?:content exists risk|content_filter|content_policy_violation|responsibleaipolicyviolation"
+    r"|content (?:filtering|management) policy|rejected (?:by|as a result of) (?:the |our )?(?:safety|content moderation) system"
+    r"|violates? (?:our )?usage policy)\b", re.I,
+)
+_INVALID_REQUEST_FIELD = re.compile(
+    r"\b(?:invalid|unknown|unrecognized|unsupported|unexpected|missing|bad) (?:request )?"
+    r"(?:parameter|argument|field|schema|model|value|tool call id)\b"
+    r"|\b(?:parameter|argument|field|model) \S+ (?:does not exist|(?:is )?(?:not supported|not found|invalid|unsupported))\b",
+    re.I,
+)
+
+
+def is_content_filter_error(status: int | None, code: str | None, text: str) -> bool:
+    if status not in (400, 422, None) or code == "context_length_exceeded":
+        return False
+    if isinstance(code, str) and code.lower() in ("content_policy_violation", "content_filter"):
+        return True
+    # A validation error can quote a field named "content_filter".
+    return bool(_CONTENT_FILTER.search(text)) and not _INVALID_REQUEST_FIELD.search(text)
 
 
 def retry_after_seconds(details: dict | None, *, now: float | None = None) -> float | None:
@@ -38,6 +60,20 @@ def _attribute(value, name):
         return getattr(value, name, None)
     except Exception:  # diagnostics must not replace the original failure
         return None
+
+
+def sdk_error_fields(error: Exception) -> tuple[str | None, str]:
+    """Prefer the designated error fields over SDK strings that can contain the whole body."""
+    code = _attribute(error, "code")
+    text = _attribute(error, "message") or str(error) or type(error).__name__
+    body = _attribute(error, "body")
+    if isinstance(body, dict):
+        body = body.get("error", body)
+        if isinstance(body, dict):
+            code = code or body.get("code")
+            if isinstance(message := body.get("message"), str):
+                text = message
+    return code if isinstance(code, str) else None, text
 
 
 def _header(headers, name):

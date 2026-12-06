@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..stream import EventStream, StreamEvent, aborted_event
+from ._errors import is_content_filter_error
 
 if TYPE_CHECKING:
     import httpx
@@ -522,15 +523,19 @@ def _response_error(response: httpx.Response) -> ProviderError:
         body = response.json()
         error = body.get("error", body)
         message = error.get("message", "") if isinstance(error, dict) else str(error)
+        if not isinstance(message, str):
+            message = ""
         if isinstance(error, dict):
             code = error.get("code")
     except (ValueError, AttributeError):
         message = ""
     kind = "retryable" if status in (408, 409, 429) or status >= 500 else "fatal"
-    if code == "context_length_exceeded" or status in (400, 413) and re.search(
+    if code == "context_length_exceeded" or status in (400, 413, 422) and re.search(
         r"context.length|context window|too many tokens|prompt is too long|input token.*exceed", message, re.I
     ):
         kind = "overflow"
+    elif is_content_filter_error(status, code, message):
+        kind = "content_filter"
     try:
         endpoint = str(response.request.url)
     except RuntimeError:

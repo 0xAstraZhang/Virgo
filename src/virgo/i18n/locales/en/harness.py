@@ -144,6 +144,8 @@ MESSAGES = {
     "harness.preferences.session_only": "this session only",
     "harness.response_language": "Respond in the language of the user's message unless they request another language. "
     "Preserve code, identifiers and quoted content.",
+    "harness.content_filter.pruned": "The provider's content filter rejected recent tool output. Retrying without the unread tool output ({count} omitted).",
+    "harness.content_filter.guidance": "Blocked by the provider's content filter (from your latest message or earlier context). Rephrase your request, use /model to switch models, or start a new session with /new.",
     "harness.retry.budget": "[Provider retry wait exceeds the remaining retry.maxWaitSeconds budget.]",
     "harness.retry.fallback": "[switching to fallback model {model}]",
     "harness.retry.wait": "[{error} — retrying in {delay:.1f}s ({retries}/{maximum})]",

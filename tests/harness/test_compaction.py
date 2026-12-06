@@ -134,10 +134,13 @@ def test_serialization_preserves_tool_evidence_and_omits_middle_when_over_budget
     command = "x" * 800 + " verify --output /tmp/complete-result.json"
     output = "progress\n" * 400 + "ERROR: missing entry\nFull output: /tmp/full-log.txt"
     full = serialize([
+        UserMessage("Prior checkpoint", kind="summary"), UserMessage("rejected prompt"), UserMessage("steering"),
+        AssistantMessage(stop_reason="error", error_kind="content_filter"),
         AssistantMessage([ToolCall("check", "bash", {"command": command})]),
         ToolResultMessage("check", "bash", [TextContent(output)], is_error=True),
     ])
     assert command in full and output in full and "(error)" in full and "omitted" not in full
+    assert "Prior checkpoint" in full and "rejected prompt" not in full and "steering" not in full
 
     # Hosted web_fetch documents project readable text into L2 serialized summaries without dumping PDF bytes.
     hosted_text = serialize([AssistantMessage([RawContent("anthropic", {

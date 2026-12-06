@@ -126,6 +126,9 @@ def normalize(messages: list, model: Model) -> list:
                 m = copy.deepcopy(m)
                 add_source_links(m)
             if m.stop_reason == "error" and not m.tool_calls() and not m.text().strip():
+                if m.error_kind == "content_filter":
+                    while out and isinstance(out[-1], UserMessage) and out[-1].kind != "summary":
+                        out.pop()
                 continue
             same_api = m.api == model.api
             same_provider = same_api and m.provider == model.provider

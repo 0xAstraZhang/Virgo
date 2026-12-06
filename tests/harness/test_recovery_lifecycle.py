@@ -13,7 +13,9 @@ from virgo.agent import AgentTool
 from virgo.ai.providers import faux
 from virgo.ai.types import AssistantMessage, TextContent
 from virgo.diagnostics import capture_error
+from virgo.harness.extensions import ExtensionAPI
 from virgo.harness.runtime import retry_after_seconds
+from virgo.harness.store import SessionStore
 
 from tests.support.harness import calls, install_responses, run_turn, tool_results
 
@@ -156,3 +158,83 @@ def test_provider_retry_after_uses_existing_attempts_and_wait_budget(make_sessio
     assert not session.run_pending() and len(seen) == requests
     if requests == 2:
         assert session.main.agent.last_text == "recovered"
+
+
+@pytest.mark.parametrize("steer,persistent", [(False, False), (True, False), (False, True)])
+def test_content_filter_prunes_unread_tool_batch_once(make_session, project, steer, persistent):
+    (project / "first.txt").write_text("filtered result " * 100)
+    (project / "second.txt").write_text("sibling result " * 100)
+    batch = faux.reply(tools=[("read", {"path": path}, path) for path in ("first.txt", "second.txt")])
+    session = make_session(batch, persist=True, refresh_models=False)
+    if persistent:
+        ExtensionAPI(session, "fixture").add_request_fallback("retry", lambda *_args: "retry")
+    if steer:
+        session.bus.on("turn_end", lambda event, _rt: session.steer("Use both results")
+                       if event.tool_results else None)
+
+    def respond(ctx):
+        if persistent or any("filtered result" in msg.text() for msg in ctx.messages):
+            return faux.error("Input rejected", "content_filter")
+        return faux.reply("Recovered")
+
+    faux.handler("test", respond)
+    session.prompt("Read both files")
+    assert len(calls()) == 3
+    if steer:
+        assert calls()[-1]["messages"][-1]["content"] == "Use both results"
+    reopened = SessionStore.load(session.store.path)
+    prune = reopened.last_compaction(mode="prune")
+    results = tool_results(session)
+    assert prune["reason"] == "content_filter" and prune["tokens_reclaimed"] > 0
+    entries = zip(session.main.messages, session.main.ids, strict=True)
+    assert prune["pruned"] == {entry_id: msg.text() for msg, entry_id in entries if msg in results}
+    assert [r.tool_call_id for r in results] == ["first.txt", "second.txt"]
+    for r in results:
+        assert r.text().startswith("[Tool output omitted: rejected by provider content filter (read)")
+        assert all(value not in r.text() for value in ("filtered result", "sibling result", ".txt"))
+    assert session.t("harness.content_filter.pruned", count=2) in session.ui.lines
+    assert (session.main.messages, session.main.ids) == reopened.build_context()
+    retries = [e["data"] for e in reopened.entries if e.get("kind") == "model_call" and e["data"]["purpose"] == "retry"]
+    assert [r["error_kind"] for r in retries] == ["content_filter"]
+    if persistent:
+        failed = session.main.messages[-1]
+        assert failed.error_message == "Input rejected\n" + session.t("harness.content_filter.guidance")
+        assert failed.error_details["message"] == "Input rejected"
+    else:
+        assert session.main.agent.last_text == "Recovered"
+        session.open_session(reopened.path)
+        session.prompt("Continue")
+        assert session.main.agent.last_text == "Recovered" and "sibling result" not in wire_text(calls()[-1])
+
+
+def test_content_filter_user_rejection_survives_resume_and_compaction(make_session):
+    blocked = "rejected user input"
+    session = make_session("prior work " * 500, first_prompt="Original task", persist=True, refresh_models=False,
+                           settings={"compaction": {"keepRecentTokens": 0}})
+
+    def respond(ctx):
+        if any(blocked in msg.text() for msg in ctx.messages):
+            return faux.error("Input rejected", "content_filter")
+        return faux.reply("OK")
+
+    faux.handler("test", respond)
+    session.prompt(blocked)
+    failed = session.main.messages[-1]
+    assert failed.error_kind == "content_filter" and len(calls()) == 2
+    assert failed.error_message == "Input rejected\n" + session.t("harness.content_filter.guidance")
+    session.prompt("Try again")
+    assert session.main.agent.last_text == "OK"
+    session.open_session(session.store.path)
+    session.prompt("One more question")
+    assert session.main.agent.last_text == "OK"
+    assert all(blocked not in wire_text(req) for req in calls()[2:])
+
+    # With the error at the cut, its rejected user would be both summarized and pinned as tail owner.
+    session.prompt(blocked)
+    assert session.main.messages[-1].error_kind == "content_filter"
+    faux.push("test", faux.error("Context length exceeded", "overflow"))
+    summary = session.compact()
+    assert summary and summary["strategy"] == "serialized"
+    assert all(blocked not in wire_text(req) for req in calls()[-2:])
+    assert all(blocked not in msg.text() for msg in session.main.messages)
+    assert (session.main.messages, session.main.ids) == SessionStore.load(session.store.path).build_context()

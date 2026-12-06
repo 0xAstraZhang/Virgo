@@ -34,7 +34,7 @@ from ..types import (
 )
 from ..validate import INVALID_ARGUMENTS, parse_tool_arguments
 from ..web import declarations, is_web_unsupported
-from ._errors import attach_error
+from ._errors import attach_error, is_content_filter_error, sdk_error_fields
 from ._http import ProviderError, sdk_stream
 
 BETA_FALLBACK = "server-side-fallback-2026-07-01"
@@ -227,9 +227,11 @@ def classify_error(e: Exception) -> tuple[str, str]:
     if isinstance(e, ProviderError):
         return e.kind, str(e)
     status = getattr(e, "status_code", None)
-    text = getattr(e, "message", None) or str(e) or type(e).__name__
-    if status == 413 or (status == 400 and _OVERFLOW.search(text)):
+    code, text = sdk_error_fields(e)
+    if code == "context_length_exceeded" or status == 413 or (status in (400, 422, None) and _OVERFLOW.search(text)):
         return "overflow", text
+    if is_content_filter_error(status, code, text):
+        return "content_filter", text
     # The SDK wraps connection failures of the request itself, but a connection that drops or
     # times out while the response is streamed surfaces as the HTTP library's own exception.
     dropped = isinstance(e, (anthropic.APIConnectionError, httpx2.TransportError))

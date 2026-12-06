@@ -199,6 +199,17 @@ def test_error_turn_without_output_is_still_dropped(content):
     assert normalize([failed], _DEEPSEEK) == []
 
 
+def test_content_filter_removes_only_unanswered_users_from_replay():
+    summary = UserMessage("Earlier work", kind="summary")
+    failed = AssistantMessage(stop_reason="error", error_kind="content_filter")
+    call = AssistantMessage([ToolCall("r1", "read", {})], stop_reason="tool_use")
+    result = ToolResultMessage("r1", "read", [TextContent("safe result")])
+    followup = UserMessage("Next question")
+    history = [summary, UserMessage("rejected"), failed, call, result, UserMessage("also rejected"),
+               UserMessage("steering"), failed, followup]
+    assert normalize(history, _DEEPSEEK) == [summary, call, result, followup]
+
+
 @pytest.mark.parametrize("calls", [[], [ToolCall("call", "read", {})]], ids=["text", "text-and-tool-call"])
 def test_aborted_turn_keeps_partial_text(calls):
     reply = AssistantMessage([TextContent(" Partial answer\n"), *calls], stop_reason="aborted")
