@@ -417,3 +417,102 @@ def test_sandbox_registers_conditional_powershell_guidance_without_probing(broke
     assert selected(session).version == "unknown"
     spec = next(tool for tool in session.main.request_context([]).tools if tool.name == "powershell")
     assert "7.4" in spec.description and "$LASTEXITCODE" in spec.description
+
+
+@pytest.mark.parametrize(("platform", "order"), [
+    ("darwin", ("zsh", "bash", "sh", "dash", "pwsh")),
+    ("linux", ("bash", "zsh", "sh", "dash", "pwsh")),
+    ("win32", ("pwsh", "powershell", "bash", "sh")),
+])
+def test_startup_probes_only_selected_shell_and_lazily_probes_catalog_on_command(
+    make_session, monkeypatch, platform, order
+):
+    import sys
+    from types import SimpleNamespace
+
+    from virgo.harness import shell_commands
+    from virgo.tools.shell import Shell
+
+    monkeypatch.setattr("virgo.tools.shell_env.os", SimpleNamespace(name="nt" if platform == "win32" else "posix"))
+    monkeypatch.setattr("virgo.tools.shell_env.sys", SimpleNamespace(platform=platform))
+    if sys.platform == "win32":
+        monkeypatch.setattr("virgo.sandbox.windows_sandbox.precheck_windows_sandbox", lambda: None)
+
+    first, second, *rest = order
+    broken_first = f"/broken/{first}"
+    working_first = f"/working/{first}"
+    working_second = f"/working/{second}"
+    broken_last = f"/broken/{rest[-1]}"
+    others = [f"/working/{kind}" for kind in rest[:-1]]
+    discovered_catalog = [
+        *(Shell(kind, f"/working/{kind}", "unknown") for kind in reversed(rest[:-1])),
+        Shell(rest[-1], broken_last, "unknown"),
+        Shell(second, working_second, "unknown"),
+        Shell(first, broken_first, "unknown"),
+        Shell(first, working_first, "unknown"),
+    ]
+    kind_by_exec = {shell.executable: shell.kind for shell in discovered_catalog}
+    discover_executes: list[bool] = []
+    probed: list[tuple[str, bool]] = []
+
+    def fake_discover(*, execute: bool = True):
+        discover_executes.append(execute)
+        return list(discovered_catalog)
+
+    def fake_probe(value: str, *, t=None, execute: bool = True):
+        probed.append((value, execute))
+        if value in {broken_first, broken_last}:
+            raise ValueError(f"broken shell: {value}")
+        return Shell(kind_by_exec[value], value, "7.5.0" if execute else "unknown")
+
+    monkeypatch.setattr(shell_commands, "discover_shells", fake_discover)
+    monkeypatch.setattr(shell_commands, "probe_shell", fake_probe)
+
+    # 1. Auto startup discovers with execute=False, falls back past broken preferred
+    #    candidate, and stops without probing lower-priority shells.
+    session = make_session(extensions=False, refresh_models=False)
+    assert discover_executes == [False]
+    assert probed == [(broken_first, True), (working_first, True)]
+    assert selected(session) == Shell(first, working_first, "7.5.0")
+
+    # 2. First /shell listing lazily probes only remaining unprobed candidates,
+    #    drops broken ones, and caches the probed catalog for subsequent calls.
+    probed.clear()
+    session.prompt("/shell")
+    assert {exe for exe, execute in probed if execute} == {working_second, broken_last, *others}
+    assert working_first not in {exe for exe, _ in probed}
+    assert broken_first not in {exe for exe, _ in probed}
+    assert working_first in session.ui.text and working_second in session.ui.text
+    assert broken_first not in session.ui.text and broken_last not in session.ui.text
+
+    probed.clear()
+    session.prompt("/shell")
+    assert probed == []
+
+    # 3. Switching out of host mode prevents lazy /shell catalog execution probes.
+    probed.clear()
+    discover_executes.clear()
+    restricted = make_session(extensions=False, refresh_models=False)
+    assert discover_executes == [False]
+    assert probed == [(broken_first, True), (working_first, True)]
+    probed.clear()
+    restricted.services["execution"].select_mode("read-only")
+    restricted.prompt("/shell")
+    assert probed == []
+
+    # 4. Explicit shell configuration avoids probing unrelated shells at startup,
+    #    and /shell auto probes in preference order without probing lower-priority shells.
+    probed.clear()
+    discover_executes.clear()
+    explicit = make_session(
+        settings={"execution": {"mode": "no-limit"}, "shell": {"executable": working_second}},
+        extensions=False,
+        refresh_models=False,
+    )
+    assert discover_executes == [False]
+    assert probed == [(working_second, True)]
+    assert selected(explicit) == Shell(second, working_second, "7.5.0")
+    probed.clear()
+    explicit.prompt("/shell auto")
+    assert probed == [(broken_first, True), (working_first, True)]
+    assert selected(explicit) == Shell(first, working_first, "7.5.0")

@@ -60,7 +60,7 @@ jobs:
             out_rel="timing-results/$mode"
             mkdir -p "$out_rel"
             uv run --no-sync python ci/measure_permission_modes.py \
-              --mode "$mode" --samples 2 --repeat 2 --read-repeats 10 \
+              --mode "$mode" --samples 3 --repeat 2 --read-repeats 10 \
               --realistic-files 1000 --check-budgets --output "$out_rel/budget.json" || status=1
             echo "::endgroup::"
           done

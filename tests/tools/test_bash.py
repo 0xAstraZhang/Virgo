@@ -23,6 +23,7 @@ from virgo.tools.shell import (
     default_shell,
     discover_shells,
     make_shell_tool,
+    preferred_shells,
     probe_shell,
     sandbox_failure_details,
     sandbox_failure_hint,
@@ -61,11 +62,15 @@ def _boundary(backend="seatbelt", *write_paths, read_paths=("/workspace",), netw
 def test_auto_selection_uses_platform_preference_over_discovery_order(monkeypatch, platform, order):
     monkeypatch.setattr("virgo.tools.shell_env.os", SimpleNamespace(name="nt" if platform == "win32" else "posix"))
     monkeypatch.setattr(sys, "platform", platform)
-    catalog = [Shell(kind, kind, "") for kind in reversed(order)]
+    catalog = [Shell(kind, f"/first/{kind}", "") for kind in reversed(order)] + [Shell(order[0], f"/second/{order[0]}", "")]
+    ordered = preferred_shells(catalog)
+    assert [(s.kind, s.executable) for s in ordered[:2]] == [(order[0], f"/first/{order[0]}"), (order[0], f"/second/{order[0]}")]
+    assert tuple(s.kind for s in ordered[2:]) == order[1:]
+    unique = [Shell(kind, kind, "") for kind in reversed(order)]
     for kind in order:
-        selected = default_shell(catalog)
+        selected = default_shell(unique)
         assert selected.kind == kind
-        catalog.remove(selected)
+        unique.remove(selected)
 
 
 @pytest.mark.parametrize(("kind", "version"), [

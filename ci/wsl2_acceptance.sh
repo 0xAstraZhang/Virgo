@@ -57,7 +57,7 @@ uv run --no-sync pytest -q -m 'not native' \
 
 echo "==> Running realistic-scale cold-start and Read budget check in Workspace-Edit"
 uv run --no-sync python ci/measure_permission_modes.py \
-  --mode workspace-edit --samples 2 --repeat 2 --read-repeats 10 \
+  --mode workspace-edit --samples 3 --repeat 2 --read-repeats 10 \
   --realistic-files 1000 --check-budgets
 
 echo "==> WSL2 acceptance passed"
