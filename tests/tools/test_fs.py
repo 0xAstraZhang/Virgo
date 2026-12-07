@@ -43,7 +43,9 @@ def test_read_paging_budget_tail_and_image_validation(make_session, project, pix
     while len(collected) < len(rows):
         result = run_tool(session, "read page", "read", {"path": "rows", "offset": len(collected) + 1})
         text = convert_messages("", [result])[0]["content"]
-        body, _, footer = text.partition("\n[Showing ")
+        body, sep, footer = text.partition("\n[Showing ")
+        if not sep:
+            body = body.partition("\n[End of file (")[0]
         assert len(body.splitlines()) <= MAX_LINES and len(text.encode("utf-8")) <= MAX_BYTES
         collected.extend(line.split("|", 1)[1] for line in body.splitlines())
         if footer:
@@ -54,7 +56,7 @@ def test_read_paging_budget_tail_and_image_validation(make_session, project, pix
     path = project / "record.txt"
     path.write_bytes((b"value\r\nnote\n" * 7000) + b"final\n")
     assert READ.execute({"path": path.name, "tail": True, "limit": 1}, ctx(project)).as_text().startswith("14001|final\n")
-    assert READ.execute({"path": path.name, "offset": 14001}, ctx(project)).as_text() == "14001|final"
+    assert READ.execute({"path": path.name, "offset": 14001}, ctx(project)).as_text() == "14001|final\n[End of file (14001 lines).]"
 
     # A first line near MAX_BYTES followed by more lines never overflows the byte budget.
     (project / "near_limit.txt").write_text(("a" * (MAX_BYTES - 4)) + "\nsecond line\n", newline="\n")
@@ -109,7 +111,7 @@ def test_read_streams_early_pages_and_bounds_late_memory(project, monkeypatch):
         _, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
-    assert result.as_text() == "180000|行🚀\n180001|last" and result.details["total"] == 180_001
+    assert result.as_text() == "180000|行🚀\n180001|last\n[End of file (180001 lines).]" and result.details["total"] == 180_001
     assert peak < 8 * 1024 * 1024
 
 
@@ -585,3 +587,33 @@ def test_filesystem_access_errors_are_reported_inline(broker_session, monkeypatc
     assert not session.ui.questions
     if target.is_file():
         assert target.read_text() == "ok"
+
+
+def test_read_emits_eof_footer_only_within_budget(project):
+    # Complete reads emit EOF footer, tail covering line 1 emits EOF, partial tail emits page_tail.
+    short = project / "short.log"
+    short.write_text("alpha\nbeta\ngamma\n", encoding="utf-8")
+    whole = READ.execute({"path": "short.log"}, ctx(project)).as_text()
+    assert whole == "1|alpha\n2|beta\n3|gamma\n[End of file (3 lines).]"
+    tail_all = READ.execute({"path": "short.log", "tail": True, "limit": 10}, ctx(project)).as_text()
+    assert tail_all == "1|alpha\n2|beta\n3|gamma\n[End of file (3 lines).]"
+    tail_partial = READ.execute({"path": "short.log", "tail": True, "limit": 2}, ctx(project)).as_text()
+    assert tail_partial == "2|beta\n3|gamma\n[Showing last lines 2-3 of 3.]"
+
+    # At exact MAX_LINES or MAX_BYTES budget, EOF footer is omitted without popping lines or exceeding caps.
+    max_lines_file = project / "max_lines.txt"
+    max_lines_file.write_text("x\n" * MAX_LINES, encoding="utf-8")
+    max_lines_res = READ.execute({"path": "max_lines.txt"}, ctx(project)).as_text()
+    assert len(max_lines_res.splitlines()) == MAX_LINES
+    assert "[End of file" not in max_lines_res
+
+    exact_bytes_file = project / "exact_bytes.txt"
+    # Build multi-line content (< 4000 chars/line so display truncation does not fire) hitting exact MAX_BYTES.
+    lines_tight = ["b" * 498 for _ in range(100)]
+    tight_prefix = sum(len(f"{i}|{'b' * 498}\n".encode()) for i in range(1, 101))
+    rem = MAX_BYTES - tight_prefix - len("101|")
+    lines_tight.append("b" * rem)
+    exact_bytes_file.write_text("\n".join(lines_tight), encoding="utf-8")
+    exact_bytes_res = READ.execute({"path": "exact_bytes.txt"}, ctx(project)).as_text()
+    assert len(exact_bytes_res.encode("utf-8")) == MAX_BYTES
+    assert "[End of file" not in exact_bytes_res

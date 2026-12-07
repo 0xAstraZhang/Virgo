@@ -83,7 +83,10 @@ def length_limited(output=8000):
 
 @pytest.mark.parametrize("api, window, reserved, expected", [
     pytest.param("openai-codex", 1_048_576, 393_216, 1_048_576, id="no-wire-limit"),
-    pytest.param("openai", 1_048_576, 1_048_576, 1_048_576, id="full-window-limit"),
+    pytest.param("openai", 1_048_576, 393_216, 1_015_808, id="capped-non-anthropic-reserve"),
+    pytest.param("openai", 1_048_576, 1_048_576, 1_015_808, id="full-window-limit-capped"),
+    pytest.param("anthropic", 1_048_576, 393_216, 655_360, id="anthropic-full-reserve"),
+    pytest.param("anthropic", 1_048_576, 1_048_576, 1_048_576, id="anthropic-full-window-limit"),
     pytest.param("openai", -1, 1024, 0, id="unknown-window"),
 ])
 def test_effective_input_window_fallbacks(api, window, reserved, expected):
@@ -96,6 +99,7 @@ def test_output_reservation_changes_compaction_thresholds_and_rechecks_retry(mak
         "providers": {"faux": {"models": {"test": {"contextWindow": 1_048_576, "maxTokens": 393_216}}}},
     })
     rt = session.main
+    rt.model = session.model = replace(rt.model, api="anthropic")
     assert compaction.effective_input_window(rt.model) == 655_360
     assert rt.compactor._thresholds(rt.model) == (393_216, 524_288)
 
@@ -270,7 +274,7 @@ def test_chained_compaction_preserves_user_notes_and_authoritative_file_lists(ma
     session.prompt("Leave readiness checks for the next stage.")
     assert session.main.compact(reason="auto")["strategy"] == "in_context"
     first = session.store.last_compaction()
-    assert first["details"]["user_notes"] == [original, first_fix]
+    assert first["details"]["user_notes"] == [original, first_fix, "Leave readiness checks for the next stage."]
     assert "<read-files>\nspec.md\n</read-files>" in first["summary"] and "invented" not in first["summary"]
 
     # Reload from disk, add another correction & edit, and compact incrementally without duplicating file blocks.
@@ -284,7 +288,13 @@ def test_chained_compaction_preserves_user_notes_and_authoritative_file_lists(ma
     restored.prompt("Proceed to final handoff.")
     assert restored.main.compact(reason="auto")
     final = restored.store.last_compaction()
-    assert final["details"]["user_notes"][:2] == [original, first_fix] and final["details"]["user_notes"][-1] == final_fix
+    assert final["details"]["user_notes"] == [
+        original,
+        first_fix,
+        "Leave readiness checks for the next stage.",
+        final_fix,
+        "Proceed to final handoff.",
+    ]
     assert final["summary"].count("<read-files>") == 1 and final["summary"].count("<modified-files>") == 1
     assert "spec.md" in final["summary"] and "draft.py" in final["summary"] and "invented" not in final["summary"]
 
@@ -394,7 +404,7 @@ def test_l1_pruning_reclaims_old_tool_results_and_skips_when_tiny_or_insufficien
             rt.ids.append(s_l2.store.append_message(msg))
     rt.messages.append(AssistantMessage([TextContent("Ready. " * 20)]))
     rt.ids.append(s_l2.store.append_message(rt.messages[-1]))
-    s_l2.settings.set("compaction.triggerTokens", rt.context_tokens() - 12_000)
+    s_l2.settings.set("compaction.triggerTokens", rt.context_tokens() - 20_000)
     seen = install_responses(monkeypatch, needle)
     assert rt.compactor.before_request() == "ok"
     reopened = SessionStore.load(s_l2.store.path)
@@ -655,3 +665,115 @@ def test_length_limited_compaction_bounds_recovery_and_resets_cleanly(make_sessi
     install_responses(monkeypatch, length_limited(), "done")
     s2.prompt("Continue")
     assert s2.main.agent.last_text == "done"
+
+
+def test_prune_ratio_zero_disables_l1_downgrade_under_summary_trigger(make_session, project, monkeypatch):
+    session = make_session(persist=True, settings={"compaction": {"keepRecentTokens": 40, "pruneRatio": 0.0}})
+    rt = session.main
+    rt.model = replace(rt.model, context_window=64_000)
+    for i, content in enumerate(("history " * 2800, "data " * 4500, "ok", "ok")):
+        for msg in (
+            AssistantMessage([ToolCall(f"log-{i}", "read", {"path": f"log-{i}"})], stop_reason="tool_use"),
+            ToolResultMessage(f"log-{i}", "read", [TextContent(content)]),
+        ):
+            rt.messages.append(msg)
+            rt.ids.append(session.store.append_message(msg))
+    rt.messages.append(AssistantMessage([TextContent("Ready.")]))
+    rt.ids.append(session.store.append_message(rt.messages[-1]))
+    # Even when L1 would easily drop tokens below trigger, pruneRatio=0.0 disables L1 and runs L2 directly.
+    session.settings.set("compaction.triggerTokens", rt.context_tokens() - 2_000)
+    seen = install_responses(monkeypatch, SUMMARY_TEXT)
+    assert rt.compactor.before_request() == "ok"
+    reopened = SessionStore.load(session.store.path)
+    assert not any(e.get("mode") == "prune" for e in reopened.entries)
+    assert reopened.last_compaction(mode="summary")["reason"] == "auto"
+    assert len(seen) == 1 and _is_summary_request(seen[0][1])
+
+
+def test_text_tokens_calibration_structured_ascii_and_cjk():
+    ascii_log = "2026-12-07T18:24:00Z INFO worker=3 status=ok\n" * 100
+    assert compaction._text_tokens(ascii_log) == (len(ascii_log) * 2) // 5
+    mixed = ("log_line=1 " * 100) + ("中文日志内容" * 50)
+    ascii_len = len("log_line=1 " * 100)
+    non_ascii_len = len("中文日志内容" * 50)
+    assert compaction._text_tokens(mixed) == (ascii_len * 2) // 5 + non_ascii_len
+
+    # Summary instruction char budget matches 2.5 chars/tok so a compliant ASCII summary fits target.
+    target = 1000
+    expected_chars = (5 * target) // 2
+    instr = compaction._build_summary_instruction(target=target, focus=None, concise=False, has_prev=False, in_context=False)
+    assert f"~{expected_chars} characters" in instr
+    assert compaction._text_tokens("a" * expected_chars) <= target
+
+
+def test_find_cut_evicts_oversized_single_message_and_overflow_caps_tail(make_session, monkeypatch):
+    # Oversized older UserMessage is evicted instead of pulled into kept alongside a short reply.
+    msgs_user = [
+        UserMessage("x" * 100_000),  # ~40,000 est tokens > oversize(20,000)
+        AssistantMessage([TextContent("short reply")]),
+    ]
+    assert find_cut(msgs_user, keep_tokens=10_000) == 1
+
+    # Oversized trailing AssistantMessage is also evicted rather than pinned alone in kept.
+    msgs_asst = [
+        UserMessage("hi"),
+        AssistantMessage([TextContent("x" * 100_000)]),
+    ]
+    assert find_cut(msgs_asst, keep_tokens=10_000) == 2
+
+    # In L3 overflow recovery, an unanswered prompt exceeding window // 2 is also evicted.
+    session = make_session(persist=True, settings={
+        "providers": WINDOW_64K,  # effective_input_window == 32_768 -> window // 2 == 16_384
+        "compaction": {"keepRecentTokens": 50, "pruneRatio": 0.0},
+    })
+    rt = session.main
+    rt.messages.append(UserMessage("x" * 45_000))  # 18_000 est tokens > 16_384
+    rt.ids.append(session.store.append_message(rt.messages[-1]))
+    install_responses(monkeypatch, SUMMARY_TEXT)
+    res = compaction.summarize_context(rt, None, "overflow", model=rt.model)
+    assert res is not None and res["kept"] == 0 and session.store.last_compaction()["kept_ids"] == []
+
+
+def test_wire_max_tokens_clamped_at_high_context_without_affecting_short_prompts(make_session, monkeypatch):
+    from virgo import ai
+    from virgo.ai.providers import openai
+
+    from tests.support.harness import response_stream
+
+    session = make_session(persist=True, settings={
+        "providers": {"faux": {"models": {"test": {"contextWindow": 1_048_576, "maxTokens": 393_216}}}},
+        "compaction": {"enabled": False},
+    })
+    rt = session.main
+    rt.model = session.model = replace(rt.model, api="openai")
+
+    captured = []
+
+    def fake_stream(model, context, opts):
+        captured.append((model, context, opts))
+        return response_stream(AssistantMessage([TextContent("ok")], usage=Usage(input=100, output=10)))
+
+    monkeypatch.setattr(ai, "stream", fake_stream)
+
+    # (a) Short prompt preserves requested_max_tokens=None and full wire max_tokens=393_216.
+    session.prompt("hello")
+    m0, ctx0, opts0 = captured[-1]
+    assert opts0.max_tokens is None
+    assert openai.build_params(m0, ctx0, opts0)["max_tokens"] == 393_216
+
+    # (b) High-context prompt (~780K est tokens) clamps wire max_tokens <= 1_048_576 - actual_input.
+    actual_input = 781_717
+    rt.messages.append(UserMessage("x" * 1_950_000))  # ~780,000 est tokens
+    rt.messages.append(AssistantMessage([TextContent("ack")], usage=Usage(input=actual_input, output=50)))
+    session.prompt("Continue")
+    m1, ctx1, opts1 = captured[-1]
+    assert opts1.max_tokens is not None
+    assert compaction._MAX_OUTPUT_RESERVE <= opts1.max_tokens <= 1_048_576 - actual_input
+    assert opts1.max_tokens < 393_216
+    assert openai.build_params(m1, ctx1, opts1)["max_tokens"] == opts1.max_tokens
+
+    # (c) Explicit settings.maxTokens is still respected without clamping.
+    session.settings.set("maxTokens", 200_000)
+    session.prompt("Explicit")
+    _, _, opts2 = captured[-1]
+    assert opts2.max_tokens == 200_000

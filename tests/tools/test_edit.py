@@ -31,7 +31,7 @@ def test_edit_preserves_bom_crlf_and_mixed_eol(project):
     ctx = ToolContext("file", project, threading.Event())
     path = project / "rows"
     path.write_bytes(b"\xef\xbb\xbfa\r\nb\r\nc\r\nd\r\n")
-    assert READ.execute({"path": "rows"}, ctx).as_text().splitlines() == ["1|a", "2|b", "3|c", "4|d"]
+    assert READ.execute({"path": "rows"}, ctx).as_text().splitlines() == ["1|a", "2|b", "3|c", "4|d", "[End of file (4 lines).]"]
 
     first = EDIT.execute({"path": "rows", "old_string": "a\nb", "new_string": "left\nright"}, ctx)
     assert not first.is_error, first.as_text()

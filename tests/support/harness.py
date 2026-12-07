@@ -143,6 +143,8 @@ def read_all_output(session, identifier):
                         {"path": str(identifier), "offset": offset, "limit": 2000})
         assert not page.is_error, page.text()
         body, sep, _ = page.text().partition("\n[Showing lines ")
+        if not sep:
+            body = body.partition("\n[End of file (")[0]
         shown = body.split("\n")
         end = offset + len(shown) - 1
         assert end >= offset
