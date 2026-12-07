@@ -568,3 +568,70 @@ def test_cancel_preserves_multiplexed_h2_sibling(make_session, monkeypatch, prov
         peer.sendall(connection.data_to_send())
         result = second.result(timeout=2)
         assert result[-1].type == "done" and result[-1].partial.text() == "Sibling"
+
+
+@pytest.mark.parametrize("provider", ["openai", "responses", "anthropic"])
+def test_stalled_sdk_stream_recovers_via_read_timeout_retry(make_session, monkeypatch, provider):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from virgo.ai.providers._http import AsyncSDKBridge
+
+    bypass_proxies(monkeypatch)
+    monkeypatch.setattr(AsyncSDKBridge, "STREAM_READ_TIMEOUT", 0.3)
+
+    release_first = threading.Event()
+    calls = 0
+    calls_lock = threading.Lock()
+    partial_chunk, _ = text_reply(provider, PARTIAL)
+    full_body = b"".join(text_reply(provider, "Recovered"))
+
+    class FlakySSEHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format, *args):
+            return
+
+        def do_POST(self):
+            nonlocal calls
+            length = int(self.headers.get("Content-Length", "0"))
+            if length:
+                self.rfile.read(length)
+            with calls_lock:
+                calls += 1
+                attempt = calls
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            if attempt == 1:
+                self.send_header("Content-Length", str(len(partial_chunk) + 1024))
+                self.end_headers()
+                try:
+                    self.wfile.write(partial_chunk)
+                    self.wfile.flush()
+                    release_first.wait(5)
+                except OSError:
+                    pass
+                return
+            self.send_header("Content-Length", str(len(full_body)))
+            self.end_headers()
+            self.wfile.write(full_body)
+            self.wfile.flush()
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), FlakySSEHandler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{httpd.server_port}"
+        session = sdk_session(make_session, provider, url)
+        assert session.io_bridge is not None
+        cancel = threading.Event()
+        events = list(session.main.call_model([ai.UserMessage("Hello")], cancel))
+        assert any(ev.type == "retry" for ev in events), [ev.type for ev in events]
+        assert events[-1].type == "done" and events[-1].partial.text() == "Recovered"
+        assert calls == 2
+        # Verify default production timeout is bounded (60s), not the SDK's 600s default.
+        assert AsyncSDKBridge.STREAM_READ_TIMEOUT == 0.3
+    finally:
+        release_first.set()
+        httpd.shutdown()
+        httpd.server_close()
+

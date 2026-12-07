@@ -145,7 +145,7 @@ MESSAGES = {
     "tools.read.parameters.properties.limit.description": "Line count.",
     "tools.read.parameters.properties.offset.description": "First line (1-based).",
     "tools.read.parameters.properties.path.description": "File path.",
-    "tools.read.parameters.properties.tail.description": "Last N lines. Omit offset.",
+    "tools.read.parameters.properties.tail.description": "Boolean flag: read from end of file (use limit for line count). Omit offset.",
     "tools.search.backend": "search.backend must be 'duckduckgo' or 'deepseek'.",
     "tools.search.balance": "Search service account has insufficient balance. Top up the account before "
     "retrying.",
