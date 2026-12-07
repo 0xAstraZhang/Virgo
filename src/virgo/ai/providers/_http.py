@@ -241,12 +241,15 @@ class AsyncSDKBridge:
 
         response.aiter_bytes = recorded_bytes
 
+    STREAM_CONNECT_TIMEOUT = 15.0
+    STREAM_READ_TIMEOUT = 60.0
+
     def http_client(self):
         if self._http_client is None:
             import httpx
 
             self._http_client = httpx.AsyncClient(
-                timeout=httpx.Timeout(60.0, connect=15.0),
+                timeout=httpx.Timeout(self.STREAM_READ_TIMEOUT, connect=self.STREAM_CONNECT_TIMEOUT),
                 event_hooks=self._http_hooks(),
                 cookies=_NoClientCookies(),
             )
@@ -261,10 +264,16 @@ class AsyncSDKBridge:
         return self._codex_routes[key]
 
     def client(self, key, sdk, factory, kwargs):
-        # Only called by request tasks on the owner loop. Use the SDK's transport
-        # defaults (including proxy mounts and timeouts) with a request-local trace.
+        # Only called by request tasks on the owner loop. Bound per-chunk stream reads so
+        # silent upstream SSE stalls raise ReadTimeout and enter Virgo's retry loop instead
+        # of hanging on the SDK's 600s default read timeout.
         if key not in self._clients:
-            http = sdk.DefaultAsyncHttpxClient(event_hooks=self._http_hooks())
+            client_kwargs = {"event_hooks": self._http_hooks()}
+            if hasattr(sdk, "Timeout"):
+                client_kwargs["timeout"] = sdk.Timeout(
+                    self.STREAM_READ_TIMEOUT, connect=self.STREAM_CONNECT_TIMEOUT
+                )
+            http = sdk.DefaultAsyncHttpxClient(**client_kwargs)
             self._clients[key] = factory(http_client=http, **kwargs)
         return self._clients[key]
 
