@@ -259,7 +259,7 @@ def test_codex_overflow_recovers_unless_hosted_search_already_started(make_sessi
     marker = "retained tool output"
     (project / "history.txt").write_text(marker * 400, encoding="utf-8")
     session = make_session(("read", {"path": "history.txt"}), "Inspected.", first_prompt="Inspect history.txt",
-                           settings={"compaction": {"enabled": False, "keepRecentTokens": 0}})
+                           settings={"compaction": {"keepRecentTokens": 0}})
     events = []
     if search_started:
         events.append({"type": "response.web_search_call.searching", "output_index": 0, "item_id": "ws_1"})

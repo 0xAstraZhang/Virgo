@@ -226,6 +226,15 @@ def estimate_tokens(
     return overhead + sum(_message_tokens(m) for m in messages)
 
 
+def effective_input_window(model: ai.Model, max_tokens_override: int | None = None) -> int:
+    """Return usable input-token budget after subtracting reserved wire output tokens."""
+    window = model.context_window
+    if window <= 0:
+        return 0
+    reserved = ai.output_limit_metadata(model, max_tokens_override)["max_tokens"]
+    return window - reserved if isinstance(reserved, int) and 0 < reserved < window else window
+
+
 def _keep_recent_tokens(rt: CompactionHost, window: int) -> int:
     keep = int(rt.session.settings.get("compaction.keepRecentTokens", 20000))
     return min(max(0, keep), window // 4) if window > 0 else keep
@@ -481,7 +490,7 @@ def _plan_prune_tool_results(rt: CompactionHost, *, model, aggressive: bool = Fa
     messages = rt.messages
     if not messages:
         return None
-    window = model.context_window
+    window = effective_input_window(model, rt.session.settings.get("maxTokens"))
     keep = _keep_recent_tokens(rt, window)
     if aggressive:
         keep = min(keep // 4, 2000)
@@ -697,7 +706,7 @@ def summarize_context(
     if omitted := _content_filter_omissions(messages):
         messages = [m for i, m in enumerate(messages) if i not in omitted]
         ids = [entry_id for i, entry_id in enumerate(ids) if i not in omitted]
-    window = model.context_window
+    window = effective_input_window(model, session.settings.get("maxTokens"))
     keep = _keep_recent_tokens(rt, window)
     window_cap = min(SUMMARY_TOKENS, max(256, window // 32)) if window > 0 else SUMMARY_TOKENS
     if reason == "overflow":
@@ -835,8 +844,10 @@ class CompactionController:
         return min(floor, max(1, window - reserve))
 
     def reset(self, *, unless_model=None) -> None:
-        if unless_model is not None and self._model_key == (unless_model.spec, unless_model.context_window):
-            return
+        if unless_model is not None:
+            window = effective_input_window(unless_model, self.rt.session.settings.get("maxTokens"))
+            if self._model_key == (unless_model.spec, window):
+                return
         self._model_key = None
         self._auto_floor = 0
         self._awaiting_usage = False
@@ -863,7 +874,7 @@ class CompactionController:
     def _thresholds(self, model) -> tuple[int, int]:
         """Return ``(prune_threshold, summary_threshold)`` for ``model``."""
         s = self.rt.session.settings
-        window = model.context_window
+        window = effective_input_window(model, s.get("maxTokens"))
         trigger = s.get("compaction.triggerTokens")
         if trigger is None:
             summary_threshold = int(window * float(s.get("compaction.triggerRatio", 0.8)))
@@ -882,7 +893,7 @@ class CompactionController:
         settings = self.rt.session.settings
         if not self.rt.compaction or not settings.get("compaction.enabled", True):
             return None
-        window = model.context_window
+        window = effective_input_window(model, settings.get("maxTokens"))
         if window <= 0 and settings.get("compaction.triggerTokens") is None:
             return None
         if self._length_recovery is not None:
@@ -903,9 +914,10 @@ class CompactionController:
 
     def _arm_post_compaction_floor(self, model) -> None:
         after = self.rt.context_tokens(estimate_only=True)
-        self._model_key = (model.spec, model.context_window)
+        window = effective_input_window(model, self.rt.session.settings.get("maxTokens"))
+        self._model_key = (model.spec, window)
         floor = after + max(1, min(after // 10, 1024))
-        self._auto_floor = self.cap_floor(floor, model.context_window)
+        self._auto_floor = self.cap_floor(floor, window)
         self._awaiting_usage = True
 
     def before_request(self, model=None) -> Literal["ok", "cancelled"]:
@@ -934,13 +946,16 @@ class CompactionController:
         self, model=None, *, allow_prune: bool = True,
     ) -> Literal["pruned", "summarized", "cancelled", "failed"]:
         """L3: Reactive overflow recovery — aggressive L1 first, then serialized L2."""
-        target = model or self.rt.model
+        settings = self.rt.session.settings
+        if not settings.get("compaction.enabled", True):
+            return "failed"
         if not self.rt.compaction or self._length_recovery == "exhausted" or not self.rt.can_run():
             return "failed"
+        target = model or self.rt.model
         if allow_prune:
             pruned = prune_tool_results(self.rt, model=target, reason="overflow", aggressive=True)
             if pruned is not None:
-                window = target.context_window
+                window = effective_input_window(target, settings.get("maxTokens"))
                 if window <= 0 or self.rt.context_tokens(estimate_only=True) < window:
                     self._arm_post_compaction_floor(target)
                     return "pruned"
@@ -967,7 +982,7 @@ class CompactionController:
             self._length_recovery = "exhausted"
         result = summarize_context(self.rt, focus, reason, model=target, concise=concise)
         if result == "length" and automatic and not concise:
-            self._model_key = (target.spec, target.context_window)
+            self._model_key = (target.spec, effective_input_window(target, self.rt.session.settings.get("maxTokens")))
             self._length_recovery = "pending"
         if isinstance(result, dict):
             self.reset()

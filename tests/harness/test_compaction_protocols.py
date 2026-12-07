@@ -22,7 +22,11 @@ def session_with_history(make_session, project, provider, url, window):
         persist=True,
         refresh_models=False,
         settings={
-            "compaction": {"enabled": False, "keepRecentTokens": 0},
+            "compaction": {
+                "enabled": True,
+                "keepRecentTokens": 0,
+                "triggerTokens": None if window == 0 else 1_000_000,
+            },
             "providers": {"local": {
                 "api": api_name(provider), "baseUrl": url, "apiKey": "local-test-key",
                 "models": {"test": {"contextWindow": window, "reasoning": False}},
@@ -63,8 +67,6 @@ def test_provider_overflow_recovery(make_session, project, monkeypatch, provider
     }
     with fake_api(replies=[replies[exchange] for exchange in exchanges]) as server:
         session = session_with_history(make_session, project, provider, server["url"], window)
-        if window == 0:
-            session.settings.set("compaction.enabled", True)
         session.prompt("Finish the original task.")
 
     requests = server["requests"]
