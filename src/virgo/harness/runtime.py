@@ -569,7 +569,8 @@ class Runtime:
                 yield aborted_event(AssistantMessage())
                 return
             self.refresh_tools()
-            model_key = (model.spec, model.context_window)
+            max_tokens = s.settings.get("maxTokens")
+            model_key = (model.spec, compaction_mod.effective_input_window(model, max_tokens))
             if model_key != checked_model:
                 if self.compactor.before_request(model) == "cancelled":
                     yield aborted_event(AssistantMessage())
@@ -582,7 +583,7 @@ class Runtime:
             declared.catalog = {tool.name: tool for tool in tools}
             declared.schemas = {spec.name: copy.deepcopy(spec.parameters) for spec in ctx.tools}
             opts = StreamOptions(
-                signal=signal, max_tokens=s.settings.get("maxTokens"), effort=self.effort_for(model),
+                signal=signal, max_tokens=max_tokens, effort=self.effort_for(model),
                 prompt_cache_key=self.diagnostic_id, io_bridge=s.io_bridge,
                 before_dispatch=self._record_request_header if self.role == "main" and self.store is not None else None,
                 **s.attempt_options(
@@ -639,7 +640,7 @@ class Runtime:
                 yield StreamEvent("retry", failed)
                 continue
             if (failed.error_kind == "overflow" and not overflow_summarized and self.compaction
-                    and not signal.is_set()):
+                    and s.settings.get("compaction.enabled", True) and not signal.is_set()):
                 yield StreamEvent("retry", failed)
                 outcome = self.compactor.on_overflow(model, allow_prune=not overflow_pruned)
                 if outcome == "cancelled":

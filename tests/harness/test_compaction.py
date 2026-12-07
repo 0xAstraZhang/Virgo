@@ -81,6 +81,41 @@ def length_limited(output=8000):
                             usage=Usage(input=30_000, cache_read=200, output=output))
 
 
+@pytest.mark.parametrize("api, window, reserved, expected", [
+    pytest.param("openai-codex", 1_048_576, 393_216, 1_048_576, id="no-wire-limit"),
+    pytest.param("openai", 1_048_576, 1_048_576, 1_048_576, id="full-window-limit"),
+    pytest.param("openai", -1, 1024, 0, id="unknown-window"),
+])
+def test_effective_input_window_fallbacks(api, window, reserved, expected):
+    model = Model("test", "test", api, context_window=window, max_tokens=reserved)
+    assert compaction.effective_input_window(model) == expected
+
+
+def test_output_reservation_changes_compaction_thresholds_and_rechecks_retry(make_session, monkeypatch):
+    session = make_session(persist=True, settings={
+        "providers": {"faux": {"models": {"test": {"contextWindow": 1_048_576, "maxTokens": 393_216}}}},
+    })
+    rt = session.main
+    assert compaction.effective_input_window(rt.model) == 655_360
+    assert rt.compactor._thresholds(rt.model) == (393_216, 524_288)
+
+    # 630k is above both summary thresholds, but below both length-recovery safety reserves.
+    install_responses(monkeypatch, AssistantMessage([TextContent("work")], usage=Usage(input=630_000)))
+    session.prompt("Start")
+    retryable = AssistantMessage(stop_reason="error", error_kind="retryable", error_message="try again")
+    seen = install_responses(monkeypatch, length_limited(), retryable, "checkpoint", "done")
+
+    def change_limit_during_backoff(delay):
+        session.settings.set("maxTokens", 262_144)
+        return False
+
+    monkeypatch.setattr(rt.agent.signal, "wait", change_limit_during_backoff)
+    session.prompt("Continue")
+    assert compaction.effective_input_window(rt.model, session.settings.get("maxTokens")) == 786_432
+    assert [_is_summary_request(ctx) for _, ctx in seen] == [True, False, True, False]
+    assert session.store.last_compaction()["summary"] == "checkpoint" and rt.agent.last_text == "done"
+
+
 def test_find_cut_never_splits_tool_pairs():
     msgs = [
         UserMessage("x" * 400),
@@ -468,6 +503,34 @@ def test_l3_overflow_recovery_and_mid_turn_eviction(make_session, project, retry
         assert SessionStore.load(s2.store.path).build_context() == (s2.main.messages, s2.main.ids)
 
 
+def test_overflow_prune_above_effective_window_summarizes_before_retry(make_session, project):
+    session = make_session(
+        *file_reads(project, ("old.txt",), "{name} line\n", 400), "read",
+        persist=True, first_prompt="Read old.txt. " + "x" * (4 * 32_768), settings={
+            "providers": WINDOW_64K, "compaction": {"triggerTokens": 100_000, "pruneRatio": 0.0, "keepRecentTokens": 1},
+        },
+    )
+    run_turn(session, "Continue", faux.error("too long", kind="overflow"), "checkpoint", "done")
+    assert session.store.last_compaction(mode="prune")["reason"] == "overflow"
+    summary = session.store.last_compaction()
+    assert summary and summary["strategy"] == "serialized" and 32_768 <= summary["tokens_before"] < 65_536
+    assert summary["summary"].splitlines()[0] == "checkpoint" and session.main.agent.last_text == "done"
+
+
+def test_disabled_compaction_propagates_overflow_and_allows_manual_compact(make_session):
+    session = make_session(faux.error("too long", kind="overflow"), persist=True,
+                           settings={"compaction": {"enabled": False}}, first_prompt="Original task")
+    failed = session.main.messages[-1]
+    assert failed.error_kind == "overflow" and failed.error_message == "too long"
+    assert not any(ev.type == "message_update" and ev.stream_event.type == "retry" for ev in session.ui.events)
+    assert session.main.compactor.on_overflow() == "failed"
+    assert saved_checkpoints(session) == []
+
+    faux.push("test", faux.reply("manual checkpoint"))
+    assert session.compact()["summary"] == "manual checkpoint"
+    assert saved_checkpoints(session) == [("summary", "manual")]
+
+
 def test_auto_compaction_waits_for_growth_without_blocking_manual_or_overflow(make_session):
     session = make_session(persist=True, settings={"compaction": {"keepRecentTokens": 1, "pruneRatio": 0.0}})
     rt = session.main
@@ -575,7 +638,7 @@ def test_length_limited_compaction_bounds_recovery_and_resets_cleanly(make_sessi
 
     # 3. After a length failure, ordinary turns below safety reserve pause auto-compaction until reset or new prompt.
     s2 = make_session(settings={"providers": WINDOW_64K, "compaction": {"pruneRatio": 0.0}})
-    install_responses(monkeypatch, AssistantMessage([TextContent("work")], usage=Usage(input=56_000)), length_limited())
+    install_responses(monkeypatch, AssistantMessage([TextContent("work")], usage=Usage(input=28_000)), length_limited())
     s2.prompt("Start")
     assert s2.main.compact(reason="auto") is None
     assert not s2.main.compactor.compaction_due()
@@ -588,7 +651,7 @@ def test_length_limited_compaction_bounds_recovery_and_resets_cleanly(make_sessi
     install_responses(monkeypatch, "clean checkpoint")
     assert s2.main.compact(reason="manual")["summary"] == "clean checkpoint"
     # New prompt resets the length guard so auto-compaction can run normally again.
-    s2.main.messages.append(AssistantMessage(usage=Usage(input=56_000)))
+    s2.main.messages.append(AssistantMessage(usage=Usage(input=28_000)))
     install_responses(monkeypatch, length_limited(), "done")
     s2.prompt("Continue")
     assert s2.main.agent.last_text == "done"
