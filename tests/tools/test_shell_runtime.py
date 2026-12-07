@@ -289,6 +289,8 @@ def test_background_shell_live_spool_preview_grep_and_isolation(make_session, en
     while True:
         page = poll_tool(session, "read", path=out_path, offset=offset)
         body, sep, _ = page.text().partition("\n[Showing ")
+        if not sep:
+            body = body.partition("\n[End of file (")[0]
         rows.extend(row.partition("|")[2] for row in body.splitlines())
         if not sep:
             break

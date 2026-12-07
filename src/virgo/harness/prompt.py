@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import platform
 import re
 import stat
@@ -13,8 +12,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .._gitignore import MAX_GITIGNORE_BYTES, load_ancestor_scopes, matches_scopes
-from ..tools.fs import IGNORE_DIRS
 from .contracts import PromptHost, PromptRuntime
 
 if TYPE_CHECKING:
@@ -55,7 +52,6 @@ GUIDELINES = (
 )
 
 CONTEXT_FILES = ("AGENTS.md", "CLAUDE.md")
-_MAX_SNAPSHOT_ENTRIES = 30
 _MAX_GIT_HEAD_BYTES = 4096
 _COMMIT_SHA = re.compile(r"[0-9a-fA-F]{40,64}")
 _UNSAFE_SNAPSHOT_TEXT = re.compile(r"[\x00-\x1f\x7f-\x9f<>]")
@@ -152,67 +148,6 @@ def _git_branch(cwd: Path, workspace: Path | None, access) -> str | None:
     if _COMMIT_SHA.fullmatch(first_line):
         return f"detached at {first_line[:12]}"
     return None
-
-
-def _workspace_entries(cwd: Path, workspace: Path | None, access, *, limit: int = _MAX_SNAPSHOT_ENTRIES) -> str | None:
-    """Return a bounded single-level listing of ``cwd``, honoring policy and .gitignore."""
-    if workspace is not None and access is None:
-        return None
-    root = Path(cwd).resolve()
-    policy = getattr(access, "policy", None)
-    restricted = policy is not None and not policy.unrestricted
-
-    def can_read(path: Path) -> bool:
-        return not restricted or (not policy.denied(path, "read") and policy.allows(path, "read"))
-
-    def can_descend(directory: Path) -> bool:
-        return (workspace is None or directory.is_relative_to(workspace)) and can_read(directory)
-
-    if not can_descend(root):
-        return None
-
-    def read_ignore(file_path: Path) -> bytes | None:
-        if access is not None:
-            return access.read_bytes(file_path, max_bytes=MAX_GITIGNORE_BYTES)
-        return _read_bounded_host(file_path, MAX_GITIGNORE_BYTES)
-
-    scopes = load_ancestor_scopes(root, read_ignore, can_descend=can_descend, stop_root=workspace)
-    dirs: list[str] = []
-    files: list[str] = []
-    try:
-        with os.scandir(root) as it:
-            for entry in it:
-                name = entry.name
-                if name == ".git":
-                    continue
-                try:
-                    is_dir = entry.is_dir(follow_symlinks=False)
-                    if is_dir and name in IGNORE_DIRS:
-                        continue
-                    child = Path(entry.path) if restricted or scopes else None
-                    if restricted and not can_read(child.resolve() if entry.is_symlink() else child):
-                        continue
-                except OSError:
-                    continue
-                if scopes and matches_scopes(child, is_dir, scopes):
-                    continue
-                label = _safe_snapshot_text(name)
-                if label is not None:
-                    if is_dir:
-                        dirs.append(label + "/")
-                    else:
-                        files.append(label)
-    except OSError:
-        return None
-    dirs.sort(key=str.casefold)
-    files.sort(key=str.casefold)
-    combined = [*dirs, *files]
-    if not combined:
-        return None
-    shown = combined[:limit]
-    if len(combined) > limit:
-        shown.append(f"(+{len(combined) - limit} more)")
-    return ", ".join(shown)
 
 
 def _host_text(path: Path, *, errors: str = "strict", on_warning=None) -> str | None:
@@ -347,9 +282,6 @@ def build_system(
     branch = _git_branch(cwd, workspace, access)
     if branch:
         env_lines.append(f"Git branch: {branch}")
-    entries = _workspace_entries(cwd, workspace, access)
-    if entries:
-        env_lines.append(f"Top-level entries: {entries}")
     env_lines.extend([
         f"Platform: {platform.system()} {platform.release()} (process arch: {_process_architecture()})",
         shell_info,

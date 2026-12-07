@@ -582,8 +582,26 @@ class Runtime:
             ctx, tools = self._prepared_request(messages, model)
             declared.catalog = {tool.name: tool for tool in tools}
             declared.schemas = {spec.name: copy.deepcopy(spec.parameters) for spec in ctx.tools}
+            wire_max_tokens = max_tokens
+            if (
+                max_tokens is None
+                and model.api not in ("anthropic", "openai-codex")
+                and model.context_window > 0
+                and model.max_tokens > compaction_mod._MAX_OUTPUT_RESERVE
+            ):
+                est_input = compaction_mod.estimate_tokens(
+                    ctx.messages, len(ctx.messages), system=ctx.system, tools=ctx.tools,
+                )
+                reported_input = compaction_mod.reported_context_tokens(self.messages, self.compacted_at) or 0
+                safe_input = max(int(est_input * 1.15) + 4096, reported_input)
+                clamped = min(
+                    model.max_tokens,
+                    max(compaction_mod._MAX_OUTPUT_RESERVE, model.context_window - safe_input),
+                )
+                if clamped < model.max_tokens:
+                    wire_max_tokens = clamped
             opts = StreamOptions(
-                signal=signal, max_tokens=max_tokens, effort=self.effort_for(model),
+                signal=signal, max_tokens=wire_max_tokens, effort=self.effort_for(model),
                 prompt_cache_key=self.diagnostic_id, io_bridge=s.io_bridge,
                 before_dispatch=self._record_request_header if self.role == "main" and self.store is not None else None,
                 **s.attempt_options(

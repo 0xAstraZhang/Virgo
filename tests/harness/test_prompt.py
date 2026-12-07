@@ -69,7 +69,7 @@ def test_chinese_ui_preserves_file_data_and_returns_english_errors(make_session,
     invalid, missing, read = results
     assert invalid.startswith("Invalid arguments:") and "path" in invalid
     assert missing.startswith("File not found: 缺失.txt")
-    assert read == "1|你好"
+    assert read == "1|你好\n[End of file (1 lines).]"
 
 
 def test_session_read_grant_keeps_mode_defaults_in_request_prefix(broker_session, project):
@@ -98,7 +98,7 @@ def test_session_read_grant_keeps_mode_defaults_in_request_prefix(broker_session
     first, after_read, _, after_reread, after_decline = requests
     for request in (after_read, after_reread):
         result = request.messages[-1]
-        assert not result.is_error and result.text() == "1|approved text"
+        assert not result.is_error and result.text() == "1|approved text\n[End of file (1 lines).]"
     denied = after_decline.messages[-1]
     assert denied.is_error and denied.details["boundary"]["reason"] == "user_declined"
     assert "unapproved sibling content" not in denied.text()
@@ -337,24 +337,17 @@ def test_environment_reports_process_architecture(make_session, monkeypatch, sys
     assert f"Platform: {platform.system()} {platform.release()} (process arch: {expected})" in context.system.splitlines()
 
 
-def test_environment_includes_git_branch_and_bounded_top_level_entries(broker_session, project):
+def test_environment_includes_git_branch_and_omits_top_level_entries(broker_session, project):
     git_dir = project / ".git"
     git_dir.mkdir()
     (git_dir / "HEAD").write_text("ref: refs/heads/feat/info-gathering\n", encoding="utf-8")
-    (project / ".gitignore").write_text("ignored_dir/\n*.tmp\n", encoding="utf-8")
     (project / "src").mkdir()
-    (project / "ignored_dir").mkdir()
-    (project / "node_modules").mkdir()
     (project / "README.md").write_text("hi\n", encoding="utf-8")
-    (project / "scratch.tmp").write_text("skip\n", encoding="utf-8")
 
     session = broker_session(preset="workspace-edit")
     env = session.main.request_context([]).system.split("<environment>")[1].split("</environment>")[0]
     assert "Git branch: feat/info-gathering" in env
-    assert "Top-level entries: src/, .gitignore, README.md" in env
-    assert "ignored_dir" not in env
-    assert "node_modules" not in env
-    assert "scratch.tmp" not in env
+    assert "Top-level entries" not in env
 
 
 def test_environment_git_detached_head_and_sandboxed_external_worktree_fail_closed(broker_session, project, tmp_path):
@@ -380,53 +373,24 @@ def test_environment_git_detached_head_and_sandboxed_external_worktree_fail_clos
     assert "Git branch: secret-branch" in host_env
 
 
-def test_environment_caps_top_level_entries_and_hides_denied_paths(broker_session, project):
-    from virgo.harness.prompt import _workspace_entries
+def test_resume_system_prompt_prefix_unchanged_after_root_file_changes(make_session, project):
+    from virgo.harness.session import AgentSession
 
-    from tests.support.execution import file_policy
+    session = make_session("ok", persist=True, first_prompt="Initialize")
+    before = session.main.request_context([]).system
+    (project / ".stream_consumed").write_text("1\n", encoding="utf-8")
+    (project / "capstone_report.json").write_text("{}\n", encoding="utf-8")
+    (project / "new_dir").mkdir()
+    (project / "new_dir" / "notes.txt").write_text("x", encoding="utf-8")
 
-    for idx in range(35):
-        (project / f"file_{idx:02d}.txt").write_text("x", encoding="utf-8")
-    env = broker_session(preset="workspace-edit").main.request_context([]).system.split("<environment>")[1].split(
-        "</environment>"
-    )[0]
-    assert "(+5 more)" in env
-
-    private_dir = project / "private_vault"
-    private_dir.mkdir()
-    (private_dir / "secret.json").write_text("{}", encoding="utf-8")
-    policy = file_policy(project, private_paths=(private_dir,))
-    entries = _workspace_entries(project, project.resolve(), policy)
-    assert entries is not None and "private_vault" not in entries
-
-
-def test_environment_hides_enclosed_private_virgo_dir_on_posix(make_session, tmp_path, monkeypatch):
-    import os
-
-    if os.name != "posix":
-        pytest.skip("POSIX $HOME workspace")
-    fake_home = tmp_path / "home-ws"
-    fake_home.mkdir()
-    virgo_dir = fake_home / ".virgo"
-    (virgo_dir / "private").mkdir(parents=True, mode=0o700)
-    (virgo_dir / "private" / "auth.json").write_text("{}", encoding="utf-8")
-    (virgo_dir / "notes.txt").write_text("x", encoding="utf-8")
-
-    monkeypatch.setenv("VIRGO_HOME", str(virgo_dir))
-    session = make_session(
-        cwd=virgo_dir,
-        home=virgo_dir,
-        settings={"execution": {"mode": "workspace-edit"}},
-        extensions=False,
-        refresh_models=False,
+    resumed = AgentSession(
+        project, ui=RecordingUI(), model="faux/test", session=session.store.path,
+        approval_policy="never", settings={"execution": {"mode": "no-limit"}},
     )
     try:
-        env = session.main.request_context([]).system.split("<environment>")[1].split("</environment>")[0]
-        top_line = next(line for line in env.splitlines() if line.startswith("Top-level entries:"))
-        assert "private/" not in top_line
-        assert "notes.txt" in top_line
+        assert resumed.main.request_context([]).system == before
     finally:
-        session.shutdown()
+        resumed.shutdown()
 
 
 def test_invalid_utf8_prompts_and_system_md_warn_without_crashing(make_session, project):

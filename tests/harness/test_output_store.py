@@ -115,7 +115,7 @@ def test_saved_output_survives_session_resume(make_session, project):
 
     resumed = make_session(session=session_path, extensions=False, refresh_models=False)
     res, = read_saved(resumed, {"path": output_path})
-    assert not res.is_error and res.text() == "1|" + payload
+    assert not res.is_error and res.text() == "1|" + payload + "\n[End of file (1 lines).]"
 
 
 def test_deferred_spill_to_detached_store_fails_on_close(tmp_path):

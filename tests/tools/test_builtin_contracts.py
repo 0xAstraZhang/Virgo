@@ -262,7 +262,7 @@ def test_explicit_saved_byte_units_and_preview_budget(make_session, project):
     access = session.main.execution_context
     record = save_output_bytes(b"\xff" * 12, project, "test", execution_context=access)
     page = run_tool(session, "lines", "read", {"path": str(record), "limit": 1})
-    assert not page.is_error and page.text() == "1|" + "\ufffd" * 12
+    assert not page.is_error and page.text() == "1|" + "\ufffd" * 12 + "\n[End of file (1 lines).]"
 
     result = ToolResult([TextContent("tag"), TextContent("x" * (2 * MAX_BYTES)), TextContent("end")])
     budget_result_text(result, project, "long", access)
@@ -330,7 +330,7 @@ def test_invalid_image_and_malformed_byte_page(project):
     assert READ.execute({"path": "broken.png"}, ctx).is_error
     (project / "text").write_bytes(b"\xff" * 20)
     page = READ.execute({"path": "text", "limit": 1}, ctx)
-    assert page.as_text().endswith("|" + "�" * 20)
+    assert page.as_text() == "1|" + "\ufffd" * 20 + "\n[End of file (1 lines).]"
 
 
 def test_large_line_page_displays_known_file_size(project):

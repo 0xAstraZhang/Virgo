@@ -50,12 +50,12 @@ def test_retained_result_supersedes_evicted_status(make_session, project, tool, 
 
     live = (session.main.messages, session.main.ids)
     assert live == session.store.build_context() == SessionStore.load(session.store.path).build_context()
-    checkpoint, pinned, call, result, _ = live[0]
+    checkpoint, call, result, _ = live[0]
     framing, prose = checkpoint.text().split("\n\n", 1)
     assert "only the earlier evicted turns before the retained recent messages" in framing.lower()
     assert "newer retained messages below supersede earlier status claims" in framing.lower()
     assert prose == status + "\n</conversation_summary>"
-    assert pinned.text() == owner
+    assert not any(isinstance(m, UserMessage) and m.kind is None for m in live[0])
     assert call.tool_calls()[0].id == result.tool_call_id == "apply-solution"
     assert result.tool_name == tool and not result.is_error and path.name in result.text()
 
@@ -128,7 +128,7 @@ def test_legacy_summary_compaction_remains_readable_and_discards_pre_compaction_
     assert "Legacy summary" in messages[0].text()
     assert messages[1].content == [TextContent("Recent answer")]
     assert messages[1].usage.total == 0
-    assert estimate_tokens(messages, 1) < 100
+    assert estimate_tokens(messages, 1) < 200
     assert ids == [entry["id"], kept_id]
     assert store.entries == before
 
@@ -235,3 +235,26 @@ def test_full_context_restores_original_active_branch_after_multiple_compactions
     assert compacted[0].kind == "summary" and "Latest summary" in compacted[0].text()
     assert len(compacted) == 2
     assert compacted_ids == [branch_point, final_id]
+
+
+def test_retained_tail_does_not_resurrect_evicted_owner(make_session):
+    large_owner = "Large prompt payload. " * 2500  # Exceeds _MAX_USER_NOTE_TOKENS
+    session = make_session(
+        faux.reply("step 1 " * 100),
+        faux.reply("step 2"),
+        faux.reply("Summary of earlier turns"),
+        persist=True,
+        settings={"compaction": {"keepRecentTokens": 50}},
+    )
+    session.prompt(large_owner)
+    session.prompt("Continue.")
+    session.main.messages.pop(-2)  # Leave only assistant messages after the initial UserMessage owner.
+    session.main.ids.pop(-2)
+    session.main.messages.insert(1, UserMessage("Follow-up owner"))
+    session.main.ids.insert(1, session.store.append_message(UserMessage("Follow-up owner")))
+    res = session.compact()
+    assert res is not None
+    # Neither the evicted large_owner nor Follow-up owner is resurrected into kept messages.
+    assert not any(isinstance(m, UserMessage) and m.kind is None for m in session.main.messages)
+    assert large_owner not in session.main.messages[0].text()
+    assert SessionStore.load(session.store.path).build_context() == (session.main.messages, session.main.ids)

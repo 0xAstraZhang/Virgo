@@ -999,7 +999,7 @@ def test_mcp_attachment_mime_decoded_limit_and_write_failure(attachment_call, pi
         assert pixel_png in body and svg not in body and "SUkqAA==" not in body, api
     entries = [json.loads(b.text) for b in res.content if isinstance(b, TextContent)] if name == REPORT else json.loads(res.as_text())["contents"]
     for entry, data in zip(entries[:2], (svg, "SUkqAA=="), strict=True):
-        assert session.tool("read").execute({"path": entry["output_path"]}, _ctx(session.main)).content[-1].text == "1|" + data
+        assert session.tool("read").execute({"path": entry["output_path"]}, _ctx(session.main)).content[-1].text == "1|" + data + "\n[End of file (1 lines).]"
 
     # 2. Decoded image size limit (5 MiB exact passes inline; 5 MiB + 1 spills to output file).
     limit = 5 * 1024 * 1024

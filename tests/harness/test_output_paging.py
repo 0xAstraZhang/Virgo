@@ -32,7 +32,9 @@ def test_line_pages_are_visible_to_the_provider(saved_output_reader):
     while len(found) < len(rows):
         page = read(offset=len(found) + 1, limit=2000)
         assert len(page.splitlines()) <= MAX_LINES and len(page.encode()) <= 50 * 1024
-        body, _, footer = page.partition("\n[Showing ")
+        body, sep, footer = page.partition("\n[Showing ")
+        if not sep:
+            body = body.partition("\n[End of file (")[0]
         found.extend(row.split("|", 1)[1] for row in body.splitlines())
         if footer:
             assert f"offset={len(found) + 1}" in footer
@@ -41,6 +43,6 @@ def test_line_pages_are_visible_to_the_provider(saved_output_reader):
 
 def test_inline_truncation_and_lf_boundaries(saved_output_reader):
     read = saved_output_reader(("one\rtwo\u2028three\n" + "界" * 4100 + "\n").encode())
-    assert read() == "1|one\rtwo\u2028three\n2|" + "界" * 4000 + " ... [+100 chars]"
+    assert read() == "1|one\rtwo\u2028three\n2|" + "界" * 4000 + " ... [+100 chars]\n[End of file (2 lines).]"
     tail = read(tail=True, limit=1)
     assert tail.startswith("2|" + "界" * 4000) and "2-2 of 2" in tail

@@ -149,14 +149,14 @@ _FILE_BLOCK = re.compile(r"<(read-files|modified-files)>(.*?)</\1>", re.DOTALL)
 
 
 def _text_tokens(text: str) -> int:
-    """Estimate tokens with ASCII (~4 chars/tok) and non-ASCII (~1.5 chars/tok) weighting."""
+    """Estimate tokens with ASCII (~2.5 chars/tok) and non-ASCII (~1 char/tok) weighting."""
     char_len = len(text)
     if text.isascii():
-        return char_len // 4
+        return (char_len * 2) // 5
     utf8_len = len(text.encode("utf-8", errors="ignore"))
     non_ascii = min(char_len, (utf8_len - char_len) // 2)
     ascii_chars = char_len - non_ascii
-    return ascii_chars // 4 + (non_ascii * 2) // 3
+    return (ascii_chars * 2) // 5 + non_ascii
 
 
 def _raw_tokens(data: dict) -> int:
@@ -226,13 +226,23 @@ def estimate_tokens(
     return overhead + sum(_message_tokens(m) for m in messages)
 
 
+_MAX_OUTPUT_RESERVE = 32_768
+
+
 def effective_input_window(model: ai.Model, max_tokens_override: int | None = None) -> int:
     """Return usable input-token budget after subtracting reserved wire output tokens."""
     window = model.context_window
     if window <= 0:
         return 0
     reserved = ai.output_limit_metadata(model, max_tokens_override)["max_tokens"]
-    return window - reserved if isinstance(reserved, int) and 0 < reserved < window else window
+    if not isinstance(reserved, int) or reserved <= 0:
+        return window
+    budget_reserve = (
+        reserved
+        if model.api == "anthropic" or max_tokens_override is not None
+        else min(reserved, _MAX_OUTPUT_RESERVE)
+    )
+    return window - budget_reserve if budget_reserve < window else window
 
 
 def _keep_recent_tokens(rt: CompactionHost, window: int) -> int:
@@ -242,9 +252,16 @@ def _keep_recent_tokens(rt: CompactionHost, window: int) -> int:
 
 def find_cut(messages: list, keep_tokens: int) -> int:
     """Index of the first retained message. Never lands on a tool result."""
+    oversize = max(keep_tokens * 2, 16_384)
     acc, cut = 0, len(messages)
     for i in range(len(messages) - 1, -1, -1):
-        acc += _message_tokens(messages[i])
+        msg_tokens = _message_tokens(messages[i])
+        if msg_tokens > oversize and (
+            acc > 0
+            or not (isinstance(messages[i], UserMessage) and messages[i].kind is None)
+        ):
+            break
+        acc += msg_tokens
         cut = i
         if acc >= keep_tokens:
             break
@@ -394,21 +411,11 @@ def _retained_tail(messages: list, entry_ids: list, cut: int) -> tuple[list, lis
     tail = messages[cut:]
     if not tail:
         return [], []
-    owner = None
-    if not any(isinstance(m, UserMessage) and m.kind is None for m in tail):
-        for i in range(cut - 1, -1, -1):
-            if isinstance(messages[i], UserMessage) and messages[i].kind is None:
-                owner = i
-                break
     kept, ids = [], []
     for i, message in enumerate(tail, cut):
         for m in strip_thinking([message]):
             kept.append(compacted_message(m))
             ids.append(entry_ids[i] if i < len(entry_ids) else None)
-    # Stripping a thinking-only response can also leave the request with no tail to own.
-    if kept and owner is not None:
-        kept.insert(0, messages[owner])
-        ids.insert(0, entry_ids[owner] if owner < len(entry_ids) else None)
     return kept, ids
 
 
@@ -588,7 +595,7 @@ def _build_summary_instruction(*, target: int, focus: str | None, concise: bool,
         parts.append(f"Pay special attention to: {focus}")
     if concise:
         parts.append(RECOVERY_FOCUS)
-    parts.append(SUMMARY_FORMAT.format(target=target, chars=4 * target))
+    parts.append(SUMMARY_FORMAT.format(target=target, chars=(5 * target) // 2))
     return "\n\n".join(parts)
 
 
@@ -712,6 +719,10 @@ def summarize_context(
     if reason == "overflow":
         keep //= 2
     cut = find_cut(messages, keep)
+    if reason == "overflow" and cut < len(messages):
+        tail_limit = window // 2 if window > 0 else max(keep * 2, 16_384)
+        if sum(_message_tokens(m) for m in messages[cut:]) > tail_limit:
+            cut = len(messages)
     prev = messages[0] if messages and getattr(messages[0], "kind", None) == "summary" else None
     start = 1 if prev else 0
     if reason == "auto" and (window <= 0 or rt.context_tokens() < window):
@@ -927,7 +938,10 @@ class CompactionController:
             return "ok"
         action = self._due_action(target)
         if action == "summary":
-            if self._length_recovery is None:
+            if (
+                self._length_recovery is None
+                and float(self.rt.session.settings.get("compaction.pruneRatio", 0.6)) > 0
+            ):
                 plan = _plan_prune_tool_results(self.rt, model=target)
                 if plan and self.rt.context_tokens() - plan.reclaimed < self._thresholds(target)[1]:
                     _apply_prune_plan(self.rt, plan, reason="auto")

@@ -76,6 +76,10 @@ def _read_page(stream, size, path, args, signal):
             used -= (page.popleft() if tail else page.pop())[1]
             start += int(tail)
             end -= int(not tail)
+    elif total is not None and page and not (tail and start > 1):
+        eof_footer = english("tools.fs.eof", total=total)
+        if used - 1 + len(eof_footer.encode()) <= MAX_BYTES and len(page) < MAX_LINES:
+            footer = eof_footer
     body = "\n".join(row for row, _ in page) if page else english("tools.fs.empty")
     return ToolResult.text(body + footer, details={"path": str(path), "lines": [start, end],
                                                   "total": total, "total_bytes": size})

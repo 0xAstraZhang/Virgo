@@ -65,6 +65,7 @@ MESSAGES = {
     "tools.fs.edit_not_found": "old_string not found in {path}.",
     "tools.fs.edit_unchanged": "No changes. The resulting file is identical to the original.",
     "tools.fs.empty": "(empty file)",
+    "tools.fs.eof": "\n[End of file ({total} lines).]",
     "tools.fs.file_missing": "File not found: {path}",
     "tools.fs.grep_file_large": "{path} exceeds the {mib} MiB grep limit. Use read to inspect it.",
     "tools.fs.grep_unsupported_target": "grep requires a regular file or directory: {path}",
