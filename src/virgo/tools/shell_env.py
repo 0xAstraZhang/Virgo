@@ -246,16 +246,23 @@ def discover_shells(extra: str | None = None, *, execute: bool = True) -> list[S
     return list(found.values())
 
 
-def default_shell(found: list[Shell] | tuple[Shell, ...], *, t=None) -> Shell:
-    """Choose from an existing catalog without probing the machine again."""
-    t = t or Translator()
+def preferred_shells(found: list[Shell] | tuple[Shell, ...]) -> list[Shell]:
+    """Order discovered shells by platform preference, keeping discovery order within each kind."""
     if os.name == "nt":
         preferred = ("pwsh", "powershell", "bash", "sh")
     elif sys.platform == "darwin":
         preferred = ("zsh", "bash", "sh", "dash", "pwsh")
     else:
         preferred = ("bash", "zsh", "sh", "dash", "pwsh")
+    ordered: list[Shell] = []
     for name in preferred:
-        if shell := next((s for s in found if s.kind == name), None):
-            return shell
+        ordered.extend(shell for shell in found if shell.kind == name)
+    return ordered
+
+
+def default_shell(found: list[Shell] | tuple[Shell, ...], *, t=None) -> Shell:
+    """Choose from an existing catalog without probing the machine again."""
+    t = t or Translator()
+    if ordered := preferred_shells(found):
+        return ordered[0]
     raise ValueError(t("tools.shell.none_available"))

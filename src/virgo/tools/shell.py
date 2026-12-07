@@ -22,6 +22,7 @@ from .shell_env import (
     Shell,
     default_shell,
     discover_shells,
+    preferred_shells,
     probe_shell,
     shell_environment,
 )
@@ -35,6 +36,7 @@ __all__ = [
     "default_shell",
     "discover_shells",
     "make_shell_tool",
+    "preferred_shells",
     "probe_shell",
     "sandbox_failure_details",
     "sandbox_failure_hint",
