@@ -237,7 +237,11 @@ def effective_input_window(model: ai.Model, max_tokens_override: int | None = No
     reserved = ai.output_limit_metadata(model, max_tokens_override)["max_tokens"]
     if not isinstance(reserved, int) or reserved <= 0:
         return window
-    budget_reserve = reserved if model.api == "anthropic" else min(reserved, _MAX_OUTPUT_RESERVE)
+    budget_reserve = (
+        reserved
+        if model.api == "anthropic" or max_tokens_override is not None
+        else min(reserved, _MAX_OUTPUT_RESERVE)
+    )
     return window - budget_reserve if budget_reserve < window else window
 
 

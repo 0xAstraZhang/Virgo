@@ -81,17 +81,18 @@ def length_limited(output=8000):
                             usage=Usage(input=30_000, cache_read=200, output=output))
 
 
-@pytest.mark.parametrize("api, window, reserved, expected", [
-    pytest.param("openai-codex", 1_048_576, 393_216, 1_048_576, id="no-wire-limit"),
-    pytest.param("openai", 1_048_576, 393_216, 1_015_808, id="capped-non-anthropic-reserve"),
-    pytest.param("openai", 1_048_576, 1_048_576, 1_015_808, id="full-window-limit-capped"),
-    pytest.param("anthropic", 1_048_576, 393_216, 655_360, id="anthropic-full-reserve"),
-    pytest.param("anthropic", 1_048_576, 1_048_576, 1_048_576, id="anthropic-full-window-limit"),
-    pytest.param("openai", -1, 1024, 0, id="unknown-window"),
+@pytest.mark.parametrize("api, window, reserved, override, expected", [
+    pytest.param("openai-codex", 1_048_576, 393_216, None, 1_048_576, id="no-wire-limit"),
+    pytest.param("openai", 1_048_576, 393_216, None, 1_015_808, id="capped-non-anthropic-reserve"),
+    pytest.param("openai", 1_048_576, 1_048_576, None, 1_015_808, id="full-window-limit-capped"),
+    pytest.param("openai", 131_072, 131_072, 65_536, 65_536, id="explicit-override-full-reserve"),
+    pytest.param("anthropic", 1_048_576, 393_216, None, 655_360, id="anthropic-full-reserve"),
+    pytest.param("anthropic", 1_048_576, 1_048_576, None, 1_048_576, id="anthropic-full-window-limit"),
+    pytest.param("openai", -1, 1024, None, 0, id="unknown-window"),
 ])
-def test_effective_input_window_fallbacks(api, window, reserved, expected):
+def test_effective_input_window_fallbacks(api, window, reserved, override, expected):
     model = Model("test", "test", api, context_window=window, max_tokens=reserved)
-    assert compaction.effective_input_window(model) == expected
+    assert compaction.effective_input_window(model, override) == expected
 
 
 def test_output_reservation_changes_compaction_thresholds_and_rechecks_retry(make_session, monkeypatch):
