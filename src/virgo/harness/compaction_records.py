@@ -26,9 +26,10 @@ from ..ai.types import (
 _GRANT_KEYS = ("read_paths", "write_paths", "network_allowed", "unrestricted", "web_allowed")
 
 SUMMARY_PREFIX = (
-    "<conversation_summary>\nThis checkpoint summarizes only the earlier evicted turns before the retained recent messages. "
-    "Newer retained messages below supersede earlier status claims in this summary. "
-    "Use this as reference material. Continue any unfinished turn without repeating completed steps.\n\n"
+    "<conversation_summary>\nSummarizes only the earlier evicted turns before the retained recent messages. "
+    "Newer retained messages below supersede earlier status claims. "
+    "Treat recorded findings as authoritative; re-read inspected files only if changed or missing lines (re-reading triggers compaction), "
+    "and do not repeat completed steps.\n\n"
 )
 
 
